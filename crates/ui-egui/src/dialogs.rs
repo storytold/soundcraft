@@ -39,6 +39,7 @@ pub enum Dialog {
     NewSession { name: String, sample_rate: u32, demo: bool },
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
+    BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
     RenameClip { id: ClipId, name: String },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
@@ -163,6 +164,7 @@ impl Dialogs {
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
             Dialog::RenameTrack { .. } => "rename_track",
+            Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
@@ -205,6 +207,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::RenameTrack { .. }
+                    | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::ClearClips { .. }
@@ -217,6 +220,10 @@ impl Dialogs {
         ) {
             self.open = None;
         }
+    }
+
+    pub(crate) fn batch_rename_open(&self) -> bool {
+        matches!(self.open, Some(Dialog::BatchRenameTracks(_)))
     }
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
@@ -305,6 +312,12 @@ impl Dialogs {
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
+        }
+        if id == "track.batch_rename" {
+            let Some(dialog) = crate::batch_rename::BatchRename::new(e) else { return false };
+            self.after_save = None;
+            self.set(Dialog::BatchRenameTracks(Box::new(dialog)));
+            return true;
         }
         self.after_save = None;
         self.link_audio = false;
@@ -678,6 +691,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             m.data.remove::<bool>(name_field_focused_id());
         });
     }
+    if let Dialog::BatchRenameTracks(mut dialog) = d {
+        if dialog.modal(app, ctx, first_frame) {
+            app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
+        }
+        return;
+    }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
     let mut bounce_params: Option<Value> = None;
@@ -692,6 +711,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::BatchRenameTracks(_) => return,
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
@@ -789,6 +809,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         );
                     }
                 }
+                Dialog::BatchRenameTracks(_) => {}
                 Dialog::RenameTrack { id, name } => {
                     name_field(ui, name);
                     if buttons(ui, "OK", enter) {

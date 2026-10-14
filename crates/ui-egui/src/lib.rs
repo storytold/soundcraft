@@ -17,6 +17,7 @@ pub mod aaf_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod appearance;
+mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
