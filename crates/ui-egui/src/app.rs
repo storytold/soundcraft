@@ -150,6 +150,8 @@ impl SoundApp {
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
+            captured_states_for_test: None,
+            #[cfg(test)]
             synthetic_applied_batches: 0,
         }
     }
