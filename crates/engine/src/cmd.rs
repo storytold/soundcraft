@@ -33,6 +33,7 @@ mod setup_more;
 mod strip_silence;
 mod surround;
 mod tab;
+mod tempo_follow;
 pub(crate) mod track;
 mod track_more;
 mod transport;
