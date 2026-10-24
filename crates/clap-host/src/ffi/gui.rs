@@ -131,9 +131,10 @@ impl GuiLink {
             }
         }
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
-        // The user closed the editor's host window since the last `idle` (which took the plugin
-        // off resizes): free it and open a fresh one rather than reviving a closed window.
-        if g.created && g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        // The user closed the editor (its host window, or the plugin's floating window) since the
+        // last `idle`: free it and open a fresh one rather than reviving a closed window.
+        if g.created && (g.window.as_ref().is_some_and(|w| !w.is_visible()) || self.host.gui_closed.swap(false, Ordering::Relaxed)) {
+            self.host.gui_destroyed.store(false, Ordering::Relaxed);
             GuiLink::close_gui(&mut g);
             if g.closing {
                 return Err("the editor is still closing".into());
@@ -158,7 +159,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
                 return self.open_embedded(&mut g, vt, api, title);
             }
-            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
+            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS, Windows and X11 (Linux, BSDs) only".into());
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
@@ -201,8 +202,10 @@ impl GuiLink {
             return Err("the plugin could not create its editor".into());
         }
         g.created = true;
-        if let Some(f) = vt.set_scale {
-            // SAFETY: live plugin with a created GUI.
+        if !cfg!(target_os = "macos")
+            && let Some(f) = vt.set_scale
+        {
+            // SAFETY: live plugin with a created GUI. (Cocoa uses logical pixels: not called.)
             unsafe { f(g.plugin, 1.0) };
         }
         let (mut w, mut h) = (640u32, 480u32);
@@ -244,11 +247,11 @@ impl GuiLink {
         let resizable = vt.can_resize.is_some_and(|f| unsafe { f(g.plugin) });
         let sizer = Arc::new(GuiSizer::new(w, h));
         let target = SizeTarget {
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             plugin: g.plugin,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             adjust_size: vt.adjust_size,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             set_size: vt.set_size,
         };
         sizer.set_target(Some(target), resizable);
