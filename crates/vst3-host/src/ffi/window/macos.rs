@@ -18,7 +18,7 @@ struct Ivars {
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and `ResizeDelegate` implements no
-    // `Drop` (its ivar, an `Arc`, is dropped by objc2 when the object is deallocated).
+    // `Drop` (its ivars, two `Arc`s, are dropped by objc2 when the object is deallocated).
     // No `#[name]`: objc2 then generates a crate- and version-specific name and reuses an
     // already registered class of that name (e.g. a second copy of this crate in the process)
     // instead of panicking.
@@ -201,9 +201,9 @@ impl HostWindow {
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {}
 
-    /// The window is open: not closed by the user, even while AppKit hides it because the
-    /// app is inactive. (Before the delegate is set, the window's own visibility.)
-    pub fn is_visible(&self) -> bool {
+    /// The window exists and the user has not closed it (AppKit may have hidden it while the
+    /// app is inactive). Before the delegate is set, the window's own visibility.
+    pub fn is_open(&self) -> bool {
         self.get().is_some_and(|w| if self.delegate.is_null() { w.isVisible() } else { !self.closed.load(Ordering::Relaxed) })
     }
 

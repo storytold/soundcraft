@@ -24,7 +24,7 @@ impl HostWindow {
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {}
 
-    pub fn is_visible(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         false
     }
     pub fn close(self) {}

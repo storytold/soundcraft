@@ -212,7 +212,7 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+        if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
             }
@@ -366,7 +366,7 @@ impl EditorLink {
             return false;
         }
         match &g.window {
-            Some(w) if window::on_main_thread() => w.is_visible(),
+            Some(w) if window::on_main_thread() => w.is_open(),
             Some(_) => true,
             None => false,
         }
@@ -378,7 +378,7 @@ impl EditorLink {
             return;
         }
         let mut g = self.lock();
-        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
