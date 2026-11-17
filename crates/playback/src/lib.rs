@@ -203,6 +203,8 @@ struct Shared {
     output_latency: latency::ReportedLatency,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
+    /// Each instrument track's output buses, for the input picker's `Route::Instrument` rows.
+    instrument_outs: Mutex<Vec<(TrackId, Vec<soundcraft_dsp::OutputBus>)>>,
 }
 
 impl Shared {
@@ -214,6 +216,7 @@ impl Shared {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             audition: audition::AuditionQueue::default(),
+            instrument_outs: Mutex::new(Vec::new()),
         })
     }
 }
@@ -1105,6 +1108,12 @@ impl Player {
     pub fn take_meters(&self, out: &mut MeterSnapshot) -> bool {
         let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
         take_meter_snapshot(&mut source, out)
+    }
+
+    /// Each instrument track's output buses (multi-out names the plugin reports), for the
+    /// input picker's `Route::Instrument` rows. Empty until a multi-out instrument loads.
+    pub fn instrument_outs(&self) -> Vec<(TrackId, Vec<soundcraft_dsp::OutputBus>)> {
+        self.shared.instrument_outs.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Live parameter text and values for the engine. The handle shares this player's UI-thread

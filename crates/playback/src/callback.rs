@@ -1057,6 +1057,7 @@ impl AudioState {
         self.send_garbage();
         self.queue(n);
         self.publish_meters();
+        self.publish_instrument_outs();
         if self.playing {
             self.next += n as i64;
         }
@@ -1084,6 +1085,16 @@ impl AudioState {
             m.loudness = self.unsent.loudness;
             m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
+        }
+    }
+
+    /// Hand the instrument output-bus table to the UI when it changed (route or
+    /// instance changes re-sync the mix's copy).
+    fn publish_instrument_outs(&mut self) {
+        if let Ok(mut o) = self.shared.instrument_outs.try_lock()
+            && *o != self.mix.instrument_outs
+        {
+            *o = self.mix.instrument_outs.clone();
         }
     }
 

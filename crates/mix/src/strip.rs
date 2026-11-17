@@ -133,6 +133,13 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    /// Auxiliary instrument outputs captured this block for `Route::Instrument` consumers,
+    /// one entry per routed bus.
+    pub(crate) tapped: Vec<TappedBus>,
+    /// Output buses currently activated on the instrument (sorted, deduped).
+    tap_active: Vec<u8>,
+    /// Reusable scratch for the routed-bus set, so steady-state blocks do not allocate.
+    tap_wanted: Vec<u8>,
     pub(crate) muted: bool,
     /// Reads the track's lanes at the time of the sound its fader gets in this block.
     pub(crate) clock: Clock,
@@ -175,6 +182,16 @@ pub(crate) const MAX_LATENCY: usize = 1 << 20;
 /// Room a strip's delay-compensation lines have from the start: a latency below this can come,
 /// go and change during playback without allocating on the audio thread.
 pub(crate) const DELAY_ROOM: usize = 1 << 12;
+
+/// One routed auxiliary instrument output: the plugin's output bus, this block's
+/// rendered audio, and its delay-compensation line (kept in step with the strip's).
+pub(crate) struct TappedBus {
+    pub(crate) bus: u8,
+    pub(crate) buf: Vec<Vec<f32>>,
+    pub(crate) align: DelayLine,
+    /// How late this block's sound is.
+    pub(crate) age: SignalAge,
+}
 
 /// A multichannel delay line (samples). A line with room ([`DelayLine::reserve`]) also takes in
 /// what passes while its delay is zero, so a delay that comes up during playback starts from the
@@ -301,6 +318,9 @@ impl Strip {
             scratch: Vec::new(),
             plugins: Vec::new(),
             instrument: None,
+            tapped: Vec::new(),
+            tap_active: Vec::new(),
+            tap_wanted: Vec::new(),
             sample: None,
             held: Vec::with_capacity(HELD_NOTES),
             live: LiveNotes::default(),
@@ -562,6 +582,34 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     SignalAge::Known(0)
 }
 
+/// An aux reads an instrument's routed auxiliary output (multi-out instruments): the
+/// tapped bus on the track the route names, captured when that strip rendered. Returns how late
+/// that sound is, or `None` when the aux reads no instrument output.
+fn read_instrument_out(t: &Track, strip: &mut Strip, strips: &HashMap<TrackId, Strip>, frames: usize) -> Option<SignalAge> {
+    if let Route::Instrument { track, bus } = &t.mixer.input
+        && let Some(src) = strips.get(track).and_then(|s| s.tapped.iter().find(|x| x.bus == *bus))
+    {
+        let (ns, nd) = (src.buf.len(), strip.buf.len());
+        let dst_fmt = strip_format(t, nd);
+        let src_fmt = ChannelFormat::for_channels(ns);
+        let m = if src_fmt == dst_fmt && ns == nd {
+            identity_matrix(ns)
+        } else if ns == 1 && nd == 2 {
+            // A mono output feeds both sides of a stereo aux.
+            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+            m[0][0] = 1.0;
+            m[0][1] = 1.0;
+            m
+        } else {
+            let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
+            build_matrix(src_fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
+        };
+        apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+        return Some(src.age);
+    }
+    None
+}
+
 /// Render the track's instrument into the strip.
 fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput<'_>, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
@@ -651,6 +699,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
+        tap_instrument_outputs(s, t, inst, &mut strip.tapped, &mut strip.tap_active, &mut strip.tap_wanted, frames);
         // After an audition's tail, a stopped track goes on rendering while its instrument, or the
         // inserts and auxes after it, are still heard, so a long release rings out instead of
         // freezing where it was cut and sounding again with the next audition. When that ends,
@@ -678,6 +727,64 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 strip.live.resend_controllers(inst.plugin.as_mut());
             }
         }
+    } else {
+        strip.tapped.clear();
+        strip.tap_active.clear();
+    }
+}
+
+/// Activate the auxiliary output buses `Route::Instrument` consumers read and copy this
+/// block's rendered audio for them. Inactive buses render as silence in the plugin, so
+/// activation follows the session's routes; bus 0 (the main out) stays always active.
+fn tap_instrument_outputs(
+    s: &Session,
+    t: &Track,
+    inst: &mut PluginSlot,
+    tapped: &mut Vec<TappedBus>,
+    active: &mut Vec<u8>,
+    wanted: &mut Vec<u8>,
+    frames: usize,
+) {
+    let available = inst.plugin.output_buses().len();
+    wanted.clear();
+    wanted.extend(
+        s.tracks
+            .iter()
+            .filter_map(|o| match &o.mixer.input {
+                Route::Instrument { track, bus } if *track == t.id => Some(*bus),
+                _ => None,
+            })
+            .filter(|&b| usize::from(b) < available),
+    );
+    wanted.sort_unstable();
+    wanted.dedup();
+    if *wanted != *active {
+        for &b in active.iter().filter(|b| !wanted.contains(b) && **b > 0) {
+            inst.plugin.set_output_bus_active(usize::from(b), false);
+        }
+        for &b in wanted.iter().filter(|b| !active.contains(b) && **b > 0) {
+            inst.plugin.set_output_bus_active(usize::from(b), true);
+        }
+        active.clone_from(wanted);
+        // One capture buffer per routed bus, sized to the bus's channels.
+        *tapped = active
+            .iter()
+            .map(|&b| TappedBus {
+                bus: b,
+                buf: vec![Vec::new(); inst.plugin.output_buses().get(usize::from(b)).map_or(1, |o| o.channels.max(1))],
+                align: DelayLine::default(),
+                age: SignalAge::default(),
+            })
+            .collect();
+    }
+    for tap in tapped.iter_mut() {
+        for c in &mut tap.buf {
+            if c.len() < frames {
+                c.resize(frames, 0.0);
+            }
+        }
+        inst.plugin.tap_output(usize::from(tap.bus), &mut tap.buf, frames);
+        tap.age = SignalAge::Known(0).delayed(inst.plugin.latency());
     }
 }
 
@@ -798,7 +905,15 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
         && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
-pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
+pub(crate) fn process_strip(
+    s: &Session,
+    t: &Track,
+    strip: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    taps: Option<&HashMap<TrackId, Strip>>,
+    live: &LiveInput<'_>,
+    blk: Block,
+) {
     let Block { pos, frames, soloed_out, .. } = blk;
     zero_buf(&mut strip.buf, frames);
     // A track that stops hearing its input (the option or its monitor switch turned off, or the
@@ -855,6 +970,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
+            if let Some(strips) = taps
+                && let Some(age) = read_instrument_out(t, strip, strips, frames)
+            {
+                input_age = age;
+            }
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}

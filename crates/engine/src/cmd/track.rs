@@ -336,7 +336,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name|inst:<track>:<bus>, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -2025,11 +2025,11 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
 }
 
 /// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
-/// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
+/// "In 1-2"), an instrument's output ("inst:…") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
 /// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
 /// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
 pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
-    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
+    ["in ", "MIDI:", "inst:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
 }
 
 /// The error for a bus or output name `parse_route` reads as a built-in route.
@@ -2041,7 +2041,21 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     if v.is_empty() {
         return Route::None;
     }
+    if let Some(rest) = v.strip_prefix("inst:") {
+        return instrument_route(s, rest);
+    }
     built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
+}
+
+/// The route for `<track name or id>:<output bus>`: a multi-out instrument's auxiliary output
+/// picked as an input (soundcraft#1549). [`Route::None`] when it names no track or bus.
+fn instrument_route(s: &soundcraft_model::Session, v: &str) -> Route {
+    let Some((name, bus)) = v.rsplit_once(':') else { return Route::None };
+    let track = name.parse::<u64>().ok().map(TrackId).filter(|id| s.track(*id).is_some()).or_else(|| s.track_by_name(name).map(|t| t.id));
+    match (track, bus.parse::<u8>()) {
+        (Some(track), Ok(bus)) => Route::Instrument { track, bus },
+        _ => Route::None,
+    }
 }
 
 /// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
@@ -2071,6 +2085,19 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
+    }
+    if v.starts_with("inst:") && !matches!(r, Route::Instrument { .. }) {
+        return Err(bad("track.route", format!("`{v}` is not an instrument output (inst:<track>:<bus>)")));
+    }
+    // An instrument's output bus can only be read as an aux or folder input: regular
+    // strips render before consumers are known, and it is never an output or send target.
+    if matches!(r, Route::Instrument { .. })
+        && (!input
+            || tracks.iter().any(|t| {
+                e.session().track(*t).is_none_or(|tr| !matches!(tr.kind, soundcraft_model::TrackKind::Aux | soundcraft_model::TrackKind::Folder))
+            }))
+    {
+        return Err(bad("track.route", "an instrument output can only feed an aux or folder input"));
     }
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
@@ -2692,6 +2719,28 @@ mod tests {
         assert_eq!(aux.mixer.input, Route::Bus(verb), "the aux input must keep the bus");
         let snare = e.session().track_by_name("Snare").unwrap();
         assert!(snare.mixer.sends.iter().flatten().any(|send| send.target == Route::Bus(verb)), "sends to the shared bus must survive");
+    }
+
+    #[test]
+    fn an_instrument_output_routes_to_an_aux_input_only() {
+        // #1549: `inst:<track>:<bus>` picks a multi-out instrument's auxiliary output as an
+        // aux/folder input; it is rejected on audio tracks, outputs and sends.
+        let mut e = crate::demo::demo_engine();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap();
+        let inst = TrackId(inst["tracks"][0].as_u64().unwrap());
+        let aux = e.execute("track.new", &json!({"kind": "aux", "name": "KickAux"})).unwrap();
+        let aux = TrackId(aux["tracks"][0].as_u64().unwrap());
+
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": format!("inst:{}:1", inst.0)})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 1 });
+        // The source can be named instead of numbered.
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:Kit:2"})).unwrap();
+        assert_eq!(e.session().track(aux).unwrap().mixer.input, Route::Instrument { track: inst, bus: 2 });
+
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        assert!(e.execute("track.input", &json!({"tracks": [kick.0], "input": format!("inst:{}:1", inst.0)})).is_err());
+        assert!(e.execute("track.output", &json!({"tracks": [aux.0], "output": format!("inst:{}:1", inst.0)})).is_err());
+        assert!(e.execute("track.input", &json!({"tracks": [aux.0], "input": "inst:nosuch:1"})).is_err());
     }
 
     #[test]

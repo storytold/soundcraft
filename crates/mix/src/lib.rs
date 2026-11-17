@@ -56,7 +56,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use soundcraft_dsp::pan::{PanLaw, SpeakerPos, SurroundParams, gains};
-use soundcraft_dsp::{Plugin, SampleSource, Transport, db_to_gain};
+use soundcraft_dsp::{OutputBus, Plugin, SampleSource, Transport, db_to_gain};
 use soundcraft_midi::CtrlKind;
 use soundcraft_model::{
     AutoParam, BusId, ChannelFormat, Clip, ClipContent, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
@@ -260,6 +260,9 @@ pub struct MixEngine {
     unload: Vec<(TrackId, usize)>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
     retired: Vec<Box<dyn Plugin>>,
+    /// Each track's instrument output buses, rebuilt on `sync`, for the input picker
+    /// (`Route::Instrument` targets).
+    pub instrument_outs: Vec<(TrackId, Vec<OutputBus>)>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
@@ -320,6 +323,7 @@ impl MixEngine {
             adopt: HashMap::new(),
             unload: Vec::new(),
             retired: Vec::new(),
+            instrument_outs: Vec::new(),
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
         }
@@ -701,6 +705,14 @@ impl MixEngine {
                 }
             }
         }
+        self.instrument_outs = self
+            .strips
+            .iter()
+            .filter_map(|(id, st)| {
+                let buses = st.instrument.as_ref().filter(|i| !i.failed)?.plugin.output_buses();
+                (!buses.is_empty()).then(|| (*id, buses.to_vec()))
+            })
+            .collect();
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed
@@ -778,7 +790,7 @@ impl MixEngine {
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
-                process_strip(s, t, st, &busses, &live_in, blk);
+                process_strip(s, t, st, &busses, None, &live_in, blk);
             }
         });
         self.busses = busses;
@@ -928,6 +940,12 @@ impl MixEngine {
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
+            // Routed instrument outs wait the same delay so they land in step with the main out.
+            for tap in &mut st.tapped {
+                tap.align.set(lmax_t.saturating_sub(st.latency), tap.buf.len());
+                tap.align.process(&mut tap.buf, frames);
+                tap.age = tap.age.delayed(tap.align.len);
+            }
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
@@ -971,7 +989,7 @@ impl MixEngine {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
             let live_in = self.live_input(armed_input);
-            process_strip(s, t, &mut st, &self.busses, &live_in, blk);
+            process_strip(s, t, &mut st, &self.busses, Some(&self.strips), &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);

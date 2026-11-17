@@ -8,11 +8,15 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
-        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
-        // (craft-libs scraft-format). Named by its track and output number.
         Route::Instrument { track, bus } => {
             let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
-            format!("{name} — Out {}", u16::from(*bus) + 1)
+            let outs = app.player.as_ref().map_or_else(Vec::new, |p| p.instrument_outs());
+            let out = outs
+                .iter()
+                .find(|(t, _)| t == track)
+                .and_then(|(_, o)| o.get(usize::from(*bus)))
+                .map_or_else(|| format!("Out {}", bus + 1), |o| o.name.clone());
+            format!("{name} — {out}")
         }
     }
 }
@@ -182,12 +186,30 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
     let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
+    // Multi-out instruments: each output bus a plugin reports, readable as an input on aux
+    // and folder tracks ("Kontakt — Out 2"), like the incumbent's plugin-output routing.
+    let inst_rows: Vec<(String, String)> = if input {
+        app.player
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.instrument_outs())
+            .iter()
+            .flat_map(|(t, outs)| {
+                let name = app.engine.session().track(*t).map_or_else(|| "?".to_string(), |tr| tr.name.clone());
+                outs.iter().enumerate().map(|(i, o)| (format!("{name} — {}", o.name), format!("inst:{}:{i}", t.0))).collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if search.typing() {
         // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
         let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
         let fixed = fixed.iter().map(|(label, value)| (label, value, used_paths.contains(value)));
-        let visible: Vec<(&String, &String, bool)> =
-            fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
+        let visible: Vec<(&String, &String, bool)> = fixed
+            .chain(busses.iter().map(|b| (b, b, used_busses.contains(b))))
+            .chain(inst_rows.iter().map(|(l, v)| (l, v, false)))
+            .filter(|(l, ..)| search.matches(l))
+            .collect();
         // The tracks the output can go into through a bus, found by name like the rest.
         let tracks: Vec<(TrackId, String)> = if input {
             Vec::new()
@@ -262,6 +284,17 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         }
         let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}")}));
         ui.close();
+    }
+    if !inst_rows.is_empty() {
+        ui.separator();
+        ui.strong(crate::localization::text("Instruments"));
+        if let Some(value) = search
+            .rows(ui, inst_rows.len(), 420.0, |ui, i, highlighted| inst_rows.get(i).is_some_and(|(l, _)| row(ui, highlighted, l, false)))
+            .and_then(|i| inst_rows.get(i))
+        {
+            let _ = app.run(cmd, json!({"track": id.0, key: value.1}));
+            ui.close();
+        }
     }
 }
 
