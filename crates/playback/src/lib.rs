@@ -167,6 +167,9 @@ enum Cmd {
     /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
     Taken(Arc<AtomicU64>),
     Input(Arc<record::InputRing>),
+    /// Armed takes' instrument-input taps (`Route::Instrument` records): the mix pushes
+    /// those tracks' monitored input into each so the take writer can drain it.
+    TakeTaps(std::collections::HashMap<TrackId, std::sync::Arc<soundcraft_mix::TakeTap>>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
@@ -978,6 +981,11 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// Hand an armed recorder's instrument-input taps to the mix (`Recorder::take_taps`).
+    pub fn set_take_taps(&self, taps: std::collections::HashMap<TrackId, std::sync::Arc<soundcraft_mix::TakeTap>>) {
+        let _ = self.tx.send(Cmd::TakeTaps(taps));
     }
 
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The

@@ -76,6 +76,7 @@ mod tests {
     impl Late {
         fn new() -> Late {
             let shared = Arc::new(Shared {
+                instrument_outs: Default::default(),
                 position: AtomicI64::new(0),
                 playing: AtomicBool::new(false),
                 speed: AtomicU32::new(1000),

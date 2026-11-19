@@ -359,7 +359,7 @@ impl SoundApp {
         }
         let takes = plan
             .iter()
-            .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.len() })
+            .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.channels() })
             .collect();
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
         let files = soundcraft_playback::record::TakeFiles {
@@ -369,6 +369,11 @@ impl SoundApp {
             header: soundcraft_engine::io::take_header,
         };
         r.arm(plan, files)?;
+        // An instrument-input take taps its track's monitored input in the mix, not a
+        // hardware channel: hand the armed taps to the player (an empty map clears them).
+        if let Some(p) = &self.player {
+            p.set_take_taps(r.take_taps().clone());
+        }
         Ok(takes)
     }
 

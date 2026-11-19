@@ -3536,14 +3536,18 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
-/// The record-enabled audio tracks, each with the input channels it records (those its input
+/// What an armed take records.
+pub use soundcraft_mix::TakePlan;
+
+/// The record-enabled audio tracks, each with the source it records (the input channels its
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
+/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence; or, for a
+/// `Route::Instrument` input, the track's monitored strip) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, TakePlan, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -3560,10 +3564,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
             _ => 0,
         };
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
-            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-        } else {
-            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        let source = match &t.mixer.input {
+            soundcraft_model::Route::Instrument { .. } => TakePlan::Instrument(t.channels()),
+            soundcraft_model::Route::None => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()),
         };
         let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
         // A name is free only when neither its first file nor any later part of a take by that
@@ -3574,7 +3578,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
-        plan.push((t.id, inputs, path));
+        plan.push((t.id, source, path));
     }
     Ok(plan)
 }

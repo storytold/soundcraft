@@ -146,6 +146,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
     let id = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -209,6 +210,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
     let id = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 96_000));
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -419,6 +421,7 @@ fn a_meter_tells_how_late_the_sound_is_in_the_latest_block() {
 #[test]
 fn a_block_that_panics_goes_silent_and_is_reported_once() {
     let shared = Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(true),
         speed: AtomicU32::new(1000),
@@ -484,6 +487,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
 fn audio_state_plays_and_stops_at_end() {
     let s = Arc::new(soundcraft_model::Session::default());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -504,6 +508,7 @@ fn audio_state_plays_and_stops_at_end() {
 fn short_device_callbacks_render_short_mix_blocks() {
     let s = Arc::new(soundcraft_model::Session::default());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -530,6 +535,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
     let id = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "output", SourceId(5), 0, 0, frames as i64));
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -779,6 +785,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
     let s = Arc::new(s);
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -814,6 +821,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:test.fake"));
     let s = Arc::new(s);
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1026,6 +1034,7 @@ fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_f
 fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another_thread() {
     // What cpal does with the callback when the stream goes, or (ALSA) when the device does.
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1052,6 +1061,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
 fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editors_still_go() {
     let shared = || {
         Arc::new(Shared {
+            instrument_outs: Mutex::new(Vec::new()),
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
@@ -1106,6 +1116,7 @@ impl PluginEditor for Watched {
 #[test]
 fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1206,6 +1217,7 @@ fn with_the_output_gone_only_removed_or_replaced_plugins_are_forgotten() {
 #[test]
 fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1409,6 +1421,7 @@ fn side_makes_a_reverb_again_for_each_response_it_is_given() {
 #[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1440,6 +1453,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
 fn looping_wraps() {
     let s = Arc::new(soundcraft_model::Session::default());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1474,6 +1488,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
         }
         tr.mixer.inserts[0] = Some(ins);
         let shared = Arc::new(Shared {
+            instrument_outs: Mutex::new(Vec::new()),
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
@@ -1518,6 +1533,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 48_000, 9600));
         tr.mixer.inserts[0] = Some(Insert::new(info.id));
         let shared = Arc::new(Shared {
+            instrument_outs: Mutex::new(Vec::new()),
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
@@ -1569,6 +1585,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     s.track_mut(t).unwrap().mixer.record_arm = true;
     s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1609,6 +1626,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
     s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1638,6 +1656,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1676,6 +1695,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1712,6 +1732,7 @@ fn monitor_session(
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1828,6 +1849,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
     tr.instrument = Some(Insert::new("subtractive_synth"));
     tr.mixer.record_arm = true;
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -1860,6 +1882,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     // Armed tracks hear their input while recording only with the option on (#42).
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -2151,6 +2174,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     let (_, tx, feed, s, _) = keyboard_session();
     feed.set_clock(1);
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
@@ -2315,6 +2339,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
     drop(tx);
     // Half speed: the playhead covers 24 000 session frames a second.
     let shared = Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(500),
@@ -4248,6 +4273,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
 
 fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
+        instrument_outs: Mutex::new(Vec::new()),
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),

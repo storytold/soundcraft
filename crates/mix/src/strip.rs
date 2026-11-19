@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix, identity_matrix};
 use super::send_automation::{Clock, SignalAge};
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -436,6 +436,16 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
+    /// Armed takes capturing a monitored `Route::Instrument` input, by track.
+    pub(crate) record_taps: &'a HashMap<TrackId, std::sync::Arc<crate::TakeTap>>,
+}
+
+/// The track may hear an instrument's output bus instead of clips or hardware this block, or an
+/// armed take captures it: it renders after the instruments, alongside the auxes.
+pub(crate) fn inst_monitored(t: &Track, monitor_only: bool, recording: bool) -> bool {
+    t.kind == TrackKind::Audio
+        && matches!(t.mixer.input, Route::Instrument { .. })
+        && (t.mixer.input_monitor || (t.mixer.record_arm && (monitor_only || recording)))
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -585,7 +595,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
 /// An aux reads an instrument's routed auxiliary output (multi-out instruments): the
 /// tapped bus on the track the route names, captured when that strip rendered. Returns how late
 /// that sound is, or `None` when the aux reads no instrument output.
-fn read_instrument_out(t: &Track, strip: &mut Strip, strips: &HashMap<TrackId, Strip>, frames: usize) -> Option<SignalAge> {
+fn read_instrument_out(t: &Track, strip: &mut Strip, strips: &HashMap<TrackId, Strip>, from: usize, to: usize) -> Option<SignalAge> {
     if let Route::Instrument { track, bus } = &t.mixer.input
         && let Some(src) = strips.get(track).and_then(|s| s.tapped.iter().find(|x| x.bus == *bus))
     {
@@ -604,10 +614,53 @@ fn read_instrument_out(t: &Track, strip: &mut Strip, strips: &HashMap<TrackId, S
             let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
             build_matrix(src_fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
         };
-        apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+        apply_matrix_span(&src.buf, from..to, &mut strip.buf, &m, 1.0);
         return Some(src.age);
     }
     None
+}
+
+/// The block of an audio track whose input is an instrument's output ([`inst_monitored`]): it is
+/// captured by an armed take, and heard by the rules of a hardware input. Returns how late what is
+/// heard is, and whether the block ends on that input.
+fn hear_instrument_out(
+    s: &Session,
+    t: &Track,
+    strip: &mut Strip,
+    taps: Option<&HashMap<TrackId, Strip>>,
+    live: &LiveInput<'_>,
+    blk: Block,
+) -> (SignalAge, bool) {
+    let frames = blk.frames;
+    let read = |strip: &mut Strip, from, to| taps.and_then(|strips| read_instrument_out(t, strip, strips, from, to)).unwrap_or(SignalAge::Known(0));
+    let age = read(strip, 0, frames);
+    // An armed take captures all of the pass, whatever part of it is heard.
+    if live.recording
+        && let Some(tap) = live.record_taps.get(&t.id)
+    {
+        tap.push(&strip.buf, frames);
+    }
+    // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks.
+    let monitored = crate::monitors_armed_input(s);
+    let whole_block = live.monitor_only || live.armed_input == ArmedInput::Input;
+    if t.mixer.input_monitor || (monitored && whole_block) {
+        return (age, true);
+    }
+    silence_span(strip, 0, frames);
+    if whole_block {
+        return (SignalAge::Known(0), false);
+    }
+    // Before and after a punch the track plays its clips, inside it its input or nothing.
+    render_audio_clips(s, t, strip, blk);
+    let mut ends_on_input = false;
+    if let ArmedInput::Punch { from, to } = live.armed_input {
+        silence_span(strip, from, to);
+        if monitored {
+            read(strip, from, to);
+            ends_on_input = to == frames;
+        }
+    }
+    (SignalAge::Known(0), ends_on_input)
 }
 
 /// Render the track's instrument into the strip.
@@ -928,6 +981,10 @@ pub(crate) fn process_strip(
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
+        // The input is another track's instrument output, tapped when that strip rendered.
+        TrackKind::Audio if inst_monitored(t, live.monitor_only, live.recording) => {
+            (input_age, ends_on_input) = hear_instrument_out(s, t, strip, taps, live, blk);
+        }
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()
@@ -971,7 +1028,7 @@ pub(crate) fn process_strip(
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
             if let Some(strips) = taps
-                && let Some(age) = read_instrument_out(t, strip, strips, frames)
+                && let Some(age) = read_instrument_out(t, strip, strips, 0, frames)
             {
                 input_age = age;
             }

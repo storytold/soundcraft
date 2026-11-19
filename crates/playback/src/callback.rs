@@ -434,8 +434,12 @@ impl AudioState {
                         m.fresh = true;
                     }
                 }
+                Cmd::TakeTaps(taps) => self.mix.record_taps = taps,
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    if !r {
+                        self.mix.record_taps.clear();
+                    }
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
                     // Rounds a pass that ends here owes the take (rendered, not heard yet), and
