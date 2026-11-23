@@ -808,6 +808,8 @@ pub struct SoundApp {
     /// The edit commands' state for the runtime as last sent, with what it was built from (`menubar::edit_states`).
     edit_states: Option<menubar::KeptEditStates>,
     player: Option<Player>,
+    /// A live monitor setting kept for the lifetime of the app.
+    mono_listen: bool,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     /// The takes of busses in the record pass under way.
