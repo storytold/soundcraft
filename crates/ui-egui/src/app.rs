@@ -56,6 +56,7 @@ impl SoundApp {
             start_hint_frame: None,
             engine,
             player: None,
+            mono_listen: false,
             recorder: None,
             bus_recorders: Vec::new(),
             tuner: Default::default(),
@@ -333,6 +334,7 @@ impl SoundApp {
         self.input_width.reset();
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
+            player.set_mono_listen(self.mono_listen);
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
