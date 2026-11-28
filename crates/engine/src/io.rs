@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod bundle;
 mod import;
 mod midi;
+mod midi_take;
 mod record;
 mod render;
 mod session;
@@ -24,7 +25,10 @@ pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
-pub use record::{Recording, Take, add_recording, live_span, place_recording};
+pub use midi_take::{
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
+};
+pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
@@ -1093,7 +1097,8 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 }
 
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`) and a new take file
+/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
+/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
@@ -1109,7 +1114,11 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
                 }
                 _ => 0,
             };
-            let inputs = (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect();
+            let inputs = if t.mixer.input == soundcraft_model::Route::None {
+                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+            } else {
+                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+            };
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
             let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
             (t.id, inputs, path)
@@ -1117,7 +1126,130 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
         .collect()
 }
 
+/// Checks that `path` is a file directly inside the media folder `media_dir` once both are
+/// canonical (symlinks resolved), so a plan handed to an import cannot name media elsewhere.
+pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
+    let dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", media_dir.display())))?;
+    let file = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
+    if file.parent() != Some(dir.as_path()) {
+        return Err(EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display())));
+    }
+    Ok(())
+}
+
+/// Bounded, root-checked media read for interchange imports.
+pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let meta = std::fs::metadata(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(EngineError::Io(format!("{}: not a regular file or exceeds import byte limit", path.display())));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes)).map_err(|e| EngineError::Io(e.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(EngineError::Io("media exceeds import byte limit".into()));
+    }
+    Ok(bytes)
+}
+
+/// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
+/// are opened; every referenced WAV must be named in that folder (exact name, no search).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+    use soundcraft_interchange::aaf::{AafOptions, read_aaf};
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    let meta = std::fs::metadata(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 || !Path::new(media_dir).is_dir() {
+        return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
+    }
+    let aaf = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = std::fs::File::open(&aaf).map_err(|e| EngineError::Io(e.to_string()))?;
+    let options = AafOptions { composition, base_dir: &base, default_name: &stem };
+    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
+}
+
+/// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LocalMedia {
+    /// Canonical relink folder. `None` keeps the locator's own path.
+    pub media_dir: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
+    fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
+        use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
+        let source = lenient_canonical(locator);
+        let (path, relinked_from) = match &self.media_dir {
+            None => (source, None),
+            Some(dir) => {
+                let name = source.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", source.display())))?;
+                let chosen = dir.join(name);
+                let resolved = lenient_canonical(&chosen);
+                if resolved.parent() != Some(dir.as_path()) {
+                    return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
+                }
+                let from = (chosen != source).then(|| source.display().to_string());
+                (resolved, from)
+            }
+        };
+        if !path.is_file() {
+            return Err(MediaError::Missing(path.display().to_string()));
+        }
+        crate::file_access::check_read(&path).map_err(MediaError::Invalid)?;
+        let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
+        let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
+        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
+    }
+}
+
+/// `realpath` without requiring the path to exist: the longest existing prefix is canonical
+/// (symlinks resolved) and the remaining components are appended after lexical `.`/`..` handling.
+#[cfg(not(target_arch = "wasm32"))]
+fn lenient_canonical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut lexical = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other),
+        }
+    }
+    let mut tail = Vec::new();
+    let mut prefix = lexical.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(prefix) {
+            return tail.iter().rev().fold(real, |acc: PathBuf, part| acc.join(part));
+        }
+        match (prefix.parent(), prefix.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                prefix = parent;
+            }
+            _ => return lexical,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> {
+    Err(EngineError::Io("AAF import needs the desktop app: its media files are read from a local folder".into()))
+}
+
+// Every test here plants a link, so the module and its helper are Unix-only. `cfg(test)` stays an
+// attribute of its own: clippy allows `unwrap` in tests only under a plain `#[cfg(test)]`.
 #[cfg(test)]
+#[cfg(unix)]
 mod exclusive_tests {
     use super::*;
 
