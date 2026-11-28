@@ -155,6 +155,9 @@ fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "there is no audio to prepare"));
     }
     let r = soundcraft_time::Range::new(0, end);
+    if tracks.iter().any(|&t| crate::edit::holds_locked(e.session(), t, crate::io::bounded_to_track(e.session(), t, r))) {
+        return Err(bad(id, crate::edit::LOCKED_IN_RANGE));
+    }
     let mut n = 0;
     for t in tracks {
         // Each track keeps its own length (its material plus a second), as before.
@@ -473,7 +476,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
     let text_v = crate::io::read_session_text(&path)?;
-    let other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    crate::no_input::upgrade_legacy_inputs(&mut other);
     let names: Option<Vec<String>> =
         p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
     let picked: Vec<soundcraft_model::Track> = match &names {
