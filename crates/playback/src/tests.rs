@@ -688,6 +688,7 @@ fn stop_output_silences_monitored_input_until_the_next_play() {
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -712,7 +713,7 @@ fn stop_output_silences_monitored_input_until_the_next_play() {
         assert!(out.iter().all(|x| x.abs() < 1e-6), "fresh mic input stays silent after shutdown");
     }
     // The next play (with recording armed, as when the take continues) brings the input back.
-    tx.send(Cmd::Recording(true)).unwrap();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     ring.push(&[0.5; 4096]);
     st.fill(&mut out, 2);
