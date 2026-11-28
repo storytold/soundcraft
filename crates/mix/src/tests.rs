@@ -1168,6 +1168,7 @@ fn input_monitoring_replaces_clips() {
 fn record_arm_alone_does_not_monitor_input() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
     let mut out = vec![vec![0.0; 512]; 2];
