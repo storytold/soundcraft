@@ -1409,3 +1409,15 @@ automation	trim	微调
 	{bars} bars	{bars} 小节
 	media offline: {e}	媒体离线：{e}
 	media offline: {why}	媒体离线：{why}
+	File path	文件路径
+	Folder path	文件夹路径
+	French	法语
+	Spanish	西班牙语
+	Report a problem	报告问题
+	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
+	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。
+	The device allows {}–{} samples; it runs at its default buffer.	设备允许 {}–{} 个采样；它以默认缓冲区运行。
+	The device did not take {} samples; it runs at its default buffer, {} samples.	设备未接受 {} 个采样；它以默认缓冲区运行，{} 个采样。
+	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
+	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
+	The device runs only at {} samples.	设备只能以 {} 个采样运行。
