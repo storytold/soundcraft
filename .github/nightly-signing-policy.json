@@ -2,13 +2,13 @@
   "schema": "craft-nightly-release-policy/v3",
   "repository": "storytold/soundcraft",
   "repository_id": 1408486424,
-  "producer_workflow_id": null,
+  "producer_workflow_id": 429730684,
   "producer_workflow_path": ".github/workflows/nightly.yml",
-  "producer_tooling_revision": "605d58766e8f536564da8fc81d3676ac86816dea",
-  "producer_workflow_ref": "storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@605d58766e8f536564da8fc81d3676ac86816dea",
+  "producer_tooling_revision": "bf94b15b708089b95c4e2d1c978e66ecf1f2f4f3",
+  "producer_workflow_ref": "storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@bf94b15b708089b95c4e2d1c978e66ecf1f2f4f3",
   "signer_workflow_path": ".github/workflows/nightly-sign.yml",
-  "signer_tooling_revision": "605d58766e8f536564da8fc81d3676ac86816dea",
-  "release_branch": "release",
+  "signer_tooling_revision": "bf94b15b708089b95c4e2d1c978e66ecf1f2f4f3",
+  "release_branch": "nightly-signer",
   "manual_actors": [
     "bflatastic",
     "dylanmtaylor",
@@ -44,15 +44,17 @@
       "issue_types": [
         "VULNERABILITY"
       ],
-      "accepted_conditions": [],
+      "accepted_conditions": [
+        {
+          "metric": "new_security_rating",
+          "comparator": "GT",
+          "error_threshold": "1",
+          "maximum": "5"
+        }
+      ],
       "required_conditions": [
         {
           "metric": "new_reliability_rating",
-          "comparator": "GT",
-          "error_threshold": "1"
-        },
-        {
-          "metric": "new_security_rating",
           "comparator": "GT",
           "error_threshold": "1"
         },

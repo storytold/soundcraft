@@ -398,7 +398,7 @@ impl SoundApp {
     }
     pub(crate) fn clock_follow_settings(&mut self, ui: &mut egui::Ui) {
         let mut name = self.ui.clock_follow_input.clone();
-        craft_ui::ComboBox::from_label(crate::localization::text("MIDI clock input"))
+        egui::ComboBox::from_label(crate::localization::text("MIDI clock input"))
             .selected_text(name.as_deref().unwrap_or(crate::localization::text("None")))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut name, None, crate::localization::text("None"));
@@ -689,7 +689,7 @@ mod tests {
         app.player.as_ref().unwrap().set_midi(feed.clone());
         app.run("setup.midi_clock_follow", json!({"input":"DIN","enabled":true})).unwrap();
         app.ui.show_playback_engine = true;
-        let mut h = Harness::builder().with_size(egui::vec2(1600., 1000.)).build_ui_state(
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600., 1000.)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);

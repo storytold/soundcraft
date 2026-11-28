@@ -528,6 +528,16 @@ mod tests {
         }
     }
 
+    /// The Strip Silence dialog's action button and the Channel Strip plug-in's short name are
+    /// different strings ("remove" vs a channel strip): the button keeps the dialog's own key,
+    /// so a translation gives each its word (#1610).
+    #[test]
+    fn strip_button_translates_as_its_own_key() {
+        let pt = Language::PortugueseBrazil;
+        assert_eq!(pt.text("Strip Silence"), "Remover silêncio", "the dialog's action button");
+        assert_eq!(pt.text("Strip"), "Canal", "the Channel Strip plug-in's short name keeps its own key");
+    }
+
     #[test]
     fn beat_clock_uses_the_catalog_or_english_with_the_device_name_and_offset() {
         let _scope = enter(Language::PortugueseBrazil);

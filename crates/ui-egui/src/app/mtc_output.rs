@@ -6,7 +6,7 @@ impl SoundApp {
     pub(crate) fn mtc_output_settings(&mut self, ui: &mut egui::Ui) {
         let mut chosen = self.ui.mtc_output_port.clone();
         let mut chosen_id = None;
-        craft_ui::ComboBox::from_label(crate::localization::text("MTC Generator Port"))
+        egui::ComboBox::from_label(crate::localization::text("MTC Generator Port"))
             .selected_text(chosen.as_deref().unwrap_or(crate::localization::text("None")))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut chosen, None, crate::localization::text("None"));
