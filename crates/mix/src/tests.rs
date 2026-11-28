@@ -48,6 +48,20 @@ fn delay_line_change_keeps_buffers_and_history() {
 }
 
 #[test]
+fn note_off_at_the_clip_end_on_a_block_boundary_releases_the_note() {
+    // The note ends with its 24,000-sample clip; 480-frame blocks put that
+    // note-off at the first sample of the block after the clip.
+    let mut s = synth_session(-6.0);
+    if let Some(ins) = s.tracks[0].instrument.as_mut() {
+        ins.params.insert("amp_release".into(), 20.0);
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 480);
+    let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak(12_000..24_000) > 0.01, "the synth should sound");
+    assert!(peak(30_000..48_000) < 1e-4, "the note must be released at the clip end");
+}
+
+#[test]
 fn stored_instrument_params_reach_the_plugin() {
     // #152: a saved instrument level of -12 dB must render quieter than -6 dB.
     // RMS over the held part of the note, past any parameter smoothing.
@@ -527,6 +541,36 @@ impl Plugin for Ears {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         self.heard.lock().unwrap().push((offset, msg));
     }
+}
+
+#[test]
+fn notes_held_across_a_seek_are_struck_again() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    // A two-note chord over the first two beats at 120 BPM (0..48_000), then a note from beat 3.
+    for pitch in [60, 64] {
+        seq.notes.push(soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    }
+    seq.notes.push(soundcraft_midi::Note { pitch: 67, velocity: 90, release_velocity: 64, channel: 0, start: 1920, length: 960 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty(), "continuing playback does not strike held notes again");
+    // Seek into the middle of the chord: both notes sound again from the block start.
+    render_block(&mut eng, &s, 24_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    // Seek past the chord into the later note: only that one is chased.
+    render_block(&mut eng, &s, 60_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(67, 90)]);
 }
 
 #[test]
