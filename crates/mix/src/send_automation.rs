@@ -3,7 +3,10 @@
 
 use super::MAX_CHANNELS;
 use super::pan::Matrix;
+use soundcraft_dsp::pan::{PanLaw, gains};
+use soundcraft_model::{AutoParam, AutomationPoint, Track};
 use soundcraft_time::Samples;
+
 
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
@@ -46,9 +49,6 @@ impl SignalAge {
         Clock::new(position, age)
     }
 }
-
-use soundcraft_dsp::pan::{PanLaw, gains};
-use soundcraft_model::{AutoParam, AutomationPoint, Track};
 
 /// A forward cursor rebuilt at each callback's absolute position. Like the existing mixer
 /// readers, this deliberately ignores lane.enabled; global suspension/migration is separate.

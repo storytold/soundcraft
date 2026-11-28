@@ -1,10 +1,12 @@
-use super::send_automation::SignalAge;
-use super::strip::{Block, BusBuf, LiveInput, PluginSlot, Strip, process_strip, MAX_LATENCY};
-use super::*;
-use craft_audio::AudioBuffer;
-use soundcraft_dsp::Plugin;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use craft_audio::AudioBuffer;
+use soundcraft_dsp::Plugin;
+
+use super::send_automation::SignalAge;
+use super::strip::{Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
+use super::*;
 
 #[test]
 fn known_bus_ages_accumulate_and_mixed_ages_keep_the_legacy_clock() {
