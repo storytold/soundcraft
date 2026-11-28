@@ -60,6 +60,9 @@ pub(crate) struct Strip {
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
     pub(crate) chase: bool,
+    /// Live controllers moved the instrument and were let go: the next block sends it the clips'
+    /// controllers again, without striking the notes already sounding (that is `chase`).
+    pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
@@ -164,6 +167,7 @@ impl Strip {
             held: Vec::new(),
             live: LiveNotes::default(),
             chase: true,
+            restore_controllers: false,
             clips_played: false,
             muted: false,
             gr: 0.0,
@@ -343,7 +347,10 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         }
         inst.plugin.set_transport(transport);
         // Whether the clips' controller values were sent to the instrument for this block.
-        let mut chased = std::mem::take(&mut strip.chase);
+        // A start or seek: notes already sounding are struck again too (not when only a live
+        // source went away, below; those notes are still held).
+        let chase = std::mem::take(&mut strip.chase);
+        let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
         if chased {
             let from_clips = chase_controllers(s, t, pos, inst);
             strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
@@ -364,7 +371,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             chased = true;
         }
         if !live.monitor_only {
-            schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live);
+            schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
         } else {
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
@@ -389,7 +396,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
             // Live controllers moved the instrument: the next block sets them from the clips.
-            strip.chase = true;
+            strip.restore_controllers = true;
         }
         if strip.buf.len() >= 2 {
             inst.plugin.process(&mut strip.buf, frames);
