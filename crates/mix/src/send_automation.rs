@@ -7,7 +7,6 @@ use soundcraft_dsp::pan::{PanLaw, gains};
 use soundcraft_model::{AutoParam, AutomationPoint, Track};
 use soundcraft_time::Samples;
 
-
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]

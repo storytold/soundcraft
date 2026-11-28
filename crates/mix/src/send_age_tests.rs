@@ -76,9 +76,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     source.edit.delay_compensation = false;
     let audio = source.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let source_id = soundcraft_model::SourceId(900);
-    source
-        .pool
-        .insert(source_id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 16]] })));
+    source.pool.insert(source_id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 16]] })));
     let clip = source.new_clip_id();
     let track = source.track_mut(audio).unwrap();
     track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "Declared-age reference", source_id, 0, 0, 16));
