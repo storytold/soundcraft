@@ -479,7 +479,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Insert Silence" => "插入静音",
         "Insert Time..." => "插入时间...",
         "Insert {slot} {param}" => "插入 {slot} {param}",
-        "Insert {} for {}" => "{} 的插入 {}",
+        "Insert {} for {}" => "插入 {}（{}）",
         "Insertion Follows Playback" => "插入点跟随播放",
         "Inserts A-E" => "插入 A-E",
         "Inserts F-J" => "插入 F-J",

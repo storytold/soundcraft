@@ -1372,7 +1372,7 @@ automation	trim	微调
 	Send {} · {}	发送 {} · {}
 	{name} send level	{name} 发送电平
 	{name} · Send {letter}	{name} · 发送 {letter}
-	Insert {} for {}	{} 的插入 {}
+	Insert {} for {}	插入 {}（{}）
 	Instrument for {}	{} 的乐器
 	Version {}	版本 {}
 	Main output: {}	主输出：{}
