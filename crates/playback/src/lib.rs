@@ -48,10 +48,10 @@ const BLOCK: usize = 512;
 /// Room for replaced snapshots on their way back; `update_session` empties it before each send.
 const OLD_SESSIONS: usize = 16;
 
+pub use callback::AudioHealth;
 /// The realtime audio thread marker lives in the mix engine, which renders every strip on the
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
-pub use callback::AudioHealth;
 
 mod callback;
 mod stream;

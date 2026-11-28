@@ -9,11 +9,7 @@ struct Fake {
 impl cpal::traits::StreamTrait for Fake {
     /// Play reports the device's refusal when `starts` is false.
     fn play(&self) -> Result<(), cpal::Error> {
-        if self.starts {
-            Ok(())
-        } else {
-            Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
-        }
+        if self.starts { Ok(()) } else { Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable)) }
     }
     /// Pause always succeeds on the fake stream.
     fn pause(&self) -> Result<(), cpal::Error> {

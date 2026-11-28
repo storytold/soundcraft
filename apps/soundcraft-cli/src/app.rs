@@ -1,7 +1,7 @@
 use super::args::AppArgs;
 use super::error::CliError;
 use super::output::print_json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use soundcraft_automation::Remote;
 use std::io::Write;
 

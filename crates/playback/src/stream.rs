@@ -1,5 +1,5 @@
-use super::callback::{guarded_block, AudioState, Fault};
-use super::{devices, mark_audio_thread, Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared};
+use super::callback::{AudioState, Fault, guarded_block};
+use super::{Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
