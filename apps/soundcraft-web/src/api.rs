@@ -27,7 +27,7 @@ const POLL_MS: i32 = 16;
 const QUEUE: usize = 64;
 
 /// Put `window.soundcraft` on the page and return the queue the app drains each frame (hand it to
-/// `WordApp::with_control`). An existing `window.soundcraft` keeps the functions it already has.
+/// `SoundApp::with_control`). An existing `window.soundcraft` keeps the functions it already has.
 pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
     let (queue, requests) = sync_channel::<ControlRequest>(QUEUE);
     let request: Request = Rc::new(move |method, params| {
