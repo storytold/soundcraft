@@ -139,7 +139,8 @@ fn stop_or_record_again_while_waiting_records_nothing_and_a_later_note_starts_no
         assert_eq!(state(&mut h), (true, true, false));
         click(&mut h, cancel);
         assert_eq!(state(&mut h), (false, false, false), "{cancel} cancels the wait");
-        assert!(h.state().ui.status.is_empty(), "{cancel}: {}", h.state().ui.status);
+        // The wait is part of Record Ready, so ending it says so (#1820), never an empty status line.
+        assert!(h.state().ui.status.starts_with("Record Ready off: "), "{cancel}: {}", h.state().ui.status);
         play(&mut h, "Keys", &[0x90, 60, 100]);
         assert_eq!(state(&mut h), (false, false, false), "{cancel}: the note after it starts nothing");
     }
