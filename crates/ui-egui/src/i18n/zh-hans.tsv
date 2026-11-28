@@ -594,7 +594,6 @@
 	Clear Recent	清除最近记录
 	Clear…	清除…
 	Click a take (or the selection) to promote it to the main playlist	单击一个版本（或选区）将其提升为主播放列表
-	Click keys to step-enter notes into the selected MIDI clip at the insertion point.	单击琴键以步进方式在插入点向所选 MIDI 片段输入音符。
 	Click: open instrument · right-click: change	单击：打开乐器 · 右键单击：更换
 	Clip effects gain (dB)	片段效果增益（dB）
 	Clip end pad ms	片段结尾留白毫秒
@@ -1421,3 +1420,11 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# MIDI Keyboard window (Window > MIDI Keyboard).
+	MIDI Keyboard keys	MIDI 键盘琴键
+	Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.	按住琴键，或在开启“电脑键盘”时用键盘输入，即可演奏已启用录音或正在监听的乐器；不在录音时，按键还会以步进方式在插入点向所选 MIDI 片段输入该音符。
+	Computer Keyboard	电脑键盘
+	Play notes from the computer keyboard: A to K play the octave, Z/X move it down/up, C/V lower/raise the velocity. While on, those keys do not run shortcuts.	用电脑键盘演奏音符：A 到 K 演奏一个八度，Z/X 将其下移/上移，C/V 降低/提高力度。开启时，这些键不执行快捷键。
+	Octave: {} · Velocity: {}	八度：{} · 力度：{}
+	Computer Keyboard off: keys go to shortcuts	电脑键盘已关闭：按键用于快捷键
