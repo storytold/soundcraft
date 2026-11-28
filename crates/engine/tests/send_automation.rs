@@ -1,8 +1,8 @@
 //! Existing commands/history and saved session PCM for bounded send automation.
 use serde_json::json;
-use soundcraft_audio_io::{AudioBuffer, FileFormat};
+use craft_audio::AudioBuffer;
 use soundcraft_engine::{Engine, io};
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, Route, Session, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, FileFormat, Route, Session, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 

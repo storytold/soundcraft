@@ -1,5 +1,5 @@
 //! Independent PCM references for the bounded send consumers, with no hosted plugins/devices.
-use soundcraft_audio_io::AudioBuffer;
+use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
 use soundcraft_mix::{MixEngine, render_bus, render_range};
 use soundcraft_model::{

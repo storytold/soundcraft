@@ -1,10 +1,54 @@
 //! Local send playback: sample-exact mono-to-stereo pan and stepped ordinary-bus mute.
 //! No document mutation, allocation, locks or persistent cursor survive a callback/seek.
 
-use super::{MAX_CHANNELS, Matrix};
+use super::MAX_CHANNELS;
+use super::pan::Matrix;
+use soundcraft_time::Samples;
+
+/// Source-sample age metadata only; it never changes routing or audio delay compensation.
+/// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum SignalAge {
+    #[default]
+    Empty,
+    Known(u64),
+    Mixed,
+}
+
+impl SignalAge {
+    pub(crate) fn input(self) -> Self {
+        match self {
+            Self::Empty => Self::Known(0),
+            other => other,
+        }
+    }
+
+    pub(crate) fn delayed(self, frames: usize) -> Self {
+        match self {
+            Self::Known(age) => u64::try_from(frames).ok().and_then(|frames| age.checked_add(frames)).map_or(Self::Mixed, Self::Known),
+            other => other,
+        }
+    }
+
+    pub(crate) fn include(&mut self, contribution: Self) {
+        *self = match (*self, contribution) {
+            (Self::Empty, age) | (age, Self::Empty) => age,
+            (Self::Known(a), Self::Known(b)) if a == b => Self::Known(a),
+            _ => Self::Mixed,
+        };
+    }
+
+    pub(crate) fn clock(self, position: Samples) -> Clock {
+        let age = match self {
+            Self::Known(age) => age,
+            Self::Empty | Self::Mixed => 0,
+        };
+        Clock::new(position, age)
+    }
+}
+
 use soundcraft_dsp::pan::{PanLaw, gains};
 use soundcraft_model::{AutoParam, AutomationPoint, Track};
-use soundcraft_time::Samples;
 
 /// A forward cursor rebuilt at each callback's absolute position. Like the existing mixer
 /// readers, this deliberately ignores lane.enabled; global suspension/migration is separate.

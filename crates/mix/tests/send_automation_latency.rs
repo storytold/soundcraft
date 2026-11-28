@@ -1,6 +1,6 @@
 //! Send automation follows the delayed audio at its tap, without changing existing PDC routing.
 
-use soundcraft_audio_io::AudioBuffer;
+use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
 use soundcraft_mix::{MixEngine, render_bus};
 use soundcraft_model::{
