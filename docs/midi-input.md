@@ -93,7 +93,7 @@ Play: Play still starts the pass at once.
   message.
 - With **Setup › Preferences › MIDI › Use F11 for Wait for Note** on, F11 switches it (on a
   Mac, free F11 from Show Desktop in System Settings first). Scripts use
-  `options.wait_for_note`; `transport.status` reports `waiting_for_note`.
+  `options.wait_for_note`; while waiting, `transport.status` reports `waiting_for_note` and the start point as its `position`.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and

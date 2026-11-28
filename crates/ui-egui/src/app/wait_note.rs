@@ -82,6 +82,10 @@ impl SoundApp {
             return;
         };
         feed.wait_for_event(ports, kinds);
+        // The transport stands where the pass will start, and says so (`transport.status`): the
+        // insertion point or the start of the selection, without a pre-roll (p. 812). A selection
+        // made without locating leaves the transport's own position elsewhere until then.
+        self.engine.transport.position = self.engine.session().edit.selection.start;
         if !was {
             self.ui.status = crate::localization::text(WAITING).into();
         }

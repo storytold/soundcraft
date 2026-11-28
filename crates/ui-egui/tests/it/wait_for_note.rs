@@ -218,3 +218,19 @@ fn f11_switches_wait_for_note_only_when_the_preference_is_on() {
     key(&mut h, Key::F11);
     assert!(!wait_for_note(&h));
 }
+
+#[test]
+fn while_waiting_the_transport_reports_the_start_point_the_pass_will_start_at() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    // A selection made without locating: the transport's own position is still elsewhere.
+    h.state_mut().run("edit.select", json!({"start": 3 * RATE, "end": 3 * RATE})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["waiting_for_note"], true);
+    assert_eq!(s["position"], 3 * RATE, "the counter and the status stand where the note will land (p. 828 step 7)");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    let at = h.state().position();
+    assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");
+}
