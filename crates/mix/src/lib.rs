@@ -389,7 +389,7 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
-        // Phase 1: independent strips (audio, instrument, MIDI) in parallel.
+        // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
