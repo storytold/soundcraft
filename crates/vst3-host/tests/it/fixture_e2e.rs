@@ -112,6 +112,30 @@ fn gain_processes_audio_and_follows_params() {
     p.process(&mut io, 8);
 }
 
+/// #722 (audit #885): `set_param` runs on the audio thread and must never call the plugin's
+/// edit controller — real controllers are not internally synchronised, so a call racing the UI
+/// thread's crashes the plugin and SoundCraft with it. The fixture aborts the process if a
+/// controller method runs off the thread that created the instance.
+#[test]
+fn params_set_on_the_audio_thread_never_reach_the_controller() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let p = std::thread::spawn(move || {
+        // "Gain" (plain 0..2 → normalized 0..1) and "Freq" (log) are both `Mapping::Plain`:
+        // before the fix each `set_param` called `plainParamToNormalized` on this thread.
+        assert!(p.set_param("7", 1.5));
+        assert!(p.set_param("12", 2000.0));
+        let mut io = vec![vec![0.5f32; 64]; 2];
+        p.process(&mut io, 64);
+        // Gain plain 1.5 → normalized 0.75 → out = in × 1.5.
+        assert!(io[0].iter().all(|&x| (x - 0.75).abs() < 1e-6), "{:?}", &io[0][..4]);
+        p
+    })
+    .join()
+    .unwrap();
+    assert!((p.param("12").unwrap() - 2000.0).abs() < 0.01);
+}
+
 #[test]
 fn synth_plays_notes_at_their_offsets() {
     let id = id_of("Fixture Synth");

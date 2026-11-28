@@ -224,6 +224,8 @@ impl IAudioProcessorTrait for GainProcessor {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    /// The thread that created the instance; edit-controller methods are only legal there.
+    thread: AtomicUsize,
     _live: Live,
 }
 
@@ -289,6 +291,7 @@ impl Class for GainController {
 
 impl IPluginBaseTrait for GainController {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        self.thread.store(os_thread(), Ordering::SeqCst);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
@@ -308,6 +311,16 @@ impl IConnectionPointTrait for GainController {
     }
 }
 
+/// Edit-controller methods are only legal on the thread that created the instance (the host's
+/// UI thread in the app, the creating thread in these tests): a call from the audio thread is
+/// the race that crashes real plugins that are not internally synchronised (#722).
+fn check_controller_thread(thread: &AtomicUsize) {
+    let t = thread.load(Ordering::SeqCst);
+    if t != 0 && os_thread() != t {
+        violation("edit controller method called off the creating thread");
+    }
+}
+
 const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
     (7, "Gain", "dB", 0, 0.5, ParameterInfo_::ParameterFlags_::kCanAutomate),
     (9, "Secret", "", 0, 0.0, ParameterInfo_::ParameterFlags_::kIsHidden),
@@ -323,6 +336,7 @@ const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
 
 impl IEditControllerTrait for GainController {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let mut bytes = [0u8; 8];
         let mut n = 0;
@@ -332,6 +346,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let mut bytes = [0u8; 8];
         let mut n = 0;
@@ -341,15 +356,18 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let mut bytes = f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes();
         let mut n = 0;
         unsafe { s.write(bytes.as_mut_ptr().cast(), 8, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
+        check_controller_thread(&self.thread);
         GAIN_PARAMS.len() as i32
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(&(id, title, units, steps, def, flags)) = GAIN_PARAMS.get(index as usize) else { return kInvalidArgument };
         let i = unsafe { &mut *info };
         i.id = id;
@@ -363,6 +381,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn getParamStringByValue(&self, id: u32, n: f64, string: *mut String128) -> tresult {
+        check_controller_thread(&self.thread);
         let s = unsafe { &mut *string };
         let text = match id {
             3 => ["A", "B", "C"][((n * 2.0).round() as usize).min(2)].to_string(),
@@ -374,9 +393,11 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        check_controller_thread(&self.thread);
         kNotImplemented
     }
     unsafe fn normalizedParamToPlain(&self, id: u32, n: f64) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
             7 => 2.0 * n,
             3 => (n * 2.0).round(),
@@ -385,6 +406,7 @@ impl IEditControllerTrait for GainController {
         }
     }
     unsafe fn plainParamToNormalized(&self, id: u32, v: f64) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
             7 => v / 2.0,
             3 => v / 2.0,
@@ -393,6 +415,7 @@ impl IEditControllerTrait for GainController {
         }
     }
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
@@ -400,6 +423,7 @@ impl IEditControllerTrait for GainController {
         }
     }
     unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        check_controller_thread(&self.thread);
         if id == 7 {
             self.gain.store(v.to_bits(), Ordering::Relaxed);
         } else if id == 12 {
@@ -408,6 +432,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        check_controller_thread(&self.thread);
         // Exercise the host's handler: an edit from the "plugin GUI" must be accepted.
         if let Some(h) = unsafe { ComRef::from_raw(handler) } {
             assert_eq!(unsafe { h.beginEdit(7) }, kResultOk);
@@ -417,6 +442,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
+        check_controller_thread(&self.thread);
         if name.is_null() || unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() != b"editor" {
             return std::ptr::null_mut();
         }
@@ -431,6 +457,8 @@ impl IEditControllerTrait for GainController {
 
 struct Synth {
     level: AtomicU32,
+    /// The thread that created the instance; edit-controller methods are only legal there.
+    thread: AtomicUsize,
     _live: Live,
 }
 
@@ -454,6 +482,7 @@ impl IMidiMappingTrait for Synth {
 
 impl IPluginBaseTrait for Synth {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        self.thread.store(os_thread(), Ordering::SeqCst);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
@@ -596,42 +625,55 @@ impl IAudioProcessorTrait for Synth {
 
 impl IEditControllerTrait for Synth {
     unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         kResultOk
     }
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         kResultOk
     }
     unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         kResultOk
     }
     unsafe fn getParameterCount(&self) -> i32 {
+        check_controller_thread(&self.thread);
         0
     }
     unsafe fn getParameterInfo(&self, _index: i32, _info: *mut ParameterInfo) -> tresult {
+        check_controller_thread(&self.thread);
         kInvalidArgument
     }
     unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
+        check_controller_thread(&self.thread);
         kInvalidArgument
     }
     unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        check_controller_thread(&self.thread);
         kInvalidArgument
     }
     unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
+        check_controller_thread(&self.thread);
         n
     }
     unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        check_controller_thread(&self.thread);
         v
     }
     unsafe fn getParamNormalized(&self, _id: u32) -> f64 {
+        check_controller_thread(&self.thread);
         0.0
     }
     unsafe fn setParamNormalized(&self, _id: u32, _v: f64) -> tresult {
+        check_controller_thread(&self.thread);
         kResultOk
     }
     unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        check_controller_thread(&self.thread);
         kResultOk
     }
     unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        check_controller_thread(&self.thread);
         std::ptr::null_mut()
     }
 }
@@ -787,11 +829,12 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                thread: AtomicUsize::new(0),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
         } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Synth { level: AtomicU32::new(0), thread: AtomicUsize::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
