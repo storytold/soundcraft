@@ -1606,15 +1606,33 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Edit Window Follows Banking" => "חלון העריכה עוקב אחר החלפת בנקים",
         "Edit Window Follows Selection" => "חלון העריכה עוקב אחר הבחירה",
         "Enable Analog Console Processing in New Sessions" => "הפעלת עיבוד קונסולה אנלוגית בהפעלות חדשות",
-        "Enable Automation in Record" => "אפשר אוטומציה בהקלטה",
+        "Enable Automation in Record" => "הפעלת אוטומציה בהקלטה",
         "Enable DSP Mode for Record-Armed or Input-Monitored Tracks" => "הפעלת מצב DSP לרצועות דרוכות להקלטה או מנוטרות בכניסה",
         "Enable Elastic Audio on New Tracks" => "הפעלת שמע אלסטי ברצועות חדשות",
         "Enable GPU Processing" => "הפעלת עיבוד GPU",
-        "Enable Session File Auto Backup" => "אפשר גיבוי אוטומטי לקובץ ההפעלה",
-        "Enable Track Notes Dialog" => "אפשר חלון הערות לרצועה",
+        "Enable Session File Auto Backup" => "הפעלת גיבוי אוטומטי לקובץ ההפעלה",
+        "Enable Track Notes Dialog" => "הפעלת חלון הערות לרצועה",
         "English" => "אנגלית",
         "Portuguese (Brazil)" => "פורטוגזית (ברזיל)",
         "Hebrew" => "עברית",
+        "French" => "צרפתית",
+        "Spanish" => "ספרדית",
+        "Simplified Chinese" => "סינית מפושטת",
+        "File path" => "נתיב קובץ",
+        "Folder path" => "נתיב תיקייה",
+        "The device runs only at {} samples." => "ההתקן פועל רק ב-{} דגימות.",
+        "The device runs at {} samples, not {}." => "ההתקן פועל ב-{} דגימות, לא ב-{}.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "ההתקן מאפשר {}–{} דגימות; הוא פועל בגודל חציצת ברירת המחדל שלו, {} דגימות."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => "ההתקן מאפשר {}–{} דגימות; הוא פועל בגודל חציצת ברירת המחדל שלו.",
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "ההתקן לא קיבל {} דגימות; הוא פועל בגודל חציצת ברירת המחדל שלו, {} דגימות."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => "ההתקן לא קיבל {} דגימות; הוא פועל בגודל חציצת ברירת המחדל שלו.",
+        "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => {
+            "`{name}` נמצא בשימוש של {n} קליפ{plural} בציר הזמן; יש להעביר `with_clips: true` כדי להסיר גם אותם"
+        }
         "key:Space" => "רווח",
         "key:Up" => "חץ למעלה",
         "key:Down" => "חץ למטה",
