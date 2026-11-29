@@ -1,6 +1,8 @@
 # Wingman in SoundCraft
 
-Enable **Preferences → Display → Show Wingman pane**, then open Wingman in the editor. **Settings JSON** opens the current desktop profile’s configuration. See [provider configuration, modes and approvals](../vendor/craft-wingman/README.md).
+[Command index](wingman-commands.md) · [Capability map](wingman-parity.md)
+
+Enable **Preferences → Display → Show Wingman pane**, then open Wingman in the editor. **Settings JSON** opens the current desktop profile’s configuration.
 
 `@session` includes the sample rate and playhead. `@selection` includes the edit range and selected track and clip IDs. The model can inspect tracks, active playlists, memory locations and volume automation in pages of 40. An edit position is an **absolute sample offset**, not a video frame or beat: at 48 kHz, sample 96,000 is two seconds.
 
@@ -17,3 +19,9 @@ For example: “Create a stereo synth track and write four bars of chords. Make 
 AudioSuite can process loaded audio clips. A polarity change or duplicate keeps clip gain editable; other offline processes print it into the new audio. Editable clip effects and fades remain on the clip and are applied once.
 
 The conductor edits tempo and meter; the timeline supports named tracks, playlists, moves and fades. The mixer offers built-in instruments and effects with parameter ranges, buses, sends, surround pan and automation. Searches describe the available arguments. Timeline positions use session samples unless a field explicitly says ticks. Source inventory lists media already in the session; recording, external plugin loading, file I/O and hardware configuration remain manual.
+
+## Connection and access
+
+**Settings JSON** opens this profile’s `wingman.json`. Configure a chat-completions endpoint, then reload the models or choose **Find models**. Chat only sends no tools. Read only allows inspections; Read / write adds document edits. Read / write / MCP also makes explicitly connected external tools available. **Ask every time** is the initial approval policy. External actions do not become document Undo steps.
+
+Type `@` for this editor’s context choices or `/help` for references. In the composer, Ctrl+O toggles tool detail and Ctrl+T toggles reasoning. Use `/compact` to summarize earlier exchanges. **New chat** archives the current conversation for this session.

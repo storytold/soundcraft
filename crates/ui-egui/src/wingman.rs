@@ -1,6 +1,9 @@
 //! Narrow views of the live session; mix and clip edits use the native undoable commands.
 mod studio;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod parity;
+
 use crate::SoundApp;
 use craft_wingman::{Host, Tool, Wingman};
 use serde_json::{Value, json};

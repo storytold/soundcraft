@@ -496,3 +496,25 @@ mod tests {
         assert!(validate(&app, "mix.insert", &json!({"track":id,"slot":0,"plugin":"clap:unknown"})).is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn wingman_index_matches_native_command_access() {
+    use std::collections::BTreeSet;
+    let expected: BTreeSet<_> = COMMANDS.lines().filter_map(|line| line.split_whitespace().next()).map(|id| ("Edit", id)).collect();
+    let index = include_str!("../../../../docs/wingman-commands.md");
+    let documented: BTreeSet<_> = index
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.strip_prefix("| ")?.strip_suffix(" |")?.split(" | ");
+            let access = columns.next()?;
+            if !matches!(access, "Read" | "Edit") {
+                return None;
+            }
+            let ids = columns.nth(1)?;
+            Some(ids.split(", ").map(move |id| (access, id.trim_matches('`'))))
+        })
+        .flatten()
+        .collect();
+    assert_eq!(expected, documented, "update documented native command IDs and access together");
+}
