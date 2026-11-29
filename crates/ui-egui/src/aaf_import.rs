@@ -205,20 +205,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Media Options").strong());
-                        if embedded {
-                            ui.label(crate::localization::text("Copy selected edit ranges when saving"));
-                            ui.small(crate::localization::text("Each embedded clip includes the samples used in the edit, with no extra handles."));
-                        } else {
+                        if !embedded {
                         ui.label("Locate source WAV files in:");
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
                         if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
-                        ui.label("Copy full sources when saving");
-                        ui.small("Save the session before moving or removing original files.");
-                        ui.small("All available handles are retained. Sources are not consolidated or trimmed.");
                         }
+                        ui.label(crate::localization::text("Copy full sources when saving"));
+                        ui.small("Save the session before moving or removing original files.");
+                        ui.small(crate::localization::text("Clips retain all available audio before and after each edit."));
                     });
                     ui.add_space(8.0);
                     ui.group(|ui| {

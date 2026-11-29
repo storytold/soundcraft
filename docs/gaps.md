@@ -103,8 +103,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
-  copies the edit windows, preserves static clip gain, and maps transition lengths to equal-power fades.
-- **Missing:** full handles for embedded sources, original transition curves, plugin and pan automation,
+  copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- **Missing:** original transition curves, plugin and pan automation,
   mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
