@@ -14,8 +14,10 @@ requires Rust 1.95 or later, as does the workspace: the craft-libs crates the mo
 
 ```
 L0  time        midi        video               (standalone: no workspace deps)
-L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts are the only crates
-                                                     allowed `unsafe`, confined to their FFI modules)
+L1  dsp         clap-host   vst3-host   au-host     (plugins; the three plugin hosts and wasapi-host
+    wasapi-host                                      are the only crates allowed `unsafe`, confined
+                                                     to their FFI modules; wasapi-host: WASAPI
+                                                     exclusive-mode streams, Windows)
 L2  model                                       (the session document)
 L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
@@ -82,6 +84,7 @@ app as an MCP server. See `control-protocol.md` and `mcp.md`.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-30 | minor | Added wasapi-host (WASAPI exclusive mode, #1942) to the layer diagram |
 | 2026-11-11 | minor | `audio-io` left the layer diagram: audio file formats come from `craft-audio` in craft-libs |
 | 2026-10-30 | trivial | Device I/O: recordings are written to disk as they record (#84), long takes in several files (#888) |
 | 2026-10-13 | trivial | delay compensation includes the master faders' inserts (#351) |
