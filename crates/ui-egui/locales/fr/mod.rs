@@ -1,6 +1,7 @@
 /// Returns the French translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "{name} / {bus} (unsupported)" => "{name} / {bus} (non pris en charge)",
         " \"{name}\" is used by {users}" => " « {name} » est utilisé par {users}",
         " (alternate playlist)" => " (playlist alternative)",
         " (resampled to the device rate)" => " (rééchantillonné à la fréquence du périphérique)",

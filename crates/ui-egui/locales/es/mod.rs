@@ -1,6 +1,7 @@
 /// Returns the Spanish translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "{name} / {bus} (unsupported)" => "{name} / {bus} (no admitido)",
         "+" => "+",
         "/" => "/",
         "0 dB" => "0 dB",
