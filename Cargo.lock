@@ -1462,14 +1462,6 @@ dependencies = [
 [[package]]
 name = "craft-midi"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=08da5e1486ee640de1d2cccd8fe8dd32b1d3b62c#08da5e1486ee640de1d2cccd8fe8dd32b1d3b62c"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "craft-midi"
-version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
 dependencies = [
  "serde",
@@ -1551,7 +1543,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
 dependencies = [
  "craft-audio",
- "craft-midi 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
+ "craft-midi",
  "craft-time",
  "craft-zip",
  "serde",
@@ -6106,7 +6098,7 @@ dependencies = [
 name = "soundcraft-midi"
 version = "0.20.1"
 dependencies = [
- "craft-midi 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
+ "craft-midi",
  "proptest",
 ]
 
@@ -6139,7 +6131,7 @@ version = "0.20.1"
 dependencies = [
  "cpal",
  "craft-audio",
- "craft-midi 0.1.0 (git+https://github.com/storytold/craft-libs?rev=08da5e1486ee640de1d2cccd8fe8dd32b1d3b62c)",
+ "craft-midi",
  "log",
  "midir",
  "serde",

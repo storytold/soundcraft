@@ -1,6 +1,6 @@
 use super::*;
 use crate::sync_clock::{DeviceTiming, Presentation};
-use craft_midi_sync::sync::{CLOCK, CONTINUE, START, STOP};
+use craft_midi::sync::{CLOCK, CONTINUE, START, STOP};
 use std::sync::atomic::AtomicUsize;
 
 /// On Windows, set SOUNDCRAFT_LOOPBACK_IN and SOUNDCRAFT_LOOPBACK_OUT to the

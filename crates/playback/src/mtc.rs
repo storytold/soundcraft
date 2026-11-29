@@ -3,7 +3,7 @@ use crate::Player;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::sync_clock::{CATCH_UP_SPACING, Presentation, SyncEncoder};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use craft_midi_sync::sync::{Rate, full_frame, quarter_frames};
+use craft_midi::sync::{Rate, full_frame, quarter_frames};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use soundcraft_model::Session;
 use soundcraft_time::FrameRate;

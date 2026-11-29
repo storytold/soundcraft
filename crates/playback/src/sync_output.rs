@@ -623,7 +623,7 @@ impl<C: Destination> Port<C> {
         pending.sort_by_key(|m| m.at);
         for (index, e) in pending.iter().enumerate() {
             let bytes = &e.bytes[..e.len];
-            let retry = e.route == 0 && bytes == [craft_midi_sync::sync::STOP];
+            let retry = e.route == 0 && bytes == [craft_midi::sync::STOP];
             let result = if e.route == 0 && bytes == [0xf8] && self.routes[0].as_ref().is_some_and(|r| r.offset == 0) {
                 port.submit_beat(e.at, e.transport.0, stats)
             } else {
@@ -632,8 +632,8 @@ impl<C: Destination> Port<C> {
             if let Err(err) = result {
                 // Reopening resets the encoders, so a Beat Clock Stop that was not delivered
                 // from the failed packet onward must be sent after reconnecting.
-                if pending[index..].iter().any(|e| e.route == 0 && e.bytes[..e.len] == [craft_midi_sync::sync::STOP]) {
-                    self.cleanup.push_back(vec![craft_midi_sync::sync::STOP]);
+                if pending[index..].iter().any(|e| e.route == 0 && e.bytes[..e.len] == [craft_midi::sync::STOP]) {
+                    self.cleanup.push_back(vec![craft_midi::sync::STOP]);
                 }
                 self.disconnect(name, err, now, stats);
                 return Some(self.retry);

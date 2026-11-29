@@ -1,7 +1,7 @@
 //! MIDI Beat Clock encoding. The shared scheduler sets presentation deadlines.
 use crate::Session;
 use crate::sync_clock::{BACKWARD_TOLERANCE_PULSES, CATCH_UP_SPACING, Presentation, RELAUNCH_PULSES, SyncEncoder};
-use craft_midi_sync::sync::{CLOCK, CLOCKS_PER_QUARTER, CONTINUE, MAX_POSITION, START, STOP, song_position};
+use craft_midi::sync::{CLOCK, CLOCKS_PER_QUARTER, CONTINUE, MAX_POSITION, START, STOP, song_position};
 use soundcraft_time::{SampleRate, TICKS_PER_QUARTER, TempoMap};
 use std::time::{Duration, Instant};
 #[cfg(test)]
