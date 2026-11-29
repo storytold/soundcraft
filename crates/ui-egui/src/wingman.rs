@@ -155,6 +155,33 @@ impl Host for SoundApp {
             )
             .section("Mixer"),
             Tool::new(
+                "trim_clip",
+                "Move one clip edge to an absolute sample offset in the current edit mode. Shuffle can move subsequent clips.",
+                schema(
+                    &[("clip", integer()), ("edge", json!({"type":"string","enum":["start","end"]})), ("at_sample", integer())],
+                    &["clip", "edge", "at_sample"],
+                ),
+                true,
+            )
+            .section("Playlist"),
+            Tool::new(
+                "list_volume_envelope",
+                "Read a track's volume automation breakpoints in pages of 40; times are samples, values are dB.",
+                schema(&[("track", integer()), ("offset", integer())], &["track"]),
+                false,
+            )
+            .section("Automation"),
+            Tool::new(
+                "set_volume_breakpoint",
+                "Insert or replace the native volume automation breakpoint at this exact sample.",
+                schema(
+                    &[("track", integer()), ("at_sample", integer()), ("db", json!({"type":"number","minimum":-144,"maximum":12}))],
+                    &["track", "at_sample", "db"],
+                ),
+                true,
+            )
+            .section("Automation"),
+            Tool::new(
                 "rename_track",
                 "Rename one session track by ID.",
                 schema(&[("track", integer()), ("name", title())], &["track", "name"]),
@@ -205,7 +232,13 @@ impl Host for SoundApp {
                     p["at_sample"].as_i64().filter(|n| (0..=soundcraft_time::MAX_POSITION).contains(n)).ok_or("Sample outside the session bounds")?;
                 ("markers.add", json!({"name":name_arg(p)?,"at":at,"kind":"marker"}))
             }
-            "list_clips" | "rename_track" | "set_track_volume" | "split_track" | "set_track_pan" => {
+            "list_clips"
+            | "rename_track"
+            | "set_track_volume"
+            | "split_track"
+            | "set_track_pan"
+            | "list_volume_envelope"
+            | "set_volume_breakpoint" => {
                 let track = id(p, "track")?;
                 let t = s.tracks.iter().find(|t| t.id.0 == track).ok_or("Unknown track")?;
                 match name {
@@ -221,6 +254,18 @@ impl Host for SoundApp {
                         }
                         ("edit.separate", json!({"tracks":[track],"at":at}))
                     }
+                    "list_volume_envelope" => {
+                        let lane = t.automation.iter().find(|l| l.param == soundcraft_model::AutoParam::Volume);
+                        let points = lane.map_or(&[][..], |l| l.points.as_slice());
+                        return Ok(
+                            json!({"enabled":lane.is_some_and(|l|l.enabled),"total":points.len(),"points":points.iter().skip(skip).take(PAGE).map(|pt|json!({"at_sample":pt.at,"db":pt.value})).collect::<Vec<_>>()}),
+                        );
+                    }
+                    "set_volume_breakpoint" => {
+                        let at =
+                            p["at_sample"].as_i64().filter(|i| (0..=soundcraft_time::MAX_POSITION).contains(i)).ok_or("Invalid sample offset")?;
+                        ("automation.set_point", json!({"track":track,"param":"volume","at":at,"value":db(12.)?}))
+                    }
                     "set_track_pan" => {
                         let pan = p["pan"].as_f64().filter(|v| (-1.0..=1.0).contains(v)).ok_or("Expected pan in -1 to 1")?;
                         let index = id(p, "channel")?;
@@ -233,13 +278,20 @@ impl Host for SoundApp {
                     _ => ("mix.volume", json!({"track":track,"db":db(12.)?})),
                 }
             }
-            "rename_clip" | "set_clip_gain" => {
+            "rename_clip" | "set_clip_gain" | "trim_clip" => {
                 let clip = id(p, "clip")?;
                 let c = s.tracks.iter().flat_map(|t| t.clips().iter()).find(|c| c.id.0 == clip).ok_or("Unknown clip in active playlists")?;
                 if c.edit_locked {
                     return Err("Clip is edit-locked".into());
                 }
-                if name == "rename_clip" {
+                if name == "trim_clip" {
+                    let edge = p["edge"].as_str().filter(|e| matches!(*e, "start" | "end")).ok_or("Specify start or end")?;
+                    let at = p["at_sample"].as_i64().filter(|i| (0..=soundcraft_time::MAX_POSITION).contains(i)).ok_or("Invalid sample offset")?;
+                    if c.time_locked || (edge == "start" && at >= c.end()) || (edge == "end" && at <= c.start) {
+                        return Err("Locked or inverted clip bounds".into());
+                    }
+                    ("edit.trim_clip", json!({"clip":clip,(edge):at}))
+                } else if name == "rename_clip" {
                     ("clip.rename", json!({"clip":clip,"name":name_arg(p)?}))
                 } else {
                     ("clip.gain", json!({"clip":clip,"db":db(36.)?}))
