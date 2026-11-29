@@ -146,6 +146,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -256,6 +257,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         playing: AtomicBool::new(true),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -319,6 +321,7 @@ fn audio_state_plays_and_stops_at_end() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -337,6 +340,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -361,6 +365,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -468,6 +473,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -501,6 +507,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -642,6 +649,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -671,6 +679,7 @@ fn looping_wraps() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -703,6 +712,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -734,6 +744,7 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -762,6 +773,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -907,6 +919,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -1069,6 +1082,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -1925,4 +1939,203 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     rec.clear();
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "{rec:?}");
+}
+
+#[test]
+fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
+    let latency = OutputLatency::default();
+    assert_eq!(latency.get(), None, "nothing reported yet: recorded MIDI is not shifted");
+    latency.observe(None);
+    latency.observe(Some(std::time::Duration::from_secs(2)));
+    assert_eq!(latency.get(), None, "a missing or implausible report is not a measurement");
+    latency.observe(Some(std::time::Duration::from_micros(2_687)));
+    latency.observe(None);
+    latency.observe(Some(std::time::Duration::from_secs(5)));
+    assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "the last valid report stays");
+    latency.observe(Some(std::time::Duration::ZERO));
+    assert_eq!(latency.get(), Some(std::time::Duration::ZERO), "zero is a report");
+}
+
+/// [`keyboard_session`] whose output stream has reported `frames` of output latency at 48 kHz
+/// (from a callback to when its first frame is heard), with the feed's clock standing at 1 ms.
+fn latent_keyboard_session(frames: u64) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>) {
+    let (st, tx, feed, ..) = keyboard_session();
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)));
+    feed.set_clock(1_000);
+    (st, tx, feed)
+}
+
+#[test]
+fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rendered_position() {
+    // 480 frames (10 ms) from a callback to when its first frame is heard.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // A key goes down 2 ms (96 frames) before the next callback, and up 2 ms before the one
+    // after. That callback renders from 49 024, which the player hears 480 frames later: what
+    // the player heard when the key went down was 49 024 - 96 - 480.
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(5_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 49_024 - 96 - 480), (0x80, 50_048 - 96 - 480)]);
+    // Without a reported latency (the silent clock), the rendered position is all there is.
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96]);
+}
+
+#[test]
+fn the_output_latency_is_counted_at_the_transport_speed() {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    // Half speed: the 10 ms the player is behind cover 240 session frames.
+    st.shared.speed.store(500, Ordering::Relaxed);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    // 1024 device frames at half speed are 512 session frames.
+    assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [48_000 + 512 - 240]);
+}
+
+#[test]
+fn midi_played_before_the_first_beat_of_a_pass_from_stop_is_heard_at_its_start() {
+    // 2400 frames (50 ms): more than a callback. Nothing of the timeline is heard in the first
+    // 50 ms after Play, so a key played then is at the start of the pass, not before it.
+    let (mut st, tx, feed) = latent_keyboard_session(2_400);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Two callbacks on, the player hears 48 000 + 2048 + 1024 - 2400.
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 48_000), (0x80, 48_000 + 3072 - 2400)]);
+}
+
+#[test]
+fn a_pass_ended_on_the_fly_ends_where_it_was_heard() {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    // The playhead is at 3072; a key just before recording ends, playback going on.
+    feed.receive(0, &[0x90, 60, 100]);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [3072 - 480]);
+    assert_eq!(feed.stopped_at(pass), Some(3072 - 480), "the stop is where the player was");
+}
+
+#[test]
+fn loop_recording_puts_what_was_heard_before_the_loop_went_round_in_the_round_before() {
+    // The loop is four callbacks long; the player is 1440 frames (30 ms) behind the render,
+    // more than a callback.
+    let (mut st, tx, feed) = latent_keyboard_session(1_440);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // Five callbacks on, the render has gone round (it renders 0..1024 of the next round), but
+    // the player still hears the round before, at 1024 - 1440 + 4096.
+    for _ in 0..4 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 4096 + 1024 - 1440)], "the round is not marked yet: {rec:?}");
+    // A callback later the player has heard the loop go round: the mark comes before what is
+    // played next.
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(midi::RecordedMidi::WRAP, 4096), (0x80, 2048 - 1440)], "{rec:?}");
+}
+
+#[test]
+fn a_loop_pass_stopped_before_the_player_heard_the_loop_go_round_stops_in_the_round_before() {
+    let (mut st, tx, feed) = latent_keyboard_session(1_440);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..5 {
+        st.fill(&mut out, 2);
+    }
+    // The render is in the second round, the player in the first: a key, then Stop.
+    feed.receive(0, &[0x90, 62, 100]);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    // No round is marked: the player never heard the loop go round, and a key held to the stop
+    // is not held into a round nobody heard.
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 4096 + 1024 - 1440)], "{rec:?}");
+    assert_eq!(feed.stopped_at(pass), Some(4096 + 1024 - 1440));
+    // The next pass starts with no round owed.
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 3072 - 1440)], "{rec:?}");
+}
+
+#[test]
+fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_rounds() {
+    // Playback starts at 2048, inside the loop 0..4096; Record comes in the second round.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Play { from: 2048, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    // The render went round and stands at 1024 of the second round.
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 2048 - 480)], "not moved up to where playback began: {rec:?}");
 }

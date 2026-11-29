@@ -67,8 +67,10 @@ where
     let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            let t = info.timestamp();
+            guard.output_latency.observe(t.playback.checked_duration_since(t.callback));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {
