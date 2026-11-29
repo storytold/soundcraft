@@ -483,6 +483,10 @@ pub struct SoundApp {
     /// arrived (the clock of the MIDI feed). The pass begins from it and the playhead is placed
     /// by it.
     note_start: Option<i64>,
+    /// Wait for Note: a Loop Record pass that a MIDI event started, whose audio takes wait for
+    /// the silence they open with until the audio engine says how far past the loop start it
+    /// started the playhead. Holds the delay measured here, for a pass stopped before that.
+    loop_lead: Option<i64>,
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,

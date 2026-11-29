@@ -6,7 +6,9 @@
 //! this frame loop then starts the pass through [`SoundApp::start_recording`], the one place a
 //! pass starts. The pass begins from the event's arrival, and the audio engine places the
 //! playhead by it ([`soundcraft_playback::Player::play_from_event`]), so the event and what was
-//! played after it keep their places however long the frame took.
+//! played after it keep their places however long the frame took. The audio input starts
+//! recording in that frame: the audio takes start there, or a loop pass's takes open with
+//! silence up to it ([`SoundApp::place_audio_after`]).
 
 use super::{Samples, SoundApp};
 use soundcraft_engine::WAIT_FOR_NOTE;
@@ -43,6 +45,7 @@ impl SoundApp {
     /// once one of them has sent an event. A wait that no input could end is cancelled with the
     /// reason, never left to wait in silence.
     pub(crate) fn service_wait_for_note(&mut self, ctx: &egui::Context) {
+        self.settle_loop_lead(false);
         let waiting = self.waiting_for_note();
         let was = std::mem::replace(&mut self.note_wait, waiting);
         self.engine.transport.waiting_for_note = waiting;
@@ -147,31 +150,61 @@ impl SoundApp {
             self.ui.status.clear();
         }
         // The audio input records from now, which is this far past the start point on the
-        // playhead: the audio takes go there (a loop pass keeps the loop's own layout).
+        // playhead: the audio takes go there, or, in a loop pass, open with that much silence.
         let since = self.engine.session().sample_rate.samples(feed.now_micros().saturating_sub(at).max(0) as f64 / 1e6);
         self.place_audio_after(since.max(0) as Samples);
     }
 
-    /// The audio takes of the pass start `since` frames after its start point: the take plan
-    /// says so (a loop pass keeps the loop's own layout), and so does the autosave, which
-    /// `plan_recording` queued with the plan as it was.
+    /// The audio takes of the pass start `since` frames after its start point. The take plan
+    /// says so, and so does the autosave, which `plan_recording` queued with the plan as it was.
+    /// A loop pass keeps the loop's own layout, which places every pass from the start of the
+    /// take: its takes open with silence instead (the recorder was armed to wait for it), as
+    /// far as the playhead had gone past the loop start when the input began, so each pass's
+    /// audio is where it was played in the loop ([`Self::settle_loop_lead`]). Nothing from
+    /// before the event is kept, as in Pro Tools, where recording starts with it (p. 812).
     fn place_audio_after(&mut self, since: Samples) {
-        if let Some(plan) = &mut self.take_plan
-            && plan.pass.is_none()
-            && !plan.takes.is_empty()
-        {
-            plan.start = plan.start.saturating_add(since);
-            if let Some(root) = self.autosave_dir.clone() {
-                self.queue_autosave(root);
-            }
+        let Some(plan) = &mut self.take_plan else { return };
+        if plan.takes.is_empty() {
+            return;
         }
+        if plan.pass.is_some() {
+            self.loop_lead = Some(since);
+            self.settle_loop_lead(false);
+            return;
+        }
+        plan.start = plan.start.saturating_add(since);
+        if let Some(root) = self.autosave_dir.clone() {
+            self.queue_autosave(root);
+        }
+    }
+
+    /// Give the takes of a loop pass that a note started the silence they open with: how far
+    /// past the loop start the audio engine started the playhead, in the block the input
+    /// began recording in as with Play. Without an audio engine, or once `stopping` before it
+    /// has said, the delay measured when the pass started.
+    pub(super) fn settle_loop_lead(&mut self, stopping: bool) {
+        let Some(measured) = self.loop_lead else { return };
+        let lead = match &self.player {
+            Some(p) => p.event_start().or(stopping.then_some(measured)),
+            None => Some(measured),
+        };
+        let Some(lead) = lead else { return };
+        self.loop_lead = None;
+        // At the rate the takes are recorded at.
+        let (Some(r), Some(plan)) = (&self.recorder, &self.take_plan) else { return };
+        let hz = i128::from(self.engine.session().sample_rate.hz());
+        let frames = (i128::from(lead.max(0)) * i128::from(plan.rate) + hz / 2).checked_div(hz).unwrap_or(0);
+        r.lead(u64::try_from(frames).unwrap_or(0));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::SoundApp;
+    use serde_json::json;
     use soundcraft_engine::io::{Recording, Take};
+    use soundcraft_playback::record::Recorder;
+    use soundcraft_time::Range;
 
     /// The take plan moved to where the audio input started is what the autosave keeps: a
     /// session recovered after a crash during the pass places its takes where Stop would.
@@ -191,5 +224,66 @@ mod tests {
         let plan: Recording = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
         assert_eq!(plan.start, 48_480);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where each pulse of the recorded take sits on the timeline, by playlist (a loop pass
+    /// puts each pass after the first on a new one).
+    fn pulses(app: &SoundApp, take: &std::path::Path) -> Vec<(usize, i64)> {
+        let audio = craft_audio::decode(&std::fs::read(take).unwrap(), None).unwrap().1.channels.remove(0);
+        let track = &app.engine.session().tracks[0];
+        let mut out = Vec::new();
+        for (playlist, p) in track.playlists.iter().enumerate() {
+            for c in &p.clips {
+                let from = usize::try_from(c.source_offset()).unwrap();
+                let kept = audio.iter().enumerate().skip(from).take(usize::try_from(c.length).unwrap());
+                out.extend(kept.filter(|(_, v)| **v > 0.5).map(|(n, _)| (playlist, c.start + i64::try_from(n - from).unwrap())));
+            }
+        }
+        out
+    }
+
+    /// A Loop Record pass that a note started is armed `since` after the loop start the playhead
+    /// left from, and the loop cannot move: its take opens with that much silence, so each
+    /// pass's audio sits where it was played in the loop, as in a loop pass from Play. A pass
+    /// that is no loop still moves its take to where the input began, and a loop pass from Play
+    /// is armed at the loop start.
+    #[test]
+    fn a_loop_pass_started_by_a_note_keeps_the_audio_of_each_pass_on_the_loop() {
+        let (start, pass, pulse, since) = (48_000i64, 4_800i64, 1_000i64, 337i64);
+        let on_loop = vec![(0, start + pulse), (1, start + pulse), (2, start + pulse)];
+        let along = vec![(0, start + pulse), (0, start + pass + pulse), (0, start + 2 * pass + pulse)];
+        for (note, looped, want) in [(true, true, on_loop.clone()), (false, true, on_loop), (true, false, along)] {
+            let what = format!("note {note}, loop {looped}");
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            let edit = &mut app.engine.session_mut().edit;
+            edit.loop_record = looped;
+            edit.selection = if looped { Range::new(start, start + pass) } else { Range::point(start) };
+            app.recorder = Some(Recorder::without_device("Mic", 48_000, 1));
+            // As `start_on_note` does, with an input armed `since` after the event.
+            app.note_start = note.then_some(0);
+            app.start_recording(None);
+            app.note_start = None;
+            assert!(app.engine.transport.recording, "{what}: {}", app.ui.status);
+            let armed_at = if note {
+                app.place_audio_after(since);
+                since
+            } else {
+                0
+            };
+            // Three passes of a pulse 1000 frames into the loop, as the input hears them from
+            // where it was armed.
+            let heard: Vec<f32> = (armed_at..3 * pass).map(|n| if n % pass == pulse { 1.0 } else { 0.0 }).collect();
+            heard.chunks(256).for_each(|block| app.recorder.as_ref().unwrap().receive(block));
+            let take = app.take_plan.as_ref().unwrap().takes[0].path.clone();
+            assert_eq!(app.take_plan.as_ref().unwrap().start, if looped || !note { start } else { start + since }, "{what}");
+            app.stop_play();
+            assert!(!app.engine.transport.recording, "{what}");
+            assert_eq!(pulses(&app, &take), want, "{what}");
+            if let Some(dir) = &app.fallback_take_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }

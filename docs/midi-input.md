@@ -85,6 +85,10 @@ Play: Play still starts the pass at once.
   MIDI Input Filter records. A key release (left over from before Record) does not start it.
 - The pre-roll is not played: the pass starts with the note. A loop pass waits for its first
   round only.
+- Audio tracks recorded in the same pass keep their timing with the note: their takes start
+  where the audio input began, a moment after the note. In a loop pass each round's audio sits
+  where it was played in the loop, and the first round opens with that moment as silence;
+  nothing from before the note is kept.
 - It cannot be on with Count Off: switching one on switches the other off.
 - Stop or Record again cancels the wait; nothing is recorded.
 - With only audio tracks record-enabled there is nothing to wait for: Record arms as usual and

@@ -344,6 +344,7 @@ impl AudioState {
                     let room = looped.map(|l| l.end).or(end).map_or(i64::MAX, |e| e.saturating_sub(from).saturating_sub(1).max(0));
                     let since = self.midi.as_ref().map_or(0, |f| self.frames_since(f.clock(), at)).min(room);
                     self.pos = from.saturating_add(since);
+                    self.shared.event_start.store(since, Ordering::Relaxed);
                     self.end = end;
                     self.looped = looped;
                     self.midi_wraps = 0;

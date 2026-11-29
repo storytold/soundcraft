@@ -123,6 +123,7 @@ impl SoundApp {
             lost_input: None,
             note_wait: false,
             note_start: None,
+            loop_lead: None,
             quit_requested: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),

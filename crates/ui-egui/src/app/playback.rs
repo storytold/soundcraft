@@ -208,9 +208,12 @@ impl SoundApp {
             self.ensure_input();
         }
         let takes = if audio_tracks {
+            // A loop pass that Wait for Note starts is armed after the playhead left the loop
+            // start: its takes open with silence for that delay (`place_audio_after`).
+            let lead_later = self.note_start.is_some() && !self.is_playing() && self.record_loop(from).is_some();
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
-            match self.arm_recorder() {
+            match self.arm_recorder(lead_later) {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
@@ -249,9 +252,7 @@ impl SoundApp {
             e.pre_post_roll = false;
         }
         let sel = e.selection;
-        // Loop recording needs a selection the transport will loop: one too short for that is
-        // recorded as a punch, like any other selection.
-        if e.loop_record && !sel.is_empty() && soundcraft_playback::loops(sel) {
+        if let Some(sel) = self.record_loop(from) {
             self.record_start = sel.start;
             self.punch = None;
             self.start_play(sel.start, None, Some(sel));
@@ -269,6 +270,15 @@ impl SoundApp {
         }
     }
 
+    /// The loop a record pass from stop goes round: Loop Record is on and the selection is one
+    /// the transport loops. A selection too short for that is recorded as a punch, like any
+    /// other, and a pass from `from` has none.
+    fn record_loop(&self, from: Option<Samples>) -> Option<Range> {
+        let e = &self.engine.session().edit;
+        let sel = e.selection;
+        (from.is_none() && e.loop_record && !sel.is_empty() && soundcraft_playback::loops(sel)).then_some(sel)
+    }
+
     /// Remember where the armed `takes` go (split into passes of `pass` when loop recording) and
     /// autosave that plan with the session.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
@@ -280,8 +290,11 @@ impl SoundApp {
     }
 
     /// Arm the input for the record-enabled tracks; a session never saved records into its
-    /// autosave folder. Returns the takes it records.
-    fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
+    /// autosave folder. Returns the takes it records. With `lead_later`, the takes open with the
+    /// silence the recorder is given once the pass has started ([`Recorder::lead`]).
+    ///
+    /// [`Recorder::lead`]: soundcraft_playback::record::Recorder::lead
+    fn arm_recorder(&mut self, lead_later: bool) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
         // Without a settings folder the takes go under the temporary folder, in a folder of this
         // run's own that nobody else could have made first.
@@ -313,7 +326,7 @@ impl SoundApp {
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
         };
-        r.arm(plan, files)?;
+        r.arm(plan, files, lead_later)?;
         Ok(takes)
     }
 
@@ -341,6 +354,9 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
+        // A loop pass that a note started and that stops before the audio engine said where it
+        // started the playhead: its takes open with the delay measured when it started.
+        self.settle_loop_lead(true);
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.

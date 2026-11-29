@@ -161,6 +161,9 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// How far past its start point the audio engine started the playhead of the last
+    /// [`Cmd::PlayFromEvent`], once it has (`i64::MIN` until then).
+    event_start: AtomicI64,
 }
 
 /// What stopped the audio output.
@@ -256,6 +259,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            event_start: AtomicI64::new(i64::MIN),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -527,6 +531,7 @@ impl Player {
     /// relative to it, and the events that arrived before this command are written into the take
     /// at their places from `from` on. Recording has to be on already.
     pub fn play_from_event(&self, from: Samples, end: Option<Samples>, looped: Option<Range>, at: i64) {
+        self.shared.event_start.store(i64::MIN, Ordering::Relaxed);
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::PlayFromEvent { from, end, looped, at });
@@ -575,6 +580,13 @@ impl Player {
 
     pub fn position(&self) -> Samples {
         self.shared.position.load(Ordering::Relaxed)
+    }
+
+    /// How far past `from` the audio engine started the playhead of the last
+    /// [`Self::play_from_event`] (the time from the event to the block it started in), once it
+    /// has.
+    pub fn event_start(&self) -> Option<Samples> {
+        Some(self.shared.event_start.load(Ordering::Relaxed)).filter(|s| *s != i64::MIN)
     }
 
     pub fn is_playing(&self) -> bool {
