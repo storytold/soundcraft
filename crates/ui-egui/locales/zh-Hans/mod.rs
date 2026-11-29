@@ -1060,6 +1060,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Stop recording before recovering other work." => "请先停止录音，再恢复其他工作。",
         "Stop recording first" => "请先停止录音",
         "Stopped during the count-off: nothing was recorded." => "在预备拍期间停止：未录制任何内容。",
+        "Punched out during the count-off: nothing was recorded." => "在预备拍期间穿插结束：未录制任何内容。",
         "Store Plugin State" => "保存插件状态",
         "Strength %" => "强度 %",
         "Stretch..." => "拉伸...",

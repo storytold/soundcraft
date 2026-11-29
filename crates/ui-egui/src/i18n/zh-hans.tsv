@@ -1433,4 +1433,5 @@ automation	trim	微调
 	Counting off: bar {bar} of {bars}	预备拍：第 {bar} 小节，共 {bars} 小节
 	Counting off: bar {bar} of {bars} (the click is off: Options > Click)	预备拍：第 {bar} 小节，共 {bars} 小节（节拍器已关闭：选项 > 节拍器）
 	Stopped during the count-off: nothing was recorded.	在预备拍期间停止：未录制任何内容。
+	Punched out during the count-off: nothing was recorded.	在预备拍期间穿插结束：未录制任何内容。
 	Count-off stopped: {cause} Nothing was recorded. {then}	预备拍已停止：{cause} 未录制任何内容。{then}

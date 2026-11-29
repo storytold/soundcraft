@@ -89,7 +89,7 @@ impl SoundApp {
             // Nothing was played inside a pass stopped during its count-off: what the input and
             // the keys took in meanwhile goes (Pro Tools Reference Guide p. 788: the transport
             // never started).
-            self.finish_pass(!counted_pass);
+            self.finish_pass(counted_pass.then(|| crate::localization::text("Stopped during the count-off: nothing was recorded.")));
         }
         self.end_countoff();
         self.sim = None;
@@ -433,14 +433,15 @@ impl SoundApp {
     /// Ends recording, clears the punch state and places the recorded takes
     /// (from the recorder or the take plan when the recorder is already gone).
     fn finish_recording(&mut self) {
-        self.finish_pass(true);
+        self.finish_pass(None);
     }
 
-    /// [`Self::finish_recording`]; without `keep` the pass is thrown away (one stopped during its
-    /// count-off): its audio takes are deleted instead of placed, its MIDI goes once the audio
-    /// engine has written it down, no undo step is made, and the status line says nothing was
-    /// recorded.
-    fn finish_pass(&mut self, keep: bool) {
+    /// [`Self::finish_recording`]; with `discarded` the pass is thrown away (one stopped or
+    /// punched out of during its count-off): its audio takes are deleted instead of placed, its
+    /// MIDI goes once the audio engine has written it down, no undo step is made, and the status
+    /// line says `discarded`.
+    fn finish_pass(&mut self, discarded: Option<&str>) {
+        let keep = discarded.is_none();
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -510,7 +511,7 @@ impl SoundApp {
             if let Some(p) = problem {
                 log::warn!("recording (discarded pass): {p}");
             }
-            self.ui.status = crate::localization::text("Stopped during the count-off: nothing was recorded.").into();
+            self.ui.status = discarded.unwrap_or_default().into();
             return;
         }
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
@@ -631,8 +632,13 @@ impl SoundApp {
     fn record(&mut self, button: bool) {
         if self.engine.transport.recording {
             // Punching out ends the take; while playing, the transport keeps running, like
-            // QuickPunch. `finish_recording` places the take without touching playback.
-            if self.is_playing() {
+            // QuickPunch. `finish_recording` places the take without touching playback. Punching
+            // out during the count-off ends a pass that never rolled: like Stop then, nothing of
+            // it is placed, but the count-off and playback go on (Pro Tools Reference Guide
+            // p. 818 step 7, p. 838 step 7: Record again punches out and playback continues).
+            if self.is_playing() && self.countoff_left() > 0 {
+                self.finish_pass(Some(crate::localization::text("Punched out during the count-off: nothing was recorded.")));
+            } else if self.is_playing() {
                 self.finish_recording();
             } else {
                 self.stop_play();
@@ -1128,6 +1134,110 @@ mod tests {
         assert!(!left, "the take file is removed");
         assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.");
         assert!(!app.engine.transport.recording && !app.is_playing() && app.take_plan.is_none());
+    }
+
+    /// An audio pass counting off as `start_recording` sets it up with an input (no audio engine
+    /// runs here), its take already holding what the input took in once past its skip.
+    fn audio_count_off_pass(app: &mut SoundApp, name: &str) -> (TrackId, std::path::PathBuf) {
+        let track = app.engine.session().tracks[0].id;
+        app.run("options.countoff", json!({"value": true})).unwrap();
+        let take = std::env::temp_dir().join(format!("soundcraft-{name}-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        let countoff = app.countoff_for(0, true);
+        assert!(countoff.is_some());
+        app.engine.transport.recording = true;
+        app.record_start = 0;
+        app.start_play_counted(0, None, None, countoff);
+        app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+        app.handle_transport(1.0 / 60.0);
+        (track, take)
+    }
+
+    /// Record pressed again during the count-off of an audio pass punches out of a pass that
+    /// never rolled: like Stop, its take makes no clip and no undo step and its file goes, but
+    /// the transport plays on and is out of record (Pro Tools Reference Guide p. 818 step 7,
+    /// p. 837, p. 838 step 7).
+    #[test]
+    fn record_again_during_an_audio_count_off_records_nothing_and_plays_on() {
+        let mut app = armed("audio");
+        let undo = app.engine.undo_label().map(str::to_owned);
+        let (track, take) = audio_count_off_pass(&mut app, "countoff-punch-take");
+        assert!(app.countoff_left() > 0, "counting off");
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        let left = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(placed, 0, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_label().map(str::to_owned), undo);
+        assert!(!left, "the take file is removed");
+        assert_eq!(app.ui.status, "Punched out during the count-off: nothing was recorded.");
+        assert!(!app.engine.transport.recording && !app.record_ready() && app.take_plan.is_none());
+        assert!(app.is_playing() && app.countoff_left() > 0, "the count-off and playback go on");
+        // The count-off ends and the transport rolls as a play pass, recording nothing.
+        app.handle_transport(5.0);
+        assert!(app.is_playing() && app.countoff_left() == 0 && app.engine.transport.position > 0);
+        assert!(!app.engine.transport.recording);
+        assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 0);
+        assert_eq!(app.ui.status, "Punched out during the count-off: nothing was recorded.");
+    }
+
+    /// Record pressed again during the count-off of a MIDI pass, plain, Loop Record or a punch
+    /// with pre-roll: a key held through the count-off (written down just before the start)
+    /// makes no clip and no undo step, nothing of the pass is left, and playback goes on.
+    #[test]
+    fn record_again_during_a_midi_count_off_records_nothing_and_plays_on() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        for (loop_record, pre_roll) in [(true, false), (false, true), (false, false)] {
+            let mut app = armed("instrument");
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            app.run("options.countoff", json!({"value": true})).unwrap();
+            if loop_record || pre_roll {
+                app.run("edit.select", json!({"start": 96_000, "end": 192_000})).unwrap();
+            }
+            app.run("options.loop_record", json!({"value": loop_record})).unwrap();
+            app.run("options.pre_post_roll", json!({"value": pre_roll})).unwrap();
+            let undo = app.engine.undo_label().map(str::to_owned);
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.engine.transport.recording && app.countoff_left() > 0, "loop {loop_record}: counting off");
+            let start = app.record_start;
+            app.midi_take.push(RecordedMidi { at: start - 1, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            let case = format!("loop {loop_record}, pre-roll {pre_roll}: {}", app.ui.status);
+            assert_eq!(app.engine.session().tracks[0].clips().len(), 0, "{case}");
+            assert_eq!(app.engine.undo_label().map(str::to_owned), undo, "{case}");
+            assert_eq!(app.ui.status, "Punched out during the count-off: nothing was recorded.", "{case}");
+            assert!(app.midi_take.is_empty() && app.midi_take_inputs.is_empty(), "{case}");
+            assert!(!app.engine.transport.recording && !app.record_ready(), "{case}");
+            assert!(app.is_playing() && app.countoff_left() > 0, "{case}: the count-off and playback go on");
+        }
+    }
+
+    /// Record pressed again once the count-off is over is an ordinary punch-out: the take is
+    /// placed with its undo step and the transport plays on.
+    #[test]
+    fn record_again_after_the_count_off_punches_out_and_places_the_take() {
+        let mut app = armed("audio");
+        let (track, take) = audio_count_off_pass(&mut app, "countoff-after-punch-take");
+        app.handle_transport(5.0);
+        assert!(app.countoff_left() == 0 && app.engine.transport.recording && app.engine.transport.position > 0);
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let clips = app.engine.session().track(track).unwrap().clips().len();
+        let left = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(clips, 1, "{}", app.ui.status);
+        assert!(left, "the placed take keeps its file");
+        assert_eq!(app.ui.status, "Recorded 1 clip(s)");
+        assert!(app.engine.undo_label().is_some());
+        assert!(!app.engine.transport.recording && app.is_playing());
     }
 
     /// A device lost during a count-off joins the other side's loss into one message only until

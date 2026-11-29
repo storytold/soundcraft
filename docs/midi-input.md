@@ -81,7 +81,8 @@ line says so. The transport starts on the sample the count-off ends: recording s
 with a selected punch range and pre-roll on, the pre-roll plays first and recording starts at the
 punch-in point. What you play during the count-off is heard but not recorded, except a key still
 held when recording starts: it is recorded from the start point, as after a pre-roll. Stop during
-the count-off records nothing.
+the count-off records nothing. Record pressed again during the count-off punches out of the pass
+before it starts: it records nothing either, but the count-off and playback go on, out of record.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
