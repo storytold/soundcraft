@@ -20,7 +20,9 @@ impl SoundApp {
 pub(crate) fn launcher(app: &mut SoundApp, ui: &mut egui::Ui) {
     craft_wingman::install(ui.ctx());
     let button = egui::Button::image(egui::Image::new(craft_wingman::icon()).fit_to_exact_size(egui::vec2(18., 18.))).selected(app.wingman.open);
-    if ui.add(button).on_hover_text("Wingman").clicked() {
+    let response = ui.add(button).on_hover_text("Wingman");
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), app.wingman.open, "Wingman"));
+    if response.clicked() {
         app.wingman.open = !app.wingman.open;
         if !app.wingman.open {
             app.wingman.chat.close();
