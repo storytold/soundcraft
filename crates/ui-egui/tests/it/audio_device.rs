@@ -84,7 +84,10 @@ fn playback_engine_applies_the_device_choice_and_reports_the_open_device() {
     let player = app.player.as_ref().unwrap();
     assert_eq!(r["applied"], !player.silent);
     assert_eq!(r["device"], json!(player.device_name));
-    assert_eq!(r["buffer_size"], json!(player.device_buffer));
+    // The buffer in use: the chosen size when the device took it, else (the device runs at its
+    // default, e.g. shared-mode WASAPI at its period) the size the stream runs at; null with no device.
+    assert_eq!(r["buffer_size"], json!(player.device_buffer.or(player.device_buffer_running)), "{r}");
+    assert_eq!(r["buffer_default"], json!(!player.silent && player.device_buffer.is_none()), "{r}");
     assert_eq!(r["sample_rate"], player.device_rate);
     assert_eq!(r["bit_depth"], json!(bit_depth));
 }
