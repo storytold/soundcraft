@@ -361,6 +361,22 @@ mod save_tests {
         assert_eq!(after, before);
     }
     #[test]
+    fn an_over_budget_split_of_a_streamed_take_is_refused_before_any_decode() {
+        let dir = Scratch::new("stream-split");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let src = e.session().sources[0].clone();
+        assert!(soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).is_some());
+        std::fs::remove_dir_all(dir.0.join("Long/Audio Files")).unwrap();
+        let (tracks, sources) = (e.session().tracks.len(), e.session().sources.len());
+        let _budget = crate::cmd::track::SplitBudget::set(frames);
+        let err = e.execute("track.split_into_mono", &json!({"track": e.session().tracks[0].id.0})).unwrap_err().to_string();
+        assert!(err.contains("too much audio"), "refused from the metadata, not by a failed read: {err}");
+        assert_eq!((e.session().tracks.len(), e.session().sources.len()), (tracks, sources));
+    }
+    #[test]
     fn saving_never_replaces_audio_of_another_session() {
         let dir = std::env::temp_dir().join(format!("soundcraft-no-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
