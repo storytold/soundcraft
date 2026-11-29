@@ -374,6 +374,12 @@ fn keyboard_held_id() -> egui::Id {
     egui::Id::unique("midi-keyboard-held")
 }
 
+/// The key of the MIDI Keyboard window held down with the pointer (or kept from a quick click), so
+/// the computer keys leave a pitch it holds sounding.
+pub(crate) fn clicked_note(ctx: &egui::Context) -> Option<u8> {
+    ctx.data(|d| d.get_temp::<Option<u8>>(keyboard_held_id())).flatten()
+}
+
 /// Let go of the keys held down in the MIDI Keyboard window, clicked or typed. A tick while the
 /// window is hidden runs no UI pass that would see the button or key come up, so the notes end here
 /// instead.
@@ -461,7 +467,8 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().request_repaint();
         }
         if now != held || (kept && now.is_some()) {
-            if let Some(n) = held {
+            // A pitch a computer key still holds sounds until that key comes up.
+            if let Some(n) = held.filter(|n| !typed.contains(n)) {
                 keyboard_send(app, [0x80, n, 0]);
             }
             if let Some(n) = now {
@@ -483,7 +490,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
             .small(),
         );
     });
-    if !open && let Some(n) = held.take() {
+    if !open && let Some(n) = held.take().filter(|n| !typed.contains(n)) {
         keyboard_send(app, [0x80, n, 0]);
     }
     ctx.data_mut(|d| {

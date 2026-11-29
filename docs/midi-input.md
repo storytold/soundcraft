@@ -84,8 +84,9 @@ letters are not drawn on the keys.
 - The window draws four octaves, starting an octave below the one the letters play (C2 to B5 at
   first), and moves them with Z and X, so the lettered keys are always in view. At the top it shows
   C6 to G8, the highest MIDI note: at C8 the keys above G8 (H, U, J, K) play nothing.
-- A note sounds while its key is held and ends when it comes up. Keys are read by their position,
-  so the layout is the same on any keyboard.
+- A note sounds while its key is held and ends when it comes up. A pitch also held by a click on
+  the window's keys sounds until both let go. Keys are read by their position, so the layout is the
+  same on any keyboard.
 - While the switch is on, these keys play instead of running their single-key shortcuts (T's Zoom
   In, and the Commands Keyboard Focus keys among them, such as Z for Undo); keys with Cmd, Ctrl, Alt or Shift, and every other key (Space,
   Return), still run theirs. Switch it off to give the letters back to the shortcuts.

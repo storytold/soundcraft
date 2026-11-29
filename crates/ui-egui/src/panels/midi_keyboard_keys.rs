@@ -6,7 +6,8 @@
 //! While the window is open with its Computer Keyboard switch on, these keys (unmodified) play
 //! instead of running a shortcut, whenever the shortcuts would get them; [`takes`] tells `shortcuts::handle` which ones. A note starts when
 //! its key goes down and ends when it comes up, or when the switch goes off, the window closes, a
-//! text field or dialog takes the keyboard, or the app loses focus.
+//! text field or dialog takes the keyboard, or the app loses focus. A pitch the pointer also holds
+//! on the window's keys sounds until both let go.
 
 use crate::SoundApp;
 use egui::{Key, Modifiers};
@@ -87,10 +88,12 @@ pub(crate) fn held_notes(ctx: &egui::Context) -> Vec<u8> {
 /// Let go of every note the computer keys hold.
 pub(crate) fn release(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut held) = ctx.data_mut(|d| d.remove_temp::<Held>(held_id())) else { return };
-    // Two keys can hold one pitch (the octave moved between them): it ends once.
+    // Two keys can hold one pitch (the octave moved between them): it ends once. A pitch the
+    // pointer holds on the window's keys sounds until the pointer lets go.
     held.keys.sort_unstable_by_key(|(_, n)| *n);
     held.keys.dedup_by_key(|(_, n)| *n);
-    for (_, n) in held.keys {
+    let clicked = super::windows::clicked_note(ctx);
+    for (_, n) in held.keys.into_iter().filter(|(_, n)| Some(*n) != clicked) {
         super::windows::keyboard_send(app, [0x80, n, 0]);
     }
     if held.stepped {
@@ -130,9 +133,9 @@ pub(crate) fn update(app: &mut SoundApp, ctx: &egui::Context) {
             // A key comes up with whatever modifiers are held then: let it go either way.
             if let Some(i) = held.keys.iter().position(|(k, _)| *k == key) {
                 let (_, n) = held.keys.remove(i);
-                // Two keys can hold one pitch (the octave moved between them): it sounds until the
-                // last of them comes up.
-                if !held.keys.iter().any(|(_, other)| *other == n) {
+                // Two keys can hold one pitch (the octave moved between them), or a key and the
+                // pointer on the window's keys: it sounds until the last of them lets go.
+                if !held.keys.iter().any(|(_, other)| *other == n) && super::windows::clicked_note(ctx) != Some(n) {
                     super::windows::keyboard_send(app, [0x80, n, 0]);
                 }
                 if held.keys.is_empty() && std::mem::take(&mut held.stepped) {

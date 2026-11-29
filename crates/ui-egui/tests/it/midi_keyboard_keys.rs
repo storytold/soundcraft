@@ -299,3 +299,40 @@ fn a_step_entered_key_let_go_during_a_record_pass_does_not_move_the_transport() 
     h.state_mut().run("transport.stop", json!({})).unwrap();
     h.run_steps(3);
 }
+
+/// Where the white key `index` keys up from the left of the MIDI Keyboard window is drawn.
+fn white_key(h: &AppHarness, index: f32) -> egui::Pos2 {
+    let keys = h.get_by_label("MIDI Keyboard keys").rect();
+    egui::pos2(keys.min.x + keys.width() / 28.0 * (index + 0.5), keys.max.y - 5.0)
+}
+
+fn pointer(h: &mut AppHarness, at: egui::Pos2, pressed: bool) {
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+/// A pitch held by both a computer key and a click on the window's key sounds until both let go:
+/// whichever comes up first does not end the note the other still holds.
+#[test]
+fn a_pitch_held_by_a_computer_key_and_a_click_sounds_until_both_let_go() {
+    let mut h = harness();
+    // The window starts an octave below the computer keys' octave: A plays the eighth white key.
+    let at = white_key(&h, 7.0);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    down(&mut h, Key::A);
+    let (_, _, a, _) = last(&h);
+    pointer(&mut h, at, true);
+    assert_eq!(last(&h).2, a, "the click is on the key A plays");
+    pointer(&mut h, at, false);
+    assert_ne!(last(&h).1, 0x80, "letting go of the click leaves the note A holds");
+    up(&mut h, Key::A);
+    assert_eq!((last(&h).1, last(&h).2), (0x80, a), "letting go of A ends it");
+    // The other way round: the click holds the pitch when A comes up.
+    pointer(&mut h, at, true);
+    down(&mut h, Key::A);
+    up(&mut h, Key::A);
+    assert_ne!(last(&h).1, 0x80, "letting go of A leaves the note the click holds");
+    pointer(&mut h, at, false);
+    assert_eq!((last(&h).1, last(&h).2), (0x80, a), "letting go of the click ends it");
+}
