@@ -264,6 +264,23 @@ fn the_midi_keyboard_window_plays_the_key_held_down() {
     assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note off when the key is let go");
 }
 
+/// The MIDI inputs opened while the MIDI Keyboard window is open play the window's keys from the
+/// start: the audio thread gets a feed that already knows the window is open (#1752).
+#[test]
+fn midi_inputs_opened_with_the_window_open_play_its_keys_at_once() {
+    let engine = soundcraft_engine::Engine::default();
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    app.midi_inputs = None;
+    app.ui.show_midi_keyboard = true;
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    // One pass opens the inputs: the window's state is on the feed before any key is played.
+    app.logic(&ctx);
+    let feed = app.midi_inputs.as_ref().expect("the inputs are open").feed();
+    assert!(feed.keyboard_open(), "the new feed plays the open window's keys");
+}
+
 /// With no MIDI device at all, the MIDI Keyboard window is a source: a MIDI pass starts while it
 /// is open, and is refused, as before, once it is closed (#1752).
 #[test]

@@ -249,9 +249,14 @@ impl MidiFeed {
         self.keyboard.store(open, Ordering::Relaxed);
     }
 
+    /// Whether the MIDI Keyboard window is open, as [`Self::set_keyboard_open`] last said.
+    pub fn keyboard_open(&self) -> bool {
+        self.keyboard.load(Ordering::Relaxed)
+    }
+
     /// Whether live MIDI can come in: an input port is open, or the MIDI Keyboard window is.
     pub fn live(&self) -> bool {
-        self.connected() > 0 || self.keyboard.load(Ordering::Relaxed)
+        self.connected() > 0 || self.keyboard_open()
     }
 
     /// Microseconds since the feed was made.
