@@ -433,6 +433,32 @@ mod tests {
         assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Mix window: nor did the play level");
     }
 
+    fn slider_description(h: &Harness<'_, SoundApp>, label: &str) -> Option<String> {
+        use egui_kittest::kittest::NodeT;
+        h.get_by_label(label).accesskit_node().description()
+    }
+
+    /// The red cap is not the only sign of the record level: while a fader is on it, its
+    /// accessible description says so, also when the record and play levels are equal.
+    #[test]
+    fn a_fader_on_the_record_level_says_so_to_assistive_technology() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.get_by_label("Output window for Kick").click();
+        h.run_steps(2);
+        assert_eq!(slider_description(&h, "Kick output level"), None, "disarmed: the play level, no description");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!((slider_db(&h, "Kick output level") - f64::from(kick_mixer(&h, kick).volume_db)).abs() < 0.01, "both levels are equal");
+        assert_eq!(slider_description(&h, "Kick output level").as_deref(), Some("Record level"));
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(slider_description(&h, "Kick level").as_deref(), Some("Record level"), "the Mix window's fader too");
+        h.state_mut().run("ui.link_record_play_faders", json!({"value": true})).unwrap();
+        h.run_steps(2);
+        assert_eq!(slider_description(&h, "Kick level"), None, "linked faders have one level");
+    }
+
     /// Touch automation is written from the play level only: a fader on its record level sets the
     /// monitor level, so a pass on an armed track writes no volume points (Pro Tools p.1585).
     #[test]

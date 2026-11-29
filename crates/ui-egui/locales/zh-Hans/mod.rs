@@ -798,6 +798,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Record (F12 or Cmd+Space)" => "录音（F12 或 Cmd+Space）",
         "Record Enable" => "启用录音",
         "Record enable for {}" => "{} 的录音启用",
+        "Record level" => "录音电平",
         "Recorded {} clip(s)" => "已录制 {} 个片段",
         "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => "24 位录音时每个单声道轨道分钟占用 {per_min:.1} MB",
         "Recording at 24-bit uses {size} MB per mono track-minute" => "24 位录音下，每条单声道轨道每分钟占用 {size} MB",
