@@ -360,6 +360,45 @@ fn quick_clicks_on_consecutive_passes_each_play() {
     assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "four notes on and off for C3");
 }
 
+/// A press held down on the pass after a quick click on the same key sounds a new note: it does
+/// not carry on the note the quick click kept.
+#[test]
+fn a_held_press_after_a_quick_click_plays_again() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    // Three clicks: the first plays one note (on, off); the next two, each within one pass, are
+    // quick clicks, the second replacing the note the first kept (off, on).
+    for _ in 0..3 {
+        h.input_mut().events.extend([pointer(at, true), pointer(at, false)]);
+        h.run_steps(1);
+    }
+    // Then press and hold on the pass after the last quick click: the kept note ends and the
+    // press sounds a new one.
+    h.input_mut().events.push(pointer(at, true));
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (7, 0x90, 48), "the held press is a new note on for C3");
+    h.event(pointer(at, false));
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "note off when the press is let go");
+}
+
 /// During a record pass a key click is recorded as played: it does not also step-enter the note
 /// into the selected clip, nor move the transport to the next step.
 #[test]
