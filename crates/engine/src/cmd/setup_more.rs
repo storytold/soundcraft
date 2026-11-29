@@ -865,6 +865,7 @@ mod tests {
         }
         donor.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
         donor.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Out 9-10", "first_channel": 8})).unwrap();
         donor.execute("track.output", &json!({"track": "Vox", "output": "Phones"})).unwrap();
         donor.execute("mix.send", &json!({"track": "Vox", "output": "Out 9-10"})).unwrap();
         donor.execute("track.output", &json!({"track": "Keys", "output": "Cue"})).unwrap();

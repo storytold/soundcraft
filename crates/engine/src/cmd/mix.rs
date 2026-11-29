@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assign Send",
             [],
             None,
-            "{track?, slot?: 0..9|a..j, bus: name | output: main|output path|Out N-M (makes that output pair's path), level_db?: -144..12, default -144 (silent; kept when re-targeting), pre_fader?: false}",
+            "{track?, slot?: 0..9|a..j, bus: name | output: main|output path, level_db?: -144..12, default -144 (silent; kept when re-targeting), pre_fader?: false}",
             has_selection,
             send
         ),
@@ -494,7 +494,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Assign a send to a bus (`bus`) or, as Pro Tools sends can, to an output path (`output`: the main
-/// path, a named path or an interface pair by its default name, see [`output_path_route`]).
+/// path or a path in I/O Setup, see [`output_path_route`]).
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);

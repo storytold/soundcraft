@@ -1049,7 +1049,6 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
             }
         });
     });
-    default_output_paths(ui, app.engine.session(), channels);
 }
 
 /// Id of the I/O Setup's last refusal.
@@ -1076,30 +1075,6 @@ fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Res
 /// `error` without the "bad parameters for `command`: " that names the command.
 fn plain_error(error: &str) -> &str {
     error.strip_prefix("bad parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, why)| why)
-}
-
-/// The device's default output paths: the further pairs (Out 3-4 …) that the track output and
-/// send selectors offer and Default makes into paths, as Pro Tools' Output page holds them
-/// (Reference Guide, "Default I/O Settings", printed p. 58; "Default Path Names", p. 83). A pair a
-/// path already covers is left out, as in the selectors.
-fn default_output_paths(ui: &mut egui::Ui, session: &soundcraft_model::Session, channels: usize) {
-    let pairs = crate::mix_window::default_output_pairs(session, channels);
-    if pairs.is_empty() {
-        return;
-    }
-    ui.separator();
-    ui.strong(crate::localization::text("Default paths"));
-    ui.label(egui::RichText::new(crate::localization::text("A pair becomes a path when a track output or send chooses it, or with Default")).small());
-    egui::ScrollArea::vertical().id_salt("default_outputs").max_height(140.0).show(ui, |ui| {
-        egui::Grid::new("default_output_paths").striped(true).show(ui, |ui| {
-            for (name, first) in pairs {
-                ui.label(name);
-                ui.label(crate::localization::text("Stereo"));
-                ui.label(format!("{}–{}", first + 1, first + 2));
-                ui.end_row();
-            }
-        });
-    });
 }
 
 /// Setup › Keyboard Shortcuts.
@@ -1225,30 +1200,5 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
-    }
-}
-
-#[cfg(test)]
-mod io_setup_tests {
-    use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
-
-    /// The Outputs page lists the device's default output paths, the pairs Out 3-4 … the track
-    /// output and send selectors offer, as Pro Tools' Output page holds them (Reference Guide,
-    /// "Default I/O Settings", printed p. 58; "Default Path Names", p. 83). A pair a named path
-    /// already covers is left out, as in the selectors.
-    #[test]
-    fn the_outputs_page_lists_the_default_output_pairs() {
-        let mut engine = soundcraft_engine::Engine::default();
-        engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
-        let app = SoundApp::new(engine, None, crate::Services::default());
-        let mut h = Harness::builder().with_size(egui::vec2(600.0, 900.0)).build_ui_state(|ui, app: &mut SoundApp| output_paths(app, ui, 10), app);
-        h.run();
-        for listed in ["Out 3-4", "Out 7-8", "Out 9-10"] {
-            assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
-        }
-        for missing in ["Out 5-6", "Out 11-12"] {
-            assert!(h.query_by_label(missing).is_none(), "{missing} is not listed");
-        }
     }
 }

@@ -2474,7 +2474,7 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
 }
 
 /// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and 1474): a send to a named output path sums into that path's hardware channels
+/// p. 1468–1469 and 1475): a send to a named output path sums into that path's hardware channels
 /// in the path's width (a mono send to a stereo path is panned; a mono path is fed as a mono bus
 /// is), and a send to the main path joins the main mix.
 #[test]

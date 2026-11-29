@@ -63,13 +63,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
   there must fit within it.
 - **Done (2026-11-25):** Track input selectors use the selected device's usable recording width.
-  Track output selectors list every further pair of the device's outputs by its default path name
-  (Out 3-4 to Out 29-30 on a 30-output RME UFX); choosing one, or naming it in `track.output`,
-  makes that output path, as Pro Tools' default I/O settings hold one path per pair. Track input
-  and output lists scroll in the existing Edit and Mix selectors.
+  Track output selectors list the output paths in I/O Setup and no others, as in Pro Tools; an
+  interface pair's default name (`Out 9-10`) with no path is an unknown name in `track.output`.
+  Track input and output lists scroll in the existing Edit and Mix selectors.
 - **Done (2026-11-27):** Sends go to output paths as well as busses, as in Pro Tools: the send
-  selector lists the output paths as the track output selector does (an interface pair makes its
-  path), then the busses, and `mix.send` takes `output`. A send to a path plays on that path's
+  selector lists the output paths in I/O Setup as the track output selector does, then the
+  busses, and `mix.send` takes `output` (a path's name; no path is made). A send to a path plays on that path's
   hardware channels in the path's width (a mono path's send has no panner). I/O Setup's Default
   deletes unused output paths, restores default names and the main path on channels 1-2, and makes
   a path for every pair of the device's outputs.
@@ -294,8 +293,8 @@ missing. Out of scope unless the owner decides otherwise.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
-| 2026-11-27 | minor | G-01: sends go to output paths (Out N-M and named paths) as well as busses; I/O Setup's Default restores the default output paths |
-| 2026-11-25 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list every interface output pair; input selectors follow the device's recording width |
+| 2026-11-27 | minor | G-01: sends go to output paths (the paths in I/O Setup) as well as busses; I/O Setup's Default restores the default output paths |
+| 2026-11-25 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
 | 2026-11-14 | minor | G-03: strict external-WAV AAF import with bounded property caching; AAF/OMF export, OMF import and `.ptx` remain; estimates unchanged |

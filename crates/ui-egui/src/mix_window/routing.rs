@@ -120,7 +120,8 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
             midi_input_menu(app, ui, id);
             return;
         }
-        // Query only when opening the selector, never on each frame of the popup.
+        // Query only when opening the selector, never on each frame of the popup. The output
+        // selector lists the output paths, whatever the device's width.
         let channels = if input {
             let cached = was_open.then(|| ui.data(|data| data.get_temp(width_key))).flatten();
             cached.unwrap_or_else(|| {
@@ -129,39 +130,22 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
                 channels
             })
         } else {
-            output_channels(app)
+            0
         };
         route_menu(app, ui, id, input, channels);
     });
 }
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
-/// `mix.send` is given): the main path, the named paths, then every other pair of the interface's
-/// `channels` outputs by the name Pro Tools' default paths give it ("Out 3-4" …); choosing a pair
-/// makes its path. A pair a path already covers, or a bus of that name, is left out.
-pub(crate) fn output_path_choices(app: &SoundApp, channels: usize) -> Vec<(String, String)> {
+/// `mix.send` is given): the main path, then the other paths in I/O Setup. As in Pro Tools, only
+/// the paths I/O Setup holds are offered (Reference Guide, "Paths in Sessions", printed p. 57;
+/// "Assigning Audio Outputs", p. 358); Default there makes one for every pair of the device.
+pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
     let mut choices = vec![(main_name, "main".to_string())];
     choices.extend(session.outputs.iter().skip(1).map(|path| (path.name.clone(), path.name.clone())));
-    choices.extend(default_output_pairs(session, channels).into_iter().map(|(name, _)| (name.clone(), name)));
     choices
-}
-
-/// The device's further pairs of `channels` outputs by their default path names ("Out 3-4" …) with
-/// their first channel (0-based), leaving out a pair a path already covers or a bus of that name.
-pub(crate) fn default_output_pairs(session: &soundcraft_model::Session, channels: usize) -> Vec<(String, usize)> {
-    (2..channels.saturating_sub(1))
-        .step_by(2)
-        .map(|first| (format!("Out {}-{}", first + 1, first + 2), first))
-        .filter(|(name, first)| {
-            !session
-                .outputs
-                .iter()
-                .any(|path| path.name.eq_ignore_ascii_case(name) || (usize::from(path.first_channel) == *first && path.format.channels() == 2))
-                && !session.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(name))
-        })
-        .collect()
 }
 
 /// The device's output channels as the output and send selectors use them (0 when unknown).
@@ -170,7 +154,7 @@ pub(crate) fn output_channels(app: &SoundApp) -> usize {
 }
 
 /// Input or output menu with searchable hardware paths and buses. `channels` is the device's
-/// input or output count (0 when unknown).
+/// input count (0 when unknown); the output menu lists the output paths in I/O Setup.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channels: usize) {
     let key = if input { "input" } else { "output" };
     let cmd = if input { "track.input" } else { "track.output" };
@@ -198,7 +182,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
     } else {
-        fixed.extend(output_path_choices(app, channels));
+        fixed.extend(output_path_choices(app));
     }
     if search.typing() {
         let visible: Vec<_> =
@@ -262,12 +246,15 @@ mod tests {
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Main), "Out 1-2");
     }
 
+    /// As in Pro Tools, the output selector lists the paths I/O Setup holds and no others
+    /// (Reference Guide, "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358):
+    /// an interface pair with no path is not offered, and once I/O Setup has its path, it is
+    /// listed and chosen by its name.
     #[test]
-    fn the_output_selector_lists_every_pair_of_interface_outputs() {
+    fn the_output_selector_lists_only_the_output_paths_in_io_setup() {
         let _palette = crate::theme::lock_test_palette();
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"format": "mono"})).unwrap();
-        // A named path on channels 5-6 stands for that pair.
         engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
         let id = engine.session().tracks[0].id;
         let app = SoundApp::new(engine, None, Services::default());
@@ -283,19 +270,26 @@ mod tests {
         h.run();
         h.get_by_label("Choose output").click();
         h.run();
-        for listed in ["Out 1-2", "Out 3-4", "Cue", "Out 7-8", "Out 29-30"] {
+        for listed in ["Out 1-2", "Cue"] {
             assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
         }
-        for missing in ["Out 5-6", "Out 31-32", "Out 2-3"] {
-            assert!(h.query_by_label(missing).is_none(), "{missing} is not listed");
+        for missing in ["Out 3-4", "Out 9-10", "Out 29-30"] {
+            assert!(h.query_by_label(missing).is_none(), "{missing} has no path and is not listed");
         }
+        for (name, first) in [("Out 3-4", 2), ("Out 9-10", 8)] {
+            h.state_mut().run("setup.io", json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+        }
+        h.run();
+        for listed in ["Out 1-2", "Out 3-4", "Cue", "Out 9-10"] {
+            assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
+        }
+        assert!(h.query_by_label("Out 7-8").is_none(), "a pair with no path is still not listed");
         h.event(egui::Event::Text("9-10".into()));
         h.run();
         h.key_press(egui::Key::Enter);
         h.run();
         let session = h.state().engine.session();
         assert_eq!(session.tracks[0].mixer.output, soundcraft_model::Route::Hardware("Out 9-10".into()));
-        assert!(session.outputs.iter().any(|path| path.name == "Out 9-10" && path.first_channel == 8), "the path is made");
         assert!(session.busses.is_empty());
     }
 
@@ -329,7 +323,7 @@ mod tests {
                         let button = ui.button(label);
                         egui::Popup::menu(&button)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            // Output pairs are left out (0 channels), so the named paths end the list.
+                            // The named paths end the output list.
                             .show(|ui| route_menu(app, ui, id, input, if input { ports } else { 0 }));
                     }
                 },
