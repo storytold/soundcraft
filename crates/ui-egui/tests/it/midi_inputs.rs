@@ -327,6 +327,35 @@ fn a_click_within_one_pass_still_plays_the_key() {
     assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note on, then note off for C3");
 }
 
+/// Quick clicks on a key, one on each pass, each sound: a click replaces (plays again) the note a
+/// quick click before it kept, rather than only letting it go.
+#[test]
+fn quick_clicks_on_consecutive_passes_each_play() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for _ in 0..4 {
+        h.input_mut().events.extend([pointer(at, true), pointer(at, false)]);
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "four notes on and off for C3");
+}
+
 /// During a record pass a key click is recorded as played: it does not also step-enter the note
 /// into the selected clip, nor move the transport to the next step.
 #[test]

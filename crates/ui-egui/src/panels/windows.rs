@@ -345,6 +345,10 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     // The key held down, so it is let go however the press ends.
     let held_id = keyboard_held_id();
     let mut held: Option<u8> = ctx.data(|d| d.get_temp(held_id)).flatten();
+    // Whether `held` is kept from a quick click, to be let go on this pass rather than held down.
+    let quick_id = held_id.with("quick");
+    let kept = ctx.data(|d| d.get_temp::<bool>(quick_id)).unwrap_or(false);
+    let mut quick = false;
     win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 110.0), |ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::click_and_drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localization::text("MIDI Keyboard keys")));
@@ -374,12 +378,14 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         let down = resp.is_pointer_button_down_on();
         let mut now = if down { under } else { None };
         // A press and release within one pass (a quick click on a slow frame) is a click with the
-        // button already up: play the key until the next pass lets it go.
-        if now.is_none() && held.is_none() && resp.clicked() {
+        // button already up: play the key until the next pass lets it go. A quick click on the
+        // next pass replaces the kept note (or plays the same key again).
+        if now.is_none() && (held.is_none() || kept) && resp.clicked() {
             now = under;
+            quick = now.is_some();
             ui.ctx().request_repaint();
         }
-        if now != held {
+        if now != held || (quick && kept) {
             if let Some(n) = held {
                 keyboard_send(app, [0x80, n, 0]);
             }
@@ -414,7 +420,10 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     if !open && let Some(n) = held.take() {
         keyboard_send(app, [0x80, n, 0]);
     }
-    ctx.data_mut(|d| d.insert_temp(held_id, held));
+    ctx.data_mut(|d| {
+        d.insert_temp(held_id, held);
+        d.insert_temp(quick_id, quick);
+    });
     app.ui.show_midi_keyboard = open;
 }
 
