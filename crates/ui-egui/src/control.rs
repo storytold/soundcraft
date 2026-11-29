@@ -495,7 +495,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "device": player.device_name,
                     "silent": player.silent,
                     "sample_rate": player.device_rate,
-                    "buffer_frames": player.device_buffer,
+                    // On the device default, the size the open stream runs at.
+                    "buffer_frames": player.device_buffer.or(player.device_buffer_running),
+                    "buffer_default": !player.silent && player.device_buffer.is_none(),
                     "health": h,
                 }))
             }

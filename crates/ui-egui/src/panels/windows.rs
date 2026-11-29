@@ -709,9 +709,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
-                    let buf = p
-                        .device_buffer
-                        .map_or(crate::localization::text("default buffer").to_string(), |b| crate::localized_format!("{} samples", b));
+                    // On the device default, the size it runs at: on Core Audio not always the size
+                    // it started with, so "default" alone would not say what the device does.
+                    let buf = match (p.device_buffer, p.device_buffer_running) {
+                        (Some(b), _) => crate::localized_format!("{} samples", b),
+                        (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
+                        (None, None) => crate::localization::text("default buffer").to_string(),
+                    };
                     crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
                 }
             }));
@@ -845,8 +849,10 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`, null for the device default), a
-/// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
+/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
+/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
+/// device runs at its default buffer), a `buffer_note` when that is not the chosen size, its
+/// sample rate, and delay compensation.
 /// `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
@@ -869,20 +875,20 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
     let applied = app.player.as_ref().is_some_and(|player| !player.silent);
-    let (device, buffer_size, sample_rate) = match app.player.as_ref() {
-        Some(player) => {
-            let buffer = match player.device_buffer {
-                Some(n) => json!(n),
-                None => Value::Null,
-            };
-            (json!(player.device_name), buffer, json!(player.device_rate))
-        }
-        None => (Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
+    let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
+        Some(player) => (
+            json!(player.device_name),
+            json!(player.device_buffer.or(player.device_buffer_running)),
+            json!(!player.silent && player.device_buffer.is_none()),
+            json!(player.device_rate),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
     };
     Ok(json!({
         "applied": applied,
         "device": device,
         "buffer_size": buffer_size,
+        "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,

@@ -325,6 +325,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
         "The audio settings were changed outside this window; your unapplied changes were replaced." => {
             "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
         }

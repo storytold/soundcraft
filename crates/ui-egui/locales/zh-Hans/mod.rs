@@ -319,6 +319,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Destructive Record" => "破坏性录音",
         "DestructivePunch" => "破坏性穿插",
         "Device default" => "设备默认",
+        "Device default ({} samples)" => "设备默认（{} 个采样）",
         "Disable" => "停用",
         "Discard" => "放弃",
         "Disk Allocation..." => "磁盘分配...",
