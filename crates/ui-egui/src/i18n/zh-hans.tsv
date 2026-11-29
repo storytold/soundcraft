@@ -1421,3 +1421,8 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	AAF with embedded audio	带内嵌音频的 AAF
+	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
+	Copy selected edit ranges when saving	保存时复制所选编辑范围
+	Each embedded clip includes the samples used in the edit, with no extra handles.	每个内嵌片段只包含剪辑用到的采样，前后没有额外余量。
+	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。
