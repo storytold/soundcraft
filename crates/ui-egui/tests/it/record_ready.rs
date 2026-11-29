@@ -15,11 +15,19 @@ const RATE: i64 = 48_000;
 /// The app with a connected (simulated) MIDI device, the Transport window open, and an instrument
 /// track record-enabled: a pass on it needs no audio device.
 fn armed() -> Harness<'static, SoundApp> {
+    armed_on(egui::os::OperatingSystem::Nix)
+}
+
+/// [`armed`], with egui reporting `os` (the web build asks the browser's at runtime).
+fn armed_on(os: egui::os::OperatingSystem) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
     app.ui.show_transport = true;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_os(os)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -160,22 +168,24 @@ fn a_scripted_play_from_a_position_in_record_ready_records_from_there() {
 
 #[test]
 fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash() {
-    let mut h = armed();
-    let tip = if cfg!(target_os = "macos") {
-        "Record Ready (record at once: F12 or Cmd+Space)"
-    } else {
-        "Record Ready (record at once: F12 or Ctrl+Space)"
-    };
-    let selected = |h: &Harness<'_, SoundApp>| {
-        [tip, "transport.record_ready"].map(|label| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
-    };
-    assert_eq!(selected(&h), [false, false]);
-    click(&mut h, "transport.record_ready");
-    // The fill goes on and off; the state the buttons report does not.
-    for _ in 0..6 {
-        h.step();
-        assert_eq!(selected(&h), [true, true], "Record Ready, on every frame");
+    // The record-now chord is the one of the system it runs on, as the shortcuts read it (a web
+    // build in a Mac browser takes Cmd+Space).
+    for (os, tip) in [
+        (egui::os::OperatingSystem::Mac, "Record Ready (record at once: F12 or Cmd+Space)"),
+        (egui::os::OperatingSystem::Windows, "Record Ready (record at once: F12 or Ctrl+Space)"),
+    ] {
+        let mut h = armed_on(os);
+        let selected = |h: &Harness<'_, SoundApp>| {
+            [tip, "transport.record_ready"].map(|label| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+        };
+        assert_eq!(selected(&h), [false, false], "{os:?}");
+        click(&mut h, "transport.record_ready");
+        // The fill goes on and off; the state the buttons report does not.
+        for _ in 0..6 {
+            h.step();
+            assert_eq!(selected(&h), [true, true], "{os:?}: Record Ready, on every frame");
+        }
+        click(&mut h, "transport.stop");
+        assert_eq!(selected(&h), [false, false], "{os:?}");
     }
-    click(&mut h, "transport.stop");
-    assert_eq!(selected(&h), [false, false]);
 }
