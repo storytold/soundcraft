@@ -199,24 +199,32 @@ static DEFAULT_BUFFERS: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync
 /// would stay. Before the first fixed size is set on a Core Audio device, `probe` reads the size
 /// it runs at, which is remembered for this run.
 pub(crate) fn default_buffer(device: &cpal::Device, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    let key = keeps_buffer_size(device)?;
+    let id = device.id().ok()?;
     let mut known = DEFAULT_BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    remember_default(&mut known, &key, want, probe)
+    remember_for_host(id.host().name(), &mut known, &id.to_string(), want, probe)
 }
 
-/// The device id when `device` keeps a buffer size set on it for the rest of the process (Core
-/// Audio); `None` on hosts where `BufferSize::Default` opens at the device default.
-fn keeps_buffer_size(device: &cpal::Device) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let id = device.id().ok()?;
-        (id.host() == cpal::HostId::CoreAudio).then(|| id.to_string())
+/// Whether `host` (a cpal host name, `HostId::name`) keeps a buffer size set on a device for the
+/// rest of the process: Core Audio only. WASAPI shared mode asks for its own period with every
+/// stream, and an ASIO driver's default is its preferred size, which cpal reads every time it
+/// creates the buffers, so `BufferSize::Default` already opens at the device default there.
+fn keeps_buffer_size(host: &str) -> bool {
+    host == "CoreAudio"
+}
+
+/// [`remember_default`] on a host that keeps a buffer size ([`keeps_buffer_size`]); `None`, with
+/// no probe, on any other host.
+fn remember_for_host(
+    host: &str,
+    known: &mut Vec<(String, Option<u32>)>,
+    key: &str,
+    want: cpal::BufferSize,
+    probe: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    if !keeps_buffer_size(host) {
+        return None;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = device;
-        None
-    }
+    remember_default(known, key, want, probe)
 }
 
 /// The default buffer remembered for `key`. Before a fixed size is first set, `probe` reads the
@@ -376,6 +384,26 @@ mod tests {
         assert_eq!(remember_default(&mut known, "c", cpal::BufferSize::Fixed(128), &mut later), None);
         assert_eq!(remember_default(&mut known, "c", cpal::BufferSize::Default, &mut later), None);
         assert_eq!(probes, 0);
+    }
+
+    /// Only Core Audio keeps a buffer size for the whole process: other hosts are never probed and
+    /// never asked for a size by number, whatever the sequence (host as a value, as in #1749).
+    #[test]
+    fn only_core_audio_remembers_a_default_buffer() {
+        use cpal::BufferSize::{Default, Fixed};
+        for (host, expect) in [("CoreAudio", Some(512)), ("WASAPI", None), ("ASIO", None), ("ALSA", None), ("JACK", None)] {
+            let mut known = Vec::new();
+            let mut probes = 0;
+            let mut got = None;
+            for want in [Default, Fixed(64), Default] {
+                got = remember_for_host(host, &mut known, "dev", want, || {
+                    probes += 1;
+                    Some(512)
+                });
+            }
+            assert_eq!(got, expect, "{host}");
+            assert_eq!(probes, usize::from(expect.is_some()), "{host}");
+        }
     }
 
     #[test]
