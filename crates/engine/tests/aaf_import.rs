@@ -445,6 +445,9 @@ struct MonoWavAaf {
 }
 impl MonoWavAaf {
     fn new(wav_channels: usize) -> Self {
+        Self::generate(wav_channels, false)
+    }
+    fn generate(wav_channels: usize, embedded: bool) -> Self {
         use craft_aaf::model::{CClip, CItem, CKind, CTrack, Composition, Document, Source};
         use craft_aaf::time::{FrameRate, Tick};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -457,12 +460,14 @@ impl MonoWavAaf {
         for (i, name) in ["Dialogue.A1.wav", "Dialogue.A2.wav"].into_iter().enumerate() {
             let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; frames]; wav_channels] };
             let path = dir.join(name);
-            std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+            if !embedded {
+                std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+            }
             sources.push(Source {
                 key: "item:1".into(),
                 name: name.into(),
                 kind: CKind::Sound,
-                path: Some(path.display().to_string()),
+                path: (!embedded).then(|| path.display().to_string()),
                 channel: None,
                 channels: 1,
                 file_channels: 1,
@@ -475,11 +480,17 @@ impl MonoWavAaf {
                 offset: Tick::ZERO,
                 start_tc: None,
                 tc_rate: FrameRate::FPS_25,
-                embedded: None,
+                embedded: embedded.then(|| (0..frames).flat_map(|n| ((n as i16).wrapping_add(i as i16)).to_le_bytes()).collect()),
                 markers: Vec::new(),
                 nested: None,
             });
-            let clip = CClip { len: Tick::from_units(25, 25), source: i, start: Tick::ZERO, gain: None, name: format!("Cut {}", i + 1) };
+            let clip = CClip {
+                len: Tick::from_units(25, 25),
+                source: i,
+                start: if embedded { Tick::from_units(73, 48000) } else { Tick::ZERO },
+                gain: None,
+                name: format!("Cut {}", i + 1),
+            };
             tracks.push(CTrack {
                 kind: CKind::Sound,
                 name: format!("A{}", i + 1),
@@ -538,4 +549,25 @@ fn a_pcm_descriptor_whose_channel_count_differs_from_its_wav_is_refused() {
     let f = MonoWavAaf::new(2);
     let err = f.preview().unwrap_err().to_string();
     assert!(err.contains("channel counts differ"), "{err}");
+}
+
+#[test]
+fn embedded_selection_retains_the_addressed_pcm_window_across_blocks() {
+    let f = MonoWavAaf::generate(1, true);
+    let p = f.preview().unwrap();
+    assert_eq!(p["tracks"].as_array().unwrap().len(), 2);
+    let mut e = Engine::default();
+    let mut plan = p["plan"].clone();
+    plan["embedded_aaf"]["bytes"] = json!(0);
+    assert!(e.execute("file.import_aaf", &json!({"plan":plan,"media_dir":f.dir,"selected":[1]})).is_err());
+    assert!(e.session().tracks.is_empty());
+    e.execute("file.import_aaf", &json!({"plan":p["plan"],"media_dir":f.dir,"selected":[1]})).unwrap();
+    let t = &e.session().tracks[0];
+    assert_eq!(t.name, "A2");
+    let clip = &t.clips()[0];
+    let pcm = e.session().pool.get(clip.source().unwrap()).unwrap().channel(0).unwrap();
+    assert_eq!(pcm.len(), 48000);
+    for (i, sample) in pcm.iter().enumerate() {
+        assert_eq!(*sample, f32::from((i as i16).wrapping_add(74)) / 32768.0);
+    }
 }

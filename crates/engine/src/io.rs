@@ -1169,22 +1169,32 @@ pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
+/// Open only the user-selected regular AAF after checking both automation read roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, PathBuf)> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    let path = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    crate::file_access::check_read(&path).map_err(EngineError::Io)?;
+    if !path.is_file() || !Path::new(media_dir).is_dir() {
+        return Err(EngineError::Io("choose an AAF file and its media folder".into()));
+    }
+    let file = std::fs::File::open(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+    Ok((file, path))
+}
+
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
 /// are opened; every referenced WAV must be named in that folder (exact name, no search).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf};
-    crate::file_access::check_read(path).map_err(EngineError::Io)?;
-    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let meta = std::fs::metadata(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 || !Path::new(media_dir).is_dir() {
+    let (file, aaf) = open_aaf(path, media_dir)?;
+    if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let aaf = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
     let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = std::fs::File::open(&aaf).map_err(|e| EngineError::Io(e.to_string()))?;
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
     let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
         .map_err(|e| EngineError::Io(e.to_string()))?;
