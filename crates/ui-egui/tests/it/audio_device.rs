@@ -212,8 +212,8 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
 }
 
 /// With the buffer on Device default, the window, `setup.playback_engine` and `audio.health` name
-/// the size the device runs at, not just "default" (or null): on Core Audio that is the last size
-/// this process set unless the device was set back.
+/// the size the device runs at, not just "default" (or null): on Core Audio a device-default
+/// stream can run at the last size this process set (#1779).
 #[test]
 fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
     let (tx, rx) = std::sync::mpsc::channel();
