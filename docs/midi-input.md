@@ -80,6 +80,8 @@ pressed before a punch range (during the pre-roll) and still held when it starts
 from the start of the range.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
+says why, and the take is kept when you stop.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
