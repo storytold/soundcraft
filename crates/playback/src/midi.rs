@@ -574,8 +574,11 @@ impl MidiFeed {
         self.wait_kinds.store(kinds, Ordering::Release);
     }
 
-    /// UI thread: stop waiting for an event, and forget one that came.
+    /// UI thread: stop waiting for an event, and forget one that came. Under the lock a device
+    /// thread notes the event in: one that matched the old wait is noted before this and
+    /// forgotten here, or arrives after and finds nothing waited for.
     pub fn stop_waiting(&self) {
+        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         self.wait_kinds.store(0, Ordering::Release);
         for slot in &self.wait_ports {
             slot.store(0, Ordering::Release);
@@ -1272,6 +1275,29 @@ mod tests {
         f.take_recorded(&mut out);
         f.take_recorded(&mut out);
         assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90 }]);
+    }
+
+    /// A device thread notes the waited event under the writers lock, between reading what is
+    /// waited for and storing the time. Stopping the wait takes the same lock, so an event that
+    /// matched the old wait is either cleared by the stop or never noted.
+    #[test]
+    fn stopping_the_wait_waits_for_a_device_thread_noting_an_event() {
+        let f = Arc::new(MidiFeed::default());
+        let mut ports = [0u64; 16];
+        ports[0] = midi_port_bit(1);
+        f.wait_for_event(ports, 1 << (0x9 & 7));
+        let device = f.hold_writers().expect("no device thread is in");
+        let (g, done) = (Arc::clone(&f), Arc::new(AtomicBool::new(false)));
+        let d = Arc::clone(&done);
+        let stop = std::thread::spawn(move || {
+            g.stop_waiting();
+            d.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!done.load(Ordering::Acquire), "the stop waits while a device thread is in");
+        drop(device);
+        stop.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
     }
 
     #[test]
