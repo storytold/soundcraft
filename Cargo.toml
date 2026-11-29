@@ -11,7 +11,7 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/soundcraft"
 
 [workspace.dependencies]
-craft-wingman = { git = "https://github.com/CommanderTurtle/craft-libs", rev = "111dbbdc5bfeda52a76c657b2bb11b9316d6d18a", version = "=0.1.0" }
+craft-wingman = { git = "https://github.com/CommanderTurtle/craft-libs", rev = "555e3fea5f643e3c239ddcaa9fdde8e39f35aebc", version = "=0.1.0" }
 craft-score = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
