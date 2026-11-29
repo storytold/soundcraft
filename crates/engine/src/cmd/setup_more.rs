@@ -596,6 +596,12 @@ mod tests {
         assert_eq!(e.execute("setup.midi_studio", &json!({"devices": ["Synth"]})).unwrap()["devices"], json!(["Synth"]));
     }
     #[test]
+    fn headless_midi_studio_reply_has_only_devices() {
+        // `ports` and `opened` come from the desktop app's wrapper (docs/midi-input.md).
+        let mut e = Engine::default();
+        assert_eq!(e.execute("setup.midi_studio", &json!({"devices": ["Synth"]})).unwrap(), json!({"devices": ["Synth"]}));
+    }
+    #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
         assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], true);

@@ -108,7 +108,8 @@ shows how many messages were dropped.
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
 and `midi_events_dropped`.
 
-`setup.midi_studio` replies with `ports`, the MIDI input ports as the system names them, and the
-`devices` names kept in the session (a list it stores, nothing more). With `{"open": true}`, as the
+`setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
+nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
+names them, and `opened`; a headless query returns `devices` only. With `{"open": true}`, as the
 menu item does, it opens Audio MIDI Setup on macOS (`opened` names it); elsewhere, or without the
 desktop app, it fails with the reason. See [control-protocol.md](control-protocol.md).
