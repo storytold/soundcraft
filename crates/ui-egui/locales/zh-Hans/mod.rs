@@ -1337,6 +1337,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{menu} — {command}" => "{menu} — {command}",
         "{mode} mode ({fkey}); Shift-click adds Snap to Grid" => "{mode}模式（{fkey}）；Shift 单击可加入吸附到网格",
         "{name} (not connected)" => "{name}（未连接）",
+        "{name} / {bus} (unsupported)" => "{name} / {bus}（不支持）",
         "{name} loaded into the sampler" => "{name} 已载入采样器",
         "{name} send level" => "{name} 发送电平",
         "{name} · Send {letter}" => "{name} · 发送 {letter}",
