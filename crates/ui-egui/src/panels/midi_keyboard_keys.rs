@@ -86,7 +86,10 @@ pub(crate) fn held_notes(ctx: &egui::Context) -> Vec<u8> {
 
 /// Let go of every note the computer keys hold.
 pub(crate) fn release(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(held) = ctx.data_mut(|d| d.remove_temp::<Held>(held_id())) else { return };
+    let Some(mut held) = ctx.data_mut(|d| d.remove_temp::<Held>(held_id())) else { return };
+    // Two keys can hold one pitch (the octave moved between them): it ends once.
+    held.keys.sort_unstable_by_key(|(_, n)| *n);
+    held.keys.dedup_by_key(|(_, n)| *n);
     for (_, n) in held.keys {
         super::windows::keyboard_send(app, [0x80, n, 0]);
     }
@@ -127,7 +130,11 @@ pub(crate) fn update(app: &mut SoundApp, ctx: &egui::Context) {
             // A key comes up with whatever modifiers are held then: let it go either way.
             if let Some(i) = held.keys.iter().position(|(k, _)| *k == key) {
                 let (_, n) = held.keys.remove(i);
-                super::windows::keyboard_send(app, [0x80, n, 0]);
+                // Two keys can hold one pitch (the octave moved between them): it sounds until the
+                // last of them comes up.
+                if !held.keys.iter().any(|(_, other)| *other == n) {
+                    super::windows::keyboard_send(app, [0x80, n, 0]);
+                }
                 if held.keys.is_empty() && std::mem::take(&mut held.stepped) {
                     super::windows::step_advance(app);
                 }
