@@ -136,6 +136,45 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     count
 }
 
+/// Split every clip on a track's active playlist at each of `points`, in one pass over the
+/// playlist: [`separate_at_if`] once per point with `|_| false` (no piece takes an Auto Rename
+/// name here), without rebuilding the playlist per point. Returns the number of splits.
+/// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
+/// from per-point calls given in another order (each trim rounds its own adjustment).
+pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
+    let mut pts = points.to_vec();
+    pts.sort_unstable();
+    pts.dedup();
+    let tc_tempo = s.tempo.clone();
+    let t = TimeCtx { tempo: &tc_tempo, sr: s.sample_rate };
+    // The points strictly inside a clip.
+    let within = |c: &Clip| {
+        let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
+        lo..hi.max(lo)
+    };
+    let n_split: usize = s.track(track).map_or(0, |tr| tr.clips().iter().map(|c| within(c).len()).sum());
+    let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let mut out = Vec::with_capacity(pl.clips.len() + n_split);
+    for c in pl.clips.drain(..) {
+        let mut rest = c;
+        for p in &pts[within(&rest)] {
+            let Some(id) = ids.pop() else { break };
+            match split_clip(&rest, *p, id, t) {
+                Some((l, r)) => {
+                    out.push(l);
+                    rest = r;
+                }
+                None => break,
+            }
+        }
+        out.push(rest);
+    }
+    pl.clips = out;
+    pl.sort();
+    n_split
+}
+
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
 fn take_auto_name(schemes: &mut std::collections::BTreeMap<u64, soundcraft_model::AutoName>, c: &mut Clip) {
     if let Some(scheme) = c.auto_name.and_then(|k| schemes.get_mut(&k)) {
@@ -160,19 +199,42 @@ pub fn auto_name_new_clips(s: &mut Session, track: TrackId, old: &HashSet<ClipId
     s.auto_names = schemes;
 }
 
-/// Remove material inside `range` on a track. In Shuffle mode later clips move left, up to the
-/// first locked clip (see [`ripple`]). Returns the removed material as clips positioned relative
-/// to `range.start`.
+/// Remove material inside `range` on a track. Time- and edit-locked clips stay whole: they are
+/// neither split at the range's edges nor removed, so placing a clip over one overlaps it. In
+/// Shuffle mode later clips move left, up to the first locked clip (see [`ripple`]); a locked clip
+/// left inside the range holds everything after it in place. Returns the removed material as clips
+/// positioned relative to `range.start`.
 pub fn clear_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool) -> Vec<Clip> {
+    remove_range(s, track, range, shuffle, true)
+}
+
+/// [`clear_range`], splitting and removing time- and edit-locked clips too. For the Event time
+/// operations, which cut the whole timeline, locked clips included.
+pub fn clear_all_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool) -> Vec<Clip> {
+    remove_range(s, track, range, shuffle, false)
+}
+
+/// Whether a time- or edit-locked clip on `track` covers any of `range`.
+pub fn holds_locked(s: &Session, track: TrackId, range: Range) -> bool {
+    s.track(track).is_some_and(|t| t.clips().iter().any(|c| locked(c) && c.start < range.end && c.end() > range.start))
+}
+
+/// Why a consolidate is refused: it would replace a locked clip, whose material it has already
+/// rendered, so keeping the clip whole would play it twice.
+pub const LOCKED_IN_RANGE: &str = "the range holds a time- or edit-locked clip; unlock it first";
+
+/// [`clear_range`] (`keep_locked`) or [`clear_all_range`].
+fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, keep_locked: bool) -> Vec<Clip> {
     if range.is_empty() {
         return Vec::new();
     }
-    separate_at(s, track, range.start);
-    separate_at(s, track, range.end);
+    let separate = if keep_locked { separate_at } else { separate_all_at };
+    separate(s, track, range.start);
+    separate(s, track, range.end);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
     let mut removed = Vec::new();
     pl.clips.retain(|c| {
-        if c.start >= range.start && c.end() <= range.end {
+        if c.start >= range.start && c.end() <= range.end && !(keep_locked && locked(c)) {
             let mut r = c.clone();
             r.start -= range.start;
             removed.push(r);
@@ -181,7 +243,8 @@ pub fn clear_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool)
             true
         }
     });
-    if shuffle {
+    // Like Shuffle's ripple, a locked clip still in the range keeps the clips after it where they are.
+    if shuffle && !holds_locked(s, track, range) {
         let moved = ripple(s, track, range.end, -range.len());
         follow_automation(s, track, range.end, moved);
     }
@@ -230,6 +293,13 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
         out.push(part);
     }
     out
+}
+
+/// The material [`clear_range`] removes from `range`: [`copy_range`] without the time- and edit-locked
+/// clips, which it keeps whole. Cut and the Move Selection commands carry this, so a move never leaves a
+/// locked clip in place and also puts a copy of it elsewhere.
+pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
+    copy_range(s, track, range).into_iter().filter(|c| !locked(c)).collect()
 }
 
 /// Merge the MIDI inside `range` into one clip covering the whole range, gaps included, as it
@@ -282,7 +352,8 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     Ok(ids)
 }
 
-/// Place one clip, overwriting whatever it covers.
+/// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
+/// overlaps (see [`clear_range`]).
 pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     clear_range(s, track, clip.range(), false);
     if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
