@@ -1,0 +1,219 @@
+//! Pre- and post-roll lengths are set in the Transport window's fields and by dragging their flags
+//! in the Main Timebase ruler (Pro Tools Reference Guide, "Setting Pre- and Post-Roll").
+
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+const SEC: i64 = 48_000;
+
+/// The app with one track, a selection from 4 s to 6 s, the expanded Transport window and the
+/// main counter in `format`.
+fn harness(format: &str) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({})).unwrap();
+    engine.execute("view.main_counter", &json!({"format": format})).unwrap();
+    engine.execute("view.transport_expanded", &json!({"value": true})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400.0})).unwrap();
+    engine.execute("edit.select", &json!({"start": 4 * SEC, "end": 6 * SEC})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.show_transport = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn roll(h: &Harness<'_, SoundApp>) -> (i64, i64) {
+    let e = &h.state().engine.session().edit;
+    (e.pre_roll, e.post_roll)
+}
+
+fn field_text(h: &Harness<'_, SoundApp>, label: &str) -> String {
+    h.get_by_role_and_label(Role::TextInput, label).value().unwrap_or_default()
+}
+
+/// Clicks a field (which selects its whole value), types `text` and runs a few frames.
+fn type_into(h: &mut Harness<'_, SoundApp>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text(text);
+    h.run_steps(2);
+}
+
+#[test]
+fn the_transport_fields_show_the_lengths_in_the_main_counter_format() {
+    let mut h = harness("min_secs");
+    assert_eq!(roll(&h), (2 * SEC, 2 * SEC), "new sessions start with 2 s of each");
+    assert_eq!(field_text(&h, "Pre-roll"), "0:02.000");
+    assert_eq!(field_text(&h, "Post-roll"), "0:02.000");
+    h.state_mut().run("view.main_counter", json!({"format": "samples"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(field_text(&h, "Pre-roll"), "96000");
+    // 120 bpm in 4/4: two seconds are one bar.
+    h.state_mut().run("view.main_counter", json!({"format": "bars_beats"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(field_text(&h, "Pre-roll"), "1| 0| 000");
+}
+
+#[test]
+fn typing_a_pre_roll_and_pressing_enter_sets_it() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "0:01.5");
+    assert_eq!(roll(&h).0, 2 * SEC, "nothing changes before the value is entered");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h), (SEC + SEC / 2, 2 * SEC));
+    assert_eq!(field_text(&h, "Pre-roll"), "0:01.500");
+    assert!(h.state().engine.is_dirty(), "the length is saved with the session");
+}
+
+#[test]
+fn a_slash_enters_the_pre_roll_and_moves_on_to_the_post_roll() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "1/");
+    assert_eq!(roll(&h), (SEC, 2 * SEC), "the slash enters the pre-roll alone");
+    assert!(h.get_by_role_and_label(Role::TextInput, "Post-roll").is_focused());
+    assert_eq!(field_text(&h, "Post-roll"), "0:02.000");
+    h.get_by_role_and_label(Role::TextInput, "Post-roll").type_text("0.25");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h), (SEC, SEC / 4));
+}
+
+#[test]
+fn switching_to_another_app_mid_entry_keeps_the_typed_text() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "0:03");
+    h.input_mut().focused = false;
+    h.run_steps(3);
+    h.input_mut().focused = true;
+    h.run_steps(2);
+    assert_eq!(field_text(&h, "Pre-roll"), "0:03");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, 3 * SEC);
+}
+
+#[test]
+fn bars_and_beats_lengths_count_beats_back_from_the_selection_start() {
+    let mut h = harness("bars_beats");
+    // Two beats at 120 bpm are one second.
+    type_into(&mut h, "Pre-roll", "0|2|000");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, SEC);
+    assert_eq!(field_text(&h, "Pre-roll"), "0| 2| 000");
+}
+
+#[test]
+fn an_unreadable_length_changes_nothing_and_says_why() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "soon");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, 2 * SEC);
+    assert_eq!(field_text(&h, "Pre-roll"), "0:02.000", "the field shows the kept value again");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("soon") && status.contains("Min:Secs"), "{status}");
+}
+
+#[test]
+fn escape_leaves_the_length_as_it_was() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "0:05");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, 2 * SEC);
+    assert_eq!(field_text(&h, "Pre-roll"), "0:02.000");
+}
+
+fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    h.event(Event::ModifiersChanged(modifiers));
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(button(from, true));
+    h.run_steps(1);
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.run_steps(1);
+    }
+    h.event(button(to, false));
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+}
+
+#[test]
+fn the_flags_sit_at_the_pre_and_post_roll_points_of_the_main_timebase_ruler() {
+    let h = harness("min_secs");
+    let s = h.state().engine.session();
+    let [x0, ..] = h.state().edit_layout.timeline;
+    let x_of = |at: i64| x0 + ((at - s.edit.zoom.scroll) as f64 / s.edit.zoom.samples_per_px) as f32;
+    let pre = h.get_by_label("Pre-roll flag").rect();
+    let post = h.get_by_label("Post-roll flag").rect();
+    assert!((pre.center().x - x_of(2 * SEC)).abs() < 1.0, "{pre:?}");
+    assert!((post.center().x - x_of(8 * SEC)).abs() < 1.0, "{post:?}");
+}
+
+#[test]
+fn dragging_the_pre_roll_flag_sets_the_pre_roll() {
+    let mut h = harness("min_secs");
+    let at = h.get_by_label("Pre-roll flag").rect().center();
+    // 400 samples a point: 60 points to the right is half a second less pre-roll.
+    drag(&mut h, at, at + vec2(60.0, 0.0), Modifiers::NONE);
+    assert_eq!(roll(&h), (2 * SEC - 24_000, 2 * SEC));
+    assert_eq!(field_text(&h, "Pre-roll"), "0:01.500");
+    assert_eq!(h.state().engine.session().edit.selection.start, 4 * SEC, "the selection stays");
+    // Past the selection start the pre-roll stops at zero.
+    let at = h.get_by_label("Pre-roll flag").rect().center();
+    drag(&mut h, at, at + vec2(400.0, 0.0), Modifiers::NONE);
+    assert_eq!(roll(&h).0, 0);
+}
+
+#[test]
+fn alt_dragging_a_flag_sets_both_lengths_to_the_same_amount() {
+    let mut h = harness("min_secs");
+    let at = h.get_by_label("Post-roll flag").rect().center();
+    drag(&mut h, at, at + vec2(120.0, 0.0), Modifiers::ALT);
+    assert_eq!(roll(&h), (3 * SEC, 3 * SEC));
+}
+
+#[test]
+fn alt_held_at_the_press_keeps_the_drag_an_alt_drag() {
+    let mut h = harness("min_secs");
+    let from = h.get_by_label("Pre-roll flag").rect().center();
+    let to = from + vec2(-120.0, 0.0);
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+    h.run_steps(1);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.run_steps(1);
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(roll(&h), (3 * SEC, 3 * SEC));
+}
+
+#[test]
+fn only_a_selection_shows_a_post_roll_flag() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("edit.select", json!({"start": 4 * SEC, "end": 4 * SEC})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label("Pre-roll flag").is_some(), "playback from the insertion point starts at the pre-roll");
+    assert!(h.query_by_label("Post-roll flag").is_none(), "with no selection end there is nothing to roll past");
+}

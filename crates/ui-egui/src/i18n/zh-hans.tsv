@@ -672,7 +672,11 @@
 	Playlists	播放列表
 	Plug it back in, then use Reconnect audio device in Setup › Playback Engine.	请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。
 	Post-roll	后卷
+	Post-roll flag	后卷旗标
 	Pre-roll	预卷
+	Pre-roll flag	预卷旗标
+	Drag to set the length. Alt-drag sets pre- and post-roll to the same length.	拖动可设置长度。按住 Alt 拖动可让预卷和后卷长度相同。
+	“{text}” is not a length in {format}	“{text}”不是{format}格式的长度
 	Preset name	预置名称
 	Presets ▾	预设 ▾
 	Processes selected clips offline	离线处理所选片段
