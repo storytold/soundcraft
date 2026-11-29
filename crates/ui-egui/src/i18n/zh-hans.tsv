@@ -1431,6 +1431,6 @@ automation	trim	微调
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
-	Copy selected edit ranges when saving	保存时复制所选编辑范围
-	Each embedded clip includes the samples used in the edit, with no extra handles.	每个内嵌片段只包含剪辑用到的采样，前后没有额外余量。
+	Copy full sources when saving	保存时复制完整源文件
+	Clips retain all available audio before and after each edit.	每个片段都保留剪辑点前后的全部可用音频。
 	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。

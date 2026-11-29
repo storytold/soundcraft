@@ -1,5 +1,5 @@
-//! Map a seekable AAF preview onto editable SoundCraft tracks. Only selected edit windows
-//! enter the session pool. The caller commits the completely built session in one undo step.
+//! Map a seekable AAF preview onto editable SoundCraft tracks. Selected tracks share complete decoded sources
+//! and each edit retains its original source offset. The caller commits the completely built session in one undo step.
 use super::{bad, selection};
 use crate::Result;
 use craft_aaf::{
@@ -8,7 +8,7 @@ use craft_aaf::{
     time::Tick,
 };
 use serde_json::{Value, json};
-use soundcraft_interchange::{Imported, Rational, Report};
+use soundcraft_interchange::{HandleReport, Imported, Rational, Report};
 use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Source, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{collections::HashMap, sync::Arc};
@@ -37,10 +37,7 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
         return Ok(None);
     }
     let mut warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
-    warnings.push(
-        "Embedded edits are copied with no extra handles. Sound transitions use equal-power fades. Pan, plugins and varying gain are bypassed."
-            .into(),
-    );
+    warnings.push("Sound transitions use equal-power fades. Pan, plugins and varying gain are bypassed.".into());
     Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
 }
 
@@ -137,22 +134,23 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
     }
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
     let selected = selection(params, tracks.len())?;
-    let mut builder = Builder { reader: &opened.preview, session: session(c)?, windows: HashMap::new(), samples: 0 };
+    let mut builder = Builder { reader: &opened.preview, session: session(c)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
     }
     // Validate all selected edits and the aggregate pool size before reading audio.
-    for (&(index, first, len), &id) in &builder.windows {
-        let buffer = builder.decode(index, first as u64, len as u64)?;
+    for (&index, &id) in &builder.sources {
+        let buffer = builder.decode(index)?;
         builder.session.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
     }
-    Ok(Imported { session: builder.session, report: Report { warnings: opened.warnings, handles: Vec::new() } })
+    Ok(Imported { session: builder.session, report: Report { warnings: opened.warnings, handles: builder.handles } })
 }
 
 struct Builder<'a> {
     reader: &'a Preview,
     session: Session,
-    windows: HashMap<(usize, i64, i64), SourceId>,
+    sources: HashMap<usize, SourceId>,
+    handles: Vec<HandleReport>,
     samples: u64,
 }
 impl Builder<'_> {
@@ -181,8 +179,8 @@ impl Builder<'_> {
                 if channels.replace(layout).is_some_and(|old| old != layout) {
                     return Err(bad("mixed channel layouts on track"));
                 }
-                let id = self.window(&l, len)?;
-                let mut clip = Clip::audio(ClipId(self.session.alloc()), &c.name, id, 0, start, len);
+                let id = self.source_for_edit(&l, len, &c.name)?;
+                let mut clip = Clip::audio(ClipId(self.session.alloc()), &c.name, id, l.first, start, len);
                 if !l.gain.is_finite() || l.gain < 0.0 {
                     return Err(bad("invalid clip gain"));
                 }
@@ -215,42 +213,44 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn window(&mut self, l: &Leaf, len: i64) -> Result<SourceId> {
-        let key = (l.index, l.first, len);
-        if let Some(&id) = self.windows.get(&key) {
-            return Ok(id);
-        }
-        let s = &self.reader.document().sources[l.index];
-        let pcm = self.reader.pcm(l.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
-        let frames = u64::try_from(len).ok().filter(|n| *n > 0).ok_or_else(|| bad("empty edit"))?;
-        let first = u64::try_from(l.first).map_err(|_| bad("negative source offset"))?;
-        if first.checked_add(frames).is_none_or(|end| end > pcm.frames) || s.sample_rate != self.session.sample_rate.hz() {
+    fn source_for_edit(&mut self, leaf: &Leaf, len: i64, clip_name: &str) -> Result<SourceId> {
+        let s = &self.reader.document().sources[leaf.index];
+        let pcm = self.reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
+        let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
+        let end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
+        if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != self.session.sample_rate.hz() {
             return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
         }
+        self.handles.push(HandleReport { clip: clip_name.to_owned(), before: leaf.first, after: frames - end });
+        if let Some(&id) = self.sources.get(&leaf.index) {
+            return Ok(id);
+        }
         let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
-        self.samples = self
-            .samples
-            .checked_add(frames * u64::from(channels))
-            .filter(|v| *v <= 1 << 27)
-            .ok_or_else(|| bad("selected edits exceed 512 MiB of decoded audio; select fewer tracks"))?;
+        self.samples = pcm
+            .frames
+            .checked_mul(u64::from(channels))
+            .and_then(|n| self.samples.checked_add(n))
+            .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
+            .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))?;
         let id = SourceId(self.session.alloc());
         self.session.sources.push(Source {
             id,
-            name: format!("{}-{}", s.name, first),
+            name: s.name.clone(),
             path: String::new(),
             channels,
-            frames,
+            frames: pcm.frames,
             sample_rate: s.sample_rate,
             format: FileFormat::Wav,
             time_reference: 0,
             unsaved: true,
         });
-        self.windows.insert(key, id);
+        self.sources.insert(leaf.index, id);
         Ok(id)
     }
-    fn decode(&self, index: usize, first: u64, frames: u64) -> Result<craft_audio::AudioBuffer> {
+    fn decode(&self, index: usize) -> Result<craft_audio::AudioBuffer> {
         let s = &self.reader.document().sources[index];
         let pcm = self.reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
+        let frames = pcm.frames;
         let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
         let file_channels = u16::try_from(s.file_channels).map_err(|_| bad("unsupported file channels"))?;
         let mut buffer = craft_audio::AudioBuffer::new(s.sample_rate, channels, frames as usize);
@@ -258,7 +258,7 @@ impl Builder<'_> {
         while done < frames {
             let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
             let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
-            self.reader.copy_pcm(index, first + done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
+            self.reader.copy_pcm(index, done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
             if !wav.len().is_multiple_of(2) {
                 wav.push(0);
             }

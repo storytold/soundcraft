@@ -496,7 +496,13 @@ impl MonoWavAaf {
                 name: format!("A{}", i + 1),
                 number: i as u32 + 1,
                 channels: 1,
-                items: vec![CItem::Clip(clip)],
+                items: if embedded {
+                    let mut other = clip.clone();
+                    other.start = Tick::from_units(4073, 48000);
+                    vec![CItem::Clip(clip), CItem::Clip(other)]
+                } else {
+                    vec![CItem::Clip(clip)]
+                },
             });
         }
         let composition = Composition {
@@ -552,7 +558,7 @@ fn a_pcm_descriptor_whose_channel_count_differs_from_its_wav_is_refused() {
 }
 
 #[test]
-fn embedded_selection_retains_the_addressed_pcm_window_across_blocks() {
+fn embedded_selection_copies_the_complete_source_and_retains_each_edit_offset() {
     let f = MonoWavAaf::generate(1, true);
     let p = f.preview().unwrap();
     assert_eq!(p["tracks"].as_array().unwrap().len(), 2);
@@ -566,8 +572,13 @@ fn embedded_selection_retains_the_addressed_pcm_window_across_blocks() {
     assert_eq!(t.name, "A2");
     let clip = &t.clips()[0];
     let pcm = e.session().pool.get(clip.source().unwrap()).unwrap().channel(0).unwrap();
-    assert_eq!(pcm.len(), 48000);
+    assert_eq!(t.clips().len(), 2);
+    assert_eq!(t.clips()[1].source(), clip.source());
+    assert_eq!(e.session().sources.len(), 1);
+    assert_eq!((clip.source_offset(), t.clips()[1].source_offset()), (73, 4073));
+    assert_eq!(clip.length, 48000);
+    assert_eq!(pcm.len(), 96000);
     for (i, sample) in pcm.iter().enumerate() {
-        assert_eq!(*sample, f32::from((i as i16).wrapping_add(74)) / 32768.0);
+        assert_eq!(*sample, f32::from((i as i16).wrapping_add(1)) / 32768.0);
     }
 }
