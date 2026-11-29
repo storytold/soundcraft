@@ -909,6 +909,29 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp};
 
+    /// One Record mode at a time (Pro Tools Reference Guide p.771): choosing Loop Record or Punch
+    /// Recording from the Options menu clears the other's check mark, and choosing Destructive
+    /// Record, TrackPunch or DestructivePunch clears both.
+    #[test]
+    fn record_mode_check_marks_are_exclusive() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let marks = |app: &SoundApp| {
+            [("Options > Loop Record", "options.loop_record"), ("Options > QuickPunch", "options.quickpunch")]
+                .map(|(path, id)| item_state(app, path, Some(id)).1)
+        };
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        app.run("options.quickpunch", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [false, true]);
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        for id in ["options.destructive_record", "options.trackpunch", "options.destructive_punch"] {
+            app.run("options.quickpunch", serde_json::json!({"value": true})).unwrap();
+            app.run(id, serde_json::json!({})).unwrap();
+            assert_eq!(marks(&app), [false, false], "{id}");
+        }
+    }
+
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
     #[test]
     fn preferences_menu_state_tracks_transport_and_modality() {

@@ -18,8 +18,8 @@ macro_rules! toggle {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        toggle!("options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), loop_record),
-        toggle!("options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), quickpunch),
+        cmd!(noundo "options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "loop")),
+        cmd!(noundo "options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), "{value?: bool} — punch audio in and out during playback; one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "quickpunch")),
         toggle!("options.pre_post_roll", "Pre/Post-Roll", ["Options"], Some("Cmd+K"), pre_post_roll),
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
@@ -35,8 +35,8 @@ pub fn specs() -> Vec<CommandSpec> {
         toggle!("options.midi_merge", "MIDI Merge", [], None, midi_merge),
         toggle!("options.pre_fader_metering", "Pre-Fader Metering", ["Options"], None, pre_fader_metering),
         toggle!("options.delay_compensation", "Delay Compensation", ["Options"], None, delay_compensation),
-        cmd!(noundo "options.destructive_record", "Destructive Record", ["Options"], None, "{value?: bool}", always, |e, p| record_mode(e, p, "destructive")),
-        cmd!(noundo "options.trackpunch", "TrackPunch", ["Options"], Some("Cmd+Shift+T"), "{value?: bool}", always, |e, p| record_mode(e, p, "trackpunch")),
+        cmd!(noundo "options.destructive_record", "Destructive Record", ["Options"], None, "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "destructive")),
+        cmd!(noundo "options.trackpunch", "TrackPunch", ["Options"], Some("Cmd+Shift+T"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "trackpunch")),
         cmd!(noundo "options.scrolling", "Edit Window Scrolling", ["Options", "Edit Window Scrolling"], None, "{mode: none|after_playback|page|continuous|center}", always, |e, p| {
             let m = str_param(p, "mode").filter(|m| ["none", "after_playback", "page", "continuous", "center"].contains(m)).ok_or_else(|| bad("options.scrolling", "unknown mode"))?.to_string();
             e.session_mut().edit.scrolling = m.clone();
@@ -90,11 +90,60 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
-    let s = e.session_mut();
-    let on = p.get("value").and_then(Value::as_bool).unwrap_or(s.edit.record_mode != mode);
-    s.edit.record_mode = if on { mode.to_string() } else { "normal".into() };
-    Ok(json!({"record_mode": s.edit.record_mode}))
+/// The flag behind Options › DestructivePunch.
+const DESTRUCTIVE_PUNCH: &str = "options.destructive_punch";
+
+/// The Record mode in effect: `normal`, `loop`, `quickpunch`, `destructive`, `trackpunch` or
+/// `destructive_punch`. The modes are kept in separate stored fields (`loop_record`, `quickpunch`,
+/// `record_mode`, the DestructivePunch flag); [`record_mode`] keeps at most one of them on.
+pub fn record_mode_name(edit: &EditState) -> &'static str {
+    if edit.loop_record {
+        "loop"
+    } else if edit.quickpunch {
+        "quickpunch"
+    } else if edit.flag(DESTRUCTIVE_PUNCH) {
+        "destructive_punch"
+    } else {
+        match edit.record_mode.as_str() {
+            "destructive" => "destructive",
+            "trackpunch" => "trackpunch",
+            _ => "normal",
+        }
+    }
+}
+
+/// Whether `mode`'s own stored field is on.
+fn mode_on(edit: &EditState, mode: &str) -> bool {
+    match mode {
+        "loop" => edit.loop_record,
+        "quickpunch" => edit.quickpunch,
+        "destructive_punch" => edit.flag(DESTRUCTIVE_PUNCH),
+        m => edit.record_mode == m,
+    }
+}
+
+/// Options › Loop Record, Punch Recording (QuickPunch), Destructive Record, TrackPunch and
+/// DestructivePunch. Pro Tools has one Record mode at a time, and with none chosen it is in Normal
+/// (Reference Guide p.771): turning a mode on turns the others off; turning it off (the same item
+/// again, or `{value: false}`) clears that mode only and leaves Normal when it was the one on.
+pub(crate) fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
+    let edit = &mut e.session_mut().edit;
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!mode_on(edit, mode));
+    if on {
+        edit.loop_record = mode == "loop";
+        edit.quickpunch = mode == "quickpunch";
+        edit.set_flag(DESTRUCTIVE_PUNCH, mode == "destructive_punch");
+        edit.record_mode = if matches!(mode, "destructive" | "trackpunch") { mode.to_string() } else { "normal".into() };
+    } else {
+        match mode {
+            "loop" => edit.loop_record = false,
+            "quickpunch" => edit.quickpunch = false,
+            "destructive_punch" => edit.set_flag(DESTRUCTIVE_PUNCH, false),
+            m if edit.record_mode == m => edit.record_mode = "normal".into(),
+            _ => {}
+        }
+    }
+    Ok(json!({"value": on, "record_mode": record_mode_name(edit)}))
 }
 
 fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -126,4 +175,52 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         s.name = n.to_string();
     }
     Ok(json!({"frame_rate": s.frame_rate.label(), "bit_depth": s.bit_depth, "sample_rate": s.sample_rate.hz()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [(&str, &str); 5] = [
+        ("options.loop_record", "loop"),
+        ("options.quickpunch", "quickpunch"),
+        ("options.destructive_record", "destructive"),
+        ("options.trackpunch", "trackpunch"),
+        ("options.destructive_punch", "destructive_punch"),
+    ];
+
+    /// Pro Tools has one Record mode at a time (Reference Guide p.771): choosing a mode turns the
+    /// one before it off, from the menu, the Transport and the CLI alike.
+    #[test]
+    fn record_modes_are_exclusive() {
+        let mut e = Engine::default();
+        assert_eq!(record_mode_name(&e.session().edit), "normal");
+        for (id, mode) in MODES {
+            for (other, _) in MODES.iter().filter(|(o, _)| *o != id) {
+                e.execute(other, &json!({"value": true})).unwrap();
+                let r = e.execute(id, &json!({})).unwrap();
+                assert_eq!(r["record_mode"], mode, "{id} after {other}");
+                let edit = &e.session().edit;
+                assert_eq!(record_mode_name(edit), mode, "{id} after {other}");
+                let on = [edit.loop_record, edit.quickpunch, edit.record_mode != "normal", edit.flag(DESTRUCTIVE_PUNCH)];
+                assert_eq!(on.iter().filter(|o| **o).count(), 1, "{id} after {other}: {on:?}");
+            }
+            // The same command again turns the mode off: Normal.
+            assert_eq!(e.execute(id, &json!({})).unwrap()["record_mode"], "normal", "{id}");
+        }
+    }
+
+    /// `{value: false}` turns off that mode only; it never switches another mode off.
+    #[test]
+    fn turning_a_mode_off_leaves_the_others_alone() {
+        let mut e = Engine::default();
+        e.execute("options.loop_record", &json!({"value": true})).unwrap();
+        for (id, _) in MODES.iter().filter(|(id, _)| *id != "options.loop_record") {
+            assert_eq!(e.execute(id, &json!({"value": false})).unwrap()["record_mode"], "loop", "{id}");
+        }
+        assert!(e.session().edit.loop_record);
+        let r = e.execute("options.quickpunch", &json!({"value": true})).unwrap();
+        assert_eq!((r["value"].clone(), r["record_mode"].clone()), (json!(true), json!("quickpunch")));
+        assert!(!e.session().edit.loop_record, "QuickPunch turns Loop Record off");
+    }
 }
