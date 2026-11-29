@@ -245,7 +245,7 @@ serializes more, because it needs hands-on testing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-28 | trivial | Recording row: Count Off clicks the Click/Countoff bars before a start from stop and the pass starts as they end; "only when recording" option (Pro Tools p.271, p.767, p.768, p.788 step 9, p.818 step 5); percentages unchanged |
+| 2026-11-28 | trivial | Recording row: Count Off waits the Click/Countoff bars before a start from stop (clicked when Options › Click is on) and the transport starts as they end; "only when recording" option (Pro Tools p.271, p.767, p.768, p.788 step 9, p.818 step 5); percentages unchanged |
 | 2026-11-28 | trivial | Recording row: Record from stop arms the transport (Record Ready, the button flashes) and Play or Space starts the pass; F12 and Cmd+Space (Ctrl+Space) still record at once (Pro Tools p.788, p.789, p.269); percentages unchanged |
 | 2026-11-14 | minor | Strict external-WAV AAF import added to format, interchange and alpha-gate evidence; readiness estimates unchanged |
 | 2026-11-09 | trivial | Built-in plugin counts: 28 processors + 3 instruments with the Frequency Shifter. Percentages unchanged |
