@@ -1,5 +1,5 @@
 use super::plugin_menu::{MenuSearch, menu_row};
-use super::routing::{free_bus_name, output_channels, output_name, output_path_choices, route_name};
+use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
@@ -67,8 +67,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
     let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
-    let channels = output_channels(app);
-    send_route_menu(app, ui, &route_resp, id, slot, current, channels);
+    send_route_menu(app, ui, &route_resp, id, slot, current);
 }
 
 /// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
@@ -115,8 +114,9 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
                     }
                 });
-                // A send is as wide as its destination: a mono send has no panner, as in Pro Tools
-                // (Reference Guide, "Mono and Stereo Sends", printed p. 1474).
+                // A send is as wide as its destination: a mono send has no panner, as in Pro Tools,
+                // where send pan is for stereo and multichannel sends (Reference Guide, "Sends",
+                // printed p. 1468).
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
                     pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
@@ -430,11 +430,11 @@ enum SendRow {
 }
 
 /// The send's destination menu: a title and the search on top, then, as in Pro Tools (Reference
-/// Guide, "Send Path Selector Choices", printed p. 1474), the output paths (as the track output
-/// selector lists them, with every pair of the device's `channels` outputs) and the buses in a
-/// list that scrolls, "new bus..." (and "Remove send" for an existing send) fixed under it.
+/// Guide, "Send Path Selector Choices", printed p. 1475), the output paths in I/O Setup (as the
+/// track output selector lists them) and the buses in a list that scrolls, "new bus..." (and
+/// "Remove send" for an existing send) fixed under it.
 /// `current` is the send's destination and its name, if the slot has a send.
-fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>, channels: usize) {
+fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>) {
     let which = (b'A' + slot as u8) as char;
     let has_send = current.is_some();
     let header = |ui: &mut Ui| {
@@ -454,7 +454,7 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             }
         }
         let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search outputs and buses…"));
-        let outputs = output_path_choices(app, channels).into_iter().filter(|(label, _)| search.matches(label)).map(|(l, v)| SendRow::Output(l, v));
+        let outputs = output_path_choices(app).into_iter().filter(|(label, _)| search.matches(label)).map(|(l, v)| SendRow::Output(l, v));
         let busses = app.engine.session().busses.iter().filter(|bus| search.matches(&bus.name)).map(|bus| SendRow::Bus(bus.id, bus.name.clone()));
         let mut visible = Vec::new();
         if search.typing() {
@@ -528,16 +528,23 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             app.ui.send_window = Some((id, slot));
         }
     };
+    // A new send starts at the Sends Default to preference; re-targeting keeps the send's level.
+    let send_params = |app: &SoundApp, key: &str, name: &str| {
+        let mut p = json!({"track": id.0, "slot": slot, key: name});
+        if !has_send {
+            p["level_db"] = json!(app.ui.sends_default.level_db());
+        }
+        p
+    };
     if let Some((key, name)) = picked
-        && app.run("mix.send", json!({"track": id.0, "slot": slot, key: name})).is_ok()
+        && app.run("mix.send", send_params(app, key, &name)).is_ok()
     {
         show_new_send(app);
     }
     match footer {
         Some(SendFooter::NewBus) => {
             let name = free_bus_name(app.engine.session());
-            if app.run("mix.new_bus", json!({"name": name})).is_ok() && app.run("mix.send", json!({"track": id.0, "slot": slot, "bus": name})).is_ok()
-            {
+            if app.run("mix.new_bus", json!({"name": name})).is_ok() && app.run("mix.send", send_params(app, "bus", &name)).is_ok() {
                 show_new_send(app);
             }
         }
@@ -552,6 +559,7 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
 mod tests {
     use super::*;
     use crate::Services;
+    use crate::preferences::SendsDefault;
     use egui_kittest::{Harness, kittest::Queryable};
 
     /// Filtering the destination list to nothing shrinks the menu; clearing the filter grows it
@@ -678,11 +686,12 @@ mod tests {
         assert_eq!(app.ui.send_window, None, "no window opened");
     }
 
-    /// As in Pro Tools (Reference Guide, Sends, printed p. 1468–1469 and 1474), the send selector
-    /// lists output paths, as the track output selector does, and then the buses. Choosing an
-    /// interface pair makes its path and sends there; a mono destination's send has no panner.
+    /// As in Pro Tools (Reference Guide, Sends, printed p. 1468–1469 and 1475), the send selector
+    /// lists the output paths I/O Setup holds, as the track output selector does, and then the
+    /// buses: an interface pair with no path is not offered until I/O Setup has its path. A mono
+    /// destination's send has no panner.
     #[test]
-    fn the_send_selector_lists_output_paths_and_sends_to_an_interface_pair() {
+    fn the_send_selector_lists_the_output_paths_in_io_setup_and_the_buses() {
         let _palette = crate::theme::lock_test_palette();
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
@@ -702,7 +711,7 @@ mod tests {
                 let button = ui.button("Send A for Vox");
                 let current =
                     app.engine.session().track(*vox).and_then(|t| t.mixer.sends[0].clone()).map(|s| (s.target.clone(), route_name(app, &s.target)));
-                send_route_menu(app, ui, &button, *vox, 0, current, 30);
+                send_route_menu(app, ui, &button, *vox, 0, current);
                 send_window_contents(app, ui.ctx());
             },
             (app, vox),
@@ -710,10 +719,17 @@ mod tests {
         h.run();
         h.get_by_label("Send A for Vox").click();
         h.run();
-        for listed in ["Output", "Out 1-2", "Cue", "Out 3-4", "Out 5-6"] {
+        for listed in ["Output", "Out 1-2", "Cue"] {
             assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
         }
-        assert!(h.query_by_label("Out 2-3").is_none(), "only Pro Tools' default pairs");
+        for missing in ["Out 3-4", "Out 9-10"] {
+            assert!(h.query_by_label(missing).is_none(), "{missing} has no path and is not listed");
+        }
+        for (name, first) in [("Out 3-4", 2), ("Out 9-10", 8)] {
+            h.state_mut().0.run("setup.io", json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+        }
+        h.run();
+        assert!(h.query_by_label("Out 3-4").is_some(), "listed once I/O Setup has its path");
         // The list scrolls; a search finds the buses after the outputs.
         h.get_by_role(egui::accesskit::Role::TextInput).type_text("verb");
         h.run();
@@ -729,7 +745,6 @@ mod tests {
         let (app, _) = h.state();
         let send = app.engine.session().track(vox).and_then(|t| t.mixer.sends[0].clone()).expect("the send is made");
         assert_eq!(send.target, Route::Hardware("Out 9-10".into()));
-        assert!(app.engine.session().outputs.iter().any(|path| path.name == "Out 9-10" && path.first_channel == 8), "the pair's path is made");
         assert!(app.engine.session().busses.iter().all(|bus| bus.name == "Verb"), "no bus is made");
         assert_eq!(app.ui.send_window, Some((vox, 0)), "the new send's window opens");
         assert!(h.query_by_label("Send pan (drag; double-click centres)").is_some(), "a stereo send has a panner");
@@ -738,5 +753,39 @@ mod tests {
         h.state_mut().0.run("mix.send", json!({"track": vox.0, "slot": 0, "output": "Cue"})).unwrap();
         h.run();
         assert!(h.query_by_label("Send pan (drag; double-click centres)").is_none(), "a mono send has no panner");
+    }
+
+    /// Picks `item` from Kick's send A menu with the Sends Default to preference set to `default`,
+    /// and returns the send's level.
+    fn level_after_picking(existing_send: bool, default: SendsDefault, item: &str) -> Option<f32> {
+        let (mut h, kick) = kick_send_harness(existing_send);
+        h.state_mut().0.ui.sends_default = default;
+        if existing_send {
+            h.state_mut().0.run("mix.send_level", json!({"track": kick.0, "slot": 0, "db": -9.0})).unwrap();
+        }
+        h.run();
+        h.get_by_label("Send A for Kick").click();
+        h.run();
+        h.get_by_label(item).click();
+        h.run();
+        let (app, _) = h.state();
+        app.engine.session().track(kick).and_then(|t| t.mixer.sends.first().cloned().flatten()).map(|s| s.level_db)
+    }
+
+    /// A new send starts at the level set in Preferences › Mixing › Sends Default to (#1423).
+    #[test]
+    fn a_new_send_starts_at_the_sends_default_preference() {
+        let _palette = crate::theme::lock_test_palette();
+        assert_eq!(level_after_picking(false, SendsDefault::NegativeInfinity, "Aux"), Some(-144.0));
+        assert_eq!(level_after_picking(false, SendsDefault::Unity, "Aux"), Some(0.0));
+        assert_eq!(level_after_picking(false, SendsDefault::Unity, "new bus..."), Some(0.0));
+    }
+
+    /// Moving an existing send to another bus keeps its level, whatever the preference says.
+    #[test]
+    fn changing_a_sends_destination_keeps_its_level() {
+        let _palette = crate::theme::lock_test_palette();
+        assert_eq!(level_after_picking(true, SendsDefault::Unity, "Aux"), Some(-9.0));
+        assert_eq!(level_after_picking(true, SendsDefault::NegativeInfinity, "Aux"), Some(-9.0));
     }
 }

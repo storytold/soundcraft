@@ -48,6 +48,20 @@ fn delay_line_change_keeps_buffers_and_history() {
 }
 
 #[test]
+fn note_off_at_the_clip_end_on_a_block_boundary_releases_the_note() {
+    // The note ends with its 24,000-sample clip; 480-frame blocks put that
+    // note-off at the first sample of the block after the clip.
+    let mut s = synth_session(-6.0);
+    if let Some(ins) = s.tracks[0].instrument.as_mut() {
+        ins.params.insert("amp_release".into(), 20.0);
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 480);
+    let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak(12_000..24_000) > 0.01, "the synth should sound");
+    assert!(peak(30_000..48_000) < 1e-4, "the note must be released at the clip end");
+}
+
+#[test]
 fn stored_instrument_params_reach_the_plugin() {
     // #152: a saved instrument level of -12 dB must render quieter than -6 dB.
     // RMS over the held part of the note, past any parameter smoothing.
@@ -527,6 +541,36 @@ impl Plugin for Ears {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         self.heard.lock().unwrap().push((offset, msg));
     }
+}
+
+#[test]
+fn notes_held_across_a_seek_are_struck_again() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    // A two-note chord over the first two beats at 120 BPM (0..48_000), then a note from beat 3.
+    for pitch in [60, 64] {
+        seq.notes.push(soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    }
+    seq.notes.push(soundcraft_midi::Note { pitch: 67, velocity: 90, release_velocity: 64, channel: 0, start: 1920, length: 960 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty(), "continuing playback does not strike held notes again");
+    // Seek into the middle of the chord: both notes sound again from the block start.
+    render_block(&mut eng, &s, 24_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    // Seek past the chord into the later note: only that one is chased.
+    render_block(&mut eng, &s, 60_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(67, 90)]);
 }
 
 #[test]
@@ -1032,6 +1076,39 @@ fn delay_compensation_aligns_an_aux_return_on_a_named_output() {
     assert!(latent[at[0]] > 0.26, "both paths sum at one frame: {}", latent[at[0]]);
 }
 
+/// The overlap closure runs on every block: a chain of paths each overlapping the next, listed
+/// from the far end, still takes one look at each path, not a pass per link (#1768 review).
+#[test]
+fn the_overlap_closure_looks_at_each_path_once() {
+    use std::cell::Cell;
+    let n = 512;
+    // Path 0 is the main mix at [0, 2); path i (from 1) is stereo at channel n + 1 - i, so path n
+    // at [1, 3) links to the main mix and each earlier path to the next.
+    let range = |i: usize| if i == 0 { Some(0..2) } else { Some(n + 1 - i..n + 3 - i) };
+    let looks = Cell::new(0usize);
+    let mut paths = vec![0];
+    crate::Overlaps::default().close(
+        n + 1,
+        |i| {
+            looks.set(looks.get() + 1);
+            range(i)
+        },
+        &mut paths,
+    );
+    paths.sort_unstable();
+    assert_eq!(paths, (0..=n).collect::<Vec<_>>(), "the whole chain joins");
+    assert!(looks.get() <= 2 * (n + 1), "{} range lookups for {} paths", looks.get(), n + 1);
+    // Paths that only touch (end == start) share no channel; a path without a range links none.
+    let range = |i: usize| [Some(0..2), Some(2..4), None, Some(1..3), Some(5..5)][i].clone();
+    let mut paths = vec![0];
+    crate::Overlaps::default().close(5, range, &mut paths);
+    paths.sort_unstable();
+    assert_eq!(paths, [0, 1, 3], "1 joins through 3");
+    let mut paths = vec![1];
+    crate::Overlaps::default().close(2, range, &mut paths);
+    assert_eq!(paths, [1], "touching is not sharing");
+}
+
 /// A track routed to a path that shares a physical channel with an aux-fed path waits for the aux
 /// returns too, even through a chain of overlapping paths; with no aux latency nothing is delayed.
 #[test]
@@ -1360,6 +1437,7 @@ fn a_hosted_instruments_latency_is_compensated() {
 #[test]
 fn input_monitoring_replaces_clips() {
     let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
     let mut out = vec![vec![0.0; 512]; 2];
@@ -1376,6 +1454,23 @@ fn input_monitoring_replaces_clips() {
     s.track_mut(t).unwrap().mixer.input_monitor = false;
     eng.render(&s, 1024, 512, &mut out);
     assert!(out[0][100].abs() < 1e-6, "stopped, unmonitored: silence");
+}
+
+/// A track whose input is "no input" (`Route::None`) hears nothing, not hardware input 1.
+#[test]
+fn a_track_with_no_input_monitors_nothing() {
+    let (mut s, t) = session_with_dc(0.0, 4800);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512], vec![0.5; 512]];
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    s.track_mut(t).unwrap().mixer.input = Route::None;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().all(|c| c.iter().all(|x| *x == 0.0)), "no input: silence, not In 1");
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 2".into());
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "In 2 is heard: {}", out[0][100]);
 }
 
 #[test]
@@ -2397,7 +2492,7 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
 }
 
 /// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and 1474): a send to a named output path sums into that path's hardware channels
+/// p. 1468–1469 and 1475): a send to a named output path sums into that path's hardware channels
 /// in the path's width (a mono send to a stereo path is panned; a mono path is fed as a mono bus
 /// is), and a send to the main path joins the main mix.
 #[test]

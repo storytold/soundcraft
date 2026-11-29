@@ -114,6 +114,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "End" => "Fim",
         "Extract" => "Extrair",
         "File" => "Arquivo",
+        "File path" => "Caminho do arquivo",
+        "Folder path" => "Caminho da pasta",
         "Format" => "Formato",
         "Grab bag" => "Diversos",
         "Grid" => "Grade",
@@ -157,9 +159,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Restore the default output paths of the current device" => "Restaurar os caminhos de saída padrão do dispositivo atual",
         "Restore the default input paths of the current device" => "Restaurar os caminhos de entrada padrão do dispositivo atual",
         "Default paths" => "Caminhos padrão",
-        "A pair becomes a path when a track output or send chooses it, or with Default" => {
-            "Um par vira caminho quando a saída ou um envio de uma faixa o escolhe, ou com Padrão"
-        }
         "Mono: In 1 to In {n}" => "Mono: Entrada 1 a Entrada {n}",
         "Output path name" => "Nome do caminho de saída",
         "First channel" => "Primeiro canal",
@@ -338,6 +337,23 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => {
+            "O dispositivo aceita {}–{} amostras; ele funciona com o buffer padrão."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => {
+            "O dispositivo não aceitou {} amostras; ele funciona com o buffer padrão."
+        }
+        "The device runs only at {} samples." => "O dispositivo funciona apenas com {} amostras.",
+        "The device runs at {} samples, not {}." => "O dispositivo funciona com {} amostras, não {}.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "O dispositivo aceita {}–{} amostras; ele funciona com o buffer padrão, {} amostras."
+        }
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "O dispositivo não aceitou {} amostras; ele funciona com o buffer padrão, {} amostras."
+        }
         "Bus name: {name}" => "Nome do bus: {name}",
         "Model" => "Modelo",
         "Version" => "Versão",
@@ -1779,6 +1795,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
+        "French" => "Francês",
+        "Spanish" => "Espanhol",
+        "Simplified Chinese" => "Chinês simplificado",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",

@@ -1100,7 +1100,8 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 pub type PlannedTake = (TrackId, Vec<usize>, PathBuf);
 
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, with legacy numbered routes wrapped to the device width) and a new take file
+/// route names: a named path's range, or a numbered route wrapped to the device's `input_channels`;
+/// with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 /// Fail before opening any take if an armed track's named input cannot be recorded.
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std::result::Result<Vec<PlannedTake>, String> {
@@ -1123,7 +1124,11 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std:
                     format!("{}: input path unavailable", t.name)
                 }
             })?;
-            let inputs = (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect();
+            let inputs = if t.mixer.input == soundcraft_model::Route::None {
+                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+            } else {
+                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+            };
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
             let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
             Ok((t.id, inputs, path))
@@ -1251,7 +1256,10 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
     Err(EngineError::Io("AAF import needs the desktop app: its media files are read from a local folder".into()))
 }
 
+// Every test here plants a link, so the module and its helper are Unix-only. `cfg(test)` stays an
+// attribute of its own: clippy allows `unwrap` in tests only under a plain `#[cfg(test)]`.
 #[cfg(test)]
+#[cfg(unix)]
 mod exclusive_tests {
     use super::*;
 
