@@ -116,7 +116,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let (_, typed) = editable_readout(
                     ui,
                     rr,
-                    ui.scope_id().with(("output_volume_value", doc, id.0)),
+                    // The level is part of the id: arming or disarming the track while a value is
+                    // typed ends the draft, so it never lands on a level it was not typed against.
+                    ui.scope_id().with(("output_volume_value", doc, id.0, record)),
                     Readout {
                         name: &format!("{name} output volume"),
                         display: &db_text(level),
@@ -372,6 +374,63 @@ mod tests {
         h.run_steps(2);
         assert!(!red_cap_in(&h, strip), "linked faders do not switch to a record level");
         assert_eq!(slider_db(&h, "Kick level"), -6.0);
+    }
+
+    /// Clicks the readout at `at`, checks that `field` (the text field's label) opened, and
+    /// replaces its text with `text`, leaving the draft open.
+    fn type_into_readout(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, field: &str, text: &str) {
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.run_steps(1);
+        assert!(h.query_by_label(field).is_some(), "clicking the readout starts editing {field}");
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+    }
+
+    /// A value typed against the play level does not land on the record level: arming the track
+    /// while the volume readout is being edited ends the draft, in the Output window and in the
+    /// Mix window, and Enter then changes neither level.
+    #[test]
+    fn arming_a_track_ends_a_volume_draft_typed_against_its_play_level() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
+        let record_db = |h: &Harness<'_, SoundApp>| {
+            let s = h.state().engine.session();
+            soundcraft_engine::record_level::record_volume_db(s, s.track(kick).unwrap())
+        };
+        let before = record_db(&h);
+
+        open_kick_and_type_volume(&mut h, "-20");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(record_db(&h), before, "Output window: the record level did not take the draft");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Output window: nor did the play level");
+
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.state_mut().ui.output_window = None;
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        let fader = h.get_by_label("Kick level").rect();
+        type_into_readout(&mut h, egui::pos2(fader.left() + fader.width() * 0.9, fader.bottom() + 11.0), "Kick volume", "-20");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(record_db(&h), before, "Mix window: the record level did not take the draft");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Mix window: nor did the play level");
     }
 
     /// Touch automation is written from the play level only: a fader on its record level sets the

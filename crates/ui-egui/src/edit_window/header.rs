@@ -726,7 +726,9 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let key = format!("fader:{}", id.0);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
+    // The level is part of the id: arming or disarming the track while a value is typed ends the
+    // draft, so it never lands on a level it was not typed against.
+    let readout_id = ui.scope_id().with(("io-vol", id.0, record));
     let (_, typed) = crate::mix_window::editable_readout(
         ui,
         well,

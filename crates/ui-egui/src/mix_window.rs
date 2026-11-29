@@ -651,14 +651,17 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Volume readout and name.
     let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
     inset(ui.painter(), vr, t.counter_bg);
+    let (level, record) = (app.engine.fader_db(track), app.engine.on_record_level(track));
     let (_, entered) = editable_readout(
         ui,
         vr,
-        ui.scope_id().with(("volume-value", id.0)),
+        // The level is part of the id: arming or disarming the track while a value is typed ends
+        // the draft, so it never lands on a level it was not typed against.
+        ui.scope_id().with(("volume-value", id.0, record)),
         Readout {
             name: &crate::localized_format!("{} volume", track.name),
-            display: &db_text(app.engine.fader_db(track)),
-            edit_initial: &format!("{:.1}", app.engine.fader_db(track)),
+            display: &db_text(level),
+            edit_initial: &format!("{level:.1}"),
             parse: parse_db,
             reset: 0.0,
         },
