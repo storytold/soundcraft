@@ -50,9 +50,18 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
     converted.saturating_mul(u64::from(rate)).checked_div(u64::from(session_rate)).map_or(import, |n| n.min(import))
 }
 
+/// What [`place_recording`] placed: the clips, and what went wrong reading or decoding a take
+/// file (each also goes to the engine's messages). A take whose file failed ends at that file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlacedRecording {
+    pub clips: Vec<soundcraft_model::ClipId>,
+    pub load_errors: Vec<String>,
+}
+
 /// Place recorded take files as `plan` says, as one undo step ("Record"). A recording that places
-/// no clip (a loop take stopped before the middle of its first pass) adds no step.
-pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
+/// no clip (a loop take stopped before the middle of its first pass, or one whose file could not
+/// be read) adds no step.
+pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
     add_recording_in(e, plan.start, takes, plan.pass, plan.punch)
 }
 
@@ -64,18 +73,12 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// `pass` (loop recording), a take becomes one clip per complete pass plus a final partial pass
 /// past its midpoint (at most 1000), each pass after the first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None)
+    add_recording_in(e, start, takes, pass, None).clips
 }
 
 /// [`add_recording`] with an optional selection: a punch cuts each clip to it, so the material
 /// around the punch isn't overwritten; a loop's passes start at it, after any pre-roll.
-fn add_recording_in(
-    e: &mut Engine,
-    start: Samples,
-    takes: Vec<(TrackId, PathBuf)>,
-    pass: Option<Samples>,
-    punch: Option<Range>,
-) -> Vec<soundcraft_model::ClipId> {
+fn add_recording_in(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>, punch: Option<Range>) -> PlacedRecording {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
@@ -90,22 +93,28 @@ fn add_recording_in(
     // file is decoded once the take is laid out and it holds a kept span, one file at a time, so
     // a punch on a take of several files decodes no more than the files it keeps.
     let every_file_placed = pass.is_none() && punch.is_none();
-    let mut out = Vec::new();
+    let mut out = PlacedRecording::default();
     for (tid, paths) in tracks {
         let mut files = Vec::new();
         for path in paths {
             let read = if every_file_placed { read_take_file(&path, hz) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
-            let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
-            files.push(file);
+            match read {
+                Ok(file) => files.push(file),
+                Err(err) => {
+                    out.load_errors.push(err.to_string());
+                    break;
+                }
+            }
         }
         let (clips, problems) = place_take(e.session_mut(), tid, files, start, pass, punch);
-        for problem in problems {
-            e.message(problem);
-        }
-        out.extend(clips);
+        out.load_errors.extend(problems);
+        out.clips.extend(clips);
     }
-    if !out.is_empty() {
+    for problem in &out.load_errors {
+        e.message(problem.clone());
+    }
+    if !out.clips.is_empty() {
         e.push_undo("Record", before);
     }
     out
@@ -384,7 +393,7 @@ mod record_tests {
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
-        assert!(placed.is_empty());
+        assert!(placed.clips.is_empty());
         assert_eq!(e.session().sources.len(), sources);
         assert_eq!(e.session().pool.len(), pool);
         assert!(e.session().sources.iter().any(|x| x.id == shared));
@@ -615,9 +624,31 @@ mod record_tests {
         let take = dir.join("Audio Files/Short Loop.wav");
         write_take(&take, 499);
         let plan = Recording { start: 700, pass: Some(400), punch: Some(Range::new(1_000, 1_400)), rate: 48_000, takes: vec![] };
-        assert!(place_recording(&mut e, &plan, vec![(vox, take)]).is_empty());
+        assert!(place_recording(&mut e, &plan, vec![(vox, take)]).clips.is_empty());
         assert!(e.session().sources.is_empty(), "the take is not in the Clips list");
         assert_eq!(e.undo_label().map(str::to_string), undo_before, "nothing to undo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loop_take_whose_file_cannot_be_read_reports_it_beside_no_clips() {
+        // Past the middle of the first pass, but the take's file is missing: placement says the
+        // file failed, so the caller does not report an early stop.
+        let dir = std::env::temp_dir().join(format!("soundcraft-unreadable-loop-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let undo_before = e.undo_label().map(str::to_string);
+        let plan = Recording { start: 700, pass: Some(400), punch: Some(Range::new(1_000, 1_400)), rate: 48_000, takes: vec![] };
+        let placed = place_recording(&mut e, &plan, vec![(vox, dir.join("Audio Files/Gone.wav"))]);
+        assert!(placed.clips.is_empty());
+        assert_eq!(placed.load_errors.len(), 1, "{placed:?}");
+        assert!(placed.load_errors[0].contains("Gone.wav"), "{placed:?}");
+        assert_eq!(e.undo_label().map(str::to_string), undo_before, "nothing to undo");
+        // A take that was read and stopped early has no load error.
+        let take = dir.join("Audio Files/Short Loop.wav");
+        write_take(&take, 499);
+        let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
+        assert_eq!(placed, PlacedRecording::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
