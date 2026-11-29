@@ -510,9 +510,11 @@ impl AudioState {
         // for an event, by when it happened (`TakeWriter::within`).
         let record = pass.record || pass.playing;
         // Wait for Note, stopped: what comes from the event that starts the pass on is held for
-        // it, losses too, at their places (see `hold`).
+        // it, losses too, at their places (see `hold`). That event may come while the queue is
+        // read: from then on this callback holds too (see below).
         let waited = || feed.waited_event().or_else(|| feed.begin_pending().then(|| feed.record_from()));
-        let holding = !pass.playing && !pass.running && waited().is_some();
+        let waiting = !pass.playing && !pass.running;
+        let mut holding = waiting && waited().is_some();
         // When each flagged port lost its input, by the place of its bit.
         let mut lost_time = [i64::MIN; 64];
         let flagged = input_lost;
@@ -560,10 +562,17 @@ impl AudioState {
             until: pass.until,
             stopped: pass.stopped,
         };
-        // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
-        let mut marks = if record || holding { input_lost } else { 0 };
+        // The lost ports whose mark is not in the take yet. Each goes in where its loss was
+        // (when a pass is followed, or held for: `holding` may start while the queue is read).
+        let mut marks = input_lost;
         let mut unplayed = 0u64;
         while let Some((stamp, e)) = feed.next() {
+            // The event that starts the pass arrived after the callback began to read the queue
+            // (it is noted before it is in the queue): what follows it in the queue, a mark of a
+            // loss too, is held for the pass like what a later callback reads.
+            if !holding && waiting && waited().is_some() {
+                holding = true;
+            }
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {

@@ -2042,6 +2042,55 @@ fn wait_for_note_keeps_a_loss_while_waiting_in_the_take() {
     assert_eq!(got, [(0x90, 48_000), (midi::RecordedMidi::LOST, 48_000 + 480)], "the loss 10 ms after the key");
 }
 
+/// Waiting, the callback has begun to read the queue when the key that starts the pass comes,
+/// and the queue overflows right after it: the loss is held for the pass with the key, at its
+/// place, though nothing was waited for yet when the callback began.
+#[test]
+fn wait_for_note_keeps_a_loss_that_follows_the_key_read_in_the_same_callback() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    // The audio thread has the feed.
+    st.fill(&mut out, 2);
+    // Controllers do not start the pass: the queue is all but full before the key.
+    feed.set_clock(500);
+    for _ in 0..midi::INCOMING - 1 {
+        feed.receive(0, &[0xB0, 1, 20]);
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (f, n) = (Arc::clone(&feed), Arc::clone(&reads));
+    feed.while_read(Some(Box::new(move || match n.fetch_add(1, Ordering::Relaxed) {
+        0 => {
+            // The key takes the last place; what comes 100 us later is dropped.
+            f.set_clock(1_000);
+            f.receive(0, &[0x90, 60, 100]);
+            f.set_clock(1_100);
+            f.receive(0, &[0xB0, 1, 30]);
+        }
+        2 => {
+            // There is room again: the mark of the loss goes in, then the controller.
+            f.set_clock(1_200);
+            f.receive(0, &[0xB0, 1, 40]);
+        }
+        _ => {}
+    })));
+    st.fill(&mut out, 2);
+    feed.while_read(None);
+    assert_eq!(feed.waited_event(), Some(1_000));
+    // The port's flag for that loss, read by the next callback, is the same loss.
+    feed.set_clock(2_000);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    let got: Vec<(u8, u8, i64)> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(
+        got,
+        [(0x90, 60, 48_000), (midi::RecordedMidi::LOST, 0, 48_000 + 4), (0xB0, 1, 48_000 + 9)],
+        "the key, the loss 100 us after it, then what fitted again"
+    );
+}
+
 #[test]
 fn events_before_the_one_wait_for_note_waited_for_or_after_a_plain_play_are_not_held() {
     let (mut st, tx, feed, ..) = keyboard_session();

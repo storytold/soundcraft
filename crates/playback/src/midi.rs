@@ -201,6 +201,10 @@ pub struct MidiFeed {
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
     test_clock: AtomicI64,
+    /// Run by every [`Self::next`] before it takes an entry, for tests: what a device thread
+    /// sends while the audio thread reads the queue.
+    #[cfg(test)]
+    on_next: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl Default for MidiFeed {
@@ -232,6 +236,8 @@ impl Default for MidiFeed {
             waited: AtomicI64::new(i64::MAX),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
+            #[cfg(test)]
+            on_next: Mutex::new(None),
         }
     }
 }
@@ -271,6 +277,13 @@ impl MidiFeed {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, micros: i64) {
         self.test_clock.store(micros, Ordering::Relaxed);
+    }
+
+    /// Run `sent` each time the audio thread is about to take an entry from the queue, for
+    /// tests: it stands for a device thread sending while the queue is read.
+    #[cfg(test)]
+    pub(crate) fn while_read(&self, sent: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_next.lock().unwrap_or_else(PoisonError::into_inner) = sent;
     }
 
     /// A message arrived from `port` (called on a MIDI system thread). Channel messages go on to
@@ -413,6 +426,10 @@ impl MidiFeed {
     /// without an index, for `u8::MAX`) were dropped at this place in the queue, at the time it
     /// is stamped with ([`Self::lost_at`] as it was when the mark was written).
     pub(crate) fn next(&self) -> Option<(i64, LiveMidi)> {
+        #[cfg(test)]
+        if let Some(sent) = self.on_next.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            sent();
+        }
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
     }
 
