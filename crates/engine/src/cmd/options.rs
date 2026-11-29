@@ -112,6 +112,14 @@ pub fn record_mode_name(edit: &EditState) -> &'static str {
     }
 }
 
+/// Whether one of the manual punch modes is on: QuickPunch (Options › Punch Recording), TrackPunch
+/// or DestructivePunch. Only these punch audio tracks in and out during playback; in Normal, Loop
+/// and Destructive Record an audio punch is a record range set before recording (Reference Guide
+/// p.772, 796, 833).
+pub fn punches_audio_on_the_fly(edit: &EditState) -> bool {
+    edit.quickpunch || edit.record_mode == "trackpunch" || edit.flag(DESTRUCTIVE_PUNCH)
+}
+
 /// Whether `mode`'s own stored field is on.
 fn mode_on(edit: &EditState, mode: &str) -> bool {
     match mode {
@@ -207,6 +215,18 @@ mod tests {
             }
             // The same command again turns the mode off: Normal.
             assert_eq!(e.execute(id, &json!({})).unwrap()["record_mode"], "normal", "{id}");
+        }
+    }
+
+    /// Audio punches in during playback in the three manual punch modes only (Reference Guide p.833).
+    #[test]
+    fn only_the_punch_modes_punch_audio_on_the_fly() {
+        let mut e = Engine::default();
+        assert!(!punches_audio_on_the_fly(&e.session().edit), "normal");
+        for (id, mode) in MODES {
+            e.execute(id, &json!({"value": true})).unwrap();
+            let punch = matches!(mode, "quickpunch" | "trackpunch" | "destructive_punch");
+            assert_eq!(punches_audio_on_the_fly(&e.session().edit), punch, "{mode}");
         }
     }
 
