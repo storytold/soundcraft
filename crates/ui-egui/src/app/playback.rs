@@ -178,7 +178,8 @@ impl SoundApp {
     /// autosave that plan with the session.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
-        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes });
+        let new_playlists = self.ui.loop_record_new_playlists;
+        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes, new_playlists });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -264,17 +265,21 @@ impl SoundApp {
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
-        let tracks = takes.len().max(1);
+        let tracks = takes.iter().map(|(track, _)| track.0).collect::<std::collections::BTreeSet<_>>().len().max(1);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
             punch: self.punch,
             rate: 0,
             takes: Vec::new(),
+            new_playlists: self.ui.loop_record_new_playlists,
         });
         // A loop take stopped before the middle of its first pass is discarded, as in Pro Tools.
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
+        // Each loop take is a Clip List entry of its own (the playlists hold only some of them).
+        let sources_before = self.engine.session().sources.len();
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        let loop_takes = self.engine.session().sources.len().saturating_sub(sources_before);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -298,7 +303,7 @@ impl SoundApp {
             if ids.is_empty() && loop_audio {
                 crate::localization::text("Loop take discarded: recording stopped before the middle of the first pass").into()
             } else {
-                crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+                crate::localized_format!("Loop-recorded {} take(s)", loop_takes / tracks)
             }
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
@@ -613,6 +618,7 @@ mod tests {
             punch: app.punch,
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            new_playlists: false,
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -628,6 +634,39 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Loop Record goes by Create New Playlists when Loop Recording as it is when recording
+    /// starts: off, the takes stay off the playlists but the last one, on the track's playlist;
+    /// on, each take is also copied to a new playlist. The playlist that was active stays active
+    /// either way, and the status counts the takes (Pro Tools Reference Guide p.800–801).
+    #[test]
+    fn loop_record_follows_the_new_playlists_preference() {
+        for new_playlists in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let dir = std::env::temp_dir().join(format!("soundcraft-loop-pref-{new_playlists}-{}", std::process::id()));
+            let take = dir.join("Audio Files/Take_01.wav");
+            std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let three_passes = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 3 * 4_800]] };
+            std::fs::write(&take, craft_audio::encode(&three_passes, &opts).unwrap()).unwrap();
+            app.ui.loop_record_new_playlists = new_playlists;
+            app.record_start = 48_000;
+            app.punch = Some(Range { start: 48_000, end: 52_800 });
+            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], Some(4_800));
+            // A change while recording is for the next recording.
+            app.ui.loop_record_new_playlists = !new_playlists;
+            app.engine.transport.recording = true;
+            app.finish_recording();
+            let t = app.engine.session().track(track).unwrap();
+            assert_eq!(t.active_playlist, 0, "the main playlist stays active");
+            assert_eq!(t.playlists.len(), if new_playlists { 4 } else { 1 });
+            assert_eq!(t.clips().len(), 1, "the last take, on the main playlist");
+            assert!(app.ui.status.contains('3'), "three takes: {}", app.ui.status);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

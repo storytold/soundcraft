@@ -1723,6 +1723,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Convert Copied Files to Session Format" => "Converter arquivos copiados para o formato da sessão",
         "Convert Imported WAV Files to Broadcast Wave" => "Converter arquivos WAV importados para Broadcast Wave",
         "Create New Playlists when Loop Recording" => "Criar novas playlists na gravação em loop",
+        "Loop Record also copies each take to a new playlist of its track." => {
+            "A gravação em loop também copia cada tomada para uma nova playlist da faixa."
+        }
         "Current Session 5.x to 7.x/9.x" => "Sessão atual 5.x para 7.x/9.x",
         "Current Session 7.x/9.x to 5.x" => "Sessão atual 7.x/9.x para 5.x",
         "Current Session Fold Down" => "Downmix da sessão atual",
