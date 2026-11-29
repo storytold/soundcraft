@@ -234,3 +234,35 @@ fn while_waiting_the_transport_reports_the_start_point_the_pass_will_start_at() 
     let at = h.state().position();
     assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");
 }
+
+/// Stop and Record again in one frame (a script, or two quick keys): the new wait needs a new
+/// event. A note played during the cancelled wait does not start it.
+#[test]
+fn a_wait_cancelled_and_armed_again_in_one_frame_waits_for_a_new_event() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, true, false));
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(feed.ports().assign("Keys"), &[0x90, 60, 100]);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.state_mut().run("transport.record_ready", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "still waiting: {}", h.state().ui.status);
+    play(&mut h, "Keys", &[0x90, 62, 100]);
+    assert_eq!(state(&mut h), (false, false, true), "a new note starts it");
+}
+
+/// With Wait for Note on, F12 and Ctrl+Space (Cmd+Space) wait for the note too: the Record
+/// button's tooltip does not promise that they record at once.
+#[test]
+fn the_record_tooltip_says_the_keys_wait_too_with_wait_for_note_on() {
+    let (mut h, _) = armed();
+    h.get_by_label("Record Ready (record at once: F12 or Ctrl+Space)");
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Record Ready (F12 or Ctrl+Space too, with Wait for Note on)");
+    key(&mut h, Key::F12);
+    assert_eq!(state(&mut h), (true, true, false), "F12 waits");
+}

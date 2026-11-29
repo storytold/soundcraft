@@ -604,13 +604,16 @@ pub(crate) fn wait_for_note_tip() -> &'static str {
 }
 
 /// The Record buttons' tooltip: they arm the transport; the keys that record at once on `os` (asked
-/// at runtime, as the shortcuts do, so the web build in a Mac browser names Cmd+Space).
-pub(crate) fn record_tip(os: egui::os::OperatingSystem) -> &'static str {
+/// at runtime, as the shortcuts do, so the web build in a Mac browser names Cmd+Space). When the
+/// pass waits for a note (`waits`), the keys wait too.
+pub(crate) fn record_tip(os: egui::os::OperatingSystem, waits: bool) -> &'static str {
     // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-    if os == egui::os::OperatingSystem::Mac {
-        crate::localization::text("Record Ready (record at once: F12 or Cmd+Space)")
-    } else {
-        crate::localization::text("Record Ready (record at once: F12 or Ctrl+Space)")
+    let mac = os == egui::os::OperatingSystem::Mac;
+    match (mac, waits) {
+        (true, false) => crate::localization::text("Record Ready (record at once: F12 or Cmd+Space)"),
+        (false, false) => crate::localization::text("Record Ready (record at once: F12 or Ctrl+Space)"),
+        (true, true) => crate::localization::text("Record Ready (F12 or Cmd+Space too, with Wait for Note on)"),
+        (false, true) => crate::localization::text("Record Ready (F12 or Ctrl+Space too, with Wait for Note on)"),
     }
 }
 
@@ -648,7 +651,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 key(ui.painter(), r, &resp, if record_lit { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // Its state for assistive technology holds while the button flashes.
-                let tip = record_tip(ui.ctx().os());
+                let tip = record_tip(ui.ctx().os(), app.pass_waits_for_note());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, record_on, tip));
                 let resp = resp.on_hover_text(tip);
                 if let Some(why) = app.record_hint() {

@@ -203,6 +203,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Reconnect audio device" => "Reconectar dispositivo de áudio",
         "Record Ready (record at once: F12 or Cmd+Space)" => "Pronto para gravar (gravar já: F12 ou Cmd+Espaço)",
         "Record Ready (record at once: F12 or Ctrl+Space)" => "Pronto para gravar (gravar já: F12 ou Ctrl+Espaço)",
+        "Record Ready (F12 or Cmd+Space too, with Wait for Note on)" => "Pronto para gravar (com Aguardar nota, F12 ou Cmd+Espaço também esperam)",
+        "Record Ready (F12 or Ctrl+Space too, with Wait for Note on)" => "Pronto para gravar (com Aguardar nota, F12 ou Ctrl+Espaço também esperam)",
         "Recover" => "Recuperar",
         "Recover Unsaved Work" => "Recuperar trabalho não salvo",
         "Reduce motion" => "Reduzir animações",

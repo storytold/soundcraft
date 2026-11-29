@@ -798,6 +798,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Record Enable" => "启用录音",
         "Record Ready (record at once: F12 or Cmd+Space)" => "录音就绪（立即录音：F12 或 Cmd+Space）",
         "Record Ready (record at once: F12 or Ctrl+Space)" => "录音就绪（立即录音：F12 或 Ctrl+Space）",
+        "Record Ready (F12 or Cmd+Space too, with Wait for Note on)" => "录音就绪（等待音符：F12 或 Cmd+Space 也先等待）",
+        "Record Ready (F12 or Ctrl+Space too, with Wait for Note on)" => "录音就绪（等待音符：F12 或 Ctrl+Space 也先等待）",
         "Record Ready cancelled: {cause} {then}" => "录音就绪已取消：{cause} {then}",
         "Record enable for {}" => "{} 的录音启用",
         "Recorded {} clip(s)" => "已录制 {} 个片段",

@@ -96,6 +96,15 @@ impl SoundApp {
         }
     }
 
+    /// Forget an event an earlier wait noted, and stop waiting until the next frame sets the
+    /// inputs again. Not on the way into a pass: the audio engine holds the events from the
+    /// one that starts it until the pass has begun from it (see `start_on_note`).
+    pub(super) fn forget_waited_note(&mut self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().stop_waiting();
+        }
+    }
+
     /// The inputs whose events start the pass: for each channel, the open ports
     /// ([`soundcraft_mix::midi_port_bit`]) a record-enabled MIDI or instrument track takes it from,
     /// and the kinds of message the MIDI Input Filter lets into the take. `None` when no open

@@ -125,6 +125,9 @@ impl SoundApp {
             return;
         }
         self.engine.transport.record_ready = true;
+        // Wait for Note: the wait this arms needs an event of its own, not one an earlier,
+        // cancelled wait noted (Stop and Record again can come in one frame).
+        self.forget_waited_note();
         log::info!("Record Ready on");
         self.ui.status = crate::localization::text(RECORD_READY).into();
     }
