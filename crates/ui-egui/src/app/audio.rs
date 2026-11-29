@@ -261,10 +261,15 @@ mod tests {
     }
 
     #[test]
-    fn a_misbehaving_plugin_cannot_stick_a_surround_meter() {
+    fn a_misbehaving_plugin_cannot_stick_a_meter() {
         let mut d = MeterDisplay::default();
-        feed_meter(&mut d, [0.0, 0.0], &[0.0, 0.0, f32::NAN, f32::INFINITY], 0.0, 0.05);
-        assert!(d.level.iter().all(|v| *v == 0.0) && !d.clip);
+        // Non-finite readings on the stereo pair and past it read as silence, not as a clip.
+        feed_meter(&mut d, [f32::NAN, f32::INFINITY], &[f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY], 0.0, 0.05);
+        assert!(d.level.iter().chain(&d.hold).all(|v| *v == 0.0) && !d.clip, "{d:?}");
+        // And the next good reading shows on every channel.
+        feed_meter(&mut d, [0.5, 0.4], &[0.5, 0.4, 0.3, 0.2], 0.0, 0.05);
+        assert_eq!(d.level.get(..4), Some(&[0.5, 0.4, 0.3, 0.2][..]));
+        assert_eq!(d.hold.get(..4), Some(&[0.5, 0.4, 0.3, 0.2][..]));
     }
 }
 
