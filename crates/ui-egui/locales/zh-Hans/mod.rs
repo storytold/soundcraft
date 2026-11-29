@@ -534,6 +534,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop Playback (Cmd+Shift+L)" => "循环播放 (Cmd+Shift+L)",
         "Loop Record" => "循环录音",
         "Loop Until End of Session or Next Clip" => "循环至会话结束或下一个片段",
+        "Loop take discarded: recording stopped before the middle of the first pass" => "已丢弃循环录音版本：录音在第一遍过半之前就停止了",
         "Loop-recorded {} take(s)" => "循环录制的 {} 个版本",
         "Loop..." => "循环...",
         "Low Latency Monitoring" => "低延迟监听",
