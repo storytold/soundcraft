@@ -487,6 +487,8 @@ mod tests {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"format": "mono"})).unwrap();
         engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 8, "format": "stereo"})).unwrap();
+        // Outputs 17-18 have a path of their default name (as I/O Setup's Default makes it).
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Out 17-18", "first_channel": 16, "format": "stereo"})).unwrap();
         let id = engine.session().tracks.first().unwrap().id;
         let app = SoundApp::new(engine, None, Services::default());
         let mut ready = false;
@@ -519,7 +521,7 @@ mod tests {
         // The first input named ADAT 1 is the 15th; the routes stay numbered and named as before.
         assert_eq!(pick("Choose input", "adat 1").input, super::Route::Hardware("In 15".into()));
         assert_eq!(pick("Choose output", "phones").output, super::Route::Hardware("Cue".into()), "the path on channels 9-10 is found by their name");
-        // A default pair is named too: outputs 17-18 are ADAT 3-4, and choosing it makes its path.
+        // A path of a pair's default name is found by its channels' names too: outputs 17-18 are ADAT 3-4.
         assert_eq!(pick("Choose output", "adat 3").output, super::Route::Hardware("Out 17-18".into()));
     }
 
