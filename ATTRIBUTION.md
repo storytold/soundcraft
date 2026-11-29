@@ -8,9 +8,10 @@ Assets must be original, public domain (CC0) or permissively licensed. See `AGEN
 
 ## Icons
 
-All UI icons (tools, transport, track buttons) are drawn procedurally in
-`crates/ui-egui/src/icons.rs` by the SoundCraft contributors (MIT OR Apache-2.0). No UI icon image
-files are used. The app icon (`assets/app-icon/`, a singing nightingale drawn as original SVG by
+The editing, transport and track icons are drawn procedurally in
+`crates/ui-egui/src/icons.rs` by the SoundCraft contributors (MIT OR Apache-2.0).
+The optional Wingman launcher uses the original GridCraft artwork listed below.
+The app icon (`assets/app-icon/`, a singing nightingale drawn as original SVG by
 the SoundCraft contributors) is listed under Files below.
 
 ## Audio
@@ -48,6 +49,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 
 | Path | Author | Source | License |
 |---|---|---|---|
+| `vendor/craft-wingman/artcraft-ai-256.png` | CommanderTurtle | [GridCraft Wingman ribbon artwork](https://github.com/CommanderTurtle/gridcraft/blob/42556202b3bd204026cf4aab34e146a66fc9d376/assets/wingman/artcraft-ai-256.png) | MIT OR Apache-2.0 (see [Wingman notices](vendor/craft-wingman/NOTICE)) |
 | `docs/brand/artcraft-logo.svg` | ArtCraft Team | ArtCraft brand assets | ArtCraft brand terms (`docs/brand/LICENSE-brand.txt`) |
 | `docs/brand/artcraft-logo.png` | ArtCraft Team | ArtCraft brand assets | ArtCraft brand terms |
 | `docs/brand/artcraft-logo-white.svg` | ArtCraft Team | ArtCraft brand assets | ArtCraft brand terms |
