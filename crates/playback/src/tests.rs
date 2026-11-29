@@ -290,6 +290,28 @@ fn a_lost_or_stalled_device_is_reported_once() {
 }
 
 #[test]
+fn underruns_and_late_callbacks_are_counted_until_taken() {
+    use std::time::Duration;
+    let f = Fault::default();
+    let error = |kind| cpal::Error::with_message(kind, "test");
+    f.note_stream_error(&error(cpal::ErrorKind::Xrun));
+    f.note_stream_error(&error(cpal::ErrorKind::Xrun));
+    // 512 frames at 48 kHz last 10.67 ms.
+    f.note_callback(Duration::from_millis(4), 512, 48_000.0);
+    f.note_callback(Duration::from_millis(16), 512, 48_000.0);
+    f.note_callback(Duration::from_millis(2), 512, 48_000.0);
+    let h = f.health();
+    assert_eq!(h, AudioHealth { callbacks: 3, xruns: 2, late_callbacks: 1, worst_load: 1.5 });
+    assert!(!f.gone.load(Ordering::Relaxed), "an underrun is not a lost device");
+    assert_eq!(f.take_health(), h);
+    assert_eq!(f.health(), AudioHealth::default());
+    f.note_callback(Duration::from_millis(2), 512, 48_000.0);
+    assert_eq!(f.health().callbacks, 1);
+    f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable));
+    assert!(f.gone.load(Ordering::Relaxed));
+}
+
+#[test]
 fn audio_state_plays_and_stops_at_end() {
     let s = Arc::new(soundcraft_model::Session::default());
     let shared = Arc::new(Shared {
