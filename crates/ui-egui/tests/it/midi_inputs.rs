@@ -272,8 +272,11 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
     h.state_mut().midi_inputs.as_mut().unwrap().rescan();
     arm(&mut h, synth, true);
+    let live = |h: &Harness<'_, SoundApp>| h.state().midi_inputs.as_ref().unwrap().feed().live();
+    assert!(!live(&h), "no device, window closed: no live MIDI");
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
+    assert!(live(&h), "the audio engine plays what the open window sends");
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
@@ -281,6 +284,7 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     h.run_steps(3);
     h.state_mut().ui.show_midi_keyboard = false;
     h.run_steps(3);
+    assert!(!live(&h));
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
