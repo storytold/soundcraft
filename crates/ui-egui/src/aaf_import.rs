@@ -187,6 +187,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if let Some(error)=&state.error { ui.colored_label(ui.visuals().error_fg_color,error); }
             ui.separator();
             let preview=state.preview.clone();
+            let embedded=preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
@@ -194,7 +195,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label("Type: AAF • external PCM WAV");
+                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else {"Type: AAF • external PCM WAV"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));
@@ -204,6 +205,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Media Options").strong());
+                        if embedded {
+                            ui.label(crate::localization::text("Copy selected edit ranges when saving"));
+                            ui.small(crate::localization::text("Each embedded clip includes the samples used in the edit, with no extra handles."));
+                        } else {
                         ui.label("Locate source WAV files in:");
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
                         if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
@@ -213,6 +218,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label("Copy full sources when saving");
                         ui.small("Save the session before moving or removing original files.");
                         ui.small("All available handles are retained. Sources are not consolidated or trimmed.");
+                        }
                     });
                     ui.add_space(8.0);
                     ui.group(|ui| {
@@ -225,7 +231,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced.");
+                    if embedded { ui.small(crate::localization::text("Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
@@ -243,7 +249,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                 for (i,t) in tracks.iter().enumerate() {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
-                                    let label=format!("{} ({})",name,if t["channels"].as_u64()==Some(2){"Stereo"}else{"Mono"});
+                                    let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>"Mono",Some(2)=>"Stereo",Some(_)=>"Multichannel",None=>"Unspecified"});
                                     if let Some(on)=state.selected.get_mut(i){ui.checkbox(on,label);}else{ui.label(label);}
                                     ui.label(t["clips"].to_string());ui.label("New Track");ui.end_row();
                                 }
@@ -279,7 +285,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ctx,
             |ui| {
                 ui.heading("Session data imported");
-                ui.label(format!("{} new tracks • {} complete sources", report["tracks"].as_array().map_or(0, Vec::len), report["sources"]));
+                ui.label(format!("{} new tracks • {} audio sources", report["tracks"].as_array().map_or(0, Vec::len), report["sources"]));
                 ui.label("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.button("Go to first imported clip").clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
@@ -313,7 +319,8 @@ fn composition_choices(error: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let (name, rest) = entry.split_once("\", \"")?;
             let id = rest.split('"').next()?;
-            id.starts_with("urn:smpte:umid:").then(|| (name.to_string(), id.to_string()))
+            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())))
+                .then(|| (name.to_string(), id.to_string()))
         })
         .collect()
 }

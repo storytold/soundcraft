@@ -1,0 +1,276 @@
+//! Map a seekable AAF preview onto editable SoundCraft tracks. Only selected edit windows
+//! enter the session pool. The caller commits the completely built session in one undo step.
+use super::{bad, selection};
+use crate::Result;
+use craft_aaf::{
+    aaf::preview::Preview,
+    model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain, ticks_to_units},
+    time::Tick,
+};
+use serde_json::{Value, json};
+use soundcraft_interchange::{Imported, Rational, Report};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Source, SourceAudio, SourceId, Track, TrackId, TrackKind};
+use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
+use std::{collections::HashMap, sync::Arc};
+
+struct Opened {
+    preview: Preview,
+    token: Value,
+    warnings: Vec<String>,
+}
+
+fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
+    let (file, path) = crate::io::open_aaf(path, media_dir)?;
+    let meta = file.metadata().map_err(|e| bad(e.to_string()))?;
+    let modified = meta.modified().map_err(|e| bad(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
+    let modified_ns = match modified {
+        Ok(value) => value.as_nanos().to_string(),
+        Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
+    };
+    let mut report = craft_aaf::Report::default();
+    let preview = match Preview::open(file, &Default::default(), &mut report) {
+        Ok(reader) => reader,
+        Err(_) if meta.len() <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    if !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
+        return Ok(None);
+    }
+    let mut warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
+    warnings.push(
+        "Embedded edits are copied with no extra handles. Sound transitions use equal-power fades. Pan, plugins and varying gain are bypassed."
+            .into(),
+    );
+    Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
+}
+
+fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Composition> {
+    if let [only] = doc.compositions.as_slice()
+        && id.is_none()
+    {
+        return Ok(only);
+    }
+    if let Some(c) = doc.compositions.iter().find(|c| id.is_some() && c.aaf_mob_id.as_deref() == id) {
+        return Ok(c);
+    }
+    let choices: Vec<_> = doc.compositions.iter().filter_map(|c| Some((&c.name, c.aaf_mob_id.as_ref()?))).collect();
+    Err(bad(format!("Choose exactly one composition by MobID: {choices:?}")))
+}
+
+fn session(c: &Composition) -> Result<Session> {
+    let sr = SampleRate::new(c.sample_rate).map_err(|e| bad(e.to_string()))?;
+    let mut s = Session::new(&c.name, sr);
+    s.frame_rate = FrameRate::ALL
+        .into_iter()
+        .find(|r| {
+            let (n, d) = r.rational();
+            i128::from(n) * i128::from(c.rate.den) == i128::from(d) * i128::from(c.rate.num) && r.is_drop() == c.drop
+        })
+        .ok_or_else(|| bad("unsupported composition frame rate"))?;
+    s.timecode_start = Rational(c.start_tc.checked_mul(c.rate.den).ok_or_else(|| bad("timecode overflow"))?, c.rate.num)
+        .samples(c.sample_rate)
+        .map_err(|e| bad(e.to_string()))?;
+    Ok(s)
+}
+
+pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Option<Value>> {
+    let Some(mut opened) = open(path, dir)? else { return Ok(None) };
+    let doc = opened.preview.document();
+    let c = composition(doc, id)?;
+    let s = session(c)?;
+    opened.token["composition"] = json!(c.aaf_mob_id);
+    let tracks: Vec<_> = c
+        .tracks
+        .iter()
+        .filter(|t| t.kind == CKind::Sound)
+        .enumerate()
+        .map(|(index, t)| {
+            let clips = t.items.iter().filter_map(|i| if let CItem::Clip(cl) = i { Some(cl) } else { None });
+            let channels = clips.clone().filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| doc.sources[l.index].channels).max();
+            json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count()})
+        })
+        .collect();
+    Ok(Some(
+        json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
+        "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":(0..doc.sources.len()).filter(|i| opened.preview.is_embedded(*i)).count(),"warnings":opened.warnings}),
+    ))
+}
+
+struct Leaf {
+    index: usize,
+    first: i64,
+    gain: f64,
+}
+fn samples(t: Tick, rate: u32) -> i64 {
+    ticks_to_units(t, i64::from(rate), 1).0
+}
+
+fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
+    let mut clip = outer;
+    let mut first = 0i64;
+    let mut gain = 1.0;
+    for _ in 0..=16 {
+        first = first.checked_add(samples(clip.start, rate)).ok_or_else(|| bad("source offset overflow"))?;
+        if let Some(Gain::Constant(g)) = clip.gain {
+            gain *= g;
+        }
+        let src = &doc.sources[clip.source];
+        let Some(n) = src.nested else { return Ok(Leaf { index: clip.source, first, gain }) };
+        let [track] = doc.nested[n].tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
+        let [CItem::Clip(inner)] = track.items.as_slice() else { return Err(bad("nested sequence needs multiple edits or gaps")) };
+        if track.kind != CKind::Sound || first < 0 || first.checked_add(samples(outer.len, rate)).is_none_or(|end| end > samples(inner.len, rate)) {
+            return Err(bad("edit outside nested sound slot"));
+        }
+        clip = inner;
+    }
+    Err(bad("too many nested compositions"))
+}
+
+pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
+    let path = token["path"].as_str().ok_or_else(|| bad("missing AAF path"))?;
+    let dir = params["media_dir"].as_str().ok_or_else(|| bad("missing media folder"))?;
+    let mut opened = open(path, dir)?.ok_or_else(|| bad("embedded AAF changed since analysis"))?;
+    let c = composition(opened.preview.document(), token["composition"].as_str())?;
+    opened.token["composition"] = json!(c.aaf_mob_id);
+    if *token != opened.token {
+        return Err(bad("AAF changed since analysis; analyze it again"));
+    }
+    let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
+    let selected = selection(params, tracks.len())?;
+    let mut builder = Builder { reader: &opened.preview, session: session(c)?, windows: HashMap::new(), samples: 0 };
+    for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
+        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
+    }
+    // Validate all selected edits and the aggregate pool size before reading audio.
+    for (&(index, first, len), &id) in &builder.windows {
+        let buffer = builder.decode(index, first as u64, len as u64)?;
+        builder.session.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
+    }
+    Ok(Imported { session: builder.session, report: Report { warnings: opened.warnings, handles: Vec::new() } })
+}
+
+struct Builder<'a> {
+    reader: &'a Preview,
+    session: Session,
+    windows: HashMap<(usize, i64, i64), SourceId>,
+    samples: u64,
+}
+impl Builder<'_> {
+    fn track(&mut self, t: &CTrack) -> Result<()> {
+        let sr = self.session.sample_rate.hz();
+        let mut pos = Tick::ZERO;
+        let mut clips = Vec::new();
+        let mut channels = None;
+        for (i, item) in t.items.iter().enumerate() {
+            let delta = if matches!(item, CItem::Transition(_)) { -item.len().0 } else { item.len().0 };
+            let end = Tick(pos.0.checked_add(delta).ok_or_else(|| bad("timeline overflow"))?);
+            let start = samples(pos, sr);
+            let stop = samples(end, sr);
+            if !(0..=MAX_POSITION).contains(&stop) {
+                return Err(bad("timeline outside supported range"));
+            }
+            if let CItem::Clip(c) = item {
+                let l = leaf(self.reader.document(), c, sr)?;
+                let src = &self.reader.document().sources[l.index];
+                let len = stop - start;
+                let layout = match src.channels {
+                    1 => ChannelFormat::Mono,
+                    2 => ChannelFormat::Stereo,
+                    _ => return Err(bad("unsupported channel layout")),
+                };
+                if channels.replace(layout).is_some_and(|old| old != layout) {
+                    return Err(bad("mixed channel layouts on track"));
+                }
+                let id = self.window(&l, len)?;
+                let mut clip = Clip::audio(ClipId(self.session.alloc()), &c.name, id, 0, start, len);
+                if !l.gain.is_finite() || l.gain < 0.0 {
+                    return Err(bad("invalid clip gain"));
+                }
+                clip.muted = l.gain == 0.0;
+                if l.gain > 0.0 {
+                    clip.gain_db = (20.0 * l.gain.log10()) as f32;
+                }
+                let fade = |at: Option<&CItem>| match at {
+                    Some(CItem::Transition(tr)) => samples(tr.len, sr),
+                    _ => 0,
+                };
+                clip.fade_in.len = fade(i.checked_sub(1).and_then(|n| t.items.get(n)));
+                clip.fade_out.len = fade(t.items.get(i + 1));
+                if clip.fade_in.len > len || clip.fade_out.len > len {
+                    return Err(bad("transition exceeds clip duration"));
+                }
+                clips.push(clip);
+            }
+            pos = end;
+        }
+        let mut track = Track::new(
+            TrackId(self.session.alloc()),
+            &t.name,
+            TrackKind::Audio,
+            channels.unwrap_or(ChannelFormat::Mono),
+            self.session.next_track_color(),
+        );
+        track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips = clips;
+        self.session.tracks.push(track);
+        Ok(())
+    }
+
+    fn window(&mut self, l: &Leaf, len: i64) -> Result<SourceId> {
+        let key = (l.index, l.first, len);
+        if let Some(&id) = self.windows.get(&key) {
+            return Ok(id);
+        }
+        let s = &self.reader.document().sources[l.index];
+        let pcm = self.reader.pcm(l.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
+        let frames = u64::try_from(len).ok().filter(|n| *n > 0).ok_or_else(|| bad("empty edit"))?;
+        let first = u64::try_from(l.first).map_err(|_| bad("negative source offset"))?;
+        if first.checked_add(frames).is_none_or(|end| end > pcm.frames) || s.sample_rate != self.session.sample_rate.hz() {
+            return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
+        }
+        let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
+        self.samples = self
+            .samples
+            .checked_add(frames * u64::from(channels))
+            .filter(|v| *v <= 1 << 27)
+            .ok_or_else(|| bad("selected edits exceed 512 MiB of decoded audio; select fewer tracks"))?;
+        let id = SourceId(self.session.alloc());
+        self.session.sources.push(Source {
+            id,
+            name: format!("{}-{}", s.name, first),
+            path: String::new(),
+            channels,
+            frames,
+            sample_rate: s.sample_rate,
+            format: FileFormat::Wav,
+            time_reference: 0,
+            unsaved: true,
+        });
+        self.windows.insert(key, id);
+        Ok(id)
+    }
+    fn decode(&self, index: usize, first: u64, frames: u64) -> Result<craft_audio::AudioBuffer> {
+        let s = &self.reader.document().sources[index];
+        let pcm = self.reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
+        let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
+        let file_channels = u16::try_from(s.file_channels).map_err(|_| bad("unsupported file channels"))?;
+        let mut buffer = craft_audio::AudioBuffer::new(s.sample_rate, channels, frames as usize);
+        let mut done = 0;
+        while done < frames {
+            let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
+            let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
+            self.reader.copy_pcm(index, first + done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
+            if !wav.len().is_multiple_of(2) {
+                wav.push(0);
+            }
+            let (_, chunk) = craft_audio::decode(&wav, Some("wav")).map_err(|e| bad(e.to_string()))?;
+            for (i, dest) in buffer.channels.iter_mut().enumerate() {
+                let input = s.channel.map_or(i, |c| c as usize);
+                let values =
+                    chunk.channels.get(input).filter(|v| v.len() == count as usize).ok_or_else(|| bad("invalid PCM channel or frame count"))?;
+                dest[done as usize..(done + count) as usize].copy_from_slice(values);
+            }
+            done += count;
+        }
+        Ok(buffer)
+    }
+}
