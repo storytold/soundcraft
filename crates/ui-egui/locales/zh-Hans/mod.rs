@@ -1218,6 +1218,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Voice for {}" => "{} 的声部",
         "Voice: dyn plays the track, off makes it inactive" => "声部：dyn 播放该轨道，off 使其变为非活动",
         "Volume" => "音量",
+        "Wait for Note" => "等待音符",
+        "Wait for Note: Record from stop waits, and the first MIDI event you play starts the pass at the start point" => "等待音符：从停止状态录音时先等待，你演奏的第一个 MIDI 事件将从起始点开始本轮录音",
         "Waveform" => "波形",
         "Waveform Zoom" => "波形缩放",
         "Waveform zoom in (Cmd+Alt+])" => "波形放大 (Cmd+Alt+])",
