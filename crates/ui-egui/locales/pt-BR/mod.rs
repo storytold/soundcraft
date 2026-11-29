@@ -1628,6 +1628,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop take discarded: recording stopped before the middle of the first pass" => {
             "Tomada em loop descartada: a gravação parou antes do meio da primeira passagem"
         }
+        "Loop take not placed: its recorded file could not be read" => "Tomada em loop não colocada: o arquivo gravado não pôde ser lido",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
