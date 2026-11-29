@@ -3,7 +3,7 @@
 
 use super::routing::route_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
-use super::{SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2};
+use super::{SoundApp, Tokens, TrackId, TrackKind, db_text, json, pan_knob, pan_text, pos2, surround_panned, text_toggle, track_fader, vec2};
 
 /// Open the Output window on `track`, or close it when it already shows that track.
 pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
@@ -105,8 +105,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
+                let (level, record) = (app.engine.fader_db(&track), app.engine.on_record_level(&track));
+                if let Some(db) = track_fader(ui, fr, level, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
+                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level });
                     // The strip's merge key: one undo step for a drag, whichever fader it uses.
                     let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
                 }
@@ -118,8 +119,8 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.scope_id().with(("output_volume_value", doc, id.0)),
                     Readout {
                         name: &format!("{name} output volume"),
-                        display: &db_text(track.mixer.volume_db),
-                        edit_initial: &format!("{:.1}", track.mixer.volume_db),
+                        display: &db_text(level),
+                        edit_initial: &format!("{level:.1}"),
                         parse: parse_db,
                         reset: 0.0,
                     },
@@ -321,5 +322,76 @@ mod tests {
             assert_eq!(h.state().ui.output_window, None, "{command} closes it");
             assert!(h.query_by_label("Kick output level").is_none(), "{command}: the window is gone");
         }
+    }
+
+    /// Whether a record-red cap face is painted inside `rect`.
+    fn red_cap_in(h: &Harness<'_, SoundApp>, rect: egui::Rect) -> bool {
+        let rec = Tokens::current().rec;
+        h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == rec && rect.expand(1.0).contains_rect(r.rect)))
+    }
+
+    fn slider_db(h: &Harness<'_, SoundApp>, label: &str) -> f64 {
+        use egui_kittest::kittest::NodeT;
+        h.get_by_label(label).accesskit_node().numeric_value().unwrap()
+    }
+
+    /// Pro Tools p.783–784: a record-enabled audio track's fader shows and sets its record level
+    /// and is red, in the Mix window and in the Edit window's Output window; disarmed, it is back
+    /// on the play level. With Link Record and Play Faders on, arming changes nothing.
+    #[test]
+    fn an_armed_tracks_faders_show_the_record_level_in_red() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
+        h.get_by_label("Output window for Kick").click();
+        h.run_steps(2);
+        let fader = h.get_by_label("Kick output level").rect();
+        assert!(!red_cap_in(&h, fader), "a disarmed fader is not red");
+
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(red_cap_in(&h, fader), "the armed fader is red");
+        drag(&mut h, fader.center(), -40.0);
+        let record = slider_db(&h, "Kick output level");
+        assert!(record > -6.0 + 0.5, "the drag raised the record level: {record}");
+        assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "the play level stayed");
+
+        h.state_mut().run("window.mix", json!({})).unwrap();
+        h.run_steps(3);
+        let strip = h.get_by_label("Kick level").rect();
+        assert!(red_cap_in(&h, strip), "the Mix window's fader is red too");
+        assert!((slider_db(&h, "Kick level") - record).abs() < 0.01, "and on the record level");
+
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.run_steps(2);
+        assert!(!red_cap_in(&h, strip), "disarmed, the fader is no longer red");
+        assert_eq!(slider_db(&h, "Kick level"), -6.0, "and is back on the play level");
+
+        h.state_mut().run("ui.link_record_play_faders", json!({"value": true})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(!red_cap_in(&h, strip), "linked faders do not switch to a record level");
+        assert_eq!(slider_db(&h, "Kick level"), -6.0);
+    }
+
+    /// Touch automation is written from the play level only: a fader on its record level sets the
+    /// monitor level, so a pass on an armed track writes no volume points (Pro Tools p.1585).
+    #[test]
+    fn an_armed_fader_writes_no_volume_automation() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "write"})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+        h.state_mut().engine.transport.playing = true;
+        h.run_steps(4);
+        let points = |h: &Harness<'_, SoundApp>| {
+            h.state().engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+        };
+        assert_eq!(points(&h), 0, "armed: nothing written");
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        assert!(points(&h) > 0, "disarmed, Write mode writes the play level");
     }
 }

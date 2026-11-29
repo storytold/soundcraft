@@ -31,7 +31,7 @@ impl SoundApp {
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc());
+            p.update_session(self.engine.audio_session_arc());
             p.play(from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
@@ -351,7 +351,9 @@ impl SoundApp {
                     M::Latch | M::TouchLatch => touched_now || self.touched.contains(&t.id),
                     _ => false,
                 };
-                write.then_some((t.id, t.mixer.volume_db))
+                // A fader on its record level sets the monitor level, not the automated play
+                // level: Pro Tools writes automation during playback (p.1585, p.146).
+                (write && !self.engine.on_record_level(t)).then_some((t.id, t.mixer.volume_db))
             })
             .collect();
         let send_writes: Vec<(TrackId, usize, f32)> = self

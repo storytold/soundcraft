@@ -10,7 +10,15 @@ use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLO
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("mix.volume", "Set Volume", [], None, "{tracks?, db: -144..12 | delta_db}", has_selection, volume),
+        cmd!(
+            "mix.volume",
+            "Set Volume",
+            [],
+            None,
+            "{tracks?, db: -144..12 | delta_db, level?: fader|play|record (default fader: the record level of a record-enabled audio track unless Link Record and Play Faders is on)}",
+            has_selection,
+            volume
+        ),
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
         cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
@@ -243,6 +251,32 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if abs.is_none() && delta.is_none() {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
     }
+    // Which of an audio track's two levels moves (Pro Tools p.783): by default the one its fader
+    // shows, the record level while it is record-enabled. Linked faders have one level.
+    let linked = e.link_record_play_faders();
+    let level = match p.get("level") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) if l == "fader" => None,
+        Some(Value::String(l)) if l == "play" => Some(false),
+        Some(Value::String(l)) if l == "record" => Some(true),
+        Some(other) => return Err(bad("mix.volume", format!("`level` must be \"fader\", \"play\" or \"record\", not {other}"))),
+    };
+    let on_record = |tr: &soundcraft_model::Track| match level {
+        None => crate::record_level::uses_record_level(tr, linked),
+        Some(record) => record && !linked && tr.kind == soundcraft_model::TrackKind::Audio,
+    };
+    let get = |s: &Session, t: TrackId| {
+        s.track(t).map(|tr| if on_record(tr) { (crate::record_level::record_volume_db(s, tr), true) } else { (tr.mixer.volume_db, false) })
+    };
+    let set = |s: &mut Session, t: TrackId, db: f32| match get(s, t) {
+        Some((_, true)) => crate::record_level::set_record_volume_db(s, t, db),
+        Some((_, false)) => {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.volume_db = db;
+            }
+        }
+        None => {}
+    };
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
     // to play at +12 with nothing to show it.
@@ -259,8 +293,9 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         if done.contains(t) {
             continue;
         }
-        done.extend(grouped_ids(s, *t, "volume"));
-        let cur = s.track(*t).map_or(0.0, |tr| tr.mixer.volume_db);
+        let group = grouped_ids(s, *t, "volume");
+        done.extend(&group);
+        let cur = get(s, *t).map_or(0.0, |(db, _)| db);
         let new = match (abs, delta) {
             (Some(a), _) => a as f32,
             (None, Some(d)) => cur + d as f32,
@@ -268,11 +303,18 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         let new = if new.is_finite() { fader(new) } else { cur };
         let d = new - cur;
-        set_grouped(s, *t, "volume", |tr| tr.mixer.volume_db = if tr.id == *t { new } else { fader(tr.mixer.volume_db + d) });
+        // Each sibling moves the level its own fader shows by the same amount.
+        for id in group {
+            let Some((db, _)) = get(s, id) else { continue };
+            set(s, id, if id == *t { new } else { fader(db + d) });
+        }
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
-    let volumes: Vec<Value> = tracks.iter().filter_map(|t| s.track(*t)).map(|tr| json!({"track": tr.id.0, "db": tr.mixer.volume_db})).collect();
+    let volumes: Vec<Value> = tracks
+        .iter()
+        .filter_map(|t| get(s, *t).map(|(db, record)| json!({"track": t.0, "db": db, "level": if record { "record" } else { "play" }})))
+        .collect();
     Ok(json!({"tracks": tracks.len(), "volumes": volumes, "clamped": clamped.get()}))
 }
 

@@ -544,9 +544,9 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({})).unwrap();
         let track = e.session().tracks[0].id;
+        e.execute("mix.volume", &json!({"tracks": [track.0], "db": -6.0})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
         e.execute("mix.input_monitor", &json!({"tracks": [track.0], "value": true})).unwrap();
-        e.execute("mix.volume", &json!({"tracks": [track.0], "db": -6.0})).unwrap();
         let mut autosave = Autosave::create(&root, "Live inputs").unwrap();
         autosave.write(e.session(), None, None).unwrap();
         drop(autosave);

@@ -61,6 +61,11 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         "hidden": t.hidden, "inactive": t.inactive, "view": t.view, "height": t.height.label(),
         "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": l.param.label(), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
     });
+    // An audio track's record level and the level its fader is on now (Pro Tools p.783).
+    if t.kind == soundcraft_model::TrackKind::Audio {
+        v["record_volume_db"] = json!(crate::record_level::record_volume_db(e.session(), t));
+        v["fader_level"] = json!(if e.on_record_level(t) { "record" } else { "play" });
+    }
     if let Some(i) = &t.instrument {
         v["instrument"] = json!(i.plugin);
     }

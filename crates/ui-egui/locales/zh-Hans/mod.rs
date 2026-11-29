@@ -513,6 +513,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Light" => "浅色",
         "Linear" => "线性",
         "Linear..." => "线性...",
+        "Link Record and Play Faders" => "链接录音与播放推子",
         "Link Timeline and Edit Selection" => "链接时间线与编辑选区",
         "Link Track and Edit Selection" => "链接轨道与编辑选区",
         "List CLAP Plugins" => "列出 CLAP 插件",
