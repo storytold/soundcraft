@@ -72,6 +72,7 @@ mod midi;
 mod offline;
 mod pan;
 mod routing;
+mod send_automation;
 mod strip;
 mod threads;
 
@@ -417,7 +418,7 @@ impl MixEngine {
         }
         for b in &s.busses {
             let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new() });
+            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
             bus.fmt = b.format;
             if bus.buf.len() != n {
                 bus.buf = vec![vec![0.0; mb]; n];
@@ -444,7 +445,7 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
-        // Phase 1: independent strips (audio, instrument, MIDI) in parallel.
+        // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
@@ -509,6 +510,7 @@ impl MixEngine {
         }
         self.ensure_synced(s);
         for b in self.busses.values_mut() {
+            b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -583,9 +585,11 @@ impl MixEngine {
             let ch = st.buf.len();
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
+                st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -623,6 +627,7 @@ impl MixEngine {
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(self.master_wait(s, t), ch);
             self.route_strip(s, t, &mut st, pos, frames);
             self.strips.insert(t.id, st);
@@ -729,24 +734,48 @@ impl MixEngine {
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if snd.mute || strip.muted {
+            if strip.muted {
+                continue;
+            }
+            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            let clock = age.clock(pos);
+            // As in Pro Tools, a send goes to a bus or to an output path, in that path's width.
+            let Some((dst, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+            else {
+                continue;
+            };
+            // Send pan and mute automation is read on bus sends (docs/send-automation.md); a send
+            // to an output path keeps its static controls.
+            let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
+            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
+            if mute.is_none() && snd.mute {
                 continue;
             }
             let lvl = send_level(t, i, snd.level_db, pos);
             let gain = db_to_gain(lvl);
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
             if gain <= 0.0 {
                 continue;
             }
-            // As in Pro Tools, a send goes to a bus or to an output path, in that path's width.
-            let Some((dst, dst_fmt)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical) else {
+            if let Some(dst_age) = dst_age {
+                dst_age.include(age);
+            }
+            let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
+                .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
+                .flatten();
+            if let Some(pan) = pan {
+                send_automation::apply_mono_stereo(src, frames, dst, gain, law, clock, pan, mute);
                 continue;
-            };
+            }
             // Mono sends use the send's own pan; stereo sends go straight to L/R.
             let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
             let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &PanSpec { stereo, surround }, law);
-            apply_matrix(src, frames, dst, &m, gain);
+            if let Some(mute) = mute {
+                send_automation::apply_gated(src, frames, dst, &m, gain, clock, mute);
+            } else {
+                apply_matrix(src, frames, dst, &m, gain);
+            }
         }
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) if strip.out_extra.len > 0 => {
@@ -762,9 +791,13 @@ impl MixEngine {
             }
             _ => &strip.buf,
         };
-        let Some((dst, dst_fmt)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical) else {
+        let Some((dst, dst_fmt, dst_age)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+        else {
             return;
         };
+        if let Some(dst_age) = dst_age {
+            dst_age.include(strip.send_post_age.delayed(strip.out_extra.len));
+        }
         let mut start = 0;
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
@@ -784,10 +817,11 @@ fn is_live(t: &Track) -> bool {
     !(t.kind == TrackKind::Master || t.inactive || t.kind == TrackKind::Vca)
 }
 
-/// The buffers a track output or send to `route` mixes into, and their format: the main mix (also
-/// for the main path by name), a bus, or a named output path's hardware channels. `None` when there
-/// is nowhere to play it: no route, a missing bus or path, a path that does not fit the device, or
-/// offline rendering (no hardware channels).
+/// The buffers a track output or send to `route` mixes into, their format, and for a bus its
+/// signal age (which bus send automation reads by): the main mix (also for the main path by name),
+/// a bus, or a named output path's hardware channels. `None` when there is nowhere to play it: no
+/// route, a missing bus or path, a path that does not fit the device, or offline rendering (no
+/// hardware channels).
 fn destination<'a>(
     s: &Session,
     route: &Route,
@@ -795,18 +829,18 @@ fn destination<'a>(
     main_fmt: ChannelFormat,
     busses: &'a mut HashMap<BusId, BusBuf>,
     physical: &'a mut [Vec<f32>],
-) -> Option<(&'a mut [Vec<f32>], ChannelFormat)> {
+) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<&'a mut send_automation::SignalAge>)> {
     match route {
-        Route::Main => Some((main, main_fmt)),
-        Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt)),
-        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt)),
+        Route::Main => Some((main, main_fmt, None)),
+        Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt, None)),
+        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt, Some(&mut d.age))),
         Route::Hardware(name) => {
             if physical.is_empty() {
                 return None;
             }
             let path = s.outputs.iter().find(|path| path.name.eq_ignore_ascii_case(name))?;
             let channels = fitted_channels(path, physical.len())?;
-            Some((&mut physical[channels], path.format))
+            Some((&mut physical[channels], path.format, None))
         }
         _ => None,
     }
@@ -901,3 +935,6 @@ mod click;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod send_age_tests;
