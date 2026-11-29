@@ -345,6 +345,18 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{name} (not connected)" => "{name} (ei kytketty)",
         "Updated by ArtCraft Launcher." => "Päivittää ArtCraft Launcher.",
         "Report a problem" => "Ilmoita ongelmasta",
+        "Folder path" => "Kansion polku",
+        "File path" => "Tiedostopolku",
+        "The device runs only at {} samples." => "Laite toimii vain {} näytteellä.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "Laite sallii {}–{} näytettä; se käyttää oletuspuskuriaan, {} näytettä."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => "Laite sallii {}–{} näytettä; se käyttää oletuspuskuriaan.",
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "Laite ei hyväksynyt {} näytettä; se käyttää oletuspuskuriaan, {} näytettä."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => "Laite ei hyväksynyt {} näytettä; se käyttää oletuspuskuriaan.",
+        "The device runs at {} samples, not {}." => "Laite toimii {} näytteellä, ei {}.",
         _ => return menu_translate(source),
     })
 }
@@ -1510,7 +1522,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Snare Snappy" => "Virvelin terävyys",
         "Snare Tune" => "Virvelin viritys",
         "Spread" => "Levitys",
-        "Strip" => "Poista",
+        "Strip" => "Kanava",
         "SubHarm" => "AliHarm",
         "SubSynth" => "AliSynth",
         "Subharmonic" => "Aliharmoninen",
@@ -1742,6 +1754,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "English" => "Englanti",
         "Portuguese (Brazil)" => "Portugali (Brasilia)",
         "Finnish" => "Suomi",
+        "French" => "Ranska",
+        "Spanish" => "Espanja",
+        "Simplified Chinese" => "Kiina (yksinkertaistettu)",
         "key:Space" => "Välilyönti",
         "key:Up" => "Ylänuoli",
         "key:Down" => "Alanuoli",
