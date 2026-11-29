@@ -86,14 +86,12 @@ impl SoundApp {
             p.stop();
         }
         if self.engine.transport.recording {
-            // Nothing was played inside a pass stopped during its count-off: what the keys did
-            // meanwhile goes (Pro Tools Reference Guide p. 788: the transport never started).
+            // Nothing was played inside a pass stopped during its count-off: what the input and
+            // the keys took in meanwhile goes (Pro Tools Reference Guide p. 788: the transport
+            // never started).
             self.finish_pass(!counted_pass);
         }
         self.end_countoff();
-        if counted_pass {
-            self.ui.status = crate::localization::text("Stopped during the count-off: nothing was recorded.").into();
-        }
         self.sim = None;
         self.sim_countoff = 0;
         self.play_loop = None;
@@ -438,10 +436,11 @@ impl SoundApp {
         self.finish_pass(true);
     }
 
-    /// [`Self::finish_recording`]; without `keep_midi` the MIDI of the pass is thrown away, once
-    /// the audio engine has written it down, instead of becoming clips (a pass stopped during its
-    /// count-off).
-    fn finish_pass(&mut self, keep_midi: bool) {
+    /// [`Self::finish_recording`]; without `keep` the pass is thrown away (one stopped during its
+    /// count-off): its audio takes are deleted instead of placed, its MIDI goes once the audio
+    /// engine has written it down, no undo step is made, and the status line says nothing was
+    /// recorded.
+    fn finish_pass(&mut self, keep: bool) {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -463,6 +462,20 @@ impl SoundApp {
             (Some(r), _) => r.finish(),
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
+        };
+        // The input was armed before the output started counting off, so it can be past its skip
+        // while the count-off still runs: a discarded pass's takes can hold audio, and go.
+        let takes = if keep {
+            takes
+        } else {
+            for (_, path) in &takes {
+                if let Err(e) = std::fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!("recording: cannot remove the discarded take {}: {e}", path.display());
+                }
+            }
+            Vec::new()
         };
         let midi_confirmed = self.await_midi_capture(midi_pass);
         // Where the pass ended: the audio engine's own position is the freshest.
@@ -492,12 +505,15 @@ impl SoundApp {
         // keys still down are held to the end of the loop (the take is reported as incomplete).
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
-        let (midi_clips, midi_problem) = if keep_midi {
-            self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind)
-        } else {
+        if !keep {
             self.discard_midi_take();
-            (0, None)
-        };
+            if let Some(p) = problem {
+                log::warn!("recording (discarded pass): {p}");
+            }
+            self.ui.status = crate::localization::text("Stopped during the count-off: nothing was recorded.").into();
+            return;
+        }
+        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
         } else if ids.is_empty() && midi_clips == 0 {
@@ -1075,6 +1091,43 @@ mod tests {
             assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.", "{case}");
             assert!(app.midi_take.is_empty() && app.midi_take_inputs.is_empty(), "{case}");
         }
+    }
+
+    /// Stop during the count-off of an audio pass: the input was armed before the output started
+    /// counting off, so its take can already hold audio. That take makes no clip and no undo step,
+    /// its file goes, and the status line says nothing was recorded.
+    #[test]
+    fn stop_during_an_audio_count_off_places_no_take_and_removes_its_file() {
+        let mut app = armed("audio");
+        let track = app.engine.session().tracks[0].id;
+        app.run("options.countoff", json!({"value": true})).unwrap();
+        // What the input took in once past its skip, while the output still counted off.
+        let take = std::env::temp_dir().join(format!("soundcraft-countoff-stop-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        let undo = app.engine.undo_label().map(str::to_owned);
+        // The pass as `start_recording` sets it up with an input: no audio engine runs here.
+        let countoff = app.countoff_for(0, true);
+        assert!(countoff.is_some());
+        app.engine.transport.recording = true;
+        app.record_start = 0;
+        app.start_play_counted(0, None, None, countoff);
+        app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+        assert!(app.countoff_left() > 0, "counting off");
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        let left = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(placed, 0, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_label().map(str::to_owned), undo);
+        assert!(!left, "the take file is removed");
+        assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.");
+        assert!(!app.engine.transport.recording && !app.is_playing() && app.take_plan.is_none());
     }
 
     /// A device lost during a count-off joins the other side's loss into one message only until
