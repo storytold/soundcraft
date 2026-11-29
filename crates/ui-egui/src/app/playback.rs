@@ -46,8 +46,10 @@ impl SoundApp {
     fn start_play_counted(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>, countoff: Option<CountOff>) {
         // Record Ready holds only while stopped: any start ends it (a record pass has left it already).
         self.leave_record_ready();
-        // A loss that cancelled it is no longer this transport's: a later loss gets its own message.
+        // A loss that cancelled it, or stopped an earlier count-off, is no longer this transport's:
+        // a later loss gets its own message.
         self.record_ready_lost = None;
+        self.countoff_lost = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
             p.play_counted(from, end, looped, countoff);
@@ -84,7 +86,9 @@ impl SoundApp {
             p.stop();
         }
         if self.engine.transport.recording {
-            self.finish_recording();
+            // Nothing was played inside a pass stopped during its count-off: what the keys did
+            // meanwhile goes (Pro Tools Reference Guide p. 788: the transport never started).
+            self.finish_pass(!counted_pass);
         }
         self.end_countoff();
         if counted_pass {
@@ -431,6 +435,13 @@ impl SoundApp {
     /// Ends recording, clears the punch state and places the recorded takes
     /// (from the recorder or the take plan when the recorder is already gone).
     fn finish_recording(&mut self) {
+        self.finish_pass(true);
+    }
+
+    /// [`Self::finish_recording`]; without `keep_midi` the MIDI of the pass is thrown away, once
+    /// the audio engine has written it down, instead of becoming clips (a pass stopped during its
+    /// count-off).
+    fn finish_pass(&mut self, keep_midi: bool) {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -481,7 +492,12 @@ impl SoundApp {
         // keys still down are held to the end of the loop (the take is reported as incomplete).
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
-        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
+        let (midi_clips, midi_problem) = if keep_midi {
+            self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind)
+        } else {
+            self.discard_midi_take();
+            (0, None)
+        };
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
         } else if ids.is_empty() && midi_clips == 0 {
@@ -1030,6 +1046,74 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.record_ready());
         assert_eq!(app.engine.session().edit.selection, punch);
+    }
+
+    /// Stop during the count-off of a Loop Record pass or a punch with pre-roll: a key held
+    /// through the count-off (written down just before the start) makes no clip and no undo step,
+    /// and nothing of the pass is left for the next one.
+    #[test]
+    fn stop_during_a_loop_or_punch_count_off_records_no_midi_and_leaves_no_undo_step() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        for (loop_record, pre_roll) in [(true, false), (false, true)] {
+            let mut app = armed("instrument");
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            app.run("options.countoff", json!({"value": true})).unwrap();
+            app.run("edit.select", json!({"start": 96_000, "end": 192_000})).unwrap();
+            app.run("options.loop_record", json!({"value": loop_record})).unwrap();
+            app.run("options.pre_post_roll", json!({"value": pre_roll})).unwrap();
+            let undo = app.engine.undo_label().map(str::to_owned);
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.engine.transport.recording && app.countoff_left() > 0, "loop {loop_record}: counting off");
+            let start = app.record_start;
+            app.midi_take.push(RecordedMidi { at: start - 1, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            let case = format!("loop {loop_record}, pre-roll {pre_roll}: {}", app.ui.status);
+            assert_eq!(app.engine.session().tracks[0].clips().len(), 0, "{case}");
+            assert_eq!(app.engine.undo_label().map(str::to_owned), undo, "{case}");
+            assert_eq!(app.ui.status, "Stopped during the count-off: nothing was recorded.", "{case}");
+            assert!(app.midi_take.is_empty() && app.midi_take_inputs.is_empty(), "{case}");
+        }
+    }
+
+    /// A device lost during a count-off joins the other side's loss into one message only until
+    /// the transport starts again or the devices reopen: a later pass's loss is its own.
+    #[test]
+    fn a_count_off_loss_is_forgotten_once_the_transport_starts_or_the_devices_reopen() {
+        for boundary in ["transport.play", "reconnect"] {
+            let mut app = armed("instrument");
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            app.run("options.countoff", json!({"value": true})).unwrap();
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.countoff_loss(true, "“Speakers” is unavailable", THEN).is_some(), "{boundary}");
+            app.stop_play();
+            app.run("options.countoff", json!({"value": false})).unwrap();
+            if boundary == "reconnect" {
+                app.reconnect_audio();
+            } else {
+                app.run(boundary, json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert!(app.is_playing(), "{boundary}");
+            }
+            assert_eq!(app.countoff_loss(false, "“Mic” is unavailable", THEN), None, "{boundary}");
+        }
+    }
+
+    /// The input lost during a count-off before playback alone: playback goes on (it needs no
+    /// input) and the status line says the input is gone, not that the count-off stopped.
+    #[test]
+    fn an_input_lost_during_a_play_count_off_does_not_say_the_count_off_stopped() {
+        let mut app = armed("audio");
+        app.run("mix.record_arm", json!({"value": false})).unwrap();
+        app.run("options.countoff", json!({"value": true})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.countoff_left() > 0 && !app.engine.transport.recording);
+        app.input_trouble(soundcraft_playback::record::Trouble::Device("“Mic” is unavailable".into()));
+        assert!(app.is_playing() && app.countoff_left() > 0, "the count-off and playback go on");
+        assert!(app.ui.status.starts_with("Audio input: “Mic” is unavailable"), "{}", app.ui.status);
     }
 
     /// Record again and Stop end Record Ready with a message, never an empty status line.

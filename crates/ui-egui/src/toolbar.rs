@@ -692,6 +692,10 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         Some((bar, of)) => crate::localized_format!("bar {bar}/{bars}", bar = bar, bars = of),
         None => crate::localized_format!("{bars} bars", bars = bars),
     };
+    // The readout as assistive technology reads it: what it shows.
+    let readout = Rect::from_min_max(pos2(co.max.x + 2.0, co.min.y), pos2(r.max.x - 4.0, co.max.y));
+    ui.interact(readout, ui.scope_id().with("countoff_bars"), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &bars_text));
     ui.painter().text(pos2(r.max.x - 8.0, co.center().y), Align2::RIGHT_CENTER, bars_text, mono(11.0), t.counter_text);
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, crate::localization::text("Meter"), regular(11.0), t.counter_label);
     ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 32.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);

@@ -30,6 +30,7 @@ impl SoundApp {
         self.lost_output = None;
         self.lost_input = None;
         self.record_ready_lost = None;
+        self.countoff_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
         player.locate(at);
@@ -118,8 +119,8 @@ impl SoundApp {
 
     /// The message for a device lost during a count-off (`counting`), or a moment after a loss
     /// stopped one (the input and output of one device go a few milliseconds apart, in either
-    /// order): the transport never rolled, so nothing was recorded, and every device lost is
-    /// named. `None` when no count-off is concerned.
+    /// order, with nothing started or reopened in between): the transport never rolled, so nothing
+    /// was recorded, and every device lost is named. `None` when no count-off is concerned.
     pub(super) fn countoff_loss(&mut self, counting: bool, cause: &str, then: &str) -> Option<String> {
         let earlier = self.countoff_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
         if !counting && earlier.is_none() {
@@ -154,7 +155,6 @@ impl SoundApp {
     /// as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
-        let counting = self.countoff_left() > 0;
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
@@ -164,6 +164,13 @@ impl SoundApp {
             }
             return;
         };
+        self.input_trouble(trouble);
+    }
+
+    /// The input device or the disk failed (`trouble`): stop a take, keeping it, and say so.
+    pub(super) fn input_trouble(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
+        let counting = self.countoff_left() > 0;
         if recording {
             self.stop_play();
         }
@@ -175,7 +182,8 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again."), false),
         };
-        let counted = if device { self.countoff_loss(counting, &what, then) } else { None };
+        // Only a record pass's count-off stops for the input: playback alone needs none.
+        let counted = if device { self.countoff_loss(counting && recording, &what, then) } else { None };
         let status = if let Some(stopped) = counted {
             stopped
         } else if recording {
@@ -202,6 +210,7 @@ impl SoundApp {
         self.lost_output = None;
         self.lost_input = None;
         self.record_ready_lost = None;
+        self.countoff_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
         self.player = Some(player);

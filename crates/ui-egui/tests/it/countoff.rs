@@ -219,3 +219,19 @@ fn with_the_click_off_the_count_off_waits_and_says_the_click_is_off() {
     assert!(counting_off(&mut h));
     assert!(h.state().ui.status.contains("the click is off"), "{}", h.state().ui.status);
 }
+
+/// The Edit toolbar's count-off readout is there for assistive technology too: the bars it counts
+/// off, and while it runs the bar being counted, as it shows them.
+#[test]
+fn the_toolbar_count_off_readout_is_exposed_to_assistive_technology() {
+    let mut h = counting();
+    h.get_by_label("2 bars");
+    click(&mut h, "transport.record_ready");
+    click(&mut h, "transport.play");
+    h.get_by_label("bar 1/2");
+    wait(&mut h, 2.5);
+    h.get_by_label("bar 2/2");
+    wait(&mut h, 2.0);
+    assert!(!counting_off(&mut h));
+    h.get_by_label("2 bars");
+}

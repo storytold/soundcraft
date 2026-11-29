@@ -85,6 +85,18 @@ impl SoundApp {
         self.midi_inputs.as_ref()?.feed().stopped_at(pass?)
     }
 
+    /// Throw away the MIDI of the pass that ended: what the audio engine wrote down for it, and
+    /// the inputs it listened to, so that none of it reaches the next pass.
+    pub(crate) fn discard_midi_take(&mut self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().take_recorded(&mut self.midi_take);
+            m.feed().take_recorded_lost();
+        }
+        self.midi_take.clear();
+        self.midi_take_lost = 0;
+        self.midi_take_inputs.clear();
+    }
+
     /// Turn the MIDI played during the pass into clips on the MIDI and instrument tracks that
     /// were record-enabled when it started, and on those only: the same tracks the end of the
     /// pass waited for ([`Self::end_midi_pass`]). `with_audio`: audio takes of this pass already
