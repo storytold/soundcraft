@@ -67,8 +67,9 @@ the track's instrument, with the transport stopped or running.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
 Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
-across the keys. It counts as a MIDI device called *MIDI Keyboard*, so a record pass takes what it
-plays even when no device is connected.
+across the keys. It counts as a MIDI device called *MIDI Keyboard* while it is open, so the
+instrument is heard and a record pass takes what it plays even when no device is connected.
+Closing the window ends the notes it holds.
 
 The window also plays from the computer keyboard while its **Computer Keyboard** switch is on (it
 is on when the window opens; **Shift+K** opens and closes the window). The switch is lit while it

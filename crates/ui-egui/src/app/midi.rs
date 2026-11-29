@@ -129,6 +129,11 @@ impl SoundApp {
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
     /// are plugged in or removed. Collects what is played while recording.
     pub(crate) fn service_midi(&mut self, now: f64) {
+        // The window's keys play live while it is open, with or without a device (#1752). When it
+        // closes, the audio thread lets go of what is still held (`drop_midi`).
+        if let Some(m) = &self.midi_inputs {
+            m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
+        }
         let Some(p) = &self.player else { return };
         match &mut self.midi_inputs {
             None => {
