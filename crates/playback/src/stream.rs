@@ -1,5 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
-use super::{Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -65,10 +65,14 @@ where
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::device_shares_stream_clock(device);
+    #[cfg(not(target_arch = "wasm32"))]
+    let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = std::time::Instant::now();
             guard.output_latency.observe(crate::latency::output_report(info));
             state.callback_at = Some(std::time::Instant::now());
             state.playback_clock = crate::latency::playback_clock(info, device_latency, shared_clock);
@@ -80,6 +84,8 @@ where
                     *o = T::from_sample(*x);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            failed.note_callback(started.elapsed(), data.len() / frame, rate);
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
@@ -89,8 +95,8 @@ where
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
+            gone.note_stream_error(&e);
             if devices::stream_lost(&e) {
-                gone.gone.store(true, Ordering::Relaxed);
                 lost.output_latency.lose();
             }
             log::warn!("audio stream error: {e}");
