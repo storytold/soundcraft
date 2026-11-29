@@ -71,10 +71,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
   `IAudioClient` in exclusive mode at their device format (every channel, the session's rate where
   the device takes it), event-driven (`soundcraft-wasapi-host`); a refused open says why and never
-  falls back to shared mode. A WASAPI pass that delivers no frames, or exact digital silence while
-  the endpoint's device format and Windows' mix format differ, is reported as such instead of
-  plain success; a track whose input lies beyond the open input's channels is refused instead of
-  recording another channel. `audio.health` reports the input. Hardware runs: see the PR.
+  falls back to shared mode, and a chosen device that is missing is not replaced by the default
+  (the status names it). A WASAPI pass that delivers no frames, or in Shared mode exact digital
+  silence while the endpoint's device format and Windows' mix format differ, is reported as such
+  instead of plain success; a track whose input lies beyond the open input's channels is refused
+  instead of recording another channel. The control method `audio.health` reports the input.
+  Hardware runs: see the PR.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

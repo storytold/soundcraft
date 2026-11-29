@@ -316,7 +316,12 @@ pub struct SoundApp {
     record_start: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
-    recorder_failed: bool,
+    /// Why the audio input did not open, or was lost: it is not opened again until the devices
+    /// are reopened, and Record gives this reason.
+    input_error: Option<String>,
+    /// When a device loss last stopped a recording (uptime), and what was lost: the other side of
+    /// the same interface, lost a moment later, is named beside it ([`SoundApp::device_lost`]).
+    record_loss: Option<(f64, String)>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

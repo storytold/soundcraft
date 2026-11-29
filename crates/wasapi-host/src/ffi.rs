@@ -85,6 +85,7 @@ pub(crate) fn hr_name(hr: HRESULT) -> String {
         (AUDCLNT_E_DEVICE_IN_USE, "AUDCLNT_E_DEVICE_IN_USE"),
         (AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, "AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED"),
         (AUDCLNT_E_DEVICE_INVALIDATED, "AUDCLNT_E_DEVICE_INVALIDATED"),
+        (HRESULT(crate::AUDCLNT_E_RESOURCES_INVALIDATED as i32), "AUDCLNT_E_RESOURCES_INVALIDATED"),
         (HRESULT(1), "S_FALSE"),
     ];
     let name = known.iter().find(|(k, _)| *k == hr).map_or("", |(_, n)| n);
@@ -361,7 +362,7 @@ fn start(id: &str, rate: Option<u32>, mode: Mode) -> Result<(Opened, Event), Ope
 }
 
 fn stream_error(e: &windows::core::Error) -> StreamError {
-    StreamError { gone: e.code() == AUDCLNT_E_DEVICE_INVALIDATED, message: e.to_string() }
+    StreamError { gone: crate::is_device_gone(e.code().0 as u32), message: e.to_string() }
 }
 
 /// The thread's MMCSS "Pro Audio" registration, reverted when dropped.

@@ -201,15 +201,38 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
 
 /// The named output (or input) device of `host`, else its default device.
 pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
-    if let Some(want) = name {
-        let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
-            .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
-        if found.is_some() {
-            return found;
+    chosen_device(host, name, output, false).ok().flatten()
+}
+
+/// The named output (or input) device of `host`; with no name, its default device. A named
+/// device that is missing is replaced by the default, except when `exclusive`: then the error
+/// says the chosen device is missing (see [`choose`]).
+pub(crate) fn chosen_device(host: &cpal::Host, name: Option<&str>, output: bool, exclusive: bool) -> Result<Option<cpal::Device>, String> {
+    let found = name.and_then(|want| {
+        if output { host.output_devices().ok() } else { host.input_devices().ok() }
+            .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)))
+    });
+    choose(name, found, exclusive, || if output { host.default_output_device() } else { host.default_input_device() })
+}
+
+/// The device to open when `want` names one (`found` is it, when it is there): it, or with no
+/// name the default. A missing named device falls back to the default in shared mode, as it
+/// always has; in exclusive mode it does not. Exclusive mode takes a device away from every
+/// other application, so it opens only a device the user chose. As in the reference DAW, whose
+/// Playback Engine asks for a new device when the chosen one is unavailable rather than taking
+/// another, the error names the chosen device and how to get it back.
+pub(crate) fn choose<D>(want: Option<&str>, found: Option<D>, exclusive: bool, default: impl FnOnce() -> Option<D>) -> Result<Option<D>, String> {
+    match (want, found) {
+        (_, Some(d)) => Ok(Some(d)),
+        (Some(want), None) if exclusive => Err(format!(
+            "“{want}” is not available. In Exclusive mode only the chosen device opens: connect it, then use Reconnect audio device in Setup › Playback Engine, or choose another device."
+        )),
+        (Some(want), None) => {
+            log::warn!("audio device `{want}` is not available; using the default");
+            Ok(default())
         }
-        log::warn!("audio device `{want}` is not available; using the default");
+        (None, None) => Ok(default()),
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -444,6 +467,19 @@ mod tests {
         }
         assert_eq!(WasapiMode::parse("Exclusive"), Some(WasapiMode::Exclusive));
         assert_eq!(WasapiMode::parse("raw"), None);
+    }
+
+    /// A missing chosen device falls back to the default in shared mode only: exclusive mode
+    /// never takes a device the user did not choose away from other applications, and says the
+    /// chosen one is missing. With no device chosen, the default is the choice in both modes.
+    #[test]
+    fn exclusive_mode_opens_only_the_chosen_device() {
+        let default = || Some("NVIDIA HDA");
+        assert_eq!(choose(Some("Model 12"), None, false, default), Ok(Some("NVIDIA HDA")));
+        let missing = choose(Some("Model 12"), None::<&str>, true, default).unwrap_err();
+        assert!(missing.starts_with("“Model 12” is not available."), "{missing}");
+        assert_eq!(choose(Some("Model 12"), Some("Model 12"), true, default), Ok(Some("Model 12")));
+        assert_eq!(choose(None, None, true, default), Ok(Some("NVIDIA HDA")), "the default chosen");
     }
 
     #[test]

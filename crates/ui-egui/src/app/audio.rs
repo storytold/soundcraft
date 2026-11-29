@@ -26,7 +26,8 @@ impl SoundApp {
         }
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
-        self.recorder_failed = false;
+        self.input_error = None;
+        self.record_loss = None;
         // An output open in exclusive mode holds its device: close it before the new one opens.
         if self.player.as_ref().is_some_and(|p| p.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)) {
             self.player = None;
@@ -48,7 +49,7 @@ impl SoundApp {
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
-        if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
+        if self.recorder.is_some() || self.input_error.is_some() || self.player.is_none() {
             return;
         }
         let mut cfg = self.ui.audio.clone();
@@ -57,7 +58,12 @@ impl SoundApp {
         if cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive && cfg.sample_rate.is_none() {
             cfg.sample_rate = self.player.as_ref().filter(|p| !p.silent).map(|p| p.device_rate);
         }
-        match soundcraft_playback::record::Recorder::open_with(&cfg) {
+        self.input_opened(soundcraft_playback::record::Recorder::open_with(&cfg));
+    }
+
+    /// Keep the input that opened, or why it did not.
+    pub(crate) fn input_opened(&mut self, opened: Result<soundcraft_playback::record::Recorder, String>) {
+        match opened {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
@@ -65,8 +71,11 @@ impl SoundApp {
                 self.recorder = Some(r);
             }
             Err(e) => {
-                self.recorder_failed = true;
+                // The host's reason (a device that refused exclusive mode, a missing device) is
+                // logged, shown now, and given again when Record is refused for it.
+                log::warn!("audio input: {e}");
                 self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
+                self.input_error = Some(e);
             }
         }
     }
@@ -94,13 +103,31 @@ impl SoundApp {
         if recording || playing {
             self.stop_play();
         }
-        self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
-        } else if playing {
+        let otherwise = if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
+        self.device_lost(&cause, then, recording, otherwise);
+    }
+
+    /// Say that a device is lost, as `cause` says. A loss that stops a recording says the take is
+    /// kept. The input and output of one interface go a moment apart, in either order: the side
+    /// that follows within two seconds keeps that message and is named beside the first, rather
+    /// than replacing it. Any other loss says `otherwise`.
+    pub(crate) fn device_lost(&mut self, cause: &str, then: &str, recording: bool, otherwise: String) {
+        let earlier = self.record_loss.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
+        let lost = match (recording, earlier) {
+            (false, None) => {
+                self.ui.status = otherwise;
+                return;
+            }
+            (_, Some(earlier)) if earlier != cause => format!("{earlier}; {cause}"),
+            (_, Some(earlier)) => earlier,
+            (true, None) => cause.to_owned(),
+        };
+        self.ui.status = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = lost, then = then);
+        self.record_loss = Some((self.uptime, lost));
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -122,8 +149,11 @@ impl SoundApp {
         let (what, then) = match trouble {
             Trouble::Device(what) => {
                 self.recorder = None;
-                self.recorder_failed = true;
-                (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
+                self.input_error = Some(what.clone());
+                let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
+                let otherwise = crate::localized_format!("Audio input: {what} {then}", what = what, then = then);
+                self.device_lost(&what, then, recording, otherwise);
+                return;
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
@@ -144,7 +174,8 @@ impl SoundApp {
             p.close_editors();
         }
         self.recorder = None;
-        self.recorder_failed = false;
+        self.input_error = None;
+        self.record_loss = None;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
         self.note_open_error(&player);

@@ -34,8 +34,9 @@ pub(crate) fn read_formats(device: &cpal::Device, input: &mut InputInfo) {
 }
 
 /// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode at its device
-/// format (`cfg`'s rate, else the session's, first). When the device refuses, the player runs the
-/// silent clock and `open_error` says why; it never falls back to shared mode.
+/// format (`cfg`'s rate, else the session's, first). When the device refuses, or the chosen device
+/// is missing, the player runs the silent clock and `open_error` says why; it never falls back to
+/// shared mode or to the default device.
 pub(crate) fn open_player(
     host: &cpal::Host,
     shared: Arc<Shared>,
@@ -47,9 +48,11 @@ pub(crate) fn open_player(
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let fault = Arc::new(Fault::default());
-    let opened = match devices::device(host, cfg.output.as_deref(), true) {
-        Some(device) => open_stream(&device, rate, (rx, gtx), &shared, session, &fault),
-        None => Err("no output device".to_string()),
+    // Only the chosen device: a missing one is not replaced by the default (see `devices::choose`).
+    let opened = match devices::chosen_device(host, cfg.output.as_deref(), true, true) {
+        Ok(Some(device)) => open_stream(&device, rate, (rx, gtx), &shared, session, &fault),
+        Ok(None) => Err("no output device".to_string()),
+        Err(e) => Err(e),
     };
     match opened {
         Ok((stream, name)) => {

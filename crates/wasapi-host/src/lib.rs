@@ -119,9 +119,21 @@ impl std::error::Error for OpenError {}
 /// Why a running stream stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamError {
-    /// The device went away (`AUDCLNT_E_DEVICE_INVALIDATED`): only a new stream can restore it.
+    /// The device went away ([`is_device_gone`]): only a new stream can restore it.
     pub gone: bool,
     pub message: String,
+}
+
+/// `AUDCLNT_E_DEVICE_INVALIDATED`: the endpoint was unplugged, disabled or removed.
+pub const AUDCLNT_E_DEVICE_INVALIDATED: u32 = 0x8889_0004;
+/// `AUDCLNT_E_RESOURCES_INVALIDATED`: the stream's resources went away with the device; what a
+/// running exclusive stream returns when its USB interface is unplugged.
+pub const AUDCLNT_E_RESOURCES_INVALIDATED: u32 = 0x8889_0026;
+
+/// Whether a running stream's HRESULT means its device is gone, so only a new stream (after the
+/// device is back) can restore it.
+pub fn is_device_gone(hresult: u32) -> bool {
+    matches!(hresult, AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
 }
 
 /// One captured packet, decoded.
@@ -141,6 +153,16 @@ pub struct CaptureBlock<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unplugged interface stops a running exclusive stream with RESOURCES_INVALIDATED (seen
+    /// on a TASCAM Model 12) or DEVICE_INVALIDATED: both are a device gone; a format refusal is not.
+    #[test]
+    fn an_unplug_is_a_device_gone() {
+        assert!(is_device_gone(0x8889_0026), "AUDCLNT_E_RESOURCES_INVALIDATED");
+        assert!(is_device_gone(0x8889_0004), "AUDCLNT_E_DEVICE_INVALIDATED");
+        assert!(!is_device_gone(0x8889_0008), "AUDCLNT_E_UNSUPPORTED_FORMAT");
+        assert!(!is_device_gone(0x8889_000E), "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED");
+    }
 
     /// Only a channel or rate difference between the device and mix formats is the #1942 state;
     /// a different sample type is what the engine converts every day.

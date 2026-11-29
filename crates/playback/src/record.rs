@@ -204,9 +204,10 @@ pub enum PassWarning {
 }
 
 /// The warning for a WASAPI pass that armed takes: one that delivered no frames,
-/// or whose takes are exact zeros while the device and mix formats differ. Real converters always
-/// carry noise, so that is a reliable sign; elsewhere, or with matching formats, a silent take
-/// (a muted or digital source) is not flagged.
+/// or, in shared mode, whose takes are exact zeros while the device and mix formats differ. Real
+/// converters always carry noise, so that is a reliable sign. Elsewhere, with matching formats, or
+/// in exclusive mode (which opens the device format, so exact zeros are inputs with nothing
+/// connected or a source switched off), a silent take is not flagged.
 pub fn pass_warning(input: &InputInfo, pass: &InputPass) -> Option<PassWarning> {
     if input.wasapi_mode.is_none() || pass.takes == 0 {
         return None;
@@ -214,13 +215,18 @@ pub fn pass_warning(input: &InputInfo, pass: &InputPass) -> Option<PassWarning> 
     if pass.frames == 0 {
         return Some(PassWarning::NoFrames);
     }
-    if !input.formats_differ || pass.silent_takes.is_empty() {
+    if input.wasapi_mode != Some(crate::devices::WasapiMode::Shared) || !input.formats_differ || pass.silent_takes.is_empty() {
         return None;
     }
+    Some(PassWarning::DigitalSilence { inputs: silent_inputs(pass) })
+}
+
+/// The input channels (0-based, sorted, once each) whose takes in `pass` were exact zeros.
+pub fn silent_inputs(pass: &InputPass) -> Vec<usize> {
     let mut inputs: Vec<usize> = pass.silent_takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
     inputs.sort_unstable();
     inputs.dedup();
-    Some(PassWarning::DigitalSilence { inputs })
+    inputs
 }
 
 /// The open input stream.
@@ -330,16 +336,19 @@ impl Recorder {
     ///
     /// On WASAPI with Exclusive mode chosen, the input opens exclusively at the endpoint's device
     /// format instead (every channel, at the chosen rate where the device takes it); when the
-    /// device refuses, the error says why and nothing opens.
+    /// device refuses, or the chosen device is missing (the default never opens in its place), the
+    /// error says why and nothing opens.
     #[cfg(not(target_os = "freebsd"))]
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio);
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
-        let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         let host_name = host.id().name().to_string();
+        // Exclusive mode opens only the chosen device, never the default in its place.
+        let exclusive = crate::devices::exclusive_applies(audio.wasapi_mode, &host_name);
+        let device = crate::devices::chosen_device(&host, audio.input.as_deref(), false, exclusive)?.ok_or("no audio input device")?;
+        let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         #[cfg(windows)]
-        if crate::devices::exclusive_applies(audio.wasapi_mode, &host_name) {
+        if exclusive {
             return Recorder::open_exclusive(&device, name, audio.sample_rate);
         }
         // At the chosen rate when the device offers it, so input and output run together: the
@@ -1032,6 +1041,10 @@ mod tests {
             InputPass { takes: 2, callbacks: 300, frames: 144_000, silent_packets: 0, silent_takes: vec![silent(vec![2, 0]), silent(vec![1, 2])] };
         assert_eq!(pass_warning(&wasapi(Shared, true), &pass), Some(PassWarning::DigitalSilence { inputs: vec![0, 1, 2] }));
         assert_eq!(pass_warning(&wasapi(Shared, false), &pass), None, "matching formats: a quiet source");
+        // Exclusive mode opens the device format: exact zeros there are inputs with nothing
+        // connected (or a source switched off), not the shared-mode conversion (#1942 hands-on).
+        assert_eq!(pass_warning(&wasapi(Exclusive, true), &pass), None, "exclusive: silent inputs are normal");
+        assert_eq!(silent_inputs(&pass), vec![0, 1, 2], "named for the log");
         let core_audio = InputInfo { host: "CoreAudio".into(), formats_differ: true, ..InputInfo::default() };
         assert_eq!(pass_warning(&core_audio, &pass), None);
         let heard = InputPass { silent_takes: Vec::new(), ..pass.clone() };
