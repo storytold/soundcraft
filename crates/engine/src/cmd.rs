@@ -22,6 +22,7 @@ mod file;
 mod health;
 mod instrument;
 mod midi;
+pub use midi::note_fits_clip;
 mod mix;
 mod more_util;
 mod options;

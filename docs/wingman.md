@@ -9,3 +9,11 @@ Enable **Preferences → Display → Show Wingman pane**, then open Wingman in t
 - “Trim the selected clip’s end to sample 144,000 and name it ‘Intro’.” Trim follows the current editing mode; Shuffle can shift subsequent clips.
 
 Clip gain changes one clip; fader changes act on the track and follow native mix groups. Breakpoints edit the volume automation lane without changing the static fader. Approved edits enter the same Undo history as manual edits. Wingman reads session structure, not microphone or source audio.
+
+### Compose from an empty session
+
+For example: “Create a stereo synth track and write four bars of chords. Make an Echo bus and an aux return, put a delay on the return, then send the synth to Echo and automate the send level.” Under **Studio tools**, it can look up `track.new`, create an instrument track (the default is `subtractive_synth`), and use the track ID returned to place an empty MIDI region. **Composition** accepts chords and phrases in clip-relative ticks, validates every note before changing the region, and returns sorted note indices through the piano roll. One phrase is one Undo step. Creating a region never overwrites an existing clip.
+
+AudioSuite can process loaded audio clips. A polarity change or duplicate keeps clip gain editable; other offline processes print it into the new audio. Editable clip effects and fades remain on the clip and are applied once.
+
+The conductor edits tempo and meter; the timeline supports named tracks, playlists, moves and fades. The mixer offers built-in instruments and effects with parameter ranges, buses, sends, surround pan and automation. Searches describe the available arguments. Timeline positions use session samples unless a field explicitly says ticks. Source inventory lists media already in the session; recording, external plugin loading, file I/O and hardware configuration remain manual.

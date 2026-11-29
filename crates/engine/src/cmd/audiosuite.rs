@@ -116,19 +116,22 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if !clip.is_audio() {
             continue;
         }
-        let mut audio = soundcraft_mix::render_clips(e.session(), track, clip.range());
-        // Render without the clip's own fades: re-render a copy without fades so they stay editable.
+        // Render just this clip once. Its editable FX, mute and fades stay on the output
+        // clip; gain is printed for processing but stays editable on polarity/copy.
+        let preserve_gain = matches!(name.as_str(), "invert" | "duplicate");
         let mut tmp = e.session().clone();
-        if let Some(c) = tmp.find_clip_mut(id) {
-            c.fade_in = Default::default();
-            c.fade_out = Default::default();
+        let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) else { continue };
+        pl.clips.retain(|c| c.id == id);
+        let Some(c) = pl.clips.first_mut() else { continue };
+        c.muted = false;
+        c.fade_in = Default::default();
+        c.fade_out = Default::default();
+        if preserve_gain {
             c.gain_db = 0.0;
             c.gain_env.clear();
         }
-        if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
-            pl.clips.retain(|c| c.id == id);
-            audio = soundcraft_mix::render_clips(&tmp, track, clip.range());
-        }
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
+        let mut audio = soundcraft_mix::render_clips(&tmp, track, clip.range());
         let srf = sr.as_f64() as f32;
         let out: Vec<Vec<f32>> = match name.as_str() {
             "normalize" => {
@@ -174,7 +177,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.stretch = 1.0;
         // Invert and Duplicate are phase/copy operations. The clip's gain stays a clip gain,
         // the same way its fades stay editable. Other processes bake a new file at unity gain.
-        if !matches!(name.as_str(), "invert" | "duplicate") {
+        if !preserve_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
@@ -287,6 +290,23 @@ mod tests {
         assert!((sample - 0.5).abs() < 1e-3, "duplicate keeps the file level and the clip gain, got {sample}");
     }
 
+    #[test]
+    fn offline_copy_keeps_live_effects_and_reverse_bakes_the_envelope_once() {
+        let (mut e, id) = gained_clip();
+        let track = e.session().tracks[0].id;
+        let range = e.session().find_clip(id).unwrap().1.range();
+        e.execute("clip.effects_set", &json!({"clips":[id],"params":{"gain":-6.0}})).unwrap();
+        let before = soundcraft_mix::render_clips(e.session(), track, range);
+        e.execute("audiosuite.process", &json!({"process":"duplicate","clips":[id]})).unwrap();
+        let copy = soundcraft_mix::render_clips(e.session(), track, range);
+        assert_eq!(before, copy);
+        e.execute("audiosuite.process", &json!({"process":"reverse","clips":[id]})).unwrap();
+        let reversed = soundcraft_mix::render_clips(e.session(), track, range);
+        assert_eq!(before[0].len(), reversed[0].len());
+        for (a, b) in before[0].iter().rev().zip(&reversed[0]) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
     #[test]
     fn shortening_process_clamps_fades_to_the_new_length() {
         let (mut e, id) = gained_clip();

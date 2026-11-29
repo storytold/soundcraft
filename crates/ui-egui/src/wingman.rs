@@ -1,4 +1,6 @@
 //! Narrow views of the live session; mix and clip edits use the native undoable commands.
+mod studio;
+
 use crate::SoundApp;
 use craft_wingman::{Host, Tool, Wingman};
 use serde_json::{Value, json};
@@ -100,6 +102,7 @@ impl Host for SoundApp {
         let mut h = DefaultHasher::new();
         edit.selected_tracks.hash(&mut h);
         edit.selected_clips.hash(&mut h);
+        format!("{:?}:{:?}", edit.edit_mode, edit.grid).hash(&mut h);
         format!("{}:{}:{}:{}:{}", self.doc_epoch, self.engine.revision, edit.selection.start, edit.selection.end, h.finish())
     }
     fn references(&self) -> &'static [&'static str] {
@@ -119,7 +122,7 @@ impl Host for SoundApp {
         }
     }
     fn tools(&self) -> Vec<Tool> {
-        vec![
+        let mut tools = vec![
             Tool::new("session_info", "Read session format, sample rate and current edit range.", schema(&[], &[]), false).section("Session"),
             Tool::new("list_tracks", "List tracks and mixer state, in pages of 40.", schema(&[("offset", integer())], &[]), false).section("Mixer"),
             Tool::new(
@@ -214,9 +217,30 @@ impl Host for SoundApp {
                 true,
             )
             .section("Playlist"),
-        ]
+        ];
+        tools.extend(studio::tools());
+        tools
     }
     fn call(&mut self, name: &str, p: &Value) -> Result<Value, String> {
+        if self.engine.transport.recording
+            && !matches!(
+                name,
+                "find_sound_command"
+                    | "list_sound_plugins"
+                    | "read_piano_roll"
+                    | "read_sound_studio"
+                    | "session_info"
+                    | "list_tracks"
+                    | "list_markers"
+                    | "list_clips"
+                    | "list_volume_envelope"
+            )
+        {
+            return Err("Stop recording before editing the session".into());
+        }
+        if let Some(result) = studio::call(self, name, p) {
+            return result;
+        }
         let s = self.engine.session();
         let skip = offset(p)?;
         let db = |max: f64| p["db"].as_f64().filter(|v| (-144.0..=max).contains(v)).ok_or_else(|| format!("Expected dB from -144 to {max}"));
