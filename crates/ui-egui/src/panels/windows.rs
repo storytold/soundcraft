@@ -453,14 +453,14 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         let down = resp.is_pointer_button_down_on();
         let mut now = if down { under } else { None };
         // A press and release within one pass (a quick click on a slow frame) is a click with the
-        // button already up: play the key until the next pass lets it go. A quick click on the
-        // next pass replaces the kept note (or plays the same key again).
+        // button already up: play the key until the next pass lets it go. A quick click or a
+        // press on the next pass replaces the kept note (or plays the same key again).
         if now.is_none() && (held.is_none() || kept) && resp.clicked() {
             now = under;
             quick = now.is_some();
             ui.ctx().request_repaint();
         }
-        if now != held || (quick && kept) {
+        if now != held || (kept && now.is_some()) {
             if let Some(n) = held {
                 keyboard_send(app, [0x80, n, 0]);
             }
