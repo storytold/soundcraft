@@ -41,6 +41,7 @@ image.workspace = true
 zbus = "5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-wingman = { path = "../../vendor/craft-wingman" }
 craft-update = { workspace = true }
 
 [dev-dependencies]

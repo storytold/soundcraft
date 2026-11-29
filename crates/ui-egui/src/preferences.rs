@@ -170,6 +170,7 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    show_wingman_pane: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
@@ -184,6 +185,7 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            show_wingman_pane: app.ui.show_wingman_pane,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
@@ -243,6 +245,8 @@ enum Control {
     Button(&'static str),
     Radios(&'static str, &'static [&'static str]),
     Theme,
+    #[cfg(not(target_arch = "wasm32"))]
+    Wingman,
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
@@ -259,6 +263,8 @@ impl Control {
             | Self::Value(label, _)
             | Self::Radios(label, _) => label,
             Self::Theme => "UI Theme",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Wingman => "Show Wingman pane",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
@@ -308,6 +314,8 @@ const DISPLAY: &[Section] = &[
             Control::Choice("Language", "English"),
             Control::Check("Default Automatic Naming to English"),
             Control::Theme,
+            #[cfg(not(target_arch = "wasm32"))]
+            Control::Wingman,
             Control::ReduceVisualEffects,
         ],
     },
@@ -873,6 +881,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match action {
         Some(Action::Apply) => {
+            app.ui.show_wingman_pane = draft.show_wingman_pane;
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
@@ -1003,6 +1012,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
     };
     let id = ("preference", page, section, index);
     match control {
+        #[cfg(not(target_arch = "wasm32"))]
+        Control::Wingman => {
+            ui.checkbox(&mut draft.show_wingman_pane, label("Show Wingman pane"));
+        }
         Control::Theme => {
             egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
                 for mode in ThemeMode::ALL {

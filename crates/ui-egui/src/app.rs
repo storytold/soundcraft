@@ -98,6 +98,8 @@ impl SoundApp {
             control_rx: None,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman: Default::default(),
             doc_epoch: 0,
             host_geometry: None,
             last_tick: None,
@@ -347,6 +349,8 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::wingman::show(self, ui);
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),

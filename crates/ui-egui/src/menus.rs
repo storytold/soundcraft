@@ -346,6 +346,10 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if app.ui.show_wingman_pane {
+                        crate::wingman::launcher(app, ui);
+                    }
                     ui.label(egui::RichText::new(title).color(t.text_dim));
                 });
             });
