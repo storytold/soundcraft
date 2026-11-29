@@ -12,12 +12,24 @@
 import { createRequire } from 'node:module'
 import http from 'node:http'
 import { readFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 
 const dir = process.argv[2]
 if (!dir) { console.error('usage: node page-api.mjs <site folder>'); process.exit(2) }
-const rootDir = path.resolve(dir)
+const cwd = path.resolve(process.cwd())
+const tmp = path.resolve(os.tmpdir())
+const rootDir = path.resolve(cwd, dir)
+const inAllowedRoot =
+  rootDir === cwd ||
+  rootDir.startsWith(cwd + path.sep) ||
+  rootDir === tmp ||
+  rootDir.startsWith(tmp + path.sep)
+if (!inAllowedRoot) {
+  console.error('site folder must be inside the current working directory or system temp directory')
+  process.exit(2)
+}
 const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep
 const require = createRequire(path.join(process.cwd(), 'noop.js'))
 const { chromium } = (() => { try { return require('playwright') } catch { return require('@playwright/test') } })()
