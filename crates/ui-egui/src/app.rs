@@ -351,12 +351,19 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::wingman::show(self, ui);
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
-            MainWindow::Mix => mix_window::show(self, ui),
+            MainWindow::Mix => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ui.show_wingman_pane {
+                    egui::Panel::top("wingman-mix-ribbon").exact_size(32.).frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).show(ui, |ui| {
+                        crate::wingman::ribbon(self, ui, true);
+                    });
+                    crate::wingman::show(self, ui);
+                }
+                mix_window::show(self, ui);
+            }
         }
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);

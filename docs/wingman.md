@@ -2,7 +2,7 @@
 
 [Command index](wingman-commands.md) · [Capability map](wingman-parity.md)
 
-Enable **Preferences → Display → Show Wingman pane**, then open Wingman in the editor. **Settings JSON** opens the current desktop profile’s configuration.
+Enable **Preferences → Display → Show Wingman pane**, then select the **Wingman** tile at the right of the Edit toolbar or Mix ribbon. The chat docks on the right; drag its left edge to resize it. **Settings JSON** opens the current desktop profile’s configuration.
 
 `@session` includes the sample rate and playhead. `@selection` includes the edit range and selected track and clip IDs. The model can inspect tracks, active playlists, memory locations and volume automation in pages of 40. An edit position is an **absolute sample offset**, not a video frame or beat: at 48 kHz, sample 96,000 is two seconds.
 

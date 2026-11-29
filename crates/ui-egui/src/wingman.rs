@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 pub(crate) struct Pane {
     chat: Wingman,
     open: bool,
+    launcher: Option<egui::Id>,
 }
 
 impl Pane {
@@ -34,36 +35,45 @@ impl SoundApp {
     }
 }
 
-pub(crate) fn launcher(app: &mut SoundApp, ui: &mut egui::Ui) {
-    craft_wingman::install(ui.ctx());
-    let button = egui::Button::image(egui::Image::new(craft_wingman::icon()).fit_to_exact_size(egui::vec2(18., 18.))).selected(app.wingman.open);
-    let response = ui.add(button).on_hover_text("Wingman");
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), app.wingman.open, "Wingman"));
-    if response.clicked() {
-        app.wingman.open = !app.wingman.open;
-        if !app.wingman.open {
-            app.wingman.chat.close();
-        }
+pub(crate) fn ribbon(app: &mut SoundApp, ui: &mut egui::Ui, compact: bool) -> egui::Rect {
+    let band = ui.available_rect_before_wrap();
+    if !app.ui.show_wingman_pane || band.width() < 128.0 {
+        return band;
     }
+    let mut tile = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("wingman-ribbon")
+            .max_rect(band.shrink2(egui::vec2(2., 1.)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let response = craft_wingman::commands::ribbon_tile(&mut tile, &mut app.wingman.open, crate::localization::text("Wingman"), compact);
+    app.wingman.launcher = Some(response.id);
+    if response.clicked() && !app.wingman.open {
+        app.wingman.chat.close();
+    }
+    egui::Rect::from_min_max(band.min, egui::pos2(response.rect.left() - 6., band.bottom()))
 }
 
 pub(crate) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     app.wingman.hide_if_disabled(app.ui.show_wingman_pane);
-    if !app.ui.show_wingman_pane {
-        return;
-    }
-    if app.native_menu_bar {
-        egui::Panel::top("wingman-launcher").exact_size(24.).show(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| launcher(app, ui));
-        });
-    }
     if !app.wingman.open {
         return;
     }
     let mut chat = std::mem::take(&mut app.wingman.chat);
-    let max = (ui.available_width() * 0.75).max(1.);
-    egui::Panel::right("wingman").resizable(true).default_size(360.).size_range(200.0_f32.min(max)..=max).show(ui, |ui| chat.show(ui, app));
+    let max = (ui.available_width() * 0.65).max(1.);
+    let panel = egui::Panel::right("wingman")
+        .resizable(true)
+        .default_size(330.0_f32.min(max))
+        .size_range(195.0_f32.min(max)..=max)
+        .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill).inner_margin(8))
+        .show(ui, |ui| chat.show(ui, app));
     app.wingman.chat = chat;
+    if panel.inner {
+        app.wingman.open = false;
+        if let Some(id) = app.wingman.launcher {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
 }
 
 const PAGE: usize = 40;
