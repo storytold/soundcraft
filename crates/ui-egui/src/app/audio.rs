@@ -29,6 +29,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.lost_output = None;
         self.lost_input = None;
+        self.record_ready_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
         player.locate(at);
@@ -92,8 +93,9 @@ impl SoundApp {
 
     /// The output (`output`) or the input is gone, as `cause` says: passes that need it are refused
     /// until the devices are reopened. In Record Ready, or a moment after a loss cancelled it (the
-    /// input and output of one device go a few milliseconds apart, in either order), the status line
-    /// says Record Ready was cancelled and names everything lost, and this returns true.
+    /// input and output of one device go a few milliseconds apart, in either order, with nothing
+    /// started or reopened in between), the status line says Record Ready was cancelled and names
+    /// everything lost, and this returns true.
     pub(super) fn device_gone(&mut self, output: bool, cause: &str, then: &str) -> bool {
         *(if output { &mut self.lost_output } else { &mut self.lost_input }) = Some(cause.to_owned());
         let earlier = self.record_ready_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
@@ -173,6 +175,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.lost_output = None;
         self.lost_input = None;
+        self.record_ready_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
         self.player = Some(player);
