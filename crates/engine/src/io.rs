@@ -1096,11 +1096,22 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
+/// A record-enabled track whose input names a channel the open input does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInput {
+    pub track: String,
+    /// The track's input channels (0-based) the input does not have.
+    pub missing: Vec<usize>,
+    /// The channels the open input has.
+    pub available: usize,
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+/// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
+/// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
+/// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
+/// the open input's `input_channels` is refused, never recorded from another channel.
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std::result::Result<Vec<(TrackId, Vec<usize>, PathBuf)>, MissingInput> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -1114,14 +1125,18 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
                 }
                 _ => 0,
             };
-            let inputs = if t.mixer.input == soundcraft_model::Route::None {
+            let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
                 vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
             } else {
-                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+                (0..t.channels()).map(|k| first.saturating_add(k)).collect()
             };
+            let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
+            if !missing.is_empty() {
+                return Err(MissingInput { track: t.name.clone(), missing, available: input_channels });
+            }
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
             let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
-            (t.id, inputs, path)
+            Ok((t.id, inputs, path))
         })
         .collect()
 }

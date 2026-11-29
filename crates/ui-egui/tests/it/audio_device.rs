@@ -210,3 +210,64 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.run_steps(3);
     assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
 }
+
+/// The Playback Engine window with the audio systems it lists replaced by `systems` (one device
+/// each), the way a Windows machine lists WASAPI.
+fn playback_engine_on(systems: &[(&str, bool)]) -> Harness<'static, SoundApp> {
+    use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
+    let mut h = playback_engine_harness(256);
+    let device = |name: &str| DeviceInfo {
+        name: name.into(),
+        is_default: true,
+        max_channels: 2,
+        sample_rates: vec![48_000],
+        buffer_min: None,
+        buffer_max: None,
+    };
+    let list: Vec<AudioSystem> = systems
+        .iter()
+        .map(|&(name, is_default)| AudioSystem {
+            name: name.into(),
+            is_default,
+            outputs: vec![device("Speakers")],
+            inputs: vec![device("Microphone")],
+        })
+        .collect();
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), std::sync::Arc::new(list)));
+    h.run_steps(3);
+    h
+}
+
+/// The WASAPI mode choice is offered for WASAPI only, starts on Shared (as before), and shows
+/// what a command chose.
+#[test]
+fn the_playback_engine_offers_the_wasapi_mode_for_wasapi_only() {
+    let mode = |h: &Harness<'_, SoundApp>| h.query_all_by_label("WASAPI mode").find_map(|n| n.value()).map(|v| v.to_string());
+    let mut h = playback_engine_on(&[("WASAPI", true), ("ASIO", false)]);
+    assert_eq!(mode(&h).as_deref(), Some("Shared"), "the default is Shared");
+    h.state_mut().ui.audio.wasapi_mode = soundcraft_playback::devices::WasapiMode::Exclusive;
+    h.run_steps(3);
+    assert_eq!(mode(&h).as_deref(), Some("Exclusive"));
+    h.state_mut().ui.audio.system = Some("ASIO".into());
+    h.run_steps(3);
+    assert_eq!(mode(&h), None, "ASIO has no WASAPI mode");
+    let h = playback_engine_on(&[("CoreAudio", true)]);
+    assert_eq!(mode(&h), None, "nor has Core Audio");
+}
+
+/// `ui.audio_device` sets and reports the mode; a value it doesn't know changes nothing, and
+/// null goes back to Shared.
+#[test]
+fn the_audio_command_sets_the_wasapi_mode() {
+    use soundcraft_playback::devices::WasapiMode;
+    let mut app = new_app();
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["config"]["wasapi_mode"], "shared");
+    let err = app.run("ui.audio_device", json!({"wasapi_mode": "raw"})).unwrap_err();
+    assert!(err.contains("wasapi_mode"), "{err}");
+    assert_eq!(app.ui.audio.wasapi_mode, WasapiMode::Shared);
+    let r = app.run("ui.audio_device", json!({"wasapi_mode": "exclusive"})).unwrap();
+    assert_eq!((app.ui.audio.wasapi_mode, &r["config"]["wasapi_mode"]), (WasapiMode::Exclusive, &json!("exclusive")));
+    app.run("ui.audio_device", json!({"wasapi_mode": null})).unwrap();
+    assert_eq!(app.ui.audio.wasapi_mode, WasapiMode::Shared);
+}

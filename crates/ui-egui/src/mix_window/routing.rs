@@ -88,8 +88,8 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
         .show(|ui| if midi { midi_input_menu(app, ui, id) } else { route_menu(app, ui, id, input) });
 }
 
-/// Input or output menu: no route and buses on both, plus the main output (outputs) or inputs 1-8
-/// (inputs). Its search field takes typing at once and finds any of them, not just the buses.
+/// Input or output menu: no route and buses on both, plus the main output (outputs) or the open
+/// input's channels, 1-8 until it opens (inputs). Its search field takes typing at once and finds any of them, not just the buses.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let key = if input { "input" } else { "output" };
     let cmd = if input { "track.input" } else { "track.output" };
@@ -100,7 +100,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
-        fixed.extend((1..=8).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
+        // The open input's channels (8 until it opens); no input that would record another one.
+        let inputs = app.recorder.as_ref().map_or(8, |r| r.channels);
+        fixed.extend((1..=inputs).map(|i| (crate::localized_format!("In {}", i), format!("In {i}"))));
     } else {
         fixed.push((main_name, "main".to_string()));
     }

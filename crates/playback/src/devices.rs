@@ -32,6 +32,43 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// How WASAPI opens the input and output devices (Windows). Other audio systems ignore it.
+    pub wasapi_mode: WasapiMode,
+}
+
+/// How WASAPI opens the devices. As in the reference DAW's Playback Engine, the mode applies to
+/// the whole device: input and output both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasapiMode {
+    /// Through Windows' audio engine, at its mix format: other applications keep using the
+    /// device.
+    #[default]
+    Shared,
+    /// The device alone, at its own format (every channel, the session's rate where the device
+    /// takes it) and with lower latency; other applications can't use it meanwhile.
+    Exclusive,
+}
+
+impl WasapiMode {
+    /// The mode's name in settings, commands and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            WasapiMode::Shared => "shared",
+            WasapiMode::Exclusive => "exclusive",
+        }
+    }
+
+    /// The mode a name means (`shared`, `exclusive`; any case).
+    pub fn parse(s: &str) -> Option<WasapiMode> {
+        [WasapiMode::Shared, WasapiMode::Exclusive].into_iter().find(|m| m.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Whether the devices of audio system `host` open in WASAPI exclusive mode: only on WASAPI, and
+/// only when the user chose Exclusive.
+pub fn exclusive_applies(mode: WasapiMode, host: &str) -> bool {
+    mode == WasapiMode::Exclusive && host.eq_ignore_ascii_case("WASAPI")
 }
 
 /// One device as the settings window lists it.
@@ -303,10 +340,17 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            wasapi_mode: WasapiMode::Exclusive,
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
         assert_eq!(serde_json::from_str::<AudioConfig>("{}").unwrap(), AudioConfig::default());
+        let saved_before = r#"{"system":"WASAPI","output":"Speakers","input":null,"sample_rate":48000,"buffer_size":256}"#;
+        assert_eq!(
+            serde_json::from_str::<AudioConfig>(saved_before).unwrap().wasapi_mode,
+            WasapiMode::Shared,
+            "settings saved before the mode existed stay Shared"
+        );
         assert_eq!(serde_json::from_str::<AudioConfig>(r#"{"output":"X","unknown":1}"#).unwrap().output.as_deref(), Some("X"));
     }
 
@@ -387,6 +431,19 @@ mod tests {
         assert_eq!(d.buffer_sizes(), [64, 128, 256, 512, 1024]);
         let open = DeviceInfo { buffer_min: None, buffer_max: None, ..d };
         assert_eq!(open.buffer_sizes().len(), STANDARD_BUFFERS.len());
+    }
+
+    /// Exclusive mode is a WASAPI choice: other systems open as before whatever is saved, and
+    /// WASAPI opens exclusively only when chosen.
+    #[test]
+    fn only_wasapi_opens_exclusively_and_only_when_chosen() {
+        assert!(exclusive_applies(WasapiMode::Exclusive, "WASAPI"));
+        assert!(!exclusive_applies(WasapiMode::Shared, "WASAPI"));
+        for host in ["ASIO", "CoreAudio", "ALSA", "JACK", ""] {
+            assert!(!exclusive_applies(WasapiMode::Exclusive, host), "{host}");
+        }
+        assert_eq!(WasapiMode::parse("Exclusive"), Some(WasapiMode::Exclusive));
+        assert_eq!(WasapiMode::parse("raw"), None);
     }
 
     #[test]

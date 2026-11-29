@@ -446,12 +446,14 @@ fn spawn_stream(
     }
 }
 
-/// Open the capture endpoint `id` and deliver each packet, decoded to f32, to `on_block` on the
-/// stream's own thread. `rate` is the session's, tried first in exclusive mode. `on_error` hears
-/// once why the stream stopped, if it stops by itself.
-pub fn open_capture<B, E>(id: &str, rate: Option<u32>, mode: Mode, mut on_block: B, mut on_error: E) -> Result<Stream, OpenError>
+/// Open the capture endpoint `id` and deliver each packet, decoded to f32, to the callback that
+/// `make` builds for the format the stream opened at (called once on the stream's own thread, before
+/// the stream starts, so it may allocate). `rate` is the session's, tried first in exclusive mode.
+/// `on_error` hears once why the stream stopped, if it stops by itself.
+pub fn open_capture<M, B, E>(id: &str, rate: Option<u32>, mode: Mode, make: M, mut on_error: E) -> Result<Stream, OpenError>
 where
-    B: FnMut(&CaptureBlock<'_>) + Send + 'static,
+    M: FnOnce(&WaveFormat) -> B + Send + 'static,
+    B: FnMut(&CaptureBlock<'_>),
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
@@ -461,13 +463,15 @@ where
             Err(e) => return opened(Err(e)),
         };
         // SAFETY: the client is initialised; COM is initialised on this thread.
-        let service = unsafe { o.client.GetService::<IAudioCaptureClient>() }.map_err(|e| failed("GetService(IAudioCaptureClient)", &e));
-        // SAFETY: as above.
-        let started = service.and_then(|c| unsafe { o.client.Start() }.map(|()| c).map_err(|e| failed("IAudioClient::Start", &e)));
-        let capture = match started {
+        let capture = match unsafe { o.client.GetService::<IAudioCaptureClient>() } {
             Ok(c) => c,
-            Err(e) => return opened(Err(e)),
+            Err(e) => return opened(Err(failed("GetService(IAudioCaptureClient)", &e))),
         };
+        let mut on_block = make(&o.format);
+        // SAFETY: the client is initialised.
+        if let Err(e) = unsafe { o.client.Start() } {
+            return opened(Err(failed("IAudioClient::Start", &e)));
+        }
         opened(Ok((o.format, o.frames)));
         let _task = ProAudio::join();
         let ch = usize::from(o.format.channels).max(1);
@@ -523,12 +527,14 @@ fn drain_capture(
 }
 
 /// Open the render endpoint `id` in exclusive mode at its device format (`rate`, the session's,
-/// first) and have `fill` render each period: interleaved f32, as many channels as the device's
-/// format has (the second argument), on the stream's own thread. `on_error` hears once why the
-/// stream stopped, if it stops by itself.
-pub fn open_render<F, E>(id: &str, rate: Option<u32>, mut fill: F, mut on_error: E) -> Result<Stream, OpenError>
+/// first) and have the callback that `make` builds for the opened format render each period:
+/// interleaved f32, as many channels as the format has (the second argument), on the stream's own
+/// thread. `make` is called once there before the stream starts, so it may allocate. `on_error`
+/// hears once why the stream stopped, if it stops by itself.
+pub fn open_render<M, F, E>(id: &str, rate: Option<u32>, make: M, mut on_error: E) -> Result<Stream, OpenError>
 where
-    F: FnMut(&mut [f32], usize) + Send + 'static,
+    M: FnOnce(&WaveFormat) -> F + Send + 'static,
+    F: FnMut(&mut [f32], usize),
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
@@ -542,6 +548,7 @@ where
             Ok(r) => r,
             Err(e) => return opened(Err(failed("GetService(IAudioRenderClient)", &e))),
         };
+        let mut fill = make(&o.format);
         // Start on a buffer of silence, as the exclusive event-driven model asks.
         // SAFETY: the whole buffer is asked for and released at once, before Start.
         let primed = unsafe { render.GetBuffer(o.frames).and_then(|_| render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };

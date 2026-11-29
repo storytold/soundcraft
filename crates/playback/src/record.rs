@@ -105,6 +105,12 @@ struct Shared {
     dropped: AtomicUsize,
     /// Input callbacks so far, to tell a device that stopped sending.
     beats: AtomicU64,
+    /// Frames the input has delivered so far.
+    frames: AtomicU64,
+    /// Packets the system marked silent so far (WASAPI exclusive mode reads the flag; cpal drops it).
+    silent_packets: AtomicU64,
+    /// The takes of the last pass whose every sample was exactly zero.
+    silent_takes: Mutex<Vec<SilentTake>>,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
@@ -114,7 +120,20 @@ struct Shared {
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed }
+        let (frames, silent_packets, silent_takes) = (AtomicU64::new(0), AtomicU64::new(0), Mutex::new(Vec::new()));
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, frames, silent_packets, silent_takes, fault, failed }
+    }
+
+    /// One block of input (interleaved f32, `channels` wide) from either kind of stream: it feeds
+    /// the monitor ring and, while armed, the capture.
+    fn take_block(&self, monitor: &InputRing, block: &[f32], channels: usize, owed: &mut usize) {
+        self.frames.fetch_add((block.len() / channels.max(1)) as u64, Ordering::Relaxed);
+        monitor.push(block);
+        if self.armed.load(Ordering::Acquire) {
+            self.capture(block, owed);
+        } else {
+            *owed = 0;
+        }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -136,19 +155,101 @@ impl Shared {
     }
 }
 
+/// A take whose every sample was exactly zero, and the input channels it recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SilentTake {
+    pub track: TrackId,
+    pub inputs: Vec<usize>,
+}
+
+/// How the input opened: what the log line and `audio.health` say about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct InputInfo {
+    /// The audio system ("WASAPI", "CoreAudio", …).
+    pub host: String,
+    /// On WASAPI, the mode the input opened in; `None` on other systems.
+    pub wasapi_mode: Option<crate::devices::WasapiMode>,
+    /// The sample format of the stream ("F32", "24-in-32-bit integer", …).
+    pub format: String,
+    /// The buffer the stream runs at, in frames, when it says.
+    pub buffer: Option<u32>,
+    /// On WASAPI, the endpoint's device format (Windows sound settings) and the shared-mode
+    /// engine's mix format, when they can be read.
+    pub device_format: Option<String>,
+    pub mix_format: Option<String>,
+    /// The two differ in channels or rate: shared mode may deliver only digital silence (#1942).
+    pub formats_differ: bool,
+}
+
+/// What the input delivered during the last armed pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct InputPass {
+    /// The takes armed for the pass.
+    pub takes: usize,
+    pub callbacks: u64,
+    pub frames: u64,
+    /// Packets the system marked silent (counted in WASAPI exclusive mode only).
+    pub silent_packets: u64,
+    pub silent_takes: Vec<SilentTake>,
+}
+
+/// Why a finished pass is not plain success, though its takes were saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassWarning {
+    /// The input delivered no frames while armed.
+    NoFrames,
+    /// These input channels (0-based) recorded only exact zeros while the endpoint's device
+    /// format and the shared-mode mix format differ (#1942).
+    DigitalSilence { inputs: Vec<usize> },
+}
+
+/// The warning for a WASAPI pass that armed takes: one that delivered no frames,
+/// or whose takes are exact zeros while the device and mix formats differ. Real converters always
+/// carry noise, so that is a reliable sign; elsewhere, or with matching formats, a silent take
+/// (a muted or digital source) is not flagged.
+pub fn pass_warning(input: &InputInfo, pass: &InputPass) -> Option<PassWarning> {
+    if input.wasapi_mode.is_none() || pass.takes == 0 {
+        return None;
+    }
+    if pass.frames == 0 {
+        return Some(PassWarning::NoFrames);
+    }
+    if !input.formats_differ || pass.silent_takes.is_empty() {
+        return None;
+    }
+    let mut inputs: Vec<usize> = pass.silent_takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
+    inputs.sort_unstable();
+    inputs.dedup();
+    Some(PassWarning::DigitalSilence { inputs })
+}
+
+/// The open input stream.
+/// The open input stream; dropping it closes the stream.
+enum InputStream {
+    #[cfg(not(target_os = "freebsd"))]
+    Cpal { _stream: cpal::Stream },
+    #[cfg(windows)]
+    Exclusive { _stream: soundcraft_wasapi_host::Stream },
+}
+
 pub struct Recorder {
     shared: Arc<Shared>,
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
-    #[cfg(not(target_os = "freebsd"))]
-    _stream: Option<cpal::Stream>,
+    _stream: Option<InputStream>,
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: usize,
+    /// How the input opened.
+    pub input: InputInfo,
     /// The take writer, and what each track's take holds so far.
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
+    /// The callback, frame and silent-packet counts when the pass was armed, and its takes.
+    pass_start: ((u64, u64, u64), usize),
+    /// What the last finished pass delivered.
+    last_pass: Option<InputPass>,
 }
 
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
@@ -170,7 +271,7 @@ where
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
-    let mut owed = 0;
+    let (mut owed, channels) = (0, usize::from(config.channels).max(1));
     device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -181,12 +282,7 @@ where
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
-                    mon.push(s);
-                    if sh.armed.load(Ordering::Acquire) {
-                        sh.capture(s, &mut owed);
-                    } else {
-                        owed = 0;
-                    }
+                    sh.take_block(&mon, s, channels, &mut owed);
                 }
             });
         },
@@ -231,12 +327,21 @@ impl Recorder {
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32.
+    ///
+    /// On WASAPI with Exclusive mode chosen, the input opens exclusively at the endpoint's device
+    /// format instead (every channel, at the chosen rate where the device takes it); when the
+    /// device refuses, the error says why and nothing opens.
     #[cfg(not(target_os = "freebsd"))]
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio);
         let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
+        let host_name = host.id().name().to_string();
+        #[cfg(windows)]
+        if crate::devices::exclusive_applies(audio.wasapi_mode, &host_name) {
+            return Recorder::open_exclusive(&device, name, audio.sample_rate);
+        }
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
         let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
@@ -281,13 +386,114 @@ impl Recorder {
             Err(e) => return Err(e.to_string()),
         };
         stream.play().map_err(|e| e.to_string())?;
+        let wasapi = host_name.eq_ignore_ascii_case("WASAPI");
+        let input = InputInfo {
+            host: host_name,
+            wasapi_mode: wasapi.then_some(crate::devices::WasapiMode::Shared),
+            format: format!("{format:?}"),
+            buffer: crate::stream::running_buffer(&stream),
+            ..InputInfo::default()
+        };
+        // What Windows says the endpoint's device and mix formats are.
+        #[cfg(windows)]
+        let input = {
+            let mut input = input;
+            if wasapi {
+                crate::wasapi::read_formats(&device, &mut input);
+            }
+            input
+        };
+        log_input(&name, config.sample_rate, channels, &input);
+        let stream = Some(InputStream::Cpal { _stream: stream });
+        Ok(Recorder::with_stream(shared, monitor, stream, (name, config.sample_rate, channels), input))
+    }
+
+    fn with_stream(
+        shared: Arc<Shared>,
+        monitor: Arc<InputRing>,
+        stream: Option<InputStream>,
+        (device_name, sample_rate, channels): (String, u32, usize),
+        input: InputInfo,
+    ) -> Recorder {
         let seen = (0, Instant::now());
-        Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+        Recorder {
+            shared,
+            monitor,
+            _stream: stream,
+            device_name,
+            sample_rate,
+            channels,
+            input,
+            writer: None,
+            seen,
+            pass_start: ((0, 0, 0), 0),
+            last_pass: None,
+        }
+    }
+
+    /// Open the WASAPI endpoint of `device` in exclusive mode at its device format, `rate` first.
+    #[cfg(windows)]
+    fn open_exclusive(device: &cpal::Device, name: String, rate: Option<u32>) -> Result<Recorder, String> {
+        use soundcraft_wasapi_host::{CaptureBlock, Mode, StreamError, WaveFormat};
+        let id = crate::wasapi::endpoint_id(device)?;
+        // The rings are sized for the format the stream opens at; the stream thread makes them.
+        let parts: Arc<Mutex<Option<(Arc<Shared>, Arc<InputRing>)>>> = Arc::default();
+        let (slot, errors) = (Arc::clone(&parts), Arc::clone(&parts));
+        let make = move |f: &WaveFormat| {
+            let channels = usize::from(f.channels).max(1);
+            let ring = CaptureRing::new((f.rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+            let (shared, monitor) = (Arc::new(Shared::new(ring)), InputRing::new(channels, f.rate));
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::clone(&shared), Arc::clone(&monitor)));
+            let mut owed = 0;
+            move |b: &CaptureBlock<'_>| {
+                crate::mark_audio_thread();
+                shared.guarded(|| {
+                    if b.silent {
+                        shared.silent_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    shared.take_block(&monitor, b.data, b.channels, &mut owed);
+                });
+            }
+        };
+        let on_error = move |e: StreamError| {
+            // The stream thread has ended: no more input comes, whatever the cause.
+            if let Some((sh, _)) = errors.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                let _ = sh.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            log::warn!("input stream error: {} (device gone: {})", e.message, e.gone);
+        };
+        let stream = soundcraft_wasapi_host::open_capture(&id, rate, Mode::Exclusive, make, on_error).map_err(|e| e.to_string())?;
+        let (shared, monitor) =
+            parts.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("the exclusive input opened without its buffers")?;
+        let f = stream.format();
+        let mut input = InputInfo {
+            host: "WASAPI".into(),
+            wasapi_mode: Some(crate::devices::WasapiMode::Exclusive),
+            format: f.sample.describe().into(),
+            buffer: Some(stream.buffer_frames()),
+            ..InputInfo::default()
+        };
+        crate::wasapi::read_formats(device, &mut input);
+        let channels = usize::from(f.channels).max(1);
+        log_input(&name, f.rate, channels, &input);
+        let stream = Some(InputStream::Exclusive { _stream: stream });
+        Ok(Recorder::with_stream(shared, monitor, stream, (name, f.rate, channels), input))
     }
 
     #[cfg(target_os = "freebsd")]
     pub fn open_with(_audio: &crate::AudioConfig) -> Result<Recorder, String> {
         Err("recording is not supported on this platform yet".into())
+    }
+
+    /// What the last finished pass delivered (`None` before the first).
+    pub fn last_pass(&self) -> Option<&InputPass> {
+        self.last_pass.as_ref()
+    }
+
+    /// Callbacks, frames and silent-marked packets since the input opened.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        let sh = &self.shared;
+        (sh.beats.load(Ordering::Relaxed), sh.frames.load(Ordering::Relaxed), sh.silent_packets.load(Ordering::Relaxed))
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -300,9 +506,12 @@ impl Recorder {
             .into_iter()
             .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
             .collect::<Result<Vec<_>, _>>()?;
-        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
+        let live: Vec<_> = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
+        self.pass_start = (self.counts(), live.len());
+        self.last_pass = None;
+        self.shared.silent_takes.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
@@ -349,7 +558,20 @@ impl Recorder {
 
     pub fn finish(&mut self) -> Takes {
         self.shared.armed.store(false, Ordering::Release);
-        let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
+        let writer = self.writer.take();
+        let pass = writer.is_some();
+        let (takes, problem) = writer.and_then(|(w, _)| w.join().ok()).unwrap_or_default();
+        if pass {
+            let ((callbacks, frames, silent), (start, takes)) = (self.counts(), self.pass_start);
+            let silent_takes = std::mem::take(&mut *self.shared.silent_takes.lock().unwrap_or_else(PoisonError::into_inner));
+            self.last_pass = Some(InputPass {
+                takes,
+                callbacks: callbacks.saturating_sub(start.0),
+                frames: frames.saturating_sub(start.1),
+                silent_packets: silent.saturating_sub(start.2),
+                silent_takes,
+            });
+        }
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
@@ -360,6 +582,24 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// Log how the input opened; on WASAPI shared mode, warn when the device format and the mix
+/// format differ, the state in which shared mode delivered only digital silence (#1942).
+#[cfg(not(target_os = "freebsd"))]
+fn log_input(name: &str, rate: u32, channels: usize, input: &InputInfo) {
+    let mode = input.wasapi_mode.map_or(String::new(), |m| format!(", WASAPI {}", m.name()));
+    let buffer = input.buffer.map_or("default".to_string(), |n| n.to_string());
+    let formats = match (&input.device_format, &input.mix_format) {
+        (None, None) => String::new(),
+        (d, m) => format!("; device format {}, mix format {}", d.as_deref().unwrap_or("unknown"), m.as_deref().unwrap_or("unknown")),
+    };
+    log::info!("audio input: {name} @ {rate} Hz, {channels} ch, {}{mode}, buffer {buffer}{formats}", input.format);
+    if input.formats_differ && input.wasapi_mode == Some(crate::devices::WasapiMode::Shared) {
+        log::warn!(
+            "audio input: the device format of “{name}” differs from Windows' shared mix format; shared mode may deliver only digital silence. Exclusive mode opens the device format."
+        );
     }
 }
 
@@ -388,6 +628,12 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
     }
     let (mut done, mut problem) = (Vec::new(), None);
     for mut t in takes {
+        // A take that recorded device channels and holds only exact zeros (a track with no input
+        // records silence on purpose and is left out).
+        let real: Vec<usize> = t.inputs.iter().copied().filter(|&i| i < channels).collect();
+        if t.frames + t.before > 0 && !t.heard && !real.is_empty() {
+            shared.silent_takes.lock().unwrap_or_else(PoisonError::into_inner).push(SilentTake { track: t.id, inputs: real });
+        }
         t.write_header();
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
@@ -421,6 +667,8 @@ struct TakeWriter {
     part: fn(&Path, usize) -> PathBuf,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
+    /// A sample of the take was not exactly zero.
+    heard: bool,
 }
 
 /// A new take file at `path`, its folder made if needed; never one that's there already.
@@ -435,7 +683,7 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let (full, part) = (Vec::new(), files.part);
-        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live };
+        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live, heard: false };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -457,6 +705,9 @@ impl TakeWriter {
                 .collect();
             match self.file.write_all(&bytes) {
                 Ok(()) => {
+                    if !self.heard {
+                        self.heard = now.chunks_exact(channels).any(|f| self.inputs.iter().any(|&i| f.get(i).is_some_and(|x| *x != 0.0)));
+                    }
                     self.summarize(now, channels);
                     self.frames += (now.len() / channels) as u64;
                 }
@@ -580,17 +831,7 @@ mod tests {
     }
 
     fn recorder(shared: &Arc<Shared>) -> Recorder {
-        Recorder {
-            shared: Arc::clone(shared),
-            monitor: InputRing::new(1, 48_000),
-            #[cfg(not(target_os = "freebsd"))]
-            _stream: None,
-            device_name: "Mic In".into(),
-            sample_rate: 48_000,
-            channels: 1,
-            writer: None,
-            seen: (0, Instant::now()),
-        }
+        Recorder::with_stream(Arc::clone(shared), InputRing::new(1, 48_000), None, ("Mic In".into(), 48_000, 1), InputInfo::default())
     }
 
     /// A stalled armed input, a panicking callback and a lost device all surface as `Trouble`; a quiet input that is
@@ -741,6 +982,86 @@ mod tests {
         assert!(shared.failed.lock().unwrap().as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "reported while recording");
         assert_eq!(decode(&dir.join("Vox_01.wav")), [vec![0.25; 100]]);
         assert_eq!(std::fs::read(dir.join("Vox_01-2.wav")).unwrap(), b"someone else's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run one pass of `input` (interleaved, `channels` wide) through the take writer and return
+    /// the takes it found exactly silent.
+    fn silent_takes_of(input: &[f32], channels: usize, takes: Vec<(u64, Vec<usize>)>, tag: &str) -> Vec<SilentTake> {
+        let dir = std::env::temp_dir().join(format!("soundcraft-silent-pass-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writers = takes
+            .into_iter()
+            .map(|(id, inputs)| TakeWriter::create(TrackId(id), inputs, dir.join(format!("T{id}_01.wav")), 48_000, ONE_FILE).unwrap())
+            .collect();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 14)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, writers, channels));
+        input.chunks(channels * 100).for_each(|block| shared.capture(block, &mut 0));
+        shared.armed.store(false, Ordering::Release);
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::mem::take(&mut *shared.silent_takes.lock().unwrap())
+    }
+
+    /// A take of exact zeros is found; one with converter noise (-94 dBFS, the Model 12's) is not,
+    /// nor a track with no input, which records silence on purpose.
+    #[test]
+    fn a_take_of_exact_zeros_is_found_and_noise_is_not() {
+        let noise = 10f32.powf(-94.0 / 20.0);
+        // In 1 carries noise, In 2 exact zeros.
+        let input: Vec<f32> = (0..2_000).map(|i| if i % 2 == 0 { if i % 4 == 0 { noise } else { -noise } } else { 0.0 }).collect();
+        let silent = silent_takes_of(&input, 2, vec![(1, vec![0]), (2, vec![1]), (3, vec![usize::MAX]), (4, vec![0, 1])], "mixed");
+        assert_eq!(silent, [SilentTake { track: TrackId(2), inputs: vec![1] }], "only the take of In 2 alone");
+        assert!(silent_takes_of(&[0.0; 400], 2, vec![(5, vec![0, 1])], "zero").iter().any(|t| t.track == TrackId(5)));
+    }
+
+    fn wasapi(mode: crate::devices::WasapiMode, formats_differ: bool) -> InputInfo {
+        InputInfo { host: "WASAPI".into(), wasapi_mode: Some(mode), formats_differ, ..InputInfo::default() }
+    }
+
+    /// The pass is flagged on WASAPI when it delivered no frames, or exact zeros while the device
+    /// and mix formats differ; not with matching formats, not off WASAPI, and not when nothing was
+    /// recorded (there is no success to correct).
+    #[test]
+    fn a_wasapi_pass_of_digital_silence_or_no_frames_is_not_plain_success() {
+        use crate::devices::WasapiMode::{Exclusive, Shared};
+        let silent = |inputs: Vec<usize>| SilentTake { track: TrackId(1), inputs };
+        let pass =
+            InputPass { takes: 2, callbacks: 300, frames: 144_000, silent_packets: 0, silent_takes: vec![silent(vec![2, 0]), silent(vec![1, 2])] };
+        assert_eq!(pass_warning(&wasapi(Shared, true), &pass), Some(PassWarning::DigitalSilence { inputs: vec![0, 1, 2] }));
+        assert_eq!(pass_warning(&wasapi(Shared, false), &pass), None, "matching formats: a quiet source");
+        let core_audio = InputInfo { host: "CoreAudio".into(), formats_differ: true, ..InputInfo::default() };
+        assert_eq!(pass_warning(&core_audio, &pass), None);
+        let heard = InputPass { silent_takes: Vec::new(), ..pass.clone() };
+        assert_eq!(pass_warning(&wasapi(Shared, true), &heard), None);
+        let nothing = InputPass { takes: 1, frames: 0, ..InputPass::default() };
+        assert_eq!(pass_warning(&wasapi(Exclusive, false), &nothing), Some(PassWarning::NoFrames));
+        assert_eq!(pass_warning(&core_audio, &nothing), None);
+        assert_eq!(pass_warning(&wasapi(Shared, true), &InputPass { takes: 0, ..pass }), None, "nothing armed");
+    }
+
+    /// A pass's counts start from zero at each arm; the next pass does not inherit the last one's
+    /// silent takes.
+    #[test]
+    fn each_pass_is_counted_on_its_own() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-pass-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let mon = InputRing::new(1, 48_000);
+        shared.take_block(&mon, &[0.5; 480], 1, &mut 0);
+        r.arm(vec![(TrackId(1), vec![0], dir.join("A_01.wav"))], ONE_FILE).unwrap();
+        shared.guarded(|| shared.take_block(&mon, &[0.0; 480], 1, &mut 0));
+        r.finish();
+        let first = r.last_pass().cloned().unwrap();
+        assert_eq!((first.takes, first.callbacks, first.frames), (1, 1, 480), "the frames before the arm are not the pass's");
+        assert_eq!(first.silent_takes.len(), 1);
+        r.arm(vec![(TrackId(1), vec![0], dir.join("A_02.wav"))], ONE_FILE).unwrap();
+        shared.guarded(|| shared.take_block(&mon, &[0.25; 480], 1, &mut 0));
+        r.finish();
+        assert!(r.last_pass().unwrap().silent_takes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

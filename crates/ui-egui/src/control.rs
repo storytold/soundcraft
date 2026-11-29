@@ -496,7 +496,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "silent": player.silent,
                     "sample_rate": player.device_rate,
                     "buffer_frames": player.device_buffer,
+                    "wasapi_mode": player.wasapi_mode,
                     "health": h,
+                    "input": app.recorder.as_ref().map(input_json),
                 }))
             }
             None => err("no audio output"),
@@ -875,6 +877,28 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
 
 /// Standard padded Base64 without line wrapping, shared across Craft apps.
 pub use craft_mime::transfer::base64;
+
+/// The open input as `audio.health` and `ui.audio_device` report it: the device, its rate and
+/// channels, how it opened (audio system, WASAPI mode, sample format, buffer, and on WASAPI the
+/// endpoint's device format and Windows' shared mix format), the callbacks, frames and
+/// silent-marked packets since it opened, and the last pass with its warning, if any.
+pub(crate) fn input_json(r: &soundcraft_playback::record::Recorder) -> Value {
+    let (callbacks, frames, silent_packets) = r.counts();
+    let last_pass = r.last_pass().map(|pass| {
+        let warning = soundcraft_playback::record::pass_warning(&r.input, pass).map(|w| format!("{w:?}"));
+        json!({"pass": pass, "warning": warning})
+    });
+    json!({
+        "device": r.device_name,
+        "sample_rate": r.sample_rate,
+        "channels": r.channels,
+        "format": r.input,
+        "callbacks": callbacks,
+        "frames": frames,
+        "silent_packets": silent_packets,
+        "last_pass": last_pass,
+    })
+}
 
 #[cfg(test)]
 mod tests;

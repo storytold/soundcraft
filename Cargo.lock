@@ -6150,6 +6150,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-wasapi-host",
 ]
 
 [[package]]

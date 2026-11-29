@@ -494,6 +494,27 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     combo.response.accessible_name(crate::localization::text(name));
 }
 
+/// The help under the WASAPI mode choice: the trade-off between the two modes.
+pub(crate) const WASAPI_MODE_HELP: &str = "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it) and with lower latency; other applications can't use it meanwhile. Shared: other applications keep using the device, at the format Windows mixes in.";
+
+/// WASAPI mode picker (Shared, Exclusive), labelled, with the trade-off as its hover text.
+fn wasapi_mode_combo(ui: &mut egui::Ui, value: &mut soundcraft_playback::devices::WasapiMode) {
+    use soundcraft_playback::devices::WasapiMode;
+    let label = ui.label(crate::localization::text("WASAPI mode"));
+    let name = |m: WasapiMode| {
+        crate::localization::text(match m {
+            WasapiMode::Shared => "Shared",
+            WasapiMode::Exclusive => "Exclusive",
+        })
+    };
+    let combo = egui::ComboBox::from_id_salt("pe-wasapi-mode").width(300.0).selected_text(name(*value)).show_ui(ui, |ui| {
+        for m in [WasapiMode::Shared, WasapiMode::Exclusive] {
+            ui.selectable_value(value, m, name(m));
+        }
+    });
+    combo.response.labelled_by(label.id).on_hover_text(crate::localization::text(WASAPI_MODE_HELP));
+}
+
 /// Optional-number picker with a Device default entry and a unit, labelled for accessibility.
 fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>, options: &[u32], unit: &str) {
     let shown = value.map_or_else(
@@ -661,6 +682,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             system.response.labelled_by(system_label.id);
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
+            if sys.is_some_and(|s| s.name.eq_ignore_ascii_case("WASAPI")) {
+                wasapi_mode_combo(ui, &mut draft.wasapi_mode);
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Output device"));
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
             ui.end_row();
@@ -726,6 +751,19 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            if let Some(r) = app.recorder.as_ref().filter(|r| r.input.formats_differ && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Shared)) {
+                ui.label("");
+                let unknown = crate::localization::text("unknown").to_string();
+                ui.label(
+                    egui::RichText::new(crate::localized_format!(
+                        "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode.",
+                        mix = r.input.mix_format.clone().unwrap_or_else(|| unknown.clone()),
+                        format = r.input.device_format.clone().unwrap_or(unknown)
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -772,10 +810,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
-/// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
-/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
+/// `{system?, output?, input?, sample_rate?, buffer_size?, wasapi_mode?}` (a `null` value means
+/// "default"; `wasapi_mode` is `shared`, the default, or `exclusive`) sets the choice and reopens
+/// the devices. Always returns the choice, the open device (with the driver's `buffer_range`, null
+/// when it reports none, `buffer_running`, the size the stream reports it runs at, its
+/// `wasapi_mode` on WASAPI, and `open_error` when the chosen device refused to open), the open
+/// input (null until the first record or monitor) and a `buffer_note` when the device does not run
+/// at the chosen buffer size.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -795,14 +836,25 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
             changed = true;
         }
     }
+    if let Some(v) = p.get("wasapi_mode") {
+        cfg.wasapi_mode = match v {
+            Value::Null => soundcraft_playback::devices::WasapiMode::default(),
+            v => v
+                .as_str()
+                .and_then(soundcraft_playback::devices::WasapiMode::parse)
+                .ok_or("`wasapi_mode` must be \"shared\", \"exclusive\" or null")?,
+        };
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
     let device = app.player.as_ref().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "wasapi_mode": pl.wasapi_mode, "open_error": pl.open_error})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
+    let input = app.recorder.as_ref().map(crate::control::input_json);
+    let mut out = json!({"config": app.ui.audio, "device": device, "input": input, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }

@@ -66,6 +66,16 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
+- **In progress (#1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
+  before) or Exclusive, as in Pro Tools (Reference Guide 2026.11, p. 114–115); also
+  `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
+  `IAudioClient` in exclusive mode at their device format (every channel, the session's rate where
+  the device takes it), event-driven (`soundcraft-wasapi-host`); a refused open says why and never
+  falls back to shared mode. A WASAPI pass that delivers no frames, or exact digital silence while
+  the endpoint's device format and Windows' mix format differ, is reported as such instead of
+  plain success; a track whose input lies beyond the open input's channels is refused instead of
+  recording another channel. `audio.health` reports the input. Built and unit-tested on macOS;
+  Windows hardware runs pending.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

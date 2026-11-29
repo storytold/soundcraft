@@ -2087,6 +2087,29 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " {n} dos arquivos são usados por {users}",
         " The file stays on disk." => " O arquivo permanece no disco.",
         " The files stay on disk." => " Os arquivos permanecem no disco.",
+        "WASAPI mode" => "Modo WASAPI",
+        "Shared" => "Compartilhado",
+        "Exclusive" => "Exclusivo",
+        "unknown" => "desconhecido",
+        "No audio output: {e}" => "Sem saída de áudio: {e}",
+        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it) and with lower latency; other applications can't use it meanwhile. Shared: other applications keep using the device, at the format Windows mixes in." => {
+            "Exclusivo: só o SoundCraft usa o dispositivo, no formato dele (todos os canais, na taxa da sessão quando o dispositivo a aceita) e com latência menor; enquanto isso, outros aplicativos não podem usá-lo. Compartilhado: outros aplicativos continuam usando o dispositivo, no formato em que o Windows faz a mixagem."
+        }
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s) in Shared mode. Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
+            "“{track}” grava {inputs}, mas “{device}” tem {n} canal(is) de entrada no modo Compartilhado. Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."
+        }
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s)." => {
+            "“{track}” grava {inputs}, mas “{device}” tem {n} canal(is) de entrada."
+        }
+        "Nothing was recorded: “{device}” delivered no input during the pass. Check the device, then use Reconnect audio device in Setup › Playback Engine." => {
+            "Nada foi gravado: “{device}” não entregou entrada durante a passagem. Verifique o dispositivo e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
+        "{status}, but {inputs} received only digital silence: Windows' shared format ({mix}) differs from the device format of “{device}” ({format}). Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
+            "{status}, mas {inputs} recebeu(ram) apenas silêncio digital: o formato compartilhado do Windows ({mix}) difere do formato do dispositivo “{device}” ({format}). Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."
+        }
+        "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode." => {
+            "O formato compartilhado do Windows ({mix}) difere do formato do dispositivo ({format}): o modo Compartilhado pode gravar apenas silêncio digital. Escolha o modo Exclusivo."
+        }
         _ => return error_translation(source),
     })
 }

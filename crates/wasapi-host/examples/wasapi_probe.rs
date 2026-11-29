@@ -143,7 +143,7 @@ mod probe {
             &e.id,
             Some(rate),
             mode,
-            move |b| s.lock().unwrap_or_else(PoisonError::into_inner).add(b),
+            move |_: &WaveFormat| move |b: &CaptureBlock<'_>| s.lock().unwrap_or_else(PoisonError::into_inner).add(b),
             move |err| er.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{} (device gone: {})", err.message, err.gone)),
         );
         let stream = match opened {
