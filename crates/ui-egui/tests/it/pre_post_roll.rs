@@ -217,3 +217,30 @@ fn only_a_selection_shows_a_post_roll_flag() {
     assert!(h.query_by_label("Pre-roll flag").is_some(), "playback from the insertion point starts at the pre-roll");
     assert!(h.query_by_label("Post-roll flag").is_none(), "with no selection end there is nothing to roll past");
 }
+
+#[test]
+fn an_untouched_field_left_after_the_counter_format_changes_keeps_the_length() {
+    let mut h = harness("samples");
+    h.get_by_role_and_label(Role::TextInput, "Pre-roll").click();
+    h.run_steps(2);
+    assert_eq!(field_text(&h, "Pre-roll"), "96000");
+    // Automation, a shortcut or a script changes the main counter while the field has focus.
+    h.state_mut().run("view.main_counter", json!({"format": "bars_beats"})).unwrap();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, 2 * SEC, "96000 is not read as 96000 bars");
+    assert_eq!(field_text(&h, "Pre-roll"), "1| 0| 000");
+}
+
+#[test]
+fn a_length_typed_before_the_counter_format_changes_is_read_in_its_own_format() {
+    let mut h = harness("samples");
+    type_into(&mut h, "Pre-roll", "48000");
+    h.state_mut().run("view.main_counter", json!({"format": "bars_beats"})).unwrap();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(roll(&h).0, SEC, "48000 samples, not 48000 bars");
+    assert_eq!(field_text(&h, "Pre-roll"), "0| 2| 000");
+}

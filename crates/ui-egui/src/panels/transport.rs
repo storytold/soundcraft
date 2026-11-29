@@ -1,6 +1,6 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
 use soundcraft_model::Session;
-use soundcraft_time::{Samples, format_length};
+use soundcraft_time::{Samples, TimeFormat, format_length};
 
 pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_transport;
@@ -149,7 +149,9 @@ fn roll_text(s: &Session, roll: Roll) -> String {
 /// typed length is entered with Enter or by leaving the field, and `/` enters the pre-roll and moves
 /// on to the post-roll (Pro Tools Reference Guide, "Setting Pre- and Post-Roll in the Transport
 /// Window"). Escape puts the old value back. Text that is no length in the main counter format
-/// changes nothing and says so in the status line.
+/// changes nothing and says so in the status line. Typed text is read in the format the field
+/// showed when the entry began, even if the main counter changes before it is entered, and text
+/// left as it was then enters nothing.
 fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     let shown = roll_text(app.engine.session(), roll);
     let id = roll.field_id();
@@ -162,7 +164,9 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
         ui.ctx().memory_mut(|m| m.data.remove::<u64>(handoff));
         ui.memory_mut(|m| m.request_focus(id));
     }
-    let mut text: String = ui.ctx().memory(|m| m.data.get_temp(draft)).unwrap_or_else(|| shown.clone());
+    let format = app.engine.session().edit.main_counter;
+    let entry: RollDraft = ui.ctx().memory(|m| m.data.get_temp(draft)).unwrap_or_else(|| RollDraft { text: shown.clone(), format, shown });
+    let mut text = entry.text.clone();
     let mut out = egui::TextEdit::singleline(&mut text).id(id).font(mono(11.0)).desired_width(96.0).show(ui);
     let resp = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text(roll.label()));
     if resp.gained_focus() {
@@ -174,9 +178,9 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     text.retain(|c| c != '/');
     let escaped = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if slash || (resp.lost_focus() && !escaped) {
-        ui.ctx().memory_mut(|m| m.data.remove::<String>(draft));
-        if text.trim() != shown {
-            enter_roll(app, roll, &text);
+        ui.ctx().memory_mut(|m| m.data.remove::<RollDraft>(draft));
+        if text.trim() != entry.shown {
+            enter_roll(app, roll, &text, entry.format);
         }
         if slash {
             resp.surrender_focus();
@@ -187,18 +191,27 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     } else if ui.memory(|m| m.has_focus(id)) {
         // Memory's focus, not `resp.has_focus()`, which is also false while the OS window is
         // in the background: switching apps mid-entry keeps the typed text.
-        ui.ctx().memory_mut(|m| m.data.insert_temp(draft, text));
+        ui.ctx().memory_mut(|m| m.data.insert_temp(draft, RollDraft { text, ..entry }));
     } else {
-        ui.ctx().memory_mut(|m| m.data.remove::<String>(draft));
+        ui.ctx().memory_mut(|m| m.data.remove::<RollDraft>(draft));
     }
 }
 
-/// Sets `roll` to the length typed as `text` in the main counter format.
-fn enter_roll(app: &mut SoundApp, roll: Roll, text: &str) {
-    let (length, format) = {
+/// A roll field's entry in progress: the text so far, and the main counter format and value the
+/// field showed when the entry began.
+#[derive(Clone)]
+struct RollDraft {
+    text: String,
+    format: TimeFormat,
+    shown: String,
+}
+
+/// Sets `roll` to the length typed as `text` in `format`.
+fn enter_roll(app: &mut SoundApp, roll: Roll, text: &str, format: TimeFormat) {
+    let length = {
         let s = app.engine.session();
         let (_, anchor) = roll.length_and_anchor(s);
-        (crate::dialogs::typed_length(s, text.trim(), s.edit.main_counter, anchor, roll == Roll::Pre), s.edit.main_counter)
+        crate::dialogs::typed_length(s, text.trim(), format, anchor, roll == Roll::Pre)
     };
     match length {
         Some(length) => {
