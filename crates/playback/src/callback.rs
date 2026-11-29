@@ -186,9 +186,13 @@ pub(crate) struct AudioState {
     /// counts from when it began.
     midi_started: bool,
     /// Wait for Note: the events that arrived since the one that starts the pass, while the
-    /// transport is stopped ([`midi::MidiFeed::waited_event`]). The pass is not running yet; the
-    /// command that starts it ([`Cmd::PlayFromEvent`]) writes them into the take.
+    /// transport is stopped ([`midi::MidiFeed::waited_event`]), and the losses of input among them
+    /// (entries of status [`midi::RecordedMidi::LOST`]). The pass is not running yet; the command
+    /// that starts it ([`Cmd::PlayFromEvent`]) writes them into the take.
     midi_held: Vec<(i64, LiveMidi)>,
+    /// Wait for Note: when `midi_held` was full, the first event that did not fit and the ports
+    /// ([`midi_port_bit`]) of all that did not: the take says input was lost there.
+    midi_held_lost: Option<(i64, u64)>,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -259,6 +263,7 @@ impl AudioState {
             midi_stopped: None,
             midi_started: false,
             midi_held: Vec::with_capacity(MIDI_EVENTS),
+            midi_held_lost: None,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -277,6 +282,7 @@ impl AudioState {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
                     self.midi_held.clear();
+                    self.midi_held_lost = None;
                     // Another feed: releases of what is held now would never come.
                     self.midi_pending.clear();
                     self.midi_lost = u64::MAX;
@@ -350,6 +356,7 @@ impl AudioState {
                 }
                 Cmd::Play { from, end, looped } => {
                     self.midi_held.clear();
+                    self.midi_held_lost = None;
                     self.pos = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
@@ -362,6 +369,7 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     self.midi_held.clear();
+                    self.midi_held_lost = None;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.playing = false;
                     self.end = None;
@@ -370,6 +378,7 @@ impl AudioState {
                 }
                 Cmd::Locate(at) => {
                     self.midi_held.clear();
+                    self.midi_held_lost = None;
                     self.midi_stopped = None;
                     self.pos = at;
                     self.pending_len = 0;
@@ -396,12 +405,22 @@ impl AudioState {
     /// their places from `from` on (never past the playhead), and let the rest go.
     fn write_held(&mut self, from: Samples, at: i64) {
         let held = std::mem::take(&mut self.midi_held);
+        let overflow = self.midi_held_lost.take();
         if let Some(feed) = &self.midi
             && self.recording
         {
-            for (stamp, e) in held.iter().filter(|(stamp, _)| *stamp >= at && *stamp <= feed.record_until()) {
-                let place = from.saturating_add(self.frames_since(*stamp, at)).min(self.pos.saturating_sub(1).max(from));
-                feed.record(place, e);
+            let kept = |stamp: i64| stamp >= at && stamp <= feed.record_until();
+            let place = |stamp: i64| from.saturating_add(self.frames_since(stamp, at)).min(self.pos.saturating_sub(1).max(from));
+            for (stamp, e) in held.iter().filter(|(stamp, _)| kept(*stamp)) {
+                if e.status == midi::RecordedMidi::LOST {
+                    feed.record_lost(place(*stamp), midi_port_bit(e.port));
+                } else {
+                    feed.record(place(*stamp), e);
+                }
+            }
+            // What did not fit came after all of it.
+            if let Some((stamp, ports)) = overflow.filter(|(stamp, _)| kept(*stamp)) {
+                feed.record_lost(place(stamp), ports);
             }
         }
         self.midi_held = held;
@@ -489,6 +508,10 @@ impl AudioState {
         // transport is running): whether one is written to the take is decided for each, like
         // for an event, by when it happened (`TakeWriter::within`).
         let record = pass.record || pass.playing;
+        // Wait for Note, stopped: what comes from the event that starts the pass on is held for
+        // it, losses too, at their places (see `hold`).
+        let waited = || feed.waited_event().or_else(|| feed.begin_pending().then(|| feed.record_from()));
+        let holding = !pass.playing && !pass.running && waited().is_some();
         // When each flagged port lost its input, by the place of its bit.
         let mut lost_time = [i64::MIN; 64];
         let flagged = input_lost;
@@ -537,7 +560,7 @@ impl AudioState {
             stopped: pass.stopped,
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
-        let mut marks = if record { input_lost } else { 0 };
+        let mut marks = if record || holding { input_lost } else { 0 };
         let mut unplayed = 0u64;
         while let Some((stamp, e)) = feed.next() {
             let age = frames(stamp);
@@ -566,13 +589,19 @@ impl AudioState {
                     // an overflow whose mark never got into the queue comes before the close.
                     *t = again;
                 }
-                if record && !told {
+                if (record || holding) && !told {
                     while let Some((other, at)) = next_mark(&lost_time, marks, stamp) {
                         take.lost(at, take_frames(at).min(callback).max(take_age), other);
+                        if holding {
+                            hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, other);
+                        }
                         flag_seen(&mut self.midi_flag_seen, other, at);
                         marks &= !other;
                     }
                     take.lost(stamp, take_age, bit);
+                    if holding {
+                        hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), stamp, bit);
+                    }
                 }
                 self.midi_pending.retain(|(_, p)| bit & midi_port_bit(p.port) == 0);
                 self.midi_lost |= bit;
@@ -581,10 +610,13 @@ impl AudioState {
                 }
                 continue;
             }
-            if record {
+            if record || holding {
                 while let Some((bit, at)) = next_mark(&lost_time, marks, stamp) {
                     // Not older than this callback's own events, nor newer than this one.
                     take.lost(at, take_frames(at).min(callback).max(take_age), bit);
+                    if holding {
+                        hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, bit);
+                    }
                     flag_seen(&mut self.midi_flag_seen, bit, at);
                     marks &= !bit;
                 }
@@ -594,9 +626,8 @@ impl AudioState {
             // Wait for Note: from the event that starts the pass on, kept for the command that
             // starts it. Once the UI has begun the pass, the time it begun it from counts (the
             // UI may stop waiting before this thread reads the command).
-            let waited = feed.waited_event().or_else(|| feed.begin_pending().then(|| feed.record_from()));
-            if !pass.playing && !pass.running && waited.is_some_and(|w| stamp >= w) && self.midi_held.len() < self.midi_held.capacity() {
-                self.midi_held.push((stamp, e));
+            if !pass.playing && !pass.running && waited().is_some_and(|w| stamp >= w) {
+                hold(&mut self.midi_held, &mut self.midi_held_lost, stamp, e);
             }
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
@@ -614,13 +645,18 @@ impl AudioState {
                 unplayed |= midi_port_bit(e.port);
             }
         }
-        if record {
+        if record || holding {
             // Nothing arrived after these losses: their marks close the callback's events.
             while let Some((bit, at)) = next_mark(&lost_time, marks, i64::MAX) {
                 take.lost(at, take_frames(at).min(callback), bit);
+                if holding {
+                    hold_lost(&mut self.midi_held, &mut self.midi_held_lost, waited(), at, bit);
+                }
                 flag_seen(&mut self.midi_flag_seen, bit, at);
                 marks &= !bit;
             }
+        }
+        if record {
             take.flush();
         }
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
@@ -842,6 +878,29 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
+    }
+}
+
+/// Wait for Note: keep `e`, stamped `stamp`, for the pass in `held`. Once that is full, or
+/// something already did not fit, it goes: `lost` keeps when the first of those came and the
+/// ports of all of them, so the take says input was lost there (a release may be among it).
+fn hold(held: &mut Vec<(i64, LiveMidi)>, lost: &mut Option<(i64, u64)>, stamp: i64, e: LiveMidi) {
+    if lost.is_none() && held.len() < held.capacity() {
+        held.push((stamp, e));
+    } else {
+        let bits = midi_port_bit(e.port);
+        *lost = Some(lost.map_or((stamp, bits), |(at, b)| (at, b | bits)));
+    }
+}
+
+/// [`hold`] the loss of the ports in `bits` at `at`, when it is not before the event the wait
+/// started from (`waited`).
+fn hold_lost(held: &mut Vec<(i64, LiveMidi)>, lost: &mut Option<(i64, u64)>, waited: Option<i64>, at: i64, bits: u64) {
+    if !waited.is_some_and(|w| at >= w) {
+        return;
+    }
+    for bit in (0..64u8).filter(|b| bits & (1u64 << b) != 0) {
+        hold(held, lost, at, LiveMidi { offset: 0, port: bit_port(bit), status: midi::RecordedMidi::LOST, data1: 0, data2: 0 });
     }
 }
 

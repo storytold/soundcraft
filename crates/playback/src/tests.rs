@@ -1966,6 +1966,67 @@ fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its
     assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
 }
 
+/// Waiting, then started: the take of the held events, at 48 000 from the first.
+fn start_waited_pass(st: &mut AudioState, tx: &std::sync::mpsc::Sender<Cmd>, feed: &midi::MidiFeed) -> Vec<midi::RecordedMidi> {
+    let mut out = vec![0.0f32; 2048];
+    let at = feed.waited_event().unwrap();
+    feed.set_clock(21_000);
+    feed.begin_pass_at(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    rec
+}
+
+/// More events while waiting than the audio thread holds for the pass: the take says that
+/// input was lost after what it held (the key's release may be among it), as for a full queue.
+#[test]
+fn wait_for_note_marks_a_loss_when_more_comes_than_it_holds() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    for i in 0..callback::MIDI_EVENTS as i64 {
+        feed.set_clock(1_001 + i);
+        feed.receive(0, &[0xB0, 1, 20]);
+    }
+    feed.set_clock(5_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    let lost: Vec<_> = rec.iter().filter(|e| e.is_lost()).collect();
+    assert_eq!(lost.len(), 1, "{:?}", &rec[rec.len().saturating_sub(3)..]);
+    assert!(rec.iter().all(|e| e.status != 0x80), "the release did not fit");
+    assert!(lost[0].at >= rec[rec.len() - 2].at, "after what it held");
+}
+
+/// A port that loses its input while waiting (its queue overflowed, or it was closed): the take
+/// says so at the place of the loss.
+#[test]
+fn wait_for_note_keeps_a_loss_while_waiting_in_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.set_clock(11_000);
+    feed.port_lost(0);
+    st.fill(&mut out, 2);
+    let rec = start_waited_pass(&mut st, &tx, &feed);
+    let got: Vec<(u8, i64)> = rec.iter().map(|e| (e.status, e.at)).collect();
+    assert_eq!(got, [(0x90, 48_000), (midi::RecordedMidi::LOST, 48_000 + 480)], "the loss 10 ms after the key");
+}
+
 #[test]
 fn events_before_the_one_wait_for_note_waited_for_or_after_a_plain_play_are_not_held() {
     let (mut st, tx, feed, ..) = keyboard_session();
