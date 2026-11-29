@@ -149,6 +149,10 @@ pub(crate) struct AudioState {
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
+    /// The record pass records MIDI only ([`soundcraft_mix::MixEngine::midi_only`]).
+    midi_only: bool,
+    /// [`Cmd::MidiOnlyPass`] came: the next pass that starts is MIDI only.
+    next_midi_only: bool,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -243,6 +247,8 @@ impl AudioState {
             device_rate,
             input: None,
             recording: false,
+            midi_only: false,
+            next_midi_only: false,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -268,6 +274,7 @@ impl AudioState {
         while let Ok(c) = self.rx.try_recv() {
             match c {
                 Cmd::Input(r) => self.input = Some(r),
+                Cmd::MidiOnlyPass => self.next_midi_only = true,
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -289,6 +296,8 @@ impl AudioState {
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    // Only the pass `MidiOnlyPass` announced is MIDI only.
+                    self.midi_only = r && std::mem::take(&mut self.next_midi_only);
                     self.midi_wraps = 0;
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
@@ -656,6 +665,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.midi_only = self.midi_only;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;

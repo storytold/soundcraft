@@ -1926,3 +1926,49 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "{rec:?}");
 }
+
+/// A record-enabled mono audio track holding a one-second clip, with an input ring set as it is
+/// once the player has recorded audio: the track's input is silent, so whether the track plays
+/// its clip or hears its input shows in the output.
+fn armed_clip_with_input() -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
+    tr.mixer.record_arm = true;
+    tr.mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+    });
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
+    tx.send(Cmd::Input(record::InputRing::new(1, 48_000))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    (st, tx)
+}
+
+/// A MIDI-only record pass during playback (Punch Recording off, so the armed audio tracks are not
+/// punched in) leaves the record-enabled audio tracks playing their clips, as they do during
+/// playback without recording: only a track whose audio is recorded hears its input.
+#[test]
+fn a_midi_only_pass_leaves_armed_audio_tracks_playing_their_clips() {
+    let (mut st, tx) = armed_clip_with_input();
+    assert!(heard(&mut st, 2), "playing, the armed track plays its clip");
+    // What `Player::set_recording_midi_only` sends.
+    tx.send(Cmd::MidiOnlyPass).unwrap();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    assert!(heard(&mut st, 2), "the MIDI-only pass does not switch it to its input");
+    tx.send(Cmd::Recording(false, 0)).unwrap();
+    assert!(heard(&mut st, 2), "after the pass it still plays its clip");
+    // A pass that records audio switches it to its (silent) input, as before.
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    assert!(!heard(&mut st, 2), "a pass that records its audio monitors the input");
+    tx.send(Cmd::Recording(false, 0)).unwrap();
+    assert!(heard(&mut st, 2));
+}

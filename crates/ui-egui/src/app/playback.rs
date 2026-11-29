@@ -161,7 +161,9 @@ impl SoundApp {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
-            p.set_recording(true);
+            // A pass whose audio tracks were not punched in records MIDI only: the armed audio
+            // tracks keep playing their clips instead of switching to their input.
+            if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
