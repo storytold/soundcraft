@@ -72,6 +72,7 @@ mod midi;
 mod offline;
 mod pan;
 mod routing;
+mod send_automation;
 mod strip;
 mod threads;
 
@@ -160,6 +161,8 @@ pub struct MixEngine {
     /// directly or through other paths: what is routed to one waits for the master faders' inserts
     /// as well, as the main mix does.
     main_outputs: Vec<usize>,
+    /// Scratch space for the two closures above.
+    overlaps: Overlaps,
     /// Latency of the master faders' inserts.
     master_latency: usize,
     aux_latency: usize,
@@ -215,6 +218,7 @@ impl MixEngine {
             aux_fed: Vec::new(),
             aux_fed_outputs: Vec::new(),
             main_outputs: Vec::new(),
+            overlaps: Overlaps::default(),
             master_latency: 0,
             aux_latency: 0,
             input: Vec::new(),
@@ -414,7 +418,7 @@ impl MixEngine {
         }
         for b in &s.busses {
             let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new() });
+            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
             bus.fmt = b.format;
             if bus.buf.len() != n {
                 bus.buf = vec![vec![0.0; mb]; n];
@@ -441,7 +445,7 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
-        // Phase 1: independent strips (audio, instrument, MIDI) in parallel.
+        // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
@@ -506,6 +510,7 @@ impl MixEngine {
         }
         self.ensure_synced(s);
         for b in self.busses.values_mut() {
+            b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -554,7 +559,7 @@ impl MixEngine {
             let main_first = main_first_channel(s, self.device_channels);
             if !s.outputs.is_empty() {
                 self.main_outputs.push(0);
-                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs);
+                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
                 self.main_outputs.retain(|&i| i != 0);
                 self.aux_fed_outputs.push(0);
             }
@@ -573,16 +578,18 @@ impl MixEngine {
             }
             // Paths that share a physical channel sum there, so a path overlapping a waiting one
             // waits as well.
-            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs);
+            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
+                st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -620,6 +627,7 @@ impl MixEngine {
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(self.master_wait(s, t), ch);
             self.route_strip(s, t, &mut st, pos, frames);
             self.strips.insert(t.id, st);
@@ -726,24 +734,48 @@ impl MixEngine {
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if snd.mute || strip.muted {
+            if strip.muted {
+                continue;
+            }
+            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            let clock = age.clock(pos);
+            // As in Pro Tools, a send goes to a bus or to an output path, in that path's width.
+            let Some((dst, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+            else {
+                continue;
+            };
+            // Send pan and mute automation is read on bus sends (docs/send-automation.md); a send
+            // to an output path keeps its static controls.
+            let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
+            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
+            if mute.is_none() && snd.mute {
                 continue;
             }
             let lvl = send_level(t, i, snd.level_db, pos);
             let gain = db_to_gain(lvl);
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
             if gain <= 0.0 {
                 continue;
             }
-            // As in Pro Tools, a send goes to a bus or to an output path, in that path's width.
-            let Some((dst, dst_fmt)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical) else {
+            if let Some(dst_age) = dst_age {
+                dst_age.include(age);
+            }
+            let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
+                .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
+                .flatten();
+            if let Some(pan) = pan {
+                send_automation::apply_mono_stereo(src, frames, dst, gain, law, clock, pan, mute);
                 continue;
-            };
+            }
             // Mono sends use the send's own pan; stereo sends go straight to L/R.
             let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
             let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &PanSpec { stereo, surround }, law);
-            apply_matrix(src, frames, dst, &m, gain);
+            if let Some(mute) = mute {
+                send_automation::apply_gated(src, frames, dst, &m, gain, clock, mute);
+            } else {
+                apply_matrix(src, frames, dst, &m, gain);
+            }
         }
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) if strip.out_extra.len > 0 => {
@@ -759,9 +791,13 @@ impl MixEngine {
             }
             _ => &strip.buf,
         };
-        let Some((dst, dst_fmt)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical) else {
+        let Some((dst, dst_fmt, dst_age)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+        else {
             return;
         };
+        if let Some(dst_age) = dst_age {
+            dst_age.include(strip.send_post_age.delayed(strip.out_extra.len));
+        }
         let mut start = 0;
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
@@ -781,10 +817,11 @@ fn is_live(t: &Track) -> bool {
     !(t.kind == TrackKind::Master || t.inactive || t.kind == TrackKind::Vca)
 }
 
-/// The buffers a track output or send to `route` mixes into, and their format: the main mix (also
-/// for the main path by name), a bus, or a named output path's hardware channels. `None` when there
-/// is nowhere to play it: no route, a missing bus or path, a path that does not fit the device, or
-/// offline rendering (no hardware channels).
+/// The buffers a track output or send to `route` mixes into, their format, and for a bus its
+/// signal age (which bus send automation reads by): the main mix (also for the main path by name),
+/// a bus, or a named output path's hardware channels. `None` when there is nowhere to play it: no
+/// route, a missing bus or path, a path that does not fit the device, or offline rendering (no
+/// hardware channels).
 fn destination<'a>(
     s: &Session,
     route: &Route,
@@ -792,18 +829,18 @@ fn destination<'a>(
     main_fmt: ChannelFormat,
     busses: &'a mut HashMap<BusId, BusBuf>,
     physical: &'a mut [Vec<f32>],
-) -> Option<(&'a mut [Vec<f32>], ChannelFormat)> {
+) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<&'a mut send_automation::SignalAge>)> {
     match route {
-        Route::Main => Some((main, main_fmt)),
-        Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt)),
-        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt)),
+        Route::Main => Some((main, main_fmt, None)),
+        Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt, None)),
+        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt, Some(&mut d.age))),
         Route::Hardware(name) => {
             if physical.is_empty() {
                 return None;
             }
             let path = s.outputs.iter().find(|path| path.name.eq_ignore_ascii_case(name))?;
             let channels = fitted_channels(path, physical.len())?;
-            Some((&mut physical[channels], path.format))
+            Some((&mut physical[channels], path.format, None))
         }
         _ => None,
     }
@@ -833,19 +870,57 @@ fn path_channels(s: &Session, i: usize, main_first: usize, channels: usize) -> O
 /// Add to `paths` (indices into `Session::outputs`) every path that shares a physical channel
 /// with one of them on a device of `channels` outputs, directly or through a chain of such paths:
 /// they sum there. A path that does not fit the device plays nothing, so it links no others.
-fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>) {
-    loop {
-        let before = paths.len();
-        for i in 0..s.outputs.len() {
-            let Some(a) = path_channels(s, i, main_first, channels) else { continue };
-            if !paths.contains(&i)
-                && paths.iter().any(|&j| path_channels(s, j, main_first, channels).is_some_and(|b| a.start < b.end && b.start < a.end))
-            {
-                paths.push(i);
+fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
+    scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
+}
+
+/// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.
+#[derive(Default)]
+pub(crate) struct Overlaps {
+    /// Each path with a range, as (start, end, path), sorted by where it starts.
+    spans: Vec<(usize, usize, usize)>,
+    /// Per path: whether it is in `paths` already.
+    member: Vec<bool>,
+}
+
+impl Overlaps {
+    /// Add to `paths` every one of the `n` paths whose `range` overlaps one of them, directly or
+    /// through a chain of overlapping paths; a path without a range links none. Paths that
+    /// overlap that way are the runs of the ranges sorted by start in which each starts before
+    /// the run so far ends, so one sort and two sweeps find them.
+    pub(crate) fn close(&mut self, n: usize, range: impl Fn(usize) -> Option<std::ops::Range<usize>>, paths: &mut Vec<usize>) {
+        self.spans.clear();
+        self.spans.extend((0..n).filter_map(|i| range(i).map(|r| (r.start, r.end, i))));
+        // An empty range before a longer one at the same start, which it does not overlap.
+        self.spans.sort_unstable();
+        self.member.clear();
+        self.member.resize(n, false);
+        for &i in paths.iter() {
+            if let Some(m) = self.member.get_mut(i) {
+                *m = true;
             }
         }
-        if paths.len() == before {
-            break;
+        let mut run = 0;
+        while run < self.spans.len() {
+            // The run that starts here, and whether one of its paths is in `paths`.
+            let (mut end, mut joined, mut next) = (0, false, run);
+            while let Some(&(start, stop, i)) = self.spans.get(next) {
+                if next > run && start >= end {
+                    break;
+                }
+                end = end.max(stop);
+                joined |= self.member.get(i).copied().unwrap_or(false);
+                next += 1;
+            }
+            if joined {
+                for &(_, _, i) in self.spans.get(run..next).unwrap_or(&[]) {
+                    if let Some(m) = self.member.get_mut(i).filter(|m| !**m) {
+                        *m = true;
+                        paths.push(i);
+                    }
+                }
+            }
+            run = next;
         }
     }
 }
@@ -860,3 +935,6 @@ mod click;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod send_age_tests;

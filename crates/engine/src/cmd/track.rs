@@ -98,8 +98,16 @@ pub fn specs() -> Vec<CommandSpec> {
         )),
         cmd!("track.commit", "Commit...", ["Track"], Some("Alt+Shift+C"), "{tracks?}", has_selection, commit),
         cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?}", has_selection, commit),
-        cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
-        cmd!("track.mute_sends", "All", ["Track", "Mute Sends"], None, "{tracks?, mute?: bool}", has_selection, mute_sends),
+        cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
+        cmd!(
+            "track.mute_sends",
+            "All",
+            ["Track", "Mute Sends"],
+            Some("Shift+Q"),
+            "{tracks?, mute?: bool} (toggles when omitted)",
+            has_selection,
+            |e, p| super::track_more::mute_sends_where(e, p, 0, 10)
+        ),
         cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], Some("Alt+K"), "{}", always, |e, _| {
             let s = e.runtime_session_mut();
             let mut n = 0;
@@ -210,15 +218,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| route(e, p, true)
         ),
-        cmd!(
-            "track.output",
-            "Track Output",
-            [],
-            None,
-            "{tracks?, output: main|none|output path or bus name|Out N-M (makes that output pair's path)}",
-            has_selection,
-            |e, p| route(e, p, false)
-        ),
+        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|output path or bus name}", has_selection, |e, p| route(
+            e, p, false
+        )),
         cmd!("track.timebase", "Track Timebase", [], None, "{tracks?, ticks: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -300,6 +302,7 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
+        crate::no_input::assign_first_input(s, id);
         if let Some(t) = s.track_mut(id) {
             if let Some(tb) = ticks {
                 t.ticks_timebase = tb;
@@ -474,6 +477,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                 _ => format!("{}", ch + 1),
             };
             let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(&format!("{}.{suffix}", src.name)));
+            crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
                 c.id = s.new_clip_id();
@@ -960,20 +964,6 @@ fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"bypass": target}))
 }
 
-fn mute_sends(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.mute_sends", p)?;
-    let s = e.session_mut();
-    let target = p.get("mute").and_then(Value::as_bool).unwrap_or(true);
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            for snd in tr.mixer.sends.iter_mut().flatten() {
-                snd.mute = target;
-            }
-        }
-    }
-    Ok(json!({"mute": target}))
-}
-
 fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session_mut();
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
@@ -1030,38 +1020,16 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     }
 }
 
-/// The first channel (0-based) of `name` when it is the default name of a stereo pair of
-/// interface outputs after the main one: "Out 3-4", "Out 5-6" and so on, in any case.
-pub(crate) fn interface_output_pair(name: &str) -> Option<u16> {
-    let (a, b) = name.get(..4).filter(|out| out.eq_ignore_ascii_case("out ")).and_then(|_| name[4..].split_once('-'))?;
-    let (a, b) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
-    (a >= 3 && a % 2 == 1 && b == a + 1 && b <= soundcraft_mix::MAX_HARDWARE_CHANNELS).then(|| u16::try_from(a - 1).ok()).flatten()
-}
-
-/// Make the stereo output path of the interface pair `name` names by its default name ("Out 9-10"),
-/// and return the path's name; `None` when `name` is no such pair.
-fn make_output_pair(s: &mut soundcraft_model::Session, name: &str) -> Option<String> {
-    let first = interface_output_pair(name)?;
-    let name = format!("Out {}-{}", first + 1, first + 2);
-    s.outputs.push(soundcraft_model::OutputPath { name: name.clone(), first_channel: first, format: ChannelFormat::Stereo });
-    Some(name)
-}
-
-/// The route to the output path `name`: the main path (by its name, `main` or `Out 1-2`), a named
-/// output path, or an interface pair by its default name, whose path this makes. `None` when
-/// `name` names none of these, or names a bus (a route names one or the other).
-pub(crate) fn output_path_route(s: &mut soundcraft_model::Session, name: &str) -> Option<Route> {
+/// The route to the output path `name`: the main path (by its name, `main` or `Out 1-2`) or an
+/// output path in I/O Setup; `None` otherwise. As in Pro Tools, only the paths I/O Setup holds can
+/// be chosen (Reference Guide, "Paths in Sessions", printed p. 57).
+pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Option<Route> {
     let name = name.trim();
     if parse_route(s, name) == Route::Main {
         return Some(Route::Main);
     }
-    if let Some((index, path)) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name)) {
-        return Some(if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) });
-    }
-    if s.bus_by_name(name).is_some() {
-        return None;
-    }
-    make_output_pair(s, name).map(Route::Hardware)
+    let (index, path) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name))?;
+    Some(if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) })
 }
 
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
@@ -1077,15 +1045,6 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         && let Some((index, path)) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(&v))
     {
         r = if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) };
-    }
-    // An interface pair by its default path name ("Out 9-10") makes that path, as Pro Tools'
-    // default I/O settings hold one for every pair of the interface's outputs.
-    if !input
-        && let Route::Hardware(name) = &r
-        && !s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
-        && let Some(name) = make_output_pair(s, name)
-    {
-        r = Route::Hardware(name);
     }
     if let Route::Hardware(name) = &r
         && create_bus
@@ -1188,35 +1147,27 @@ mod tests {
         let bus = e.session().busses[0].name.clone();
         assert!(step(&mut e, json!({"action":"rename_bus","name":bus,"new_name":"HEADPHONES"})).is_err());
     }
+    /// As in Pro Tools, a track output chooses among the paths I/O Setup holds (Reference Guide,
+    /// "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358): an interface pair's
+    /// default name ("Out 9-10") with no path of that name is an unknown name like any other, and
+    /// makes no path. Once Default makes the paths, the name routes to its path.
     #[test]
-    fn an_interface_output_pair_routes_to_a_new_output_path() {
+    fn an_output_pair_without_a_path_is_an_unknown_name() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         let output = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.output.clone();
-        // Pro Tools' default paths name each interface pair "Out 9-10" and so on; picking one
-        // makes the path, so it plays on channels 9 and 10 and shows in I/O Setup.
         e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10", "create_bus": false})).unwrap();
-        assert_eq!(output(&e), Route::Hardware("Out 9-10".into()));
-        let path = e.session().outputs.iter().find(|path| path.name == "Out 9-10").expect("an output path is made");
-        assert_eq!((path.first_channel, path.format), (8, ChannelFormat::Stereo));
-        assert!(e.session().busses.is_empty(), "no bus is made for an interface output");
-        // The protocol's default (`create_bus: true`) does the same, and reuses the path.
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 9-10"})).unwrap();
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4"})).unwrap();
-        assert_eq!(output(&e), Route::Hardware("Out 3-4".into()));
-        assert_eq!(e.session().outputs.len(), 3);
+        assert_eq!(e.session().outputs.len(), 1, "no output path is made");
         assert!(e.session().busses.is_empty());
-        // One undo takes back the route and the path it made.
-        e.execute("edit.undo", &json!({})).unwrap();
+        // The protocol's default (`create_bus: true`) makes a bus of an unknown name, as on `main`.
+        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4"})).unwrap();
+        assert!(matches!(output(&e), Route::Bus(_)));
+        assert_eq!(e.session().outputs.len(), 1, "no output path is made");
+
+        e.execute("setup.io", &json!({"action": "default_outputs", "channels": 10})).unwrap();
+        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10"})).unwrap();
         assert_eq!(output(&e), Route::Hardware("Out 9-10".into()));
-        assert_eq!(e.session().outputs.len(), 2);
-        // Names that are not an interface pair still name a bus, and a bus of that name wins.
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 4-5"})).unwrap();
-        assert!(matches!(output(&e), Route::Bus(_)));
-        e.execute("mix.new_bus", &json!({"name": "Out 7-8"})).unwrap();
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 7-8"})).unwrap();
-        assert!(matches!(output(&e), Route::Bus(_)));
-        assert!(!e.session().outputs.iter().any(|path| path.name == "Out 7-8"));
+        assert_eq!(e.session().busses.len(), 1, "a path's name makes no bus");
     }
 
     #[test]

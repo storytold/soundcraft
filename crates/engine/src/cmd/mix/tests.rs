@@ -413,6 +413,38 @@ fn clip_gain_to_volume_with_a_large_envelope_stays_fast() {
     assert!(lane.points.len() as i64 >= n);
 }
 
+/// A stereo track has a panner per channel. `mix.pan` without `index` used to move only the left
+/// one, which folded the left channel into the right.
+#[test]
+fn panning_a_stereo_track_names_the_channel() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Pad", "format": "stereo"})).unwrap();
+    e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+    let pans = |e: &Engine, name: &str| e.session().tracks.iter().find(|t| t.name == name).map(|t| t.mixer.pan.clone());
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 1.0]), "a refused pan leaves the track alone");
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3, "index": 1})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    // A whole number written as a float counts; a fraction is an error (1.4 used to round to 1).
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.4})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.0})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 0.9]));
+    // `null` means no index, as with `slot`, so a stereo track still needs one.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.0, "index": null})).is_err());
+    // A mono track has one panner: no index needed, and any other index is an error, not a no-op.
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.25, "index": null})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.25]));
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.5})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
+    for index in [json!(1), json!(2), json!(-1), json!("1"), json!(0.4)] {
+        assert!(e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.0, "index": index})).is_err(), "index {index}");
+    }
+    // One stereo track without an index stops the whole command.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Vox", "Pad"], "pan": 0.2})).is_err());
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
+}
+
 /// Live input toggles stay outside document history in both enabled and disabled states.
 #[test]
 fn live_input_states_are_transient_and_survive_document_history() {
@@ -520,27 +552,29 @@ fn live_input_states_of_restored_tracks_start_disabled() {
 }
 
 /// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and "Send Path Selector Choices", p. 1474): `mix.send` with `output` names the main
-/// path, a named output path, or an interface pair by its default name ("Out 9-10"), which makes
-/// that path as `track.output` does. One undo takes back the send and the path it made; a renamed
-/// path keeps its sends; the session saves and reopens them.
+/// p. 1468–1469 and "Send Path Selector Choices", p. 1475): `mix.send` with `output` names the main
+/// path or a path in I/O Setup; an interface pair's default name ("Out 9-10") with no path of that
+/// name is refused and makes no path. One undo takes back the send; a renamed path keeps its sends;
+/// the session saves and reopens them.
 #[test]
 fn a_send_targets_an_output_path() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
     let sends = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.sends.clone();
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 0, "output": "out 9-10"})).is_err(), "no path of that name");
+    assert_eq!(e.session().outputs.len(), 1, "no path is made");
+    assert!(sends(&e)[0].is_none());
+    e.execute("setup.io", &json!({"action": "create_output", "name": "Out 9-10", "first_channel": 8})).unwrap();
     let r = e.execute("mix.send", &json!({"track": "Vox", "slot": 0, "output": "out 9-10", "level_db": -6.0})).unwrap();
     assert_eq!(r["slot"], 0);
     let send = sends(&e)[0].clone().expect("send A");
     assert_eq!(send.target, Route::Hardware("Out 9-10".into()));
     assert_eq!(send.level_db, -6.0);
-    let path = e.session().outputs.iter().find(|path| path.name == "Out 9-10").expect("the pair's path is made");
-    assert_eq!((path.first_channel, path.format), (8, ChannelFormat::Stereo));
     assert!(e.session().busses.is_empty(), "no bus is made for an output");
 
     e.execute("edit.undo", &json!({})).unwrap();
     assert!(sends(&e)[0].is_none());
-    assert_eq!(e.session().outputs.len(), 1, "one undo takes back the send and its path");
+    assert_eq!(e.session().outputs.len(), 2, "one undo takes back the send, not the path");
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(sends(&e)[0].as_ref().map(|send| send.target.clone()), Some(Route::Hardware("Out 9-10".into())));
 
@@ -554,7 +588,6 @@ fn a_send_targets_an_output_path() {
     let send = sends(&e)[0].clone().unwrap();
     assert_eq!((send.target, send.level_db), (Route::Hardware("Cue".into()), -6.0));
     assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "output": "Nowhere"})).is_err());
-    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "output": "Out 4-5"})).is_err(), "not an interface pair");
     assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2})).is_err(), "a bus or an output is required");
 
     e.execute("setup.io", &json!({"action": "rename_output", "name": "Cue", "new_name": "Phones"})).unwrap();
