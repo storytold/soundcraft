@@ -48,8 +48,9 @@ const BLOCK: usize = 512;
 /// Room for replaced snapshots on their way back; `update_session` empties it before each send.
 const OLD_SESSIONS: usize = 16;
 
-/// The realtime audio thread marker lives in the mix engine, which carries it into the strips it
-/// renders on worker threads; the cpal callbacks here set it.
+pub use callback::AudioHealth;
+/// The realtime audio thread marker lives in the mix engine, which renders every strip on the
+/// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod callback;
@@ -219,6 +220,19 @@ impl Player {
         #[cfg(target_arch = "wasm32")]
         let stalled = false;
         self.fault.trouble(stalled)
+    }
+
+    /// How the realtime path has kept up since the output opened or the last
+    /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
+    /// worst callback load.
+    pub fn health(&self) -> AudioHealth {
+        self.fault.health()
+    }
+
+    /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
+    /// event is lost between the reading and the restart.
+    pub fn take_health(&self) -> AudioHealth {
+        self.fault.take_health()
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
