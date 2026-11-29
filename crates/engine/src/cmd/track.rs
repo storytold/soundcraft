@@ -214,11 +214,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks)}",
+            "{tracks?, input: none|bus name|In N[-M]|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), create_bus?: bool}",
             has_selection,
             |e, p| route(e, p, true)
         ),
-        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|bus name}", has_selection, |e, p| route(e, p, false)),
+        cmd!(
+            "track.output",
+            "Track Output",
+            [],
+            None,
+            "{tracks?, output: main|none|bus name|output path name, create_bus?: bool}",
+            has_selection,
+            |e, p| route(e, p, false)
+        ),
         cmd!("track.timebase", "Track Timebase", [], None, "{tracks?, ticks: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -1020,22 +1028,32 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
 
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
+    let id = if input { "track.input" } else { "track.output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
-    let create_bus = bool_or(p, "create_bus", true);
+    let create_bus = bool_or(p, "create_bus", false);
     let s = e.session_mut();
     let mut r = parse_route(s, &v);
-    if let Route::Hardware(name) = &r
-        && create_bus
-        && !name.to_ascii_lowercase().starts_with("in ")
-        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
-        && !name.starts_with("MIDI:")
-    {
-        let fmt = tracks
-            .first()
-            .and_then(|t| s.track(*t))
-            .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
-        r = Route::Bus(s.add_bus(&name.clone(), fmt));
+    let mut created_bus = None;
+    if let Route::Hardware(name) = &r {
+        let name = name.clone();
+        // A name the session already knows routes unchanged: a hardware input ("In 3") or a MIDI
+        // input (device and channel, see `MidiInput`) for inputs, an I/O-setup output path for outputs.
+        let lower = name.to_ascii_lowercase();
+        let known =
+            if input { lower.starts_with("in ") || name.starts_with("MIDI:") } else { s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) };
+        if !known {
+            if create_bus {
+                let fmt = tracks
+                    .first()
+                    .and_then(|t| s.track(*t))
+                    .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
+                r = Route::Bus(s.add_bus(&name, fmt));
+                created_bus = Some(name);
+            } else {
+                return Err(bad(id, format!("no {} or bus named \"{name}\"", if input { "input" } else { "output path" })));
+            }
+        }
     }
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -1046,12 +1064,64 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({key: r}))
+    let mut out = json!({key: r});
+    if let Some(n) = created_bus {
+        out["created_bus"] = json!(n);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1859: a typo or any name that is not `none`/`main`, a bus or a known input/output path is
+    /// refused, and nothing changes — no route, no bus, no undo step.
+    #[test]
+    fn an_unknown_route_name_is_refused_and_nothing_changes() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let depth = e.undo_history().len();
+        let before = {
+            let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+            (t.mixer.input.clone(), t.mixer.output.clone())
+        };
+        for (cmd, key, name) in [
+            ("track.output", "output", "Mian"),
+            ("track.input", "input", "Inn 3"),
+            ("track.input", "input", "Mic 1"),
+            ("track.output", "output", "Out 3-4"),
+        ] {
+            let err = e.execute(cmd, &json!({"tracks": [id], key: name, "create_bus": false})).unwrap_err();
+            assert!(err.to_string().contains(name), "{cmd} {name}: {err}");
+            assert!(e.session().busses.is_empty(), "{name}: no bus was made");
+            assert_eq!(e.undo_history().len(), depth, "{name}: no undo step was pushed");
+        }
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), before, "the routes did not move");
+    }
+
+    /// #1859: `create_bus: true` is the explicit opt-in — it makes the bus and the result says so;
+    /// known names (existing bus, In N, an I/O-setup output path) never make one.
+    #[test]
+    fn create_bus_is_opt_in_and_known_names_never_make_one() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian", "create_bus": true})).unwrap();
+        assert_eq!(r["created_bus"], json!("Mian"), "the result says a bus was made");
+        assert_eq!(e.session().busses.len(), 1);
+        // Now "Mian" exists, it routes without the flag.
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap();
+        assert!(r.get("created_bus").is_none_or(|v| v.is_null()), "no second bus is made");
+        assert_eq!(e.session().busses.len(), 1);
+        // An I/O-setup output path stays a hardware route; an In N input stays a hardware input.
+        e.execute("track.output", &json!({"tracks": [id], "output": "ADAT 3-4"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 3"})).unwrap();
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 3".into()), Route::Hardware("ADAT 3-4".into())));
+        assert_eq!(e.session().busses.len(), 1, "no extra bus was made");
+    }
 
     #[test]
     fn a_midi_input_is_kept_as_typed_and_never_becomes_a_bus() {
