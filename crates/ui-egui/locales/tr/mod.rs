@@ -16,6 +16,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "⬆" => "⬆",
         "<factory default>" => "<fabrika varsayılanı>",
         "About SoundCraft" => "SoundCraft Hakkında",
+        "French" => "Fransızca",
+        "Simplified Chinese" => "Basitleştirilmiş Çince",
+        "Spanish" => "İspanyolca",
         "Add" => "Ekle",
         "Add a row below" => "Alta bir satır ekle",
         "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers." => {

@@ -1,9 +1,15 @@
 //! Language selection and source-language fallback for UI strings.
 
+#[path = "../locales/es/mod.rs"]
+mod es;
+#[path = "../locales/fr/mod.rs"]
+mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/tr/mod.rs"]
 mod tr;
+#[path = "../locales/zh-Hans/mod.rs"]
+mod zh_hans;
 
 use std::cell::Cell;
 
@@ -19,19 +25,28 @@ pub enum Language {
     English,
     #[serde(rename = "pt-BR")]
     PortugueseBrazil,
+    #[serde(rename = "fr")]
+    French,
+    #[serde(rename = "es")]
+    Spanish,
+    #[serde(rename = "zh-Hans")]
+    SimplifiedChinese,
     #[serde(rename = "tr")]
     Turkish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 3] = [Self::English, Self::PortugueseBrazil, Self::Turkish];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Turkish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
+            Self::French => "fr",
+            Self::Spanish => "es",
+            Self::SimplifiedChinese => "zh-Hans",
             Self::Turkish => "tr",
         }
     }
@@ -41,6 +56,9 @@ impl Language {
         match self {
             Self::English => "English",
             Self::PortugueseBrazil => "Portuguese (Brazil)",
+            Self::French => "French",
+            Self::Spanish => "Spanish",
+            Self::SimplifiedChinese => "Simplified Chinese",
             Self::Turkish => "Turkish",
         }
     }
@@ -53,7 +71,8 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::Turkish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Turkish => number.replace('.', ","),
+            Self::SimplifiedChinese => number.to_owned(),
         }
     }
 
@@ -62,6 +81,9 @@ impl Language {
         match self {
             Self::English => source,
             Self::PortugueseBrazil => pt_br::translate(source).unwrap_or(source),
+            Self::French => fr::translate(source).unwrap_or(source),
+            Self::Spanish => es::translate(source).unwrap_or(source),
+            Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
             Self::Turkish => tr::translate(source).unwrap_or(source),
         }
     }
@@ -96,6 +118,9 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
         Language::PortugueseBrazil => pt_br::ERROR_TEMPLATES,
+        Language::French => fr::ERROR_TEMPLATES,
+        Language::Spanish => es::ERROR_TEMPLATES,
+        Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
         Language::Turkish => tr::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
@@ -362,8 +387,10 @@ mod tests {
             assert_eq!(decoded, language);
         }
         assert_eq!(Language::parse(" PT-br "), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::parse(" FR "), Some(Language::French));
+        assert_eq!(Language::parse("de"), None);
+        assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse(" TR "), Some(Language::Turkish));
-        assert_eq!(Language::parse("fr"), None);
     }
 
     #[test]
@@ -372,7 +399,31 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::Turkish.text("Appearance"), "Appearance");
         assert_eq!(Language::Turkish.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
+        for language in [Language::French, Language::Spanish] {
+            assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
+            assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        }
+    }
+
+    #[test]
+    fn simplified_chinese_translates_the_language_menu() {
+        // `Language::native_name` is English source text; the menu draws it through the catalog, so
+        // a Chinese interface must name every language it offers in Chinese.
+        for language in Language::ALL {
+            assert_ne!(Language::SimplifiedChinese.text(language.native_name()), language.native_name(), "{language:?}");
+        }
+        assert_eq!(Language::SimplifiedChinese.text("Simplified Chinese"), "简体中文");
+    }
+
+    #[test]
+    fn simplified_chinese_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::zh_hans::translate(label).is_some(), "missing zh-Hans menu label: {label}");
+            }
+        }
     }
 
     #[test]
@@ -395,6 +446,15 @@ mod tests {
         for path in include_str!("../../engine/catalog/menus.txt").lines() {
             for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
                 assert!(super::pt_br::translate(label).is_some(), "missing pt-BR menu label: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn spanish_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::es::translate(label).is_some(), "missing es menu label: {label}");
             }
         }
     }
@@ -480,9 +540,17 @@ mod tests {
         None
     }
 
-    /// Every `"source" => "translation"` pair of the catalog, read from its source file.
-    fn catalog_entries() -> Vec<(String, String)> {
-        let text = include_str!("../locales/pt-BR/mod.rs");
+    type Lookup = fn(&str) -> Option<&'static str>;
+
+    /// Every catalog: its tag, source file and lookup.
+    const CATALOGS: [(&str, &str, Lookup); 3] = [
+        ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
+        ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
+        ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+    ];
+
+    /// Every `"source" => "translation"` pair of a catalog, read from its source file.
+    fn catalog_entries(text: &str) -> Vec<(String, String)> {
         let mut lines = text.lines().map(str::trim);
         let mut entries = Vec::new();
         while let Some(line) = lines.next() {
@@ -515,38 +583,53 @@ mod tests {
 
     #[test]
     fn catalog_entries_are_parsed_and_unique() {
-        let entries = catalog_entries();
-        assert!(entries.len() > 1000, "parsed only {} catalog entries", entries.len());
-        let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
-        keys.sort_unstable();
-        let before = keys.len();
-        keys.dedup();
-        assert_eq!(before, keys.len(), "duplicate catalog keys");
-    }
-
-    #[test]
-    fn catalog_translations_keep_the_english_placeholders() {
-        for (source, translation) in catalog_entries() {
-            assert_eq!(placeholders(&source), placeholders(&translation), "placeholders differ for {source:?}");
-            assert_eq!(super::pt_br::translate(&source), Some(translation.as_str()), "lookup differs for {source:?}");
+        for (tag, text, _) in CATALOGS {
+            let entries = catalog_entries(text);
+            assert!(entries.len() > 1000, "{tag}: parsed only {} catalog entries", entries.len());
+            let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+            keys.sort_unstable();
+            let before = keys.len();
+            keys.dedup();
+            assert_eq!(before, keys.len(), "{tag}: duplicate catalog keys");
         }
     }
 
     #[test]
-    fn every_localized_source_string_has_a_catalog_entry() {
-        fn visit(dir: &std::path::Path, missing: &mut Vec<String>) {
+    fn catalog_translations_keep_the_english_placeholders() {
+        for (tag, text, translate) in CATALOGS {
+            for (source, translation) in catalog_entries(text) {
+                assert_eq!(placeholders(&source), placeholders(&translation), "{tag}: placeholders differ for {source:?}");
+                assert_eq!(translate(&source), Some(translation.as_str()), "{tag}: lookup differs for {source:?}");
+            }
+        }
+    }
+
+    /// The Strip Silence dialog's action button and the Channel Strip plug-in's short name are
+    /// different strings ("remove" vs a channel strip): the button keeps the dialog's own key,
+    /// so a translation gives each its word (#1610).
+    #[test]
+    fn strip_button_translates_as_its_own_key() {
+        let pt = Language::PortugueseBrazil;
+        assert_eq!(pt.text("Strip Silence"), "Remover silêncio", "the dialog's action button");
+        assert_eq!(pt.text("Strip"), "Canal", "the Channel Strip plug-in's short name keeps its own key");
+    }
+
+    /// Every string passed to `text` / `localized_format!` in this crate must have an entry in
+    /// `catalog`; `locale` names it in the failure.
+    fn assert_catalog_covers_the_source(catalog: fn(&str) -> Option<&'static str>, locale: &str) {
+        fn visit(dir: &std::path::Path, missing: &mut Vec<String>, catalog: fn(&str) -> Option<&'static str>) {
             let Ok(read) = std::fs::read_dir(dir) else { return };
             for entry in read.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    visit(&path, missing);
+                    visit(&path, missing, catalog);
                 } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("localization.rs") {
                     let Ok(text) = std::fs::read_to_string(&path) else { continue };
                     for marker in ["localization::text(\"", "localized_format!(\""] {
                         for (at, _) in text.match_indices(marker) {
                             let start = at + marker.len() - 1;
                             if let Some((source, _)) = literal(&text[start..])
-                                && super::pt_br::translate(&source).is_none()
+                                && catalog(&source).is_none()
                             {
                                 missing.push(format!("{}: {source:?}", path.display()));
                             }
@@ -556,7 +639,17 @@ mod tests {
             }
         }
         let mut missing = Vec::new();
-        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut missing);
-        assert!(missing.is_empty(), "strings without a pt-BR entry:\n{}", missing.join("\n"));
+        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut missing, catalog);
+        assert!(missing.is_empty(), "strings without a {locale} entry:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn every_localized_source_string_has_a_catalog_entry() {
+        assert_catalog_covers_the_source(super::pt_br::translate, "pt-BR");
+    }
+
+    #[test]
+    fn every_localized_source_string_has_a_zh_hans_entry() {
+        assert_catalog_covers_the_source(super::zh_hans::translate, "zh-Hans");
     }
 }
