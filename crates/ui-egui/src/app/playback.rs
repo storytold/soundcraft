@@ -354,9 +354,9 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
-        // A loop pass that a note started and that stops before the audio engine said where it
-        // started the playhead: its takes open with the delay measured when it started.
-        self.settle_loop_lead(true);
+        // A pass that a note started and that stops before the audio engine said where it
+        // started the playhead: its takes are placed by the delay measured when it started.
+        self.settle_note_lead(true);
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
