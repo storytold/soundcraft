@@ -32,7 +32,7 @@ mod setup_more;
 mod strip_silence;
 mod surround;
 mod tab;
-mod track;
+pub(crate) mod track;
 mod track_more;
 mod transport;
 mod video;
