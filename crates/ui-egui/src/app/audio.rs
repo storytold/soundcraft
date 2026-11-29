@@ -92,14 +92,17 @@ impl SoundApp {
     }
 
     /// The output (`output`) or the input is gone, as `cause` says: passes that need it are refused
-    /// until the devices are reopened. In Record Ready, or a moment after a loss cancelled it (the
-    /// input and output of one device go a few milliseconds apart, in either order, with nothing
-    /// started or reopened in between), the status line says Record Ready was cancelled and names
-    /// everything lost, and this returns true.
+    /// until the devices are reopened. In Record Ready for a pass that needs it (the output, or the
+    /// input for audio tracks), or a moment after a loss cancelled Record Ready (the input and output
+    /// of one device go a few milliseconds apart, in either order, with nothing started or reopened in
+    /// between), the status line says Record Ready was cancelled and names everything lost, and this
+    /// returns true.
     pub(super) fn device_gone(&mut self, output: bool, cause: &str, then: &str) -> bool {
         *(if output { &mut self.lost_output } else { &mut self.lost_input }) = Some(cause.to_owned());
         let earlier = self.record_ready_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
-        if !self.record_ready() && earlier.is_none() {
+        // A pass of MIDI and instrument tracks alone needs no audio input (as `refuse_on_lost_device`).
+        let needed = output || self.records_audio();
+        if !(self.record_ready() && needed) && earlier.is_none() {
             return false;
         }
         // An armed transport would promise a pass that cannot start.
