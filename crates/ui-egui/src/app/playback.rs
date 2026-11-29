@@ -150,7 +150,7 @@ impl SoundApp {
 
     /// Whether the pass records audio. An inactive track keeps its record button but takes no part
     /// (`plan_takes` leaves it out too), so it does not make the pass an audio one.
-    fn records_audio(&self) -> bool {
+    pub(super) fn records_audio(&self) -> bool {
         self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi())
     }
 
@@ -821,7 +821,7 @@ mod tests {
     #[test]
     fn a_record_ready_cancellation_is_forgotten_once_the_transport_starts_or_the_devices_reopen() {
         for boundary in ["transport.play", "reconnect"] {
-            let mut app = armed("instrument");
+            let mut app = armed("audio");
             app.run("transport.record_ready", json!({})).unwrap();
             app.handle_transport(1.0 / 60.0);
             assert!(app.device_gone(false, "“Mic” is unavailable", THEN), "{boundary}: the input loss cancels Record Ready");
@@ -852,6 +852,25 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.record_ready());
         assert_eq!(app.engine.session().edit.selection, punch);
+    }
+
+    /// An audio input lost while only MIDI or instrument tracks are armed (the input stayed open
+    /// from an earlier audio pass or input monitoring): the MIDI pass does not need it, so Record
+    /// Ready holds; the loss is kept for an audio pass. An output loss still cancels it.
+    #[test]
+    fn an_input_lost_in_record_ready_for_a_midi_pass_keeps_record_ready() {
+        for (output, cancels) in [(false, false), (true, true)] {
+            let mut app = armed("instrument");
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            let ready = app.ui.status.clone();
+            assert_eq!(app.device_gone(output, "“Mic” is unavailable", THEN), cancels, "output {output}");
+            assert_eq!(app.record_ready(), !cancels, "output {output}");
+            if !cancels {
+                assert_eq!(app.ui.status, ready);
+                assert!(app.lost_input.is_some(), "kept for an audio pass");
+            }
+        }
     }
 
     /// Record again and Stop end Record Ready with a message, never an empty status line.
