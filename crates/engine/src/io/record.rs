@@ -279,8 +279,9 @@ mod record_tests {
         assert_eq!(e.session().track(track).unwrap().mixer.input, soundcraft_model::Route::Input("Piano".into()));
         assert_eq!(plan_takes(&e, dir, 64).unwrap()[0].1, [62, 63]);
         assert!(plan_takes(&e, dir, 32).is_err());
+        // Deleting the path puts the track on No Input: its take records no device channel.
         e.execute("setup.io", &json!({"action": "delete_input", "name": "Piano"})).unwrap();
-        assert!(plan_takes(&e, dir, 64).is_err());
+        assert_eq!(plan_takes(&e, dir, 64).unwrap()[0].1, [crate::no_input::NO_INPUT_CHANNEL; 2]);
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(plan_takes(&e, dir, 64).unwrap()[0].1, [62, 63]);
     }

@@ -455,9 +455,16 @@ fn edit_input_path(s: &mut Session, p: &Value, action: &str, name: &str, new_nam
                 }
             }
         }
-        // Keep the assignment unavailable. Creation and rename refuse to reuse the name while it is referenced.
+        // As Pro Tools does (Reference Guide, "Deleting Paths", printed p. 85), the tracks on the
+        // path are reset to No Input. A track that still names a missing path (an older session)
+        // keeps it unavailable; creation and rename refuse that name while it is referenced.
         _ => {
-            s.inputs.remove(index);
+            let path = s.inputs.remove(index);
+            for track in &mut s.tracks {
+                if matches!(&track.mixer.input, Route::Input(name) if name.eq_ignore_ascii_case(&path.name)) {
+                    track.mixer.input = Route::None;
+                }
+            }
         }
     }
     Ok(())
@@ -914,8 +921,30 @@ mod tests {
         assert!(e.execute("setup.io", &json!({"action":"set_input","name":"Mic","format":"stereo"})).is_err());
         assert_eq!(e.session().inputs[0].format, ChannelFormat::Mono);
         e.execute("setup.io", &json!({"action":"delete_input","name":"Mic"})).unwrap();
-        assert!(e.execute("setup.io", &json!({"action":"create_input","name":"MIC","format":"mono","first_channel":8})).is_err());
-        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::Input("Mic".into()));
+        // The deleted path's track is on No Input, so a new path of that name does not rebind it.
+        e.execute("setup.io", &json!({"action":"create_input","name":"MIC","format":"mono","first_channel":8})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::None);
+    }
+
+    /// Deleting an input path resets the tracks on it to No Input, as Pro Tools resets the
+    /// assignments to a deleted path (Reference Guide, "Deleting Paths", printed p. 85), so a
+    /// track neither stays on a path nothing lists nor records from another. One undo step.
+    #[test]
+    fn deleting_an_input_path_resets_its_tracks_to_no_input() {
+        let mut e = Engine::default();
+        for track in ["Keys", "Vox"] {
+            e.execute("track.new", &json!({"name": track, "format": "stereo"})).unwrap();
+        }
+        e.execute("setup.io", &json!({"action": "create_input", "name": "PC1X", "format": "stereo", "first_channel": 6})).unwrap();
+        e.execute("track.input", &json!({"track": "Keys", "input": "PC1X"})).unwrap();
+        let vox = e.session().track_by_name("Vox").unwrap().mixer.input.clone();
+        e.execute("setup.io", &json!({"action": "delete_input", "name": "pc1x"})).unwrap();
+        let input = |e: &Engine, track: &str| e.session().track_by_name(track).unwrap().mixer.input.clone();
+        assert_eq!(input(&e, "Keys"), Route::None);
+        assert_eq!(input(&e, "Vox"), vox, "a track on another input keeps it");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(input(&e, "Keys"), Route::Input("PC1X".into()));
+        assert_eq!(e.session().inputs.len(), 1);
     }
     #[test]
     fn named_inputs_round_trip_distinct_non_ascii_keys() {
