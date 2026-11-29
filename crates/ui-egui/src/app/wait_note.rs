@@ -149,11 +149,47 @@ impl SoundApp {
         // The audio input records from now, which is this far past the start point on the
         // playhead: the audio takes go there (a loop pass keeps the loop's own layout).
         let since = self.engine.session().sample_rate.samples(feed.now_micros().saturating_sub(at).max(0) as f64 / 1e6);
+        self.place_audio_after(since.max(0) as Samples);
+    }
+
+    /// The audio takes of the pass start `since` frames after its start point: the take plan
+    /// says so (a loop pass keeps the loop's own layout), and so does the autosave, which
+    /// `plan_recording` queued with the plan as it was.
+    fn place_audio_after(&mut self, since: Samples) {
         if let Some(plan) = &mut self.take_plan
             && plan.pass.is_none()
             && !plan.takes.is_empty()
         {
-            plan.start = plan.start.saturating_add(since.max(0) as Samples);
+            plan.start = plan.start.saturating_add(since);
+            if let Some(root) = self.autosave_dir.clone() {
+                self.queue_autosave(root);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SoundApp;
+    use soundcraft_engine::io::{Recording, Take};
+
+    /// The take plan moved to where the audio input started is what the autosave keeps: a
+    /// session recovered after a crash during the pass places its takes where Stop would.
+    #[test]
+    fn the_autosave_keeps_the_take_plan_moved_to_where_the_audio_starts() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-note-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.clone());
+        let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1 };
+        app.take_plan = Some(Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        // As `plan_recording` does when the pass starts.
+        app.queue_autosave(dir.clone());
+        app.place_audio_after(480);
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let saved = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path().join("recording.json")).find(|p| p.exists()).unwrap();
+        let plan: Recording = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        assert_eq!(plan.start, 48_480);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
