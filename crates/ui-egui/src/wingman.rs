@@ -7,7 +7,19 @@ use serde_json::{Value, json};
 pub(crate) struct Pane {
     chat: Wingman,
     open: bool,
-    document: Option<u64>,
+}
+
+impl Pane {
+    pub(crate) fn document_replaced(&mut self) {
+        self.chat.close();
+        *self = Self::default();
+    }
+    pub(crate) fn hide_if_disabled(&mut self, enabled: bool) {
+        if !enabled && self.open {
+            self.chat.close();
+            self.open = false;
+        }
+    }
 }
 
 impl SoundApp {
@@ -31,11 +43,8 @@ pub(crate) fn launcher(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
+    app.wingman.hide_if_disabled(app.ui.show_wingman_pane);
     if !app.ui.show_wingman_pane {
-        if app.wingman.open {
-            app.wingman.open = false;
-            app.wingman.chat.close();
-        }
         return;
     }
     if app.native_menu_bar {
@@ -45,10 +54,6 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     if !app.wingman.open {
         return;
-    }
-    if app.wingman.document != Some(app.doc_epoch) {
-        app.wingman.chat = Wingman::default();
-        app.wingman.document = Some(app.doc_epoch);
     }
     let mut chat = std::mem::take(&mut app.wingman.chat);
     let max = (ui.available_width() * 0.75).max(1.);
