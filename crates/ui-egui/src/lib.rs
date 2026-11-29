@@ -471,6 +471,7 @@ pub struct SoundApp {
     record_hint: Option<(f64, &'static str)>,
     /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
     /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
     record_ready_lost: Option<(f64, String)>,
     /// When a lost device stopped a count-off (uptime) and what was lost: the other side of the
     /// same device, lost a moment later, adds to that message instead of replacing it.

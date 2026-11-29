@@ -46,6 +46,8 @@ impl SoundApp {
     fn start_play_counted(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>, countoff: Option<CountOff>) {
         // Record Ready holds only while stopped: any start ends it (a record pass has left it already).
         self.leave_record_ready();
+        // A loss that cancelled it is no longer this transport's: a later loss gets its own message.
+        self.record_ready_lost = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
             p.play_counted(from, end, looped, countoff);
@@ -71,6 +73,7 @@ impl SoundApp {
     #[track_caller]
     pub(crate) fn stop_play(&mut self) {
         // Stop in Record Ready disarms it, recording nothing.
+        let armed = self.record_ready();
         self.disarm_record_ready("Record Ready off: Stop was pressed.");
         // Stop during the count-off: the transport never rolled, so the pass has nothing in it.
         let counting = self.countoff_left() > 0;
@@ -92,6 +95,10 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.recording = false;
+        if armed {
+            // Nothing played: the selection and the view are not a playback stop's to move.
+            return;
+        }
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -984,6 +991,45 @@ mod tests {
         }
         assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
         assert_eq!(app.ui.status, ready, "the Record Ready message stays");
+    }
+
+    /// A loss that cancelled Record Ready joins the next loss into one message only until the
+    /// transport starts or the devices reopen: an output lost while a later pass plays is that
+    /// pass's own stop, not Record Ready's.
+    #[test]
+    fn a_record_ready_cancellation_is_forgotten_once_the_transport_starts_or_the_devices_reopen() {
+        for boundary in ["transport.play", "reconnect"] {
+            let mut app = armed("instrument");
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.device_gone(false, "“Mic” is unavailable", THEN), "{boundary}: the input loss cancels Record Ready");
+            if boundary == "reconnect" {
+                app.reconnect_audio();
+            } else {
+                app.run(boundary, json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert!(app.is_playing(), "{boundary}");
+            }
+            assert!(!app.device_gone(true, "“Speakers” is unavailable", THEN), "{boundary}: {}", app.ui.status);
+        }
+    }
+
+    /// Stop in Record Ready only disarms: with Insertion Follows Playback on, the selection made
+    /// while armed stays (the playhead last stopped elsewhere).
+    #[test]
+    fn stop_in_record_ready_keeps_the_selection_with_insertion_following_playback() {
+        let mut app = armed("audio");
+        app.engine.session_mut().edit.insertion_follows_playback = true;
+        app.engine.transport.position = 48_000;
+        let punch = Range { start: 96_000, end: 144_000 };
+        app.engine.session_mut().edit.selection = punch;
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready());
+        assert_eq!(app.engine.session().edit.selection, punch);
     }
 
     /// Record again and Stop end Record Ready with a message, never an empty status line.
