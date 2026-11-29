@@ -1,0 +1,38 @@
+[package]
+name = "soundcraft-wasapi-host"
+description = "SoundCraft WASAPI exclusive-mode streams (Windows): opens a capture or render endpoint at its own device format, event-driven, outside the shared-mode engine (an isolated unsafe FFI crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+# The same `windows` release cpal's WASAPI host uses (already in Cargo.lock), with the features
+# these calls need.
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Devices_Properties",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+# An isolated unsafe helper crate, like soundcraft-clap-host: this crate opts out of the workspace
+# `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere and allows it solely on
+# the FFI module (`src/ffi.rs`, Windows only). The rest mirrors `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "deny"
+type_complexity = "allow"

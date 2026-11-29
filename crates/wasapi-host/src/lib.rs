@@ -1,0 +1,156 @@
+//! SoundCraft's WASAPI exclusive-mode streams (Windows).
+//!
+//! cpal opens every WASAPI stream in shared mode, where Windows' audio engine converts between the
+//! endpoint's device format and its own mix format. When the two differ (a 12-channel interface,
+//! an endpoint at 44.1 kHz while the engine stays at 48 kHz), the engine can deliver exact digital
+//! silence (#1942). Exclusive mode bypasses the engine: this crate opens a capture or render
+//! endpoint with `IAudioClient` in `AUDCLNT_SHAREMODE_EXCLUSIVE`, at the endpoint's device format
+//! (all of its channels) and the session's rate where the device takes it, event-driven at the
+//! device period.
+//!
+//! Formats are tried in the order [`WaveFormat::exclusive_candidates`] gives; `Initialize`'s
+//! `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` is answered by asking again with the aligned period. A
+//! refused open ([`OpenError`]) says why and how to fix it; it never falls back to shared mode.
+//! Capture blocks carry `GetBuffer`'s QPC position (100 ns units, the clock cpal's
+//! `InputCallbackInfo` timestamps use) and its `SILENT` and `DATA_DISCONTINUITY` flags.
+//!
+//! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate: `unsafe` is denied crate-wide
+//! and allowed only in the private `ffi` module (the COM calls, Windows only). Every COM call runs
+//! on a thread this crate starts and initialises for the multithreaded apartment, so a caller's
+//! own COM apartment never matters. Off Windows only the pure [`format`] module exists.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod format;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ffi;
+
+#[cfg(windows)]
+pub use ffi::{Stream, endpoint_formats, endpoints, open_capture, open_render, supports_exclusive};
+pub use format::{Sample, WaveFormat};
+
+/// Capture or render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Capture,
+    Render,
+}
+
+/// How a capture stream opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `AUDCLNT_SHAREMODE_EXCLUSIVE` at the device format.
+    Exclusive,
+    /// Shared mode at the mix format with `AUDCLNT_STREAMOPTIONS_RAW` (no effects processing).
+    /// A diagnostic for drivers that refuse exclusive mode; SoundCraft itself never opens it.
+    SharedRaw,
+}
+
+/// An active endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The endpoint ID (`IMMDevice::GetId`, what cpal's `DeviceTrait::id` holds on WASAPI).
+    pub id: String,
+    /// Its friendly name ("Microphone (Model 12)").
+    pub name: String,
+}
+
+/// What an endpoint says about its formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointFormats {
+    /// `PKEY_AudioEngine_DeviceFormat`: the format chosen in Windows sound settings. `None` when
+    /// the endpoint doesn't store one or it is a format the streams don't convert.
+    pub device: Option<WaveFormat>,
+    /// `GetMixFormat`: the shared-mode engine's format, what every shared-mode client gets.
+    pub mix: Option<WaveFormat>,
+    /// `GetDevicePeriod`: the default and the minimum period, in 100 ns units.
+    pub period_hns: (i64, i64),
+}
+
+impl EndpointFormats {
+    /// The device format and the engine's mix format differ in channels or rate: the state in
+    /// which shared mode delivered only digital silence (#1942).
+    pub fn mismatched(&self) -> bool {
+        match (&self.device, &self.mix) {
+            (Some(d), Some(m)) => d.channels != m.channels || d.rate != m.rate,
+            _ => false,
+        }
+    }
+}
+
+/// Why an exclusive stream did not open. Each message says how to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The endpoint is set not to allow exclusive control (`AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`).
+    NotAllowed { device: String },
+    /// Another application holds the endpoint (`AUDCLNT_E_DEVICE_IN_USE`).
+    InUse { device: String },
+    /// No candidate format was accepted; `tried` lists each with the driver's answer.
+    NoFormat { device: String, tried: Vec<String> },
+    /// No active endpoint has this ID (unplugged, or disabled).
+    NotFound { id: String },
+    /// Any other failure, with the call and the error.
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NotAllowed { device } => write!(
+                f,
+                "“{device}” does not allow exclusive mode. Turn on “Allow applications to take exclusive control of this device” in its Advanced properties in Windows sound settings, or choose Shared mode."
+            ),
+            OpenError::InUse { device } => {
+                write!(f, "“{device}” is in use by another application. Close the application that holds it, or choose Shared mode.")
+            }
+            OpenError::NoFormat { device, tried } => {
+                write!(f, "“{device}” accepted none of the formats tried in exclusive mode ({}). Choose Shared mode.", tried.join("; "))
+            }
+            OpenError::NotFound { id } => write!(f, "no active audio endpoint has the ID {id}"),
+            OpenError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Why a running stream stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamError {
+    /// The device went away (`AUDCLNT_E_DEVICE_INVALIDATED`): only a new stream can restore it.
+    pub gone: bool,
+    pub message: String,
+}
+
+/// One captured packet, decoded.
+#[derive(Debug)]
+pub struct CaptureBlock<'a> {
+    /// Interleaved f32 samples, `channels` wide.
+    pub data: &'a [f32],
+    pub channels: usize,
+    /// `AUDCLNT_BUFFERFLAGS_SILENT`: the engine marked the packet silent (`data` is zeros).
+    pub silent: bool,
+    /// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: frames were lost before this packet.
+    pub discontinuity: bool,
+    /// `GetBuffer`'s QPC position of the packet's first frame, in 100 ns units.
+    pub qpc_100ns: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a channel or rate difference between the device and mix formats is the #1942 state;
+    /// a different sample type is what the engine converts every day.
+    #[test]
+    fn only_a_channel_or_rate_difference_is_a_mismatch() {
+        let f = |channels, rate, sample| Some(WaveFormat { channels, rate, sample, channel_mask: 0 });
+        let formats = |device, mix| EndpointFormats { device, mix, period_hns: (100_000, 30_000) };
+        assert!(formats(f(12, 48_000, Sample::I24), f(2, 48_000, Sample::F32)).mismatched());
+        assert!(formats(f(2, 44_100, Sample::I24), f(2, 48_000, Sample::F32)).mismatched());
+        assert!(!formats(f(2, 48_000, Sample::I24), f(2, 48_000, Sample::F32)).mismatched());
+        assert!(!formats(None, f(2, 48_000, Sample::F32)).mismatched(), "unknown is not a mismatch");
+    }
+}

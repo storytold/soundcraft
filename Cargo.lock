@@ -6225,6 +6225,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundcraft-wasapi-host"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "windows",
+]
+
+[[package]]
 name = "soundcraft-web"
 version = "0.21.0"
 dependencies = [

@@ -1,0 +1,351 @@
+//! Stream formats: reading and writing `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` bytes, the order in
+//! which exclusive mode tries formats, and converting samples to and from `f32`. Pure code, so it
+//! is tested on every platform.
+
+/// How one sample is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sample {
+    /// 16-bit integer.
+    I16,
+    /// 24-bit integer in 3 bytes.
+    I24,
+    /// 24-bit integer left-justified in a 32-bit container (the low byte is zero).
+    I24In32,
+    /// 32-bit integer.
+    I32,
+    /// 32-bit IEEE float.
+    F32,
+}
+
+impl Sample {
+    /// Bytes per sample in the stream.
+    pub fn bytes(self) -> usize {
+        match self {
+            Sample::I16 => 2,
+            Sample::I24 => 3,
+            Sample::I24In32 | Sample::I32 | Sample::F32 => 4,
+        }
+    }
+
+    /// Bits that carry audio.
+    pub fn valid_bits(self) -> u16 {
+        match self {
+            Sample::I16 => 16,
+            Sample::I24 | Sample::I24In32 => 24,
+            Sample::I32 | Sample::F32 => 32,
+        }
+    }
+
+    /// How the format reads in logs and messages ("24-in-32-bit integer").
+    pub fn describe(self) -> &'static str {
+        match self {
+            Sample::I16 => "16-bit integer",
+            Sample::I24 => "24-bit integer",
+            Sample::I24In32 => "24-in-32-bit integer",
+            Sample::I32 => "32-bit integer",
+            Sample::F32 => "32-bit float",
+        }
+    }
+}
+
+/// A PCM or float stream format: what a `WAVEFORMATEXTENSIBLE` says, for the formats SoundCraft
+/// converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WaveFormat {
+    pub channels: u16,
+    pub rate: u32,
+    pub sample: Sample,
+    /// The speaker positions of the channels (`dwChannelMask`); 0 means none, each channel goes
+    /// to the device channel of the same number.
+    pub channel_mask: u32,
+}
+
+const TAG_PCM: u16 = 1;
+const TAG_FLOAT: u16 = 3;
+const TAG_EXTENSIBLE: u16 = 0xFFFE;
+/// The bytes of a `WAVEFORMATEXTENSIBLE`.
+pub const EXTENSIBLE_LEN: usize = 40;
+/// `KSDATAFORMAT_SUBTYPE_PCM` and `_IEEE_FLOAT` share these bytes after their first four, which
+/// hold the format tag (1 or 3).
+const SUBTYPE_TAIL: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+impl WaveFormat {
+    /// Bytes per frame (`nBlockAlign`).
+    pub fn block_align(&self) -> usize {
+        usize::from(self.channels) * self.sample.bytes()
+    }
+
+    /// Read a `WAVEFORMATEX` or `WAVEFORMATEXTENSIBLE` (as `GetMixFormat` returns it, or as the
+    /// `PKEY_AudioEngine_DeviceFormat` property stores it). `None` for a format the streams don't
+    /// convert, or bytes too short for what they say.
+    pub fn parse(b: &[u8]) -> Option<WaveFormat> {
+        let (tag, channels, rate, bits) = (u16_at(b, 0)?, u16_at(b, 2)?, u32_at(b, 4)?, u16_at(b, 14)?);
+        if channels == 0 || rate == 0 {
+            return None;
+        }
+        let (float, valid, channel_mask) = match tag {
+            TAG_PCM => (false, bits, 0),
+            TAG_FLOAT => (true, bits, 0),
+            TAG_EXTENSIBLE if u16_at(b, 16)? >= 22 => {
+                let sub = u32_at(b, 24)?;
+                if b.get(28..40)? != SUBTYPE_TAIL {
+                    return None;
+                }
+                let valid = match u16_at(b, 18)? {
+                    0 => bits,
+                    v => v,
+                };
+                match sub {
+                    1 => (false, valid, u32_at(b, 20)?),
+                    3 => (true, valid, u32_at(b, 20)?),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let sample = match (float, bits, valid) {
+            (true, 32, 32) => Sample::F32,
+            (false, 16, 16) => Sample::I16,
+            (false, 24, 24) => Sample::I24,
+            (false, 32, 24) => Sample::I24In32,
+            (false, 32, 32) => Sample::I32,
+            _ => return None,
+        };
+        Some(WaveFormat { channels, rate, sample, channel_mask })
+    }
+
+    /// The format as a `WAVEFORMATEXTENSIBLE`, as `IsFormatSupported` and `Initialize` take it.
+    pub fn to_bytes(&self) -> [u8; EXTENSIBLE_LEN] {
+        let bytes = self.sample.bytes();
+        let block = u16::try_from(self.block_align()).unwrap_or(u16::MAX);
+        let mut b = [0u8; EXTENSIBLE_LEN];
+        let mut put = |at: usize, v: &[u8]| {
+            if let Some(dst) = b.get_mut(at..at + v.len()) {
+                dst.copy_from_slice(v);
+            }
+        };
+        put(0, &TAG_EXTENSIBLE.to_le_bytes());
+        put(2, &self.channels.to_le_bytes());
+        put(4, &self.rate.to_le_bytes());
+        put(8, &self.rate.saturating_mul(u32::from(block)).to_le_bytes());
+        put(12, &block.to_le_bytes());
+        put(14, &(u16::try_from(bytes * 8).unwrap_or(32)).to_le_bytes());
+        put(16, &22u16.to_le_bytes());
+        put(18, &self.sample.valid_bits().to_le_bytes());
+        put(20, &self.channel_mask.to_le_bytes());
+        let sub: u32 = if self.sample == Sample::F32 { 3 } else { 1 };
+        put(24, &sub.to_le_bytes());
+        put(28, &SUBTYPE_TAIL);
+        b
+    }
+
+    /// How the format reads in logs and messages ("12 ch, 48000 Hz, 24-in-32-bit integer").
+    pub fn describe(&self) -> String {
+        format!("{} ch, {} Hz, {}", self.channels, self.rate, self.sample.describe())
+    }
+
+    /// The formats exclusive mode tries, in order: the device's channels at `rate` (the session's)
+    /// and then at the device's own rate, each in the device's sample format, then 24-in-32-bit,
+    /// packed 24-bit, 16-bit and 32-bit float. `device` is the endpoint's device format,
+    /// `mix` the shared-mode engine's, used when the device format can't be read.
+    pub fn exclusive_candidates(device: Option<&WaveFormat>, mix: Option<&WaveFormat>, rate: Option<u32>) -> Vec<WaveFormat> {
+        let Some(base) = device.or(mix) else { return Vec::new() };
+        let rates = rate.into_iter().chain([base.rate]);
+        let samples = [base.sample, Sample::I24In32, Sample::I24, Sample::I16, Sample::F32];
+        let mut out: Vec<WaveFormat> = Vec::new();
+        for r in rates {
+            for s in samples {
+                let f = WaveFormat { rate: r, sample: s, ..*base };
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decode the frames in `bytes` into `out` (interleaved f32, full scale ±1.0). Returns the
+    /// frames decoded: as many whole frames as both hold.
+    pub fn decode(&self, bytes: &[u8], out: &mut [f32]) -> usize {
+        let (size, ch) = (self.sample.bytes(), usize::from(self.channels).max(1));
+        let frames = (bytes.len() / (size * ch)).min(out.len() / ch);
+        let samples = frames * ch;
+        let src = bytes.chunks_exact(size).take(samples);
+        for (o, s) in out.iter_mut().zip(src) {
+            *o = match (self.sample, s) {
+                (Sample::I16, [a, b]) => f32::from(i16::from_le_bytes([*a, *b])) / 32_768.0,
+                (Sample::I24, [a, b, c]) => (i32::from_le_bytes([0, *a, *b, *c]) as f32) / 2_147_483_648.0,
+                (Sample::I24In32 | Sample::I32, [a, b, c, d]) => (i32::from_le_bytes([*a, *b, *c, *d]) as f32) / 2_147_483_648.0,
+                (Sample::F32, [a, b, c, d]) => f32::from_le_bytes([*a, *b, *c, *d]),
+                _ => 0.0,
+            };
+        }
+        frames
+    }
+
+    /// Encode `input` (interleaved f32) into `out`, clipping at full scale. Returns the frames
+    /// encoded: as many whole frames as both hold.
+    pub fn encode(&self, input: &[f32], out: &mut [u8]) -> usize {
+        let (size, ch) = (self.sample.bytes(), usize::from(self.channels).max(1));
+        let frames = (out.len() / (size * ch)).min(input.len() / ch);
+        let samples = frames * ch;
+        for (x, o) in input.iter().take(samples).zip(out.chunks_exact_mut(size)) {
+            let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+            let int = |scale: f32, max: f32| (x * scale).round().clamp(-scale, max) as i32;
+            match self.sample {
+                Sample::I16 => o.copy_from_slice(&(int(32_768.0, 32_767.0) as i16).to_le_bytes()),
+                Sample::I24 => o.copy_from_slice(&int(8_388_608.0, 8_388_607.0).to_le_bytes()[..3]),
+                Sample::I24In32 => o.copy_from_slice(&(int(8_388_608.0, 8_388_607.0) << 8).to_le_bytes()),
+                Sample::I32 => {
+                    o.copy_from_slice(&((f64::from(x) * 2_147_483_648.0).round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32).to_le_bytes())
+                }
+                Sample::F32 => o.copy_from_slice(&x.to_le_bytes()),
+            }
+        }
+        frames
+    }
+}
+
+/// `frames` at `rate` as a `REFERENCE_TIME` (100 ns units), rounded: the period to ask for again
+/// after `Initialize` says `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` and `GetBufferSize` names the
+/// aligned buffer.
+pub fn frames_to_hns(frames: u32, rate: u32) -> i64 {
+    if rate == 0 {
+        return 0;
+    }
+    ((10_000_000.0 * f64::from(frames) / f64::from(rate)) + 0.5) as i64
+}
+
+/// A `REFERENCE_TIME` (100 ns units) at `rate` as frames, rounded.
+pub fn hns_to_frames(hns: i64, rate: u32) -> u32 {
+    ((hns.max(0) as f64 * f64::from(rate) / 10_000_000.0) + 0.5) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(channels: u16, rate: u32, sample: Sample) -> WaveFormat {
+        WaveFormat { channels, rate, sample, channel_mask: 0 }
+    }
+
+    /// A format written for `Initialize` reads back as the same format, for every sample type.
+    #[test]
+    fn a_format_reads_back_as_written() {
+        for sample in [Sample::I16, Sample::I24, Sample::I24In32, Sample::I32, Sample::F32] {
+            let f = WaveFormat { channels: 12, rate: 48_000, sample, channel_mask: 0x3F };
+            assert_eq!(WaveFormat::parse(&f.to_bytes()), Some(f), "{sample:?}");
+        }
+    }
+
+    /// The shared engine's mix format comes as a plain `WAVEFORMATEX` (tag 3, no extension), as
+    /// the stuck property in #1942 does; plain PCM reads too. Odd formats and short bytes don't.
+    #[test]
+    fn plain_waveformatex_reads_and_odd_formats_do_not() {
+        let plain = |tag: u16, ch: u16, rate: u32, bits: u16| {
+            let block = ch * bits / 8;
+            [
+                &tag.to_le_bytes()[..],
+                &ch.to_le_bytes(),
+                &rate.to_le_bytes(),
+                &(rate * u32::from(block)).to_le_bytes(),
+                &block.to_le_bytes(),
+                &bits.to_le_bytes(),
+                &0u16.to_le_bytes(),
+            ]
+            .concat()
+        };
+        assert_eq!(WaveFormat::parse(&plain(3, 2, 48_000, 32)), Some(fmt(2, 48_000, Sample::F32)));
+        assert_eq!(WaveFormat::parse(&plain(1, 2, 44_100, 16)), Some(fmt(2, 44_100, Sample::I16)));
+        assert_eq!(WaveFormat::parse(&plain(1, 2, 44_100, 8)), None, "8-bit is not converted");
+        assert_eq!(WaveFormat::parse(&plain(2, 2, 44_100, 16)), None, "ADPCM");
+        assert_eq!(WaveFormat::parse(&plain(1, 2, 44_100, 16)[..12]), None);
+        let mut ext = fmt(2, 48_000, Sample::I16).to_bytes();
+        ext[24] = 2;
+        assert_eq!(WaveFormat::parse(&ext), None, "an unknown subformat");
+        assert_eq!(WaveFormat::parse(&fmt(2, 48_000, Sample::I16).to_bytes()[..30]), None);
+    }
+
+    /// The device's own channels and sample format come first at the session rate, then the
+    /// fallbacks in order, then the same at the device rate; nothing is tried twice.
+    #[test]
+    fn exclusive_mode_tries_the_device_format_first_then_the_fallbacks() {
+        let device = WaveFormat { channels: 12, rate: 44_100, sample: Sample::I24, channel_mask: 0 };
+        let mix = fmt(2, 48_000, Sample::F32);
+        let c = WaveFormat::exclusive_candidates(Some(&device), Some(&mix), Some(48_000));
+        let order: Vec<_> = c.iter().map(|f| (f.rate, f.sample)).collect();
+        use Sample::{F32, I16, I24, I24In32};
+        assert_eq!(
+            order,
+            [(48_000, I24), (48_000, I24In32), (48_000, I16), (48_000, F32), (44_100, I24), (44_100, I24In32), (44_100, I16), (44_100, F32)]
+        );
+        assert!(c.iter().all(|f| f.channels == 12), "every channel of the device, never the mix's 2");
+        let same_rate = WaveFormat::exclusive_candidates(Some(&device), Some(&mix), Some(44_100));
+        assert_eq!(same_rate.len(), 4, "the session rate is the device's");
+        let mix_only = WaveFormat::exclusive_candidates(None, Some(&mix), None);
+        assert!(mix_only.iter().all(|f| f.channels == 2 && f.rate == 48_000) && mix_only[0].sample == F32);
+        assert!(WaveFormat::exclusive_candidates(None, None, Some(48_000)).is_empty());
+    }
+
+    /// Full scale, half scale and the most negative value decode to ±1.0 and ±0.5 in every
+    /// integer format, and decoding what was encoded gives back the input.
+    #[test]
+    fn samples_convert_at_full_scale_in_every_format() {
+        let input = [1.0f32, -1.0, 0.5, -0.5, 0.0, 0.25];
+        for sample in [Sample::I16, Sample::I24, Sample::I24In32, Sample::I32, Sample::F32] {
+            let f = fmt(2, 48_000, sample);
+            let mut bytes = vec![0u8; f.block_align() * 3];
+            assert_eq!(f.encode(&input, &mut bytes), 3);
+            let mut back = [9.0f32; 6];
+            assert_eq!(f.decode(&bytes, &mut back), 3);
+            for (a, b) in input.iter().zip(back) {
+                assert!((a - b).abs() <= 1.0 / 32_768.0, "{sample:?}: {a} came back as {b}");
+            }
+        }
+        // The most negative integer is exactly -1.0; 24-in-32's low byte carries nothing.
+        assert_eq!(fmt(1, 48_000, Sample::I16).decode(&i16::MIN.to_le_bytes(), &mut [0.0]), 1);
+        let mut x = [0.0f32];
+        fmt(1, 48_000, Sample::I24).decode(&[0x00, 0x00, 0x80], &mut x);
+        assert_eq!(x, [-1.0]);
+        fmt(1, 48_000, Sample::I24In32).decode(&[0x00, 0x00, 0x00, 0x40], &mut x);
+        assert_eq!(x, [0.5]);
+        let mut b = [0u8; 4];
+        fmt(1, 48_000, Sample::I24In32).encode(&[0.5], &mut b);
+        assert_eq!(b, [0x00, 0x00, 0x00, 0x40]);
+    }
+
+    /// Output clips at full scale, and NaN plays as silence.
+    #[test]
+    fn encoding_clips_and_silences_nan() {
+        let f = fmt(1, 48_000, Sample::I16);
+        let mut b = [0u8; 6];
+        f.encode(&[2.0, -2.0, f32::NAN], &mut b);
+        assert_eq!(b, [0xFF, 0x7F, 0x00, 0x80, 0x00, 0x00]);
+    }
+
+    /// A short buffer decodes only whole frames.
+    #[test]
+    fn only_whole_frames_convert() {
+        let f = fmt(2, 48_000, Sample::I16);
+        let mut out = [0.0f32; 8];
+        assert_eq!(f.decode(&[0u8; 7], &mut out), 1, "7 bytes hold one 4-byte frame");
+        assert_eq!(f.decode(&[0u8; 400], &mut out[..5]), 2, "room for two frames");
+    }
+
+    /// The period asked for again after a misaligned buffer covers the frames the driver named.
+    #[test]
+    fn an_aligned_period_covers_the_buffer_the_driver_named() {
+        for (frames, rate) in [(448, 48_000), (441, 44_100), (480, 48_000), (1_000, 96_000)] {
+            assert_eq!(hns_to_frames(frames_to_hns(frames, rate), rate), frames);
+        }
+        assert_eq!(frames_to_hns(480, 0), 0);
+    }
+}
