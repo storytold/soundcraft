@@ -354,7 +354,12 @@ impl AudioState {
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.playing = false;
-                    self.countoff = None;
+                    if self.countoff.take().is_some() {
+                        // What the count-off rendered and the device has not played yet goes too:
+                        // a monitored input would otherwise play it out after the stop.
+                        self.pending_len = 0;
+                        self.read = 0.0;
+                    }
                     self.publish_countoff();
                     self.end = None;
                     self.looped = None;
@@ -515,7 +520,7 @@ impl AudioState {
             begun: pass.begun,
             until: pass.until,
             stopped: pass.stopped,
-            floor: self.record_floor,
+            floor: pass.floor,
             counting: pass.counting,
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
@@ -756,6 +761,7 @@ impl AudioState {
             running,
             playing: self.playing,
             counting: self.countoff.is_some(),
+            floor: self.record_floor,
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
@@ -888,6 +894,9 @@ struct Pass {
     stopped: bool,
     /// The transport is counting off: it stands at the start and nothing played is inside the pass.
     counting: bool,
+    /// Where the transport starts after the count-off (`AudioState::record_floor`) at the start
+    /// of the callback: a counted Play read in it belongs to the next pass.
+    floor: Samples,
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,

@@ -1386,6 +1386,36 @@ fn a_note_that_arrives_between_the_queue_being_read_and_the_stop_is_in_the_take(
     assert!(feed.stopped_at(pass).is_some_and(|stop| rec[0].at < stop), "inside the range that ends at the stop");
 }
 
+/// The same, with a counted Play read in that callback after the Stop: the late note is the
+/// ended pass's, placed by that pass, not moved to just before the new pass's start.
+#[test]
+fn a_late_note_of_a_pass_ended_together_with_a_counted_play_keeps_its_place() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None, countoff: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (f, tx2, e) = (Arc::clone(&feed), tx.clone(), Arc::clone(&ended));
+    let countoff = CountOff::at(&s, 96_000, 1);
+    st.before_commands = Some(Box::new(move || {
+        if e.load(Ordering::Relaxed) == 0 {
+            f.receive(0, &[0x90, 60, 100]);
+            let pass = f.end_pass();
+            e.store(pass, Ordering::Relaxed);
+            let _ = tx2.send(Cmd::Recording(false, pass));
+            let _ = tx2.send(Cmd::Play { from: 96_000, end: None, looped: None, countoff: Some(countoff) });
+        }
+    }));
+    st.fill(&mut out, 2);
+    let pass = ended.load(Ordering::Relaxed);
+    assert!(pass != 0 && feed.captured(pass), "confirmed in the same callback");
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1, e.at)).collect::<Vec<_>>(), [(0x90, 60, 1023)]);
+}
+
 #[test]
 fn a_port_closed_after_its_overflow_keeps_a_mark_for_each_loss() {
     let (mut st, tx, feed, ..) = keyboard_session();
@@ -2065,6 +2095,26 @@ fn stop_during_the_count_off_leaves_the_transport_at_the_start() {
     assert!(!shared.playing.load(Ordering::Relaxed));
     (0..5).for_each(|_| st.fill(&mut out, 2));
     assert!(out.iter().all(|x| *x == 0.0), "no click after the stop");
+}
+
+/// Stop during the count-off while an input is monitored: what the count-off rendered but the
+/// device has not played yet goes with it. At a 96 kHz device for a 48 kHz session a 3-frame
+/// callback leaves half a session frame of the first click unread.
+#[test]
+fn stop_during_the_count_off_drops_its_unplayed_frames_while_an_input_is_monitored() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (_, mut st, tx, mut s) = click_session(96_000.0);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Input(record::InputRing::new(1, 96_000))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None, countoff: Some(CountOff::at(&s, 0, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2 * 3];
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| *x == 0.0), "no click after the stop: {out:?}");
 }
 
 /// MIDI played during the count-off is heard, and written down just before the start, in the
