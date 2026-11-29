@@ -356,8 +356,13 @@ pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
         .is_ok()
 }
 
-/// Step input: move the insertion point on by one step, after [`step_add`].
+/// Step input: move the insertion point on by one step, after [`step_add`]. Not during a record
+/// pass: a key that step-entered before the pass started may come up during it, and the transport
+/// must not jump then.
 pub(crate) fn step_advance(app: &mut SoundApp) {
+    if app.engine.transport.recording {
+        return;
+    }
     let s = app.engine.session();
     let at = s.edit.selection.start;
     let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + STEP_TICKS, s.sample_rate);

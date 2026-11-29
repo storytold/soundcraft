@@ -261,3 +261,41 @@ fn the_window_s_keys_never_open_new_tracks() {
         }
     }
 }
+
+/// Two keys can hold one pitch when the octave moves between them (K, then X, then A): the note
+/// sounds until the last of them comes up, not the first.
+#[test]
+fn a_pitch_held_by_two_keys_ends_when_the_last_comes_up() {
+    let mut h = harness();
+    down(&mut h, Key::K);
+    let (_, _, k, _) = last(&h);
+    tap(&mut h, Key::X);
+    down(&mut h, Key::A);
+    let (count, status, a, _) = last(&h);
+    assert_eq!((status, a), (0x90, k), "A an octave up plays K's pitch");
+    up(&mut h, Key::K);
+    assert_eq!(last(&h).0, count, "K up sends nothing while A holds the pitch");
+    up(&mut h, Key::A);
+    assert_eq!(last(&h), (count + 1, 0x80, a, 0), "A up ends it");
+}
+
+/// A key that step-entered before a record pass and comes up during it does not move the
+/// transport.
+#[test]
+fn a_step_entered_key_let_go_during_a_record_pass_does_not_move_the_transport() {
+    let mut h = harness();
+    let track = h.state_mut().run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+    h.state_mut().run("midi.new_clip", json!({"track": track, "start": 0, "end": 96_000})).unwrap();
+    h.state_mut().run("edit.select", json!({"tracks": [track], "start": 0, "end": 0})).unwrap();
+    h.state_mut().run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+    h.run_steps(2);
+    down(&mut h, Key::A);
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    let at = h.state().engine.session().edit.selection.start;
+    up(&mut h, Key::A);
+    assert_eq!(h.state().engine.session().edit.selection.start, at, "the insertion point stays");
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(3);
+}
