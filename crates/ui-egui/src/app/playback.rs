@@ -97,6 +97,9 @@ impl SoundApp {
     }
 
     fn start_recording(&mut self) {
+        // A device reset reported in this frame (ASIO4ALL asks about 95 ms after an Apply) closed
+        // the input until the next frame reopens the devices: reopen them now, so the press records.
+        self.reopen_if_pending();
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);

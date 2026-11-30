@@ -336,13 +336,21 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
-    /// When the audio devices were last reopened automatically after a device reset, so a device
-    /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
-    /// a user's open (Apply, Reconnect).
-    auto_reopened: Option<std::time::Instant>,
+    /// When the audio devices were reopened automatically after device resets, so a device that
+    /// keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by a
+    /// user's open (Apply, Reconnect).
+    auto_reopens: Vec<std::time::Instant>,
+    /// When SoundCraft last opened the audio devices (at startup, Apply, Reconnect or an
+    /// automatic reopen), and whether a device reset came since: the first one soon after is
+    /// the driver answering that open (see `follows_own_open`).
+    opened_at: Option<std::time::Instant>,
+    reset_since_open: bool,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
-    /// it is done.
-    reopen_pending: Option<String>,
+    /// it is done, and whether the input reported it.
+    reopen_pending: Option<(String, bool)>,
+    /// The device problem the status line shows, if it still does: it goes once the devices
+    /// open again (see `SoundApp::device_back`).
+    device_problem: Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

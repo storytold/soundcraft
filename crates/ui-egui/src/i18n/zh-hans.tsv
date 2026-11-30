@@ -1433,6 +1433,7 @@ automation	trim	微调
 	asked to be reopened	请求重新打开
 	SoundCraft reopens it in a moment.	SoundCraft 即将重新打开它。
 	SoundCraft reopened it.	SoundCraft 已重新打开它。
+	It kept asking after SoundCraft reopened it {n} times. Use Reconnect audio device in Setup › Playback Engine.	SoundCraft 已重新打开它 {n} 次，它仍一再请求。请使用“设置 › 播放引擎”中的“重新连接音频设备”。
 	is available again	已重新可用
 	Recording stopped: {what}. The take is kept up to there. {then}	录音已停止：{what}。此前的录音已保留。{then}
 	Audio input: {what}. {then}	音频输入：{what}。{then}

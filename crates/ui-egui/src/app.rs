@@ -31,6 +31,7 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
+        let opened_at = player.is_some().then(std::time::Instant::now);
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -41,8 +42,11 @@ impl SoundApp {
             record_start: 0,
             punch: None,
             recorder_failed: false,
-            auto_reopened: None,
+            auto_reopens: Vec::new(),
+            opened_at,
+            reset_since_open: false,
             reopen_pending: None,
+            device_problem: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
