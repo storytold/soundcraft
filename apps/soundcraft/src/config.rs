@@ -10,12 +10,6 @@ use soundcraft_ui_egui::docking;
 pub(crate) const PORTABLE_MARKER: &str = "portable.txt";
 pub(crate) const PORTABLE_DATA_DIR: &str = "SoundCraftData";
 
-/// The portable marker in `dir`, if it is a regular file (never a link or a directory).
-pub(crate) fn portable_marker(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let marker = dir.join(PORTABLE_MARKER);
-    std::fs::symlink_metadata(&marker).ok().filter(|m| m.file_type().is_file()).map(|_| marker)
-}
-
 #[derive(Clone, Copy)]
 enum Platform {
     Mac,
@@ -44,7 +38,7 @@ pub fn resolve_config_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<Path
 }
 
 fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>, nightly: Option<&Path>) -> Option<PathBuf> {
-    // The compiled Nightly flavor cannot run without a profile (`build_flavor::require_profile`),
+    // The compiled Nightly flavor always selects an isolated profile (`launch_profile::prepare`),
     // so this is the complete settings folder and never falls back to Stable data.
     if let Some(root) = nightly {
         return Some(root.to_path_buf());
@@ -183,10 +177,16 @@ mod config_tests {
         app.ui = load_ui(&path).unwrap().unwrap();
         assert_eq!(app.ui.theme, soundcraft_ui_egui::theme::ThemeMode::Light);
         assert_eq!(serde_json::to_value(&app.ui.docking).unwrap(), edit);
-        assert_eq!(app.ui.mix_docking.layout.floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect, [140.0, 150.0, 280.0, 420.0]);
+        assert_eq!(
+            app.ui.mix_docking.layout().floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect,
+            egui::Rect::from_min_size(egui::pos2(140.0, 150.0), egui::vec2(280.0, 420.0))
+        );
         app.ui.window = MainWindow::Edit;
         app.run("ui.dock", serde_json::json!({"operation":"open","panel":"tracks"})).unwrap();
-        assert_eq!(app.ui.docking.layout.floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect, [80.0, 90.0, 260.0, 400.0]);
+        assert_eq!(
+            app.ui.docking.layout().floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect,
+            egui::Rect::from_min_size(egui::pos2(80.0, 90.0), egui::vec2(260.0, 400.0))
+        );
         let mut invalid_mix = app.ui.clone();
         invalid_mix.mix_docking = soundcraft_ui_egui::docking::edit_default();
         let invalid_bytes = serde_json::to_vec(&invalid_mix).unwrap();
