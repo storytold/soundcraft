@@ -678,8 +678,6 @@ fn status_indicators(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let mut x = rect.max.x - total;
     for (label, width, color, tip, action) in specs {
         let badge = Rect::from_min_size(pos2(x, rect.min.y), vec2(width, rect.height()));
-        let actionable = matches!(action, 1 | 3 | 4) || (action == 5 && solo);
-        let response = ui.interact(badge, ui.scope_id().with(("counter_status", action)), if actionable { Sense::click() } else { Sense::hover() });
         let active = match action {
             0 => timeline_online,
             1 => session_online,
@@ -689,69 +687,80 @@ fn status_indicators(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
             5 => solo,
             _ => mute,
         };
-        let previous = ui.ctx().data_mut(|data| {
-            let id = response.id.with("announced_status");
-            let previous = data.get_temp::<(bool, &'static str)>(id);
-            data.insert_temp(id, (active, tip));
-            previous
-        });
-        if previous.is_some_and(|previous| previous != (active, tip)) {
-            craft_ui::runtime::access::announce(ui.ctx(), crate::localization::text(tip), craft_ui::runtime::access::Politeness::Polite);
-        }
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                if actionable { egui::Role::Button } else { egui::Role::Label },
-                ui.is_enabled(),
-                active,
-                format!("{}: {}", crate::localization::text(label), crate::localization::text(tip)),
-            )
-        });
-        let paint = color.gamma_multiply(if response.hovered() { 1.15 } else { 0.9 });
-        match action {
-            0 => icons::draw(ui.painter(), badge.shrink(2.0), "timeline_status", paint),
-            1 => icons::draw(ui.painter(), badge.shrink(2.0), "session_status", paint),
-            2 => {
-                ui.painter().text(badge.center(), Align2::CENTER_CENTER, label, bold(8.5), paint);
-            }
-            3 => icons::draw(ui.painter(), badge.shrink(2.0), "task_status", paint),
-            4 => icons::draw(ui.painter(), badge.shrink(2.0), "freeze", paint),
-            _ => {
-                ui.painter().rect_filled(badge, 1.0, color.gamma_multiply(if color == dim { 0.45 } else { 0.9 }));
-                let foreground = if color == dim { t.counter_text.gamma_multiply(0.55) } else { t.mode_on_text };
-                ui.painter().text(badge.center(), Align2::CENTER_CENTER, label, bold(9.0), foreground);
-            }
-        };
-        if (action <= 1 && !active) || (action == 2 && delay && overload) || (action == 3 && app.task_error.is_some()) {
-            ui.painter().text(badge.right_bottom(), Align2::RIGHT_BOTTOM, "!", bold(9.0), t.counter_text);
-        } else if action >= 2 && !active {
-            ui.painter().line_segment([badge.left_top() + vec2(2.0, 2.0), badge.right_bottom() - vec2(2.0, 2.0)], Stroke::new(1.0, t.counter_text));
-        }
-        if response.has_focus() {
-            ui.painter().rect_stroke(badge, 1.0, Stroke::new(1.0, t.counter_text), StrokeKind::Inside);
-        }
-        let response = response.on_hover_text(crate::localization::text(tip));
-        let keyboard_activation = actionable
-            && ui.is_enabled()
-            && response.has_focus()
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter) || input.consume_key(egui::Modifiers::NONE, Key::Space));
-        if response.clicked() || keyboard_activation {
-            match action {
-                1 => {
-                    let _ = app.run("window.audio_health", json!({"value": true}));
-                }
-                3 => {
-                    let _ = app.run("window.task_manager", json!({}));
-                }
-                4 if keyboard_activation || ui.input(|input| input.modifiers.alt) => {
-                    let _ = app.run("track.freeze_all", json!({}));
-                }
-                5 if solo => {
-                    let _ = app.run("mix.clear_solos", json!({}));
-                }
-                _ => {}
-            }
-        }
+        let attention = (action <= 1 && !active) || (action == 2 && delay && overload) || (action == 3 && app.task_error.is_some());
+        status_indicator(app, ui, badge, (label, color, tip, action), active, attention);
         x += width + 2.0;
+    }
+}
+
+/// Draws one accessible status badge and handles its pointer or keyboard action.
+fn status_indicator(app: &mut SoundApp, ui: &mut Ui, badge: Rect, spec: (&'static str, Color32, &'static str, u8), active: bool, attention: bool) {
+    let (label, color, tip, action) = spec;
+    let t = Tokens::current();
+    let dim = t.counter_off;
+    let actionable = matches!(action, 1 | 3 | 4) || (action == 5 && active);
+    let response = ui.interact(badge, ui.scope_id().with(("counter_status", action)), if actionable { Sense::click() } else { Sense::hover() });
+    let previous = ui.ctx().data_mut(|data| {
+        let id = response.id.with("announced_status");
+        let previous = data.get_temp::<(bool, &'static str)>(id);
+        data.insert_temp(id, (active, tip));
+        previous
+    });
+    if previous.is_some_and(|previous| previous != (active, tip)) {
+        craft_ui::runtime::access::announce(ui.ctx(), crate::localization::text(tip), craft_ui::runtime::access::Politeness::Polite);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            if actionable { egui::Role::Button } else { egui::Role::Label },
+            ui.is_enabled(),
+            active,
+            format!("{}: {}", crate::localization::text(label), crate::localization::text(tip)),
+        )
+    });
+    let paint = color.gamma_multiply(if response.hovered() { 1.15 } else { 0.9 });
+    match action {
+        0 => icons::draw(ui.painter(), badge.shrink(2.0), "timeline_status", paint),
+        1 => icons::draw(ui.painter(), badge.shrink(2.0), "session_status", paint),
+        2 => {
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, label, bold(8.5), paint);
+        }
+        3 => icons::draw(ui.painter(), badge.shrink(2.0), "task_status", paint),
+        4 => icons::draw(ui.painter(), badge.shrink(2.0), "freeze", paint),
+        _ => {
+            ui.painter().rect_filled(badge, 1.0, color.gamma_multiply(if color == dim { 0.45 } else { 0.9 }));
+            let foreground = if color == dim { t.counter_text.gamma_multiply(0.55) } else { t.mode_on_text };
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, label, bold(9.0), foreground);
+        }
+    };
+    if attention {
+        ui.painter().text(badge.right_bottom(), Align2::RIGHT_BOTTOM, "!", bold(9.0), t.counter_text);
+    } else if action >= 2 && !active {
+        ui.painter().line_segment([badge.left_top() + vec2(2.0, 2.0), badge.right_bottom() - vec2(2.0, 2.0)], Stroke::new(1.0, t.counter_text));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(badge, 1.0, Stroke::new(1.0, t.counter_text), StrokeKind::Inside);
+    }
+    let response = response.on_hover_text(crate::localization::text(tip));
+    let keyboard_activation = actionable
+        && ui.is_enabled()
+        && response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter) || input.consume_key(egui::Modifiers::NONE, Key::Space));
+    if response.clicked() || keyboard_activation {
+        match action {
+            1 => {
+                let _ = app.run("window.audio_health", json!({"value": true}));
+            }
+            3 => {
+                let _ = app.run("window.task_manager", json!({}));
+            }
+            4 if keyboard_activation || ui.input(|input| input.modifiers.alt) => {
+                let _ = app.run("track.freeze_all", json!({}));
+            }
+            5 if active => {
+                let _ = app.run("mix.clear_solos", json!({}));
+            }
+            _ => {}
+        }
     }
 }
 
