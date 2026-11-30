@@ -61,6 +61,33 @@ impl Language {
         Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
+    /// The supported language a POSIX or BCP 47 locale tag asks for.
+    ///
+    /// `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` ask for Simplified Chinese; a Traditional Chinese
+    /// tag (`zh_TW`, `zh-HK`, `zh-MO`, `zh-Hant`) names no catalog this build ships, so it
+    /// resolves to `None` rather than drawing Simplified characters. `pt`, `fr` and `es` with any
+    /// region name their only catalog. `C`, `POSIX`, a language with no catalog here and text that
+    /// names no language at all resolve to `None`.
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let tag = locale.trim();
+        if tag.is_empty() {
+            return None;
+        }
+        let tag = tag.split(['.', '@']).next().unwrap_or_default().replace('_', "-").to_ascii_lowercase();
+        let mut subtags = tag.split('-');
+        match subtags.next()? {
+            "zh" => {
+                let traditional = subtags.any(|subtag| matches!(subtag, "hant" | "tw" | "hk" | "mo"));
+                (!traditional).then_some(Self::SimplifiedChinese)
+            }
+            "pt" => Some(Self::PortugueseBrazil),
+            "fr" => Some(Self::French),
+            "es" => Some(Self::Spanish),
+            "en" => Some(Self::English),
+            _ => None,
+        }
+    }
+
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
@@ -80,6 +107,23 @@ impl Language {
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
         }
     }
+}
+
+/// The interface language a desktop session asks for through its locale variables.
+///
+/// `LC_ALL`, `LC_MESSAGES`, `LANGUAGE` (a colon-separated preference list) and `LANG` are tried in
+/// that order, and the first variable set to a nonempty value decides: its first entry that names
+/// a language this build ships, or English when none does. A `C` or `POSIX` session asks for
+/// English, so a script's `LC_ALL=C` does not inherit the desktop's Chinese.
+pub fn language_from_locale_env(lookup: impl Fn(&str) -> Option<String>) -> Language {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let Some(value) = lookup(name) else { continue };
+        if value.trim().is_empty() {
+            continue;
+        }
+        return value.split(':').find_map(Language::from_locale).unwrap_or(Language::English);
+    }
+    Language::English
 }
 
 /// Sets the language used by text widgets on this thread for the duration of a UI frame.
@@ -368,7 +412,7 @@ macro_rules! localized_format {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, Language, enter, error_text, format_named, format_positional, text};
+    use super::{Arg, Language, enter, error_text, format_named, format_positional, language_from_locale_env, text};
 
     #[test]
     fn language_tags_are_stable_and_round_trip() {
@@ -382,6 +426,43 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+    }
+
+    #[test]
+    fn a_locale_tag_names_the_language_it_asks_for() {
+        assert_eq!(Language::from_locale("zh_CN.UTF-8"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-CN"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hans-CN"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh_CN@stroke"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("pt_BR.UTF-8"), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::from_locale("pt"), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::from_locale("fr_FR.UTF-8"), Some(Language::French));
+        assert_eq!(Language::from_locale("es-419"), Some(Language::Spanish));
+        assert_eq!(Language::from_locale("en_US.UTF-8"), Some(Language::English));
+        // Traditional Chinese is a different script, not a region of the catalog we ship.
+        assert_eq!(Language::from_locale("zh_TW.UTF-8"), None);
+        assert_eq!(Language::from_locale("zh-Hant"), None);
+        assert_eq!(Language::from_locale("de_DE.UTF-8"), None);
+        assert_eq!(Language::from_locale("C"), None);
+        assert_eq!(Language::from_locale(" "), None);
+    }
+
+    #[test]
+    fn the_desktop_locale_variables_choose_the_starting_language() {
+        let env = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            move |name: &str| vars.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+        };
+        assert_eq!(language_from_locale_env(env(&[("LANG", "zh_CN.UTF-8")])), Language::SimplifiedChinese);
+        // LC_ALL overrides LANG.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "zh_CN.UTF-8")])), Language::English);
+        // LANGUAGE's list is tried in order until one entry is supported.
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "de_DE:pt_BR")])), Language::PortugueseBrazil);
+        // An empty variable counts as unset.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", ""), ("LANG", "zh_CN.UTF-8")])), Language::SimplifiedChinese);
+        // A script's C session stays English instead of inheriting the desktop's Chinese.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", "C"), ("LANG", "zh_CN.UTF-8")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[])), Language::English);
     }
 
     #[test]
