@@ -4,6 +4,8 @@
 mod es;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/it/mod.rs"]
+mod it;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "it")]
+    Italian,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Italian];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Italian => "it",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Italian => "Italian",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Italian => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Italian => it::translate(source).unwrap_or(source),
         }
     }
 }
@@ -114,6 +121,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Italian => it::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -390,7 +398,7 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish] {
+        for language in [Language::French, Language::Spanish, Language::Italian] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -446,6 +454,25 @@ mod tests {
                 assert!(super::es::translate(label).is_some(), "missing es menu label: {label}");
             }
         }
+    }
+
+    #[test]
+    fn italian_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::it::translate(label).is_some(), "missing it menu label: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn italian_engine_errors_are_translated_with_their_values() {
+        let _scope = enter(Language::Italian);
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
+        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+        assert!(ratio.contains("12,500"), "{ratio}");
     }
 
     #[test]
@@ -523,8 +550,9 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
+        ("it", include_str!("../locales/it/mod.rs"), super::it::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
     ];
@@ -626,6 +654,11 @@ mod tests {
     #[test]
     fn every_localized_source_string_has_a_catalog_entry() {
         assert_catalog_covers_the_source(super::pt_br::translate, "pt-BR");
+    }
+
+    #[test]
+    fn every_localized_source_string_has_an_italian_entry() {
+        assert_catalog_covers_the_source(super::it::translate, "it");
     }
 
     #[test]

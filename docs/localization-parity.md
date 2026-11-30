@@ -2,7 +2,7 @@
 
 > **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
+SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish, Italian and
 Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
 the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
@@ -29,6 +29,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | English | en | all (source) | ✅ | Latin ✅ | — | **full** | 0 | ✅ |
 | Simplified Chinese | zh-Hans | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages | ✅ | Han ✅ (system font on the desktop, OFL subset on the web) | no | **full** | 0–4 (native review) | ✅ |
 | Spanish | es | ✅ 100 % of fixed UI strings (1,960) and engine errors (254), as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | yes (es-ES, sound engineer; terminology reviewed) | full | 0–2 | ✅ |
+| Italian | it | ✅ 100 % of fixed UI strings and engine errors, as pt-BR; catalog, menu-coverage and source-coverage tests pass | 🟡 partial | Latin ✅ | no | full | 0–4 (native review) | ❌ |
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
 | Arabic | ar | 0 (0 %) | ❌ | ❌ no RTL layout, no shaping | no | none | 15–25 | ❌ |
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
@@ -48,14 +49,14 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"it"`, `"zh-Hans"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English, and the tests check placeholder parity,
   duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR and a
   zh-Hans entry.
-- How a catalog is edited depends on how it is kept. pt-BR, fr and es are hand-written: add a
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es and it are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See

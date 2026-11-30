@@ -493,6 +493,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Interface scale" => "界面缩放",
         "Invert" => "反相",
         "It is used by {users}" => "它被{users}使用",
+        "Italian" => "意大利语",
         "Join us on Discord" => "加入我们的 Discord",
         "Key" => "调号",
         "Key Signature" => "调号",
