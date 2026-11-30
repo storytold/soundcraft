@@ -201,7 +201,7 @@ switch. ≈ 40–70 h for HUI/MCU plus a mapping layer; hardware needed to verif
 ### G-11. Sync
 
 - MIDI Beat Clock output follows session tempo and supports calibrated destinations. See [hardware parity](hardware-parity.md#sync-and-video-hardware).
-- MIDI Time Code generates and chases forward playback, including stopped locates and configurable freewheel. Recording while Online is unavailable.
+- MIDI Time Code: generation, and a trigger chase of forward playback (locate and start on incoming MTC, relocate on drift; no continuous speed resolve), with stopped locates and configurable freewheel. Recording while Online is unavailable.
 - Following external MIDI Beat Clock is open.
 - LTC, video reference, word clock and Satellite-style linking remain open.
 

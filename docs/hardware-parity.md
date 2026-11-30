@@ -51,7 +51,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Feature | Pro Tools | SoundCraft |
 |---|---|---|
-| MTC generate / chase | ✅ | 🟡 [Generate or follow MIDI Time Code](midi-input.md#generate-or-follow-midi-time-code). Forward playback chase with freewheel. Take chase offline to record. |
+| MTC generate / chase | ✅ | 🟡 [Generate or follow MIDI Time Code](midi-input.md#generate-or-follow-midi-time-code). Chase is a trigger lock: it locates and starts on incoming MTC, then runs on the audio clock and relocates when it drifts by more than a frame (no continuous speed resolve); freewheel. Take chase offline to record. |
 | LTC chase, 9-pin machine control | ✅ (Ultimate) | ❌ |
 | Word clock / video reference awareness | ✅ via interface | ❌ |
 | Video output to a second display or video card | ✅ | ❌ (video window only) |
