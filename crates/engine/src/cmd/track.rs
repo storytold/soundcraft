@@ -519,8 +519,9 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
                 }
                 let frames = soundcraft_mix::source_frames(audio);
                 let decode = if soundcraft_mix::streamed(audio).is_some() { frames.saturating_mul(channels) } else { 0 };
+                let peak = total.saturating_add(decode).saturating_add(frames);
                 total = total.saturating_add(frames);
-                if total > budget || decode > budget {
+                if peak > budget {
                     return Err(bad(id, "split would copy too much audio"));
                 }
             }
