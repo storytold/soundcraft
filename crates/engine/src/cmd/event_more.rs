@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, Range, Samples, TICKS_PER_QUARTER, TempoMap};
+use soundcraft_time::{MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER, TempoMap};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -738,40 +738,53 @@ fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
         let snap = if t0 <= 0 { 0 } else { e.session().tempo.bar_start_tick(e.session().tempo.bar_beat_at_tick(t0).bar) };
         e.session_mut().tempo.set_meter(t0, num, den).map_err(|err| bad(id, err.to_string()))?;
         // set_meter re-anchors later meter changes at their bar numbers under the new meter; one
-        // can land at or before the selection start — even on the snapped line itself — and
-        // displace the declared meter there. Move every such change to a free bar line past t0,
-        // so the declared meter stays in effect at t0 for the tempo computed below.
-        let bound = e.session().tempo.meters().len().saturating_mul(2).saturating_add(2);
-        for _ in 0..bound {
-            let stray = e
-                .session()
-                .tempo
-                .meters()
-                .iter()
-                .filter(|m| m.tick >= snap && m.tick <= t0)
-                .find(|m| !(m.tick == snap && m.numerator == num && m.denominator == den))
-                .copied();
-            let Some(stray) = stray else { break };
-            let dest = {
-                let tempo = &e.session().tempo;
-                let mut bar = tempo.bar_beat_at_tick(t0).bar + 1;
-                while tempo.meters().iter().any(|m| m.tick == tempo.bar_start_tick(bar)) {
-                    bar += 1;
-                }
-                tempo.bar_start_tick(bar)
-            };
-            if stray.tick == 0 {
-                // remove_meter leaves tick 0 alone: copy the stray past t0 and let the
-                // re-declare below take its place at 0.
-                e.session_mut().tempo.set_meter(dest, stray.numerator, stray.denominator).map_err(|err| bad(id, err.to_string()))?;
-            } else {
-                e.session_mut().tempo.remove_meter(stray.tick);
-                e.session_mut().tempo.set_meter(dest, stray.numerator, stray.denominator).map_err(|err| bad(id, err.to_string()))?;
+        // can land at or before the selection start and displace the declared meter there. Move
+        // that prefix far enough past t0, cascading any following changes only when their bars
+        // collide, so their order and otherwise-unaffected bar positions are preserved.
+        let later: Vec<MeterEvent> = e
+            .session()
+            .tempo
+            .meters()
+            .iter()
+            .filter(|m| m.tick >= snap && !(m.tick == snap && m.numerator == num && m.denominator == den))
+            .copied()
+            .collect();
+        if later.first().is_some_and(|m| m.tick <= t0) {
+            let declared = MeterEvent { tick: snap, numerator: num, denominator: den };
+            let snap_bar = e.session().tempo.bar_beat_at_tick(snap).bar;
+            let min_first_bar = snap_bar.saturating_add(t0.saturating_sub(snap) / declared.ticks_per_bar()).saturating_add(1);
+            let mut next_bar = min_first_bar;
+            let mut placements = Vec::with_capacity(later.len());
+            for ev in later {
+                let original_bar = e.session().tempo.bar_beat_at_tick(ev.tick).bar;
+                let bar = original_bar.max(next_bar);
+                placements.push((bar, ev));
+                next_bar = bar.saturating_add(1);
             }
-            // A stray restored onto the snapped line wiped the declared event out; put it back.
-            let declared = e.session().tempo.meters().iter().any(|m| m.tick == snap && m.numerator == num && m.denominator == den);
-            if !declared {
-                e.session_mut().tempo.set_meter(t0, num, den).map_err(|err| bad(id, err.to_string()))?;
+
+            let mut tick = snap;
+            let mut bar = snap_bar;
+            let mut ticks_per_bar = declared.ticks_per_bar();
+            let mut targets = Vec::with_capacity(placements.len());
+            for (target_bar, ev) in &placements {
+                tick = tick.saturating_add(target_bar.saturating_sub(bar).saturating_mul(ticks_per_bar));
+                targets.push((tick, *ev));
+                bar = *target_bar;
+                ticks_per_bar = ev.ticks_per_bar();
+            }
+
+            let mut removed: Vec<i64> = placements.iter().map(|(_, ev)| ev.tick).collect();
+            removed.sort_unstable_by(|a, b| b.cmp(a));
+            removed.dedup();
+            for tick in removed {
+                if tick != 0 {
+                    e.session_mut().tempo.remove_meter(tick);
+                }
+            }
+            // remove_meter leaves tick 0 alone; re-declaring there replaces a stray that landed on it.
+            e.session_mut().tempo.set_meter(snap, num, den).map_err(|err| bad(id, err.to_string()))?;
+            for (tick, ev) in targets {
+                e.session_mut().tempo.set_meter(tick, ev.numerator, ev.denominator).map_err(|err| bad(id, err.to_string()))?;
             }
         }
     }
@@ -1012,6 +1025,22 @@ mod tests {
         let m = e.session().tempo.meter_at_tick(3360);
         assert_eq!((m.numerator, m.denominator), (6, 8));
         assert!(e.session().tempo.meters().iter().any(|m| m.numerator == 5 && m.denominator == 4 && m.tick > 3360));
+    }
+
+    #[test]
+    fn identify_beat_keeps_later_meter_changes_in_order() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(3840, 5, 4).unwrap();
+        e.session_mut().tempo.set_meter(8640, 7, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 84_000, "end": 180_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        let meters = e.session().tempo.meters();
+        let five = meters.iter().find(|m| m.numerator == 5 && m.denominator == 4).unwrap();
+        let seven = meters.iter().find(|m| m.numerator == 7 && m.denominator == 4).unwrap();
+        assert!(five.tick > 3360, "the relocated change starts after the selection start: {five:?}");
+        assert!(five.tick < seven.tick, "5/4 stays before 7/4: {meters:?}");
+        assert_eq!(e.session().tempo.bar_beat_at_tick(five.tick).bar, 3);
+        assert_eq!(e.session().tempo.bar_beat_at_tick(seven.tick).bar, 4);
+        assert_eq!((e.session().tempo.meter_at_tick(3360).numerator, e.session().tempo.meter_at_tick(3360).denominator), (6, 8));
     }
 
     #[test]
