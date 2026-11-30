@@ -128,7 +128,7 @@ fn window_drag_area(ui: &mut Ui, rect: Rect) {
     }
     let drag = ui.interact(rect, ui.scope_id().with("window_drag"), Sense::DRAG);
     // Not a button and not focusable (plain DRAG, no FOCUSABLE): it is part of the window.
-    drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, "Status bar"));
+    drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, crate::localization::text("Status bar")));
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
