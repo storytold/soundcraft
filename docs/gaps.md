@@ -55,7 +55,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation (the
   opt-in `asio` build places a take started from stop on one ASIO device by the shared callback
-  cycle and driver latency: loopback residual 42–47 samples early in 76 TASCAM Model 12 takes), ASIO
+  cycle and driver latency: −42 samples on 10 of 10 TASCAM Model 12 loopback takes at 48 kHz;
+  42–47 early over 76 takes at 44.1/48 kHz and 256–1024 frames on the earlier #1637 draft), ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on macOS and Linux. The mix still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42

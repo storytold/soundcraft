@@ -22,7 +22,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Duplex stream on one clock | ✅ | ❌ separate input/output streams | ❌ | ❌ | ❌ | ❌ |
 | Hardware I/O mapping (I/O Setup to physical channels) | ✅ | 🟡 multichannel output in order; no per-channel map | 🟡 | 🟡 | 🟡 | ❌ |
 | Low-latency monitoring | ✅ | ❌ (`options.low_latency_monitoring` is a stored flag) | ❌ | ❌ | ❌ | ❌ |
-| Latency reporting and record offset compensation | ✅ | ❌ | 🟡 opt-in ASIO build: a take started from stop with input and output on one ASIO device at the session rate is placed by callback cycle and driver latency (loopback residual 42–47 samples early on a TASCAM Model 12); plugin delay excluded | ❌ | ❌ | ❌ |
+| Latency reporting and record offset compensation | ✅ | ❌ | 🟡 opt-in ASIO build: a take started from stop with input and output on one ASIO device at the session rate is placed by callback cycle and driver latency (loopback −42 samples on 10 of 10 takes on a TASCAM Model 12; 42–47 early on the earlier #1637 draft); plugin delay excluded | ❌ | ❌ | ❌ |
 | Sample rate follows the session; resample when it can't | ✅ (switches device) | 🟡 resamples (input pitch bug fixed, #28) | 🟡 | 🟡 | 🟡 | 🟡 |
 | Avid HDX / HD Native DSP, Hybrid Engine DSP mode | ✅ | ❌ (out of reach: Avid hardware) | ❌ | ❌ | ❌ | ❌ |
 | Disk allocation / record to disk | ✅ | ✅ takes written to disk as they record (#84); a long take goes on in a new file (#888) | 🟡 same recorder (not yet verified on Windows) | 🟡 same recorder (input not yet verified) | ❌ no recording | ❌ |
