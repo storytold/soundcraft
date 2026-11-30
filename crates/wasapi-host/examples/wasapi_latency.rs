@@ -5,16 +5,27 @@
 //!
 //! `cargo run --release -p soundcraft-wasapi-host --example wasapi_latency -- --device TEXT
 //! [--mode exclusive|shared|raw] [--render-mode M] [--capture-mode M] [--buffer N]
-//! [--in-channel K[,K…]] [--rate HZ] [--clicks N] [--seconds S] [--amp A]`
+//! [--render-buffer N] [--capture-buffer N] [--render-channels N] [--capture-channels N]
+//! [--render-first] [--stagger-ms MS] [--in-channel K[,K…]] [--rate HZ] [--clicks N]
+//! [--seconds S] [--amp A]`
 //!
 //! - `--device TEXT`: the render and capture endpoints whose names contain TEXT ("Model 12").
 //!   `--render TEXT` / `--capture TEXT` choose each side by itself.
-//! - `--mode`: `exclusive` (as SoundCraft's Exclusive mode opens: every channel the driver takes,
-//!   the period for `--buffer`), `shared` (Windows' audio engine at its mix format, as cpal opens
+//! - `--mode`: `exclusive` (as SoundCraft's Exclusive mode opens: the input with every channel
+//!   the driver takes, the output with the fewest that hold stereo, the period for `--buffer`), `shared` (Windows' audio engine at its mix format, as cpal opens
 //!   shared mode) or `raw` (shared with `AUDCLNT_STREAMOPTIONS_RAW`). Default exclusive.
 //!   `--render-mode` / `--capture-mode` set one side (for example a shared output measured on an
 //!   exclusive input, when the shared input has too few channels to reach the loop).
 //! - `--buffer N`: the buffer in frames both sides ask for (default: the device default period).
+//!   `--render-buffer N` / `--capture-buffer N` set one side (SoundCraft asks the input for the
+//!   frames the output runs at: `--render-buffer 128 --capture-buffer 144` is its 128 → 144 case).
+//! - `--render-channels N` / `--capture-channels N`: exclusive mode opens the fewest channels the
+//!   driver takes that hold N (N itself when it takes N), instead of the default (render: 2,
+//!   capture: the most).
+//! - `--render-first`: open the render side first and the capture `--stagger-ms` later (default
+//!   2000), as SoundCraft does (its output opens with the device, its input on the first record
+//!   or monitor); the clicks then start a second after the capture opened. By default the
+//!   capture opens first and the render right after it.
 //! - `--in-channel K[,K…]`: the input channels (1-based) the click is looked for on (default 3).
 //! - `--rate HZ` (default 48000), `--clicks N` (default 20), `--seconds S`: the run length
 //!   (default: long enough for the clicks; give 30 for the glitch count), `--amp A`: the click's
@@ -133,7 +144,7 @@ fn main() {
 mod run {
     use crate::detect::{Capture, HNS, click_frames, detect, stats};
     use soundcraft_wasapi_host::format::WaveFormat;
-    use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, Request, Stream, endpoints, now_100ns, open_capture, open_render};
+    use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, Request, Stream, Width, endpoints, now_100ns, open_capture, open_render};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -146,7 +157,12 @@ mod run {
         capture: Option<String>,
         render_mode: Mode,
         capture_mode: Mode,
-        buffer: Option<u32>,
+        render_buffer: Option<u32>,
+        capture_buffer: Option<u32>,
+        render_width: Width,
+        capture_width: Width,
+        render_first: bool,
+        stagger_ms: u64,
         inputs: Vec<usize>,
         rate: u32,
         clicks: usize,
@@ -172,7 +188,12 @@ mod run {
             capture: None,
             render_mode: Mode::Exclusive,
             capture_mode: Mode::Exclusive,
-            buffer: None,
+            render_buffer: None,
+            capture_buffer: None,
+            render_width: Width::Fewest(2),
+            capture_width: Width::Most,
+            render_first: false,
+            stagger_ms: 2000,
             inputs: vec![3],
             rate: 48_000,
             clicks: 20,
@@ -195,7 +216,16 @@ mod run {
                 }
                 "--render-mode" => a.render_mode = mode(&val()),
                 "--capture-mode" => a.capture_mode = mode(&val()),
-                "--buffer" => a.buffer = val().parse().ok(),
+                "--buffer" => {
+                    let b = val().parse().ok();
+                    (a.render_buffer, a.capture_buffer) = (b, b);
+                }
+                "--render-buffer" => a.render_buffer = val().parse().ok(),
+                "--capture-buffer" => a.capture_buffer = val().parse().ok(),
+                "--render-channels" => a.render_width = val().parse().map_or(a.render_width, Width::Fewest),
+                "--capture-channels" => a.capture_width = val().parse().map_or(a.capture_width, Width::Fewest),
+                "--render-first" => a.render_first = true,
+                "--stagger-ms" => a.stagger_ms = val().parse().unwrap_or(2000),
                 "--in-channel" => a.inputs = val().split(',').filter_map(|k| k.trim().parse().ok()).filter(|&k| k > 0).collect(),
                 "--rate" => a.rate = val().parse().unwrap_or(48_000),
                 "--clicks" => a.clicks = val().parse().unwrap_or(20),
@@ -244,13 +274,15 @@ mod run {
         let f = s.format();
         let (min, default) = s.device_periods();
         println!(
-            "{label}: “{}” opened {} at {} (buffer {} frames = {:.2} ms; asked {}; device periods: minimum {min}, default {default} frames)",
+            "{label}: “{}” opened {} at {} (buffer {} frames = {:.2} ms; asked {}; device periods: minimum {min}, default {default} frames; GetStreamLatency {} × 100 ns = {:.0} frames)",
             e.name,
             req.mode.name(),
             f.describe(),
             s.buffer_frames(),
             f64::from(s.buffer_frames()) * 1000.0 / f64::from(f.rate.max(1)),
-            req.buffer_frames.map_or_else(|| "default".to_string(), |b| b.to_string())
+            req.buffer_frames.map_or_else(|| "default".to_string(), |b| b.to_string()),
+            s.stream_latency_hns(),
+            s.stream_latency_hns() as f64 * f64::from(f.rate) / 1e7
         );
     }
 
@@ -318,14 +350,14 @@ mod run {
     fn open_render_side(
         e: &Endpoint,
         req: Request,
-        (clicks, amp): (usize, f32),
+        (clicks, amp, first_s): (usize, f32, f64),
         log: &Arc<Mutex<RenderLog>>,
         errors: &Arc<Mutex<Vec<String>>>,
     ) -> Option<Stream> {
         let (lg, er) = (Arc::clone(log), Arc::clone(errors));
         let make = move |f: &WaveFormat| {
             let rate = f.rate;
-            let at = click_frames(rate, clicks, FIRST_S, INTERVAL_S);
+            let at = click_frames(rate, clicks, first_s, INTERVAL_S);
             lg.lock().unwrap_or_else(PoisonError::into_inner).rate = rate;
             let mut written = 0u64;
             move |out: &mut [f32], channels: usize| {
@@ -448,11 +480,15 @@ mod run {
     pub fn run() {
         let a = args();
         println!(
-            "wasapi_latency {}: render {}, capture {}, buffer {}, rate {} Hz, {} clicks at {:.0}% full scale",
+            "wasapi_latency {}: render {} ({:?}, buffer {}), capture {} ({:?}, buffer {}), {}, rate {} Hz, {} clicks at {:.0}% full scale",
             env!("CARGO_PKG_VERSION"),
             a.render_mode.name(),
+            a.render_width,
+            a.render_buffer.map_or_else(|| "default".to_string(), |b| b.to_string()),
             a.capture_mode.name(),
-            a.buffer.map_or_else(|| "default".to_string(), |b| b.to_string()),
+            a.capture_width,
+            a.capture_buffer.map_or_else(|| "default".to_string(), |b| b.to_string()),
+            if a.render_first { format!("render first, capture {} ms later", a.stagger_ms) } else { "capture first".to_string() },
             a.rate,
             a.clicks,
             a.amp * 100.0
@@ -464,15 +500,28 @@ mod run {
         };
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let (rlog, clog) = (Arc::new(Mutex::new(RenderLog::default())), Arc::new(Mutex::new(CaptureLog::default())));
-        let creq = Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: a.capture_mode };
-        let rreq = Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: a.render_mode };
-        // The capture first, so it runs when the first click comes.
-        let capture = open_capture_side(&ce, creq, &a.inputs, &clog, &errors);
-        let render = capture.as_ref().and_then(|_| open_render_side(&re, rreq, (a.clicks, a.amp), &rlog, &errors));
+        let creq = Request { rate: Some(a.rate), buffer_frames: a.capture_buffer, mode: a.capture_mode, width: a.capture_width };
+        let rreq = Request { rate: Some(a.rate), buffer_frames: a.render_buffer, mode: a.render_mode, width: a.render_width };
+        // By default the capture first, so it runs when the first click comes; with
+        // --render-first the render first, the capture later, and the clicks a second after it.
+        let (capture, render, first_s) = if a.render_first {
+            let first_s = a.stagger_ms as f64 / 1000.0 + FIRST_S;
+            let render = open_render_side(&re, rreq, (a.clicks, a.amp, first_s), &rlog, &errors);
+            std::thread::sleep(Duration::from_millis(a.stagger_ms));
+            let capture = render.as_ref().and_then(|_| open_capture_side(&ce, creq, &a.inputs, &clog, &errors));
+            (capture, render, first_s)
+        } else {
+            let capture = open_capture_side(&ce, creq, &a.inputs, &clog, &errors);
+            let render = capture.as_ref().and_then(|_| open_render_side(&re, rreq, (a.clicks, a.amp, FIRST_S), &rlog, &errors));
+            (capture, render, FIRST_S)
+        };
         let mut summary = serde_like::Obj::default();
         summary.str("render_mode", a.render_mode.name());
         summary.str("capture_mode", a.capture_mode.name());
-        summary.num("buffer_asked", a.buffer.map_or(f64::NAN, f64::from));
+        summary.num("buffer_asked", a.render_buffer.map_or(f64::NAN, f64::from));
+        summary.num("render_buffer_asked", a.render_buffer.map_or(f64::NAN, f64::from));
+        summary.num("capture_buffer_asked", a.capture_buffer.map_or(f64::NAN, f64::from));
+        summary.str("order", if a.render_first { "render first" } else { "capture first" });
         let (Some(capture), Some(render)) = (capture, render) else {
             summary.str("result", "did not open");
             println!("SUMMARY {}", summary.json());
@@ -485,15 +534,17 @@ mod run {
             summary.raw(
                 k,
                 format!(
-                    "{{\"format\":\"{}\",\"buffer\":{},\"min_period\":{},\"default_period\":{}}}",
+                    "{{\"format\":\"{}\",\"channels\":{},\"buffer\":{},\"min_period\":{},\"default_period\":{},\"stream_latency_hns\":{}}}",
                     f.describe(),
+                    f.channels,
                     s.buffer_frames(),
                     s.device_periods().0,
-                    s.device_periods().1
+                    s.device_periods().1,
+                    s.stream_latency_hns()
                 ),
             );
         }
-        let needed = FIRST_S + a.clicks as f64 * INTERVAL_S + 1.0;
+        let needed = first_s + a.clicks as f64 * INTERVAL_S + 1.0;
         let seconds = a.seconds.unwrap_or(needed).max(needed);
         std::thread::sleep(Duration::from_secs_f64(seconds));
         drop(render);

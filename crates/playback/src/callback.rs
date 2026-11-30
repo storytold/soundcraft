@@ -130,6 +130,22 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
     }
 }
 
+/// The exclusive output's render callback: each packet the device asks for is filled with the
+/// mix at the packet's own length (the period the stream runs at, whatever buffer was chosen),
+/// guarded like the other outputs, and counted in `fault`'s health at that length. The stream
+/// hands it the packet and the channels the stream opened with.
+#[cfg(any(windows, test))]
+pub(crate) fn render_callback(mut state: AudioState, fault: Arc<Fault>, rate: f64) -> impl FnMut(&mut [f32], usize) {
+    let shared = Arc::clone(&state.shared);
+    move |out: &mut [f32], channels: usize| {
+        crate::mark_audio_thread();
+        let started = std::time::Instant::now();
+        let channels = channels.max(1);
+        guarded_block(&fault, &shared, out, |d| state.fill(d, channels));
+        fault.note_callback(started.elapsed(), out.len() / channels, rate);
+    }
+}
+
 /// State owned by the audio callback.
 pub(crate) struct AudioState {
     rx: Receiver<Cmd>,

@@ -42,10 +42,13 @@ impl DevicePeriod {
         let default = self.default_hns.max(0);
         let min = if self.min_hns > 0 { self.min_hns.min(default.max(1)) } else { 0 };
         let Some(want) = want.filter(|_| rate > 0) else { return vec![default] };
-        let first = frames_to_hns(want, rate).max(min);
+        // Below the minimum, the minimum as whole frames: the period of the frames the stream
+        // will report, so a second stream asked for those frames (the input, for the frames the
+        // output runs at) asks for exactly the same period.
+        let first = frames_to_hns(want, rate).max(whole_frames(min, rate));
         let mut out = vec![first];
         if first < default {
-            let multiples = (min > 0).then(|| (2..=MAX_MULTIPLES).map(|k| k * min)).into_iter().flatten();
+            let multiples = (min > 0).then(|| (2..=MAX_MULTIPLES).map(|k| whole_frames(k * min, rate))).into_iter().flatten();
             let mut between: Vec<i64> =
                 STEPS.iter().map(|&f| frames_to_hns(f, rate)).chain(multiples).filter(|&p| p > first && p < default).collect();
             between.sort_unstable();
@@ -58,6 +61,16 @@ impl DevicePeriod {
         }
         out
     }
+}
+
+/// `hns` raised to the next whole frame at `rate`, as a period: never below `hns`, and the
+/// period [`frames_to_hns`] gives for those frames.
+fn whole_frames(hns: i64, rate: u32) -> i64 {
+    if hns <= 0 || rate == 0 {
+        return hns.max(0);
+    }
+    let frames = (i128::from(hns) * i128::from(rate) + 9_999_999) / 10_000_000;
+    frames_to_hns(u32::try_from(frames).unwrap_or(u32::MAX), rate).max(hns)
 }
 
 /// `AUDCLNT_E_BUFFER_SIZE_ERROR`: the buffer duration is out of range for the device.
@@ -114,6 +127,23 @@ mod tests {
         assert!(c.iter().all(|&p| p >= MODEL12.min_hns), "{:?}", frames(&c));
     }
 
+    /// A buffer raised to the minimum asks for the minimum as whole frames, so the input, which
+    /// asks for the frames the output runs at, asks for exactly the output's period (a minimum
+    /// of 2.9 ms is 139.2 frames: both ask for 140 frames' period, never 2.9 ms and 140 frames).
+    #[test]
+    fn a_raised_buffer_asks_for_the_period_of_its_frames() {
+        let odd = DevicePeriod { default_hns: 100_000, min_hns: 29_000 };
+        for want in [32, 64, 128] {
+            let c = odd.candidates(Some(want), RATE);
+            let running = hns_to_frames(c[0], RATE);
+            assert!(c[0] >= odd.min_hns, "{want}: never below the minimum");
+            assert_eq!(odd.candidates(Some(running), RATE)[0], c[0], "{want}: the input asks for the output's period");
+            assert!(c.iter().all(|&p| frames_to_hns(hns_to_frames(p, RATE), RATE) == p || p == odd.default_hns), "{c:?}: whole frames");
+        }
+        assert_eq!(hns_to_frames(odd.candidates(Some(64), RATE)[0], RATE), 140);
+        assert_eq!(MODEL12.candidates(Some(128), RATE)[0], MODEL12.candidates(Some(144), RATE)[0], "3 ms is 144 frames exactly");
+    }
+
     /// After a refusal the periods only grow, never repeat a buffer, and end at the default.
     #[test]
     fn a_refused_period_steps_up_to_the_default() {
@@ -146,7 +176,7 @@ mod tests {
     #[test]
     fn periods_cover_the_frames_at_44100() {
         let c = MODEL12.candidates(Some(128), 44_100);
-        assert_eq!(hns_to_frames(c[0], 44_100), 132, "the minimum, 3 ms at 44.1 kHz, is above 128 frames");
+        assert_eq!(hns_to_frames(c[0], 44_100), 133, "the minimum, 3 ms at 44.1 kHz (132.3 frames), as whole frames");
         let c = DevicePeriod { default_hns: 100_000, min_hns: 10_000 }.candidates(Some(128), 44_100);
         assert_eq!(hns_to_frames(c[0], 44_100), 128);
     }

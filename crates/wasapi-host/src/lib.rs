@@ -4,12 +4,14 @@
 //! endpoint's device format and its own mix format. When the two differ (a 12-channel interface,
 //! an endpoint at 44.1 kHz while the engine stays at 48 kHz), the engine can deliver exact digital
 //! silence (#1942). Exclusive mode bypasses the engine: this crate opens a capture or render
-//! endpoint with `IAudioClient` in `AUDCLNT_SHAREMODE_EXCLUSIVE`, with every channel the driver
-//! takes, at the session's rate where the device takes it, event-driven at the period the
+//! endpoint with `IAudioClient` in `AUDCLNT_SHAREMODE_EXCLUSIVE`, as wide as the caller asks
+//! ([`Width`]), at the session's rate where the device takes it, event-driven at the period the
 //! caller's buffer asks for.
 //!
-//! Formats are tried in the order [`WaveFormat::exclusive_candidates`] gives: the most channels
-//! the driver takes, whatever Windows' default format for the endpoint has. The period is the
+//! Formats are tried in the order [`WaveFormat::exclusive_candidates`] gives: as the request's
+//! [`Width`] says, the most channels the driver takes (capture: every input) or the fewest that
+//! hold what the caller plays (render), whatever Windows' default format for the endpoint has.
+//! The period is the
 //! caller's buffer, never below the device's minimum period; a period the driver refuses is
 //! followed by the next larger one up to the default ([`period::DevicePeriod::candidates`]), and
 //! the stream reports the buffer it runs at. `Initialize`'s `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`
@@ -34,7 +36,7 @@ mod ffi;
 
 #[cfg(windows)]
 pub use ffi::{Stream, endpoint_formats, endpoints, now_100ns, open_capture, open_render, supports_exclusive};
-pub use format::{Sample, WaveFormat};
+pub use format::{Sample, WaveFormat, Width};
 
 /// Capture or render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +79,21 @@ pub struct Request {
     /// shared mode it is the buffer duration asked for (the engine keeps its own period).
     pub buffer_frames: Option<u32>,
     pub mode: Mode,
+    /// In exclusive mode, how many channels to open ([`Width`]); shared mode opens the mix
+    /// format's.
+    pub width: Width,
 }
 
 impl Request {
-    /// An exclusive stream at `rate` with a buffer of `buffer_frames`.
+    /// An exclusive stream at `rate` with a buffer of `buffer_frames`, with every channel the
+    /// driver takes ([`Width::Most`]: what an input opens with).
     pub fn exclusive(rate: Option<u32>, buffer_frames: Option<u32>) -> Request {
-        Request { rate, buffer_frames, mode: Mode::Exclusive }
+        Request { rate, buffer_frames, mode: Mode::Exclusive, width: Width::Most }
+    }
+
+    /// The same request with `width`.
+    pub fn with_width(self, width: Width) -> Request {
+        Request { width, ..self }
     }
 }
 

@@ -929,3 +929,22 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+/// #1942: an exclusive output asked for 128 frames runs at the device's 144-frame minimum period.
+/// `audio.health` reports the buffer it runs at as `buffer_frames` (before: the chosen 128, while
+/// the stream ran at 144), and the chosen size beside it.
+#[test]
+fn audio_health_reports_the_buffer_the_output_runs_at() {
+    let mut a = app();
+    assert!(audio_health(&a, &json!({})).is_err(), "no output: no health");
+    let mut player = soundcraft_playback::Player::new(a.engine.session_arc());
+    (player.device_buffer, player.device_buffer_running) = (Some(128), Some(144));
+    a.player = Some(player);
+    let h = audio_health(&a, &json!({})).unwrap();
+    assert_eq!((h["buffer_frames"].clone(), h["buffer_chosen"].clone()), (json!(144), json!(128)), "{h}");
+    // A stream that reports no running size: the chosen size, as before.
+    if let Some(p) = a.player.as_mut() {
+        p.device_buffer_running = None;
+    }
+    assert_eq!(audio_health(&a, &json!({})).unwrap()["buffer_frames"], json!(128));
+}

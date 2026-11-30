@@ -25,7 +25,7 @@ use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
-use crate::format::{EXTENSIBLE_LEN, WaveFormat, frames_to_hns, hns_to_frames};
+use crate::format::{EXTENSIBLE_LEN, WaveFormat, Width, frames_to_hns, hns_to_frames};
 use crate::period::{DevicePeriod, refuses_period};
 use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, Mode, OpenError, Request, StreamError};
 
@@ -276,6 +276,8 @@ struct Opened {
     format: WaveFormat,
     frames: u32,
     periods: (u32, u32),
+    /// `GetStreamLatency` (100 ns), read in [`start`].
+    latency_hns: i64,
 }
 
 fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], period: i64) -> windows::core::Result<()> {
@@ -329,7 +331,7 @@ fn open_exclusive(
     name: &str,
     candidates: &[WaveFormat],
     want: Option<u32>,
-    device_channels: Option<u16>,
+    (device_channels, width): (Option<u16>, Width),
 ) -> Result<Opened, OpenError> {
     let mut tried = Vec::new();
     // One client answers every IsFormatSupported; each Initialize gets a new one.
@@ -352,8 +354,8 @@ fn open_exclusive(
                 Ok((client, period)) => {
                     // SAFETY: the client is initialised.
                     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-                    let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate) };
-                    log_opened(name, &opened, (want, period, &refused_periods), device_channels);
+                    let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate), latency_hns: 0 };
+                    log_opened(name, &opened, (want, period, &refused_periods), (device_channels, width));
                     return Ok(opened);
                 }
                 Err(e) => {
@@ -375,12 +377,17 @@ fn open_exclusive(
 
 /// Log the format, buffer and periods an exclusive stream opened at; a WARN when the buffer is
 /// not the one chosen, with why.
-fn log_opened(name: &str, o: &Opened, (want, period, refused): (Option<u32>, i64, &[String]), device_channels: Option<u16>) {
+fn log_opened(name: &str, o: &Opened, (want, period, refused): (Option<u32>, i64, &[String]), (device_channels, width): (Option<u16>, Width)) {
     let f = &o.format;
     let ms = f64::from(o.frames) * 1000.0 / f64::from(f.rate.max(1));
     let (min, default) = o.periods;
-    let channels = match device_channels {
-        Some(c) if c != f.channels => format!("; {} ch is the most the driver takes in exclusive mode (Windows' device format: {c} ch)", f.channels),
+    let channels = match (device_channels, width) {
+        (Some(c), Width::Most) if c != f.channels => {
+            format!("; {} ch is the most the driver takes in exclusive mode (Windows' device format: {c} ch)", f.channels)
+        }
+        (Some(c), Width::Fewest(need)) if c != f.channels => {
+            format!("; {} ch for the {need} ch played (Windows' device format: {c} ch)", f.channels)
+        }
         _ => String::new(),
     };
     let asked = want.map_or_else(|| "no buffer chosen: the default period".to_string(), |w| format!("{w} frames chosen"));
@@ -429,18 +436,18 @@ fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Resul
     .map_err(|e| failed("IAudioClient::Initialize(shared)", &e))?;
     // SAFETY: the client is initialised.
     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-    Ok(Opened { client, format, frames, periods: periods.frames(format.rate) })
+    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), latency_hns: 0 })
 }
 
 /// Find, negotiate and initialise the endpoint, with its event set.
 fn start(id: &str, req: Request) -> Result<(Opened, Event), OpenError> {
     let d = device(&enumerator()?, id)?;
     let name = friendly_name(&d).unwrap_or_else(|| id.to_owned());
-    let opened = match req.mode {
+    let mut opened = match req.mode {
         Mode::Exclusive => {
             let f = formats_of(&d)?;
-            let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), req.rate);
-            open_exclusive(&d, &name, &candidates, req.buffer_frames, f.device.map(|d| d.channels))?
+            let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), req.rate, req.width);
+            open_exclusive(&d, &name, &candidates, req.buffer_frames, (f.device.map(|d| d.channels), req.width))?
         }
         Mode::Shared => open_shared(&d, &name, false, req.buffer_frames)?,
         Mode::SharedRaw => open_shared(&d, &name, true, req.buffer_frames)?,
@@ -449,6 +456,8 @@ fn start(id: &str, req: Request) -> Result<(Opened, Event), OpenError> {
     // SAFETY: the client is initialised event-driven; `event` outlives it (both live on the
     // stream thread, the event dropped last).
     unsafe { opened.client.SetEventHandle(event.0) }.map_err(|e| failed("IAudioClient::SetEventHandle", &e))?;
+    // SAFETY: the client is initialised. Diagnostic only: 0 when the driver doesn't say.
+    opened.latency_hns = unsafe { opened.client.GetStreamLatency() }.unwrap_or(0);
     Ok((opened, event))
 }
 
@@ -483,6 +492,7 @@ pub struct Stream {
     format: WaveFormat,
     frames: u32,
     periods: (u32, u32),
+    latency_hns: i64,
 }
 
 impl Stream {
@@ -501,6 +511,12 @@ impl Stream {
     pub fn device_periods(&self) -> (u32, u32) {
         self.periods
     }
+
+    /// `IAudioClient::GetStreamLatency`: the latency the driver says the stream adds beyond its
+    /// buffer, in 100 ns units (0 when it says none). What the driver reports, not a measurement.
+    pub fn stream_latency_hns(&self) -> i64 {
+        self.latency_hns
+    }
 }
 
 impl Drop for Stream {
@@ -515,7 +531,7 @@ impl Drop for Stream {
 /// Start `run` on a stream thread and wait until it has opened the stream (or failed to).
 fn spawn_stream(
     name: &str,
-    run: impl FnOnce(&AtomicBool, &dyn Fn(Result<(WaveFormat, u32, (u32, u32)), OpenError>)) + Send + 'static,
+    run: impl FnOnce(&AtomicBool, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
 ) -> Result<Stream, OpenError> {
     let (tx, rx) = sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
@@ -535,10 +551,11 @@ fn spawn_stream(
         format: WaveFormat { channels: 0, rate: 0, sample: crate::Sample::F32, channel_mask: 0 },
         frames: 0,
         periods: (0, 0),
+        latency_hns: 0,
     };
     match rx.recv_timeout(OPEN_TIMEOUT) {
-        Ok(Ok((format, frames, periods))) => {
-            (stream.format, stream.frames, stream.periods) = (format, frames, periods);
+        Ok(Ok((format, frames, periods, latency))) => {
+            (stream.format, stream.frames, stream.periods, stream.latency_hns) = (format, frames, periods, latency);
             Ok(stream)
         }
         Ok(Err(e)) => Err(e),
@@ -576,7 +593,7 @@ where
         if let Err(e) = unsafe { o.client.Start() } {
             return opened(Err(failed("IAudioClient::Start", &e)));
         }
-        opened(Ok((o.format, o.frames, o.periods)));
+        opened(Ok((o.format, o.frames, o.periods, o.latency_hns)));
         let _task = ProAudio::join();
         let ch = usize::from(o.format.channels).max(1);
         // Packets never exceed the endpoint buffer; room for twice that.
@@ -662,7 +679,7 @@ where
         if let Err(e) = primed.and_then(|()| unsafe { o.client.Start() }) {
             return opened(Err(failed("IAudioClient::Start", &e)));
         }
-        opened(Ok((o.format, o.frames, o.periods)));
+        opened(Ok((o.format, o.frames, o.periods, o.latency_hns)));
         let _task = ProAudio::join();
         let ch = usize::from(o.format.channels).max(1);
         let mut scratch = vec![0.0f32; o.frames as usize * ch];

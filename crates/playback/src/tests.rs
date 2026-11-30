@@ -390,6 +390,34 @@ fn mono_device_averages_stereo_before_clipping() {
     }
 }
 
+/// #1942: an exclusive output asked for 128 frames runs at the device's 144-frame minimum period.
+/// Its render callback must fill each 144-frame packet with the mix (the stereo main on the first
+/// two of the 8 channels opened, the others silent, the clip's samples in order across packets),
+/// and count each packet at its own length, whatever buffer was chosen.
+#[test]
+fn an_exclusive_output_fills_every_packet_of_the_period_it_runs_at() {
+    use soundcraft_model::ChannelFormat;
+    let (chosen, period, channels) = (128usize, 144usize, 8usize);
+    let ramp: Vec<f32> = (0..4 * period).map(|i| (i as f32 + 1.0) / 1024.0).collect();
+    let st = audio_output_state(ChannelFormat::Stereo, vec![ramp.clone(), ramp.iter().map(|x| -x).collect()]);
+    let fault = Arc::new(Fault::default());
+    let mut render = callback::render_callback(st, Arc::clone(&fault), 48_000.0);
+    let mut packet = vec![9.0f32; period * channels];
+    for n in 0..3 {
+        render(&mut packet, channels);
+        for (i, frame) in packet.chunks(channels).enumerate() {
+            let want = ramp[n * period + i];
+            assert!((frame[0] - want).abs() < 1e-6 && (frame[1] + want).abs() < 1e-6, "packet {n}, frame {i}: {frame:?}, want ±{want}");
+            assert!(frame[2..].iter().all(|&x| x == 0.0), "packet {n}, frame {i}: only the main's channels carry the mix: {frame:?}");
+        }
+    }
+    assert_ne!(chosen, period);
+    assert_eq!(fault.health().callbacks, 3);
+    // 3 packets of 144 frames rendered in far less than 3 ms each: the load is a share of 144
+    // frames, the period it runs at.
+    assert!(fault.health().worst_load < 1.0);
+}
+
 #[test]
 fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
     use soundcraft_model::ChannelFormat;

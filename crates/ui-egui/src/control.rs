@@ -488,20 +488,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "session.inspect" | "document.inspect" => {
             ok(soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
         }
-        "audio.health" => match &app.player {
-            Some(player) => {
-                let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
-                ok(json!({
-                    "device": player.device_name,
-                    "silent": player.silent,
-                    "sample_rate": player.device_rate,
-                    "buffer_frames": player.device_buffer,
-                    "wasapi_mode": player.wasapi_mode,
-                    "health": h,
-                    "input": app.recorder.as_ref().map(input_json),
-                }))
-            }
-            None => err("no audio output"),
+        "audio.health" => match audio_health(app, p) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
         },
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
@@ -877,6 +866,26 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
 
 /// Standard padded Base64 without line wrapping, shared across Craft apps.
 pub use craft_mime::transfer::base64;
+
+/// `audio.health`: the output's health since it opened (or the last `reset`), the device, and
+/// the buffer it runs at (`buffer_frames`: what the stream reports, which in WASAPI Exclusive mode
+/// can be the device's minimum period above the chosen size; the chosen size, or null for the
+/// device default, when the stream reports none), the chosen size (`buffer_chosen`), and the
+/// open input.
+pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
+    let player = app.player.as_ref().ok_or("no audio output")?;
+    let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+    Ok(json!({
+        "device": player.device_name,
+        "silent": player.silent,
+        "sample_rate": player.device_rate,
+        "buffer_frames": player.device_buffer_running.or(player.device_buffer),
+        "buffer_chosen": player.device_buffer,
+        "wasapi_mode": player.wasapi_mode,
+        "health": h,
+        "input": app.recorder.as_ref().map(input_json),
+    }))
+}
 
 /// The open input as `audio.health` and `ui.audio_device` report it: the device, its rate and
 /// channels, how it opened (audio system, WASAPI mode, sample format, buffer, and on WASAPI the

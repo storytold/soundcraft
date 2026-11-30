@@ -69,8 +69,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-11-30, #1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
   before) or Exclusive, as in Pro Tools (Reference Guide 2026.11, p. 114–115); also
   `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
-  `IAudioClient` in exclusive mode with the most channels the driver takes (12, 10, 8, 6, 4 or 2,
-  or the device format's when it has more; Windows' default format does not limit it), the
+  `IAudioClient` in exclusive mode, the input with the most channels the driver takes (12, 10, 8,
+  6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
+  and the output with the fewest that hold the main output (stereo: 2), as the shared output, the
   session's rate where the device takes it, event-driven at the Playback Engine's buffer size as
   the period (raised to the device's minimum period, or to the next period the driver takes; the
   buffer it runs at is reported, and the input asks for the output's), as Pro Tools ties latency
@@ -286,7 +287,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-30 | minor | G-01: WASAPI mode (Shared, Exclusive) in the Playback Engine and `ui.audio_device`; Exclusive opens input and output with the most channels the driver takes, at the Playback Engine's buffer size as the period; silent WASAPI passes and inputs beyond the open input are reported, not recorded as success (#1942); estimates unchanged |
+| 2026-11-30 | minor | G-01: WASAPI mode (Shared, Exclusive) in the Playback Engine and `ui.audio_device`; Exclusive opens the input with the most channels the driver takes and the output as wide as the main output, at the Playback Engine's buffer size as the period; silent WASAPI passes and inputs beyond the open input are reported, not recorded as success (#1942); estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |

@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use soundcraft_dsp::Plugin;
 use soundcraft_model::Session;
-use soundcraft_wasapi_host::{StreamError, WaveFormat};
+use soundcraft_wasapi_host::{StreamError, WaveFormat, Width};
 
-use crate::callback::{AudioState, Fault, Side, guarded_block};
+use crate::callback::{AudioState, Fault, Side};
 use crate::devices::{self, WasapiMode};
 use crate::record::InputInfo;
-use crate::{AudioConfig, Cmd, OutputStream, Player, Shared, mark_audio_thread};
+use crate::{AudioConfig, Cmd, OutputStream, Player, Shared};
 
 /// The WASAPI endpoint ID of a cpal device (`IMMDevice::GetId`).
 pub(crate) fn endpoint_id(device: &cpal::Device) -> Result<String, String> {
@@ -33,9 +33,9 @@ pub(crate) fn read_formats(device: &cpal::Device, input: &mut InputInfo) {
     }
 }
 
-/// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode with every
-/// channel the driver takes (`cfg`'s rate, else the session's, first) at `cfg`'s buffer size (the
-/// period; see `soundcraft_wasapi_host::period`). The player reports the buffer the stream really
+/// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode as wide as the
+/// main output plays (the fewest channels the driver takes that hold it; `cfg`'s rate, else the
+/// session's, first) at `cfg`'s buffer size (the period; see `soundcraft_wasapi_host::period`). The player reports the buffer the stream really
 /// runs at, so a buffer the driver raised gets the Playback Engine's note. When the device
 /// refuses, or the chosen device is missing, the player runs the silent clock and `open_error`
 /// says why; it never falls back to shared mode or to the default device.
@@ -113,22 +113,19 @@ fn open_stream(
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
     let id = endpoint_id(device)?;
     let (sh, sess, failed, gone) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault), Arc::clone(fault));
+    // As wide as the mix plays (the main output's channels, at least stereo), as the shared-mode
+    // output opens: the callback writes only those, so wider would only take more of the driver.
+    let width = Width::Fewest(u16::try_from(soundcraft_mix::main_channels(session)).unwrap_or(2).max(2));
     let make = move |f: &WaveFormat| {
-        let mut state = AudioState::new(rx, Arc::clone(&sh), sess, f64::from(f.rate), gtx);
-        let (rate, frame) = (f64::from(f.rate), usize::from(f.channels).max(1));
-        move |out: &mut [f32], channels: usize| {
-            mark_audio_thread();
-            let started = std::time::Instant::now();
-            guarded_block(&failed, &sh, out, |d| state.fill(d, channels));
-            failed.note_callback(started.elapsed(), out.len() / frame, rate);
-        }
+        let state = AudioState::new(rx, Arc::clone(&sh), sess, f64::from(f.rate), gtx);
+        crate::callback::render_callback(state, failed, f64::from(f.rate))
     };
     let on_error = move |e: StreamError| {
         // The stream thread has ended: only a reconnect brings the output back.
         gone.gone.store(true, Ordering::Relaxed);
         log::warn!("audio stream error: {} (device gone: {})", e.message, e.gone);
     };
-    let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer);
+    let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer).with_width(width);
     let stream = soundcraft_wasapi_host::open_render(&id, req, make, on_error).map_err(|e| e.to_string())?;
     Ok((stream, name))
 }

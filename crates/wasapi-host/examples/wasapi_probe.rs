@@ -31,7 +31,7 @@ fn main() {
 
 #[cfg(windows)]
 mod probe {
-    use soundcraft_wasapi_host::format::{CHANNEL_LADDER, Sample, WaveFormat, standard_mask};
+    use soundcraft_wasapi_host::format::{CHANNEL_LADDER, Sample, WaveFormat, Width, standard_mask};
     use soundcraft_wasapi_host::period::DevicePeriod;
     use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, Request, endpoint_formats, endpoints, open_capture, supports_exclusive};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -108,7 +108,7 @@ mod probe {
         a.map_or_else(|e| e, |()| "S_OK".into())
     }
 
-    fn show_formats(e: &Endpoint, rate: u32, buffer: Option<u32>) {
+    fn show_formats(e: &Endpoint, rate: u32, buffer: Option<u32>, width: Width) {
         println!("  id: {}", e.id);
         let f = match endpoint_formats(&e.id) {
             Ok(f) => f,
@@ -148,7 +148,7 @@ mod probe {
             Err(err) => println!("  IsFormatSupported(EXCLUSIVE), channel ladder: error: {err}"),
         }
         // What an open tries, in order, and the first the driver takes.
-        let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), Some(rate));
+        let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), Some(rate), width);
         let mut also = candidates.clone();
         for r in [44_100, 48_000, 96_000] {
             for c in &candidates {
@@ -203,10 +203,11 @@ mod probe {
         let asked = req.buffer_frames.map_or_else(|| "default".to_string(), |b| b.to_string());
         let (min, default) = stream.device_periods();
         println!(
-            "  {label} capture: opened at {} (buffer {} frames = {:.2} ms; asked {asked}; device periods: minimum {min}, default {default} frames); recording {seconds} s …",
+            "  {label} capture: opened at {} (buffer {} frames = {:.2} ms; asked {asked}; device periods: minimum {min}, default {default} frames; GetStreamLatency {} × 100 ns); recording {seconds} s …",
             f.describe(),
             stream.buffer_frames(),
-            f64::from(stream.buffer_frames()) * 1000.0 / f64::from(f.rate.max(1))
+            f64::from(stream.buffer_frames()) * 1000.0 / f64::from(f.rate.max(1)),
+            stream.stream_latency_hns()
         );
         std::thread::sleep(Duration::from_secs_f64(seconds));
         drop(stream);
@@ -243,11 +244,12 @@ mod probe {
             };
             for e in list.iter().filter(|e| matches(e, a.device.as_deref())) {
                 println!("{title}: {}", e.name);
-                show_formats(e, a.rate, a.buffer);
+                // As SoundCraft opens them: an input with every channel, an output as wide as stereo.
+                show_formats(e, a.rate, a.buffer, if flow == Flow::Capture { Width::Most } else { Width::Fewest(2) });
                 if flow == Flow::Capture && a.capture {
                     capture(e, Request::exclusive(Some(a.rate), a.buffer), a.seconds);
                     if a.raw {
-                        capture(e, Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: Mode::SharedRaw }, a.seconds);
+                        capture(e, Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: Mode::SharedRaw, width: Width::Most }, a.seconds);
                     }
                 }
             }
