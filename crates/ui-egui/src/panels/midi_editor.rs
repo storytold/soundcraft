@@ -2,10 +2,10 @@
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use crate::widgets::{SelectorLabels, selector_box_named};
+use crate::widgets::{SelectorLabels, selector_box_named, text_toggle};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::{ScaleChoice, midi_editor_scale, session_key_at};
+use soundcraft_engine::cmd::{ScaleChoice, midi_editor_scale, midi_editor_scale_snap, session_key_at};
 use soundcraft_midi::{KeyScale, Scale, pitch_class_name};
 use soundcraft_model::{ClipContent, ClipId, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -46,6 +46,9 @@ pub struct NoteDrag {
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
+    /// With Snap to Scale, the scale degrees the selection moves (the grabbed note follows the
+    /// pointer to the nearest in-scale row); otherwise `None` and `dy_semi` applies.
+    pub scale_steps: Option<i64>,
 }
 
 /// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
@@ -86,6 +89,8 @@ struct Roll<'a> {
     scroll: f32,
     grid_ticks: i64,
     rows: i32,
+    /// The scale new and moved notes snap to: set while Snap to Scale is on and a scale is shown.
+    snap: Option<KeyScale>,
 }
 
 impl Roll<'_> {
@@ -141,11 +146,24 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    ui.painter().text(
-        pos2(header.min.x + 110.0, header.center().y),
+    let grid_ticks = grid_ticks_of(app);
+    let (choice, followed, scale, snap_on) = {
+        let s = app.engine.session();
+        let choice = midi_editor_scale(s);
+        (choice, session_key_at(s, clip.start), choice.resolve(s, clip.start), midi_editor_scale_snap(s))
+    };
+    let snap = scale.filter(|_| snap_on);
+    midi_toolbar(app, ui, header, cid, grid_ticks);
+    let controls_left = scale_picker(app, ui, header, ScaleState { choice, followed, shown: scale, snap: snap_on });
+    // Snapping is named in text too, so it is not shown only by the toggle's colour; the help
+    // stops short of the controls.
+    let snapping = if snap.is_some() { format!(" · {}", crate::localization::text("Snapping to scale")) } else { String::new() };
+    let help = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y), pos2(controls_left - 8.0, header.max.y));
+    ui.painter().with_clip_rect(help).text(
+        pos2(help.min.x, header.center().y),
         Align2::LEFT_CENTER,
         format!(
-            "{} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove",
+            "{}{snapping} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove",
             clip.name,
             sequence.notes.len(),
             app.midi.selected.len()
@@ -153,14 +171,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         regular(11.0),
         t.text_dim,
     );
-    let grid_ticks = grid_ticks_of(app);
-    let (choice, followed, scale) = {
-        let s = app.engine.session();
-        let choice = midi_editor_scale(s);
-        (choice, session_key_at(s, clip.start), choice.resolve(s, clip.start))
-    };
-    midi_toolbar(app, ui, header, cid, grid_ticks);
-    scale_picker(app, ui, header, ScaleState { choice, followed, shown: scale });
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -182,7 +192,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, snap };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g, scale);
     // Notes.
@@ -265,17 +275,20 @@ struct ScaleState {
     choice: ScaleChoice,
     followed: Option<KeyScale>,
     shown: Option<KeyScale>,
+    /// Snap to Scale is on (it only acts while a scale is shown).
+    snap: bool,
 }
 
-/// The scale picker in the header, left of the toolbar: a root and a scale, or follow the
-/// session key, or none.
-fn scale_picker(app: &mut SoundApp, ui: &mut Ui, header: Rect, state: ScaleState) {
-    let ScaleState { choice, followed, shown } = state;
+/// The scale picker in the header, left of the toolbar: Snap to Scale, a root and a scale (or
+/// follow the session key, or none). Returns the left edge of these controls.
+fn scale_picker(app: &mut SoundApp, ui: &mut Ui, header: Rect, state: ScaleState) -> f32 {
+    let ScaleState { choice, followed, shown, snap } = state;
     let t = Tokens::current();
-    let (root_w, scale_w, h) = (34.0, 200.0, header.height() - 4.0);
+    let (root_w, scale_w, snap_w, h) = (34.0, 200.0, 96.0, header.height() - 4.0);
     let right = header.max.x - TOOLBAR_W - 10.0;
     let scale_r = Rect::from_min_size(pos2(right - scale_w, header.min.y + 2.0), vec2(scale_w, h));
     let root_r = Rect::from_min_size(pos2(scale_r.min.x - 4.0 - root_w, scale_r.min.y), vec2(root_w, h));
+    let snap_r = Rect::from_min_size(pos2(root_r.min.x - 8.0 - snap_w, scale_r.min.y), vec2(snap_w, h));
     let scale_value = match (choice, followed) {
         (ScaleChoice::Follow, Some(k)) => {
             let key = format!("{} {}", pitch_class_name(k.root), crate::localization::text(k.scale.label()));
@@ -287,7 +300,18 @@ fn scale_picker(app: &mut SoundApp, ui: &mut Ui, header: Rect, state: ScaleState
     };
     let root_value = shown.map_or("–", |k| pitch_class_name(k.root));
     let mut pick: Option<serde_json::Value> = None;
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(root_r.union(scale_r)));
+    let mut pick_snap: Option<bool> = None;
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(snap_r.union(scale_r)));
+    c.scope_builder(egui::UiBuilder::new().max_rect(snap_r), |ui| {
+        ui.add_enabled_ui(shown.is_some(), |ui| {
+            let name = crate::localization::text("Snap to Scale");
+            let resp = text_toggle(ui, snap_r.size(), name, snap, t.mode_on, name)
+                .on_disabled_hover_text(crate::localization::text("Choose a scale, or add a session key, to snap to it"));
+            if resp.clicked() {
+                pick_snap = Some(!snap);
+            }
+        });
+    });
     c.scope_builder(egui::UiBuilder::new().max_rect(root_r), |ui| {
         let name = crate::localization::text("Scale root");
         let resp = selector_box_named(ui, root_w, h, root_value, t.text, SelectorLabels { name, value: root_value, tooltip: name });
@@ -333,6 +357,18 @@ fn scale_picker(app: &mut SoundApp, ui: &mut Ui, header: Rect, state: ScaleState
     if let Some(p) = pick {
         let _ = app.run("midi.scale", p);
     }
+    if let Some(on) = pick_snap {
+        let _ = app.run("midi.scale_snap", json!({"on": on}));
+    }
+    snap_r.min.x
+}
+
+/// Scale degrees a drag of `rows` rows moves the selection when the grabbed note is at `pitch`:
+/// the grabbed note lands on the in-scale row nearest the pointer.
+fn drag_scale_steps(k: KeyScale, pitch: u8, rows: i64) -> i64 {
+    let from = k.nearest(i64::from(pitch));
+    let to = k.nearest(i64::from(pitch).saturating_add(rows).clamp(0, 127));
+    k.degree_floor(to) - k.degree_floor(from)
 }
 
 /// Show `menu` under the selector `resp`, handing focus back to the selector when the menu
@@ -445,7 +481,10 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
                 }
             } else {
                 st = (st + d.dx_ticks).max(0);
-                p = (p + d.dy_semi as i32).clamp(0, 127);
+                p = match (g.snap, d.scale_steps) {
+                    (Some(k), Some(steps)) => i32::from(k.clamp_midi(k.step(i64::from(p), steps))),
+                    _ => (p + d.dy_semi as i32).clamp(0, 127),
+                };
             }
         }
         let r = Rect::from_min_max(pos2(g.x_of(st), g.y_of(p) + 1.0), pos2(g.x_of(st + ln).max(g.x_of(st) + 3.0), g.y_of(p) + ROW_H - 1.0));
@@ -472,7 +511,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, resize: edge, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag { index: i, resize: edge, start: p, dx_ticks: 0, dy_semi: 0, scale_steps: None });
         } else {
             app.midi.band = Some(p);
         }
@@ -504,6 +543,9 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        // The grabbed note follows the pointer to the nearest in-scale row; the rest of the
+        // selection moves by as many scale degrees.
+        d.scale_steps = g.snap.zip(sequence.notes.get(d.index)).map(|(k, n)| drag_scale_steps(k, n.pitch, d.dy_semi));
     }
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
@@ -511,6 +553,11 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
         if d.resize {
             if let Some(n) = sequence.notes.get(d.index) {
                 let _ = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "length_ticks": (n.length + d.dx_ticks).max(1)}));
+            }
+        } else if let Some(steps) = d.scale_steps.filter(|_| g.snap.is_some()) {
+            if d.dx_ticks != 0 || steps != 0 {
+                let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "scale_steps": steps}));
+                app.midi.selected.clear();
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
@@ -536,7 +583,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                 let start = (((p.x - roll.min.x) / px_per_tick) as i64 / grid_ticks) * grid_ticks;
                 let _ = app.run(
                     "midi.note_add",
-                    json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
+                    json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100, "to_scale": g.snap.is_some()}),
                 );
                 app.midi.selected.clear();
             }
@@ -579,7 +626,12 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             0
         };
         if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() {
-            let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
+            // With Snap to Scale, Up and Down move by a scale degree; Shift still moves an octave,
+            // which keeps notes in the scale.
+            let mut p = json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks});
+            let by = if g.snap.is_some() && !shift && semi != 0 { "scale_steps" } else { "semitones" };
+            p[by] = json!(semi);
+            let moved = app.run("midi.notes_move", p);
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
@@ -622,6 +674,22 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapped_drag_lands_the_grabbed_note_on_the_scale_row_nearest_the_pointer() {
+        let c = KeyScale::new(0, Scale::Major);
+        for pitch in 0..=127u8 {
+            for rows in -20..=20i64 {
+                let steps = drag_scale_steps(c, pitch, rows);
+                let pointer = (i64::from(pitch) + rows).clamp(0, 127);
+                if c.contains(i32::from(pitch)) {
+                    // An in-scale note follows the pointer to its nearest in-scale row.
+                    assert_eq!(c.step(i64::from(pitch), steps), c.nearest(pointer), "{pitch} {rows}");
+                }
+                assert_eq!(steps == 0, c.nearest(pointer) == c.nearest(i64::from(pitch)), "{pitch} {rows}");
+            }
+        }
+    }
 
     #[test]
     fn grid_lines_are_bounded_by_the_roll_width_not_the_clip_length() {

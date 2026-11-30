@@ -380,10 +380,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's scale, which is a view choice rather than an edit.
+    /// MIDI Editor's scale and Snap to Scale, which are editing choices rather than edits.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, cmd::SCALE_SNAP];
         let scale = cmd::scale_setting(&from.edit);
         let ed = &self.doc.edit;
         if ed.edit_mode != from.edit.edit_mode || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f)) || cmd::scale_setting(ed) != scale {

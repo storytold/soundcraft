@@ -66,3 +66,61 @@ proptest! {
         let _ = KeyScale::parse(&text);
     }
 }
+
+#[test]
+fn a_scale_step_lands_in_the_scale_and_steps_back() {
+    for root in 0..12 {
+        for scale in Scale::ALL {
+            let k = KeyScale::new(root, scale);
+            let len = scale.intervals().len() as i64;
+            for p in (0..128).filter(|p| k.contains(*p)) {
+                let p = i64::from(p);
+                for n in [-9, -1, 1, 2, 9] {
+                    let q = k.step(p, n);
+                    assert!(k.contains(q as i32), "{k:?} {p} {n}");
+                    assert_eq!((q - p).signum(), n.signum(), "{k:?} {p} {n}");
+                    assert_eq!(k.step(q, -n), p, "{k:?} {p} {n}");
+                }
+                assert_eq!(k.step(p, len), p + 12, "a scale's length in steps is an octave");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chord_moved_by_a_scale_step_stays_in_key() {
+    let c = KeyScale::parse("C major").unwrap();
+    let chord: Vec<i64> = [60, 64, 67].iter().map(|p| c.step(*p, 1)).collect();
+    assert_eq!(chord, [62, 65, 69], "C–E–G up one step is D–F–A");
+    // From outside the scale, the first step reaches the next scale note in that direction.
+    assert_eq!(c.step(61, 1), 62);
+    assert_eq!(c.step(61, -1), 60);
+}
+
+#[test]
+fn the_nearest_scale_note_is_in_the_scale_and_no_other_is_closer() {
+    for root in 0..12 {
+        for scale in Scale::ALL {
+            let k = KeyScale::new(root, scale);
+            for p in -12i64..140 {
+                let q = k.nearest(p);
+                assert!(k.contains(q as i32), "{k:?} {p}");
+                let closest = (p - 12..=p + 12).filter(|r| k.contains(*r as i32)).map(|r| (r - p).abs()).min().unwrap();
+                assert_eq!((q - p).abs(), closest, "{k:?} {p}");
+                let m = k.clamp_midi(p);
+                assert!(m <= 127 && k.contains(i32::from(m)), "{k:?} {p} -> {m}");
+            }
+        }
+    }
+    // Halfway between two scale notes, the lower one.
+    assert_eq!(KeyScale::parse("C major").unwrap().nearest(61), 60);
+}
+
+proptest! {
+    #[test]
+    fn scale_arithmetic_never_panics(root in 0u8..12, scale in 0usize..12, pitch in any::<i32>(), steps in any::<i64>()) {
+        let k = KeyScale::new(root, Scale::ALL[scale]);
+        let p = i64::from(pitch);
+        let _ = (k.contains(pitch), k.step(p, steps), k.nearest(p), k.clamp_midi(k.step(p, steps)));
+    }
+}
