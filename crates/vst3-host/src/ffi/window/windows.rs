@@ -255,7 +255,11 @@ mod tests {
                 // SAFETY: this thread owns the queue it posts to and peeks.
                 unsafe { PostQuitMessage(7) };
                 pump_timers();
+                // SAFETY: `MSG` is a plain Win32 data struct made of integer and pointer fields,
+                // so an all-zero value is valid initialized storage.
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: `msg` is live owned storage, so `&mut msg` remains valid and writable
+                // for the duration of the call.
                 assert_ne!(unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) }, 0, "the pump swallowed the quit");
                 assert_eq!((msg.message, msg.wParam), (WM_QUIT, 7), "the quit signal or its exit code changed");
             })
