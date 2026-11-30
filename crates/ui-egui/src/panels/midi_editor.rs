@@ -366,9 +366,15 @@ fn scale_picker(app: &mut SoundApp, ui: &mut Ui, header: Rect, state: ScaleState
 /// Scale degrees a drag of `rows` rows moves the selection when the grabbed note is at `pitch`:
 /// the grabbed note lands on the in-scale row nearest the pointer.
 fn drag_scale_steps(k: KeyScale, pitch: u8, rows: i64) -> i64 {
-    let from = k.nearest(i64::from(pitch));
-    let to = k.nearest(i64::from(pitch).saturating_add(rows).clamp(0, 127));
-    k.degree_floor(to) - k.degree_floor(from)
+    if rows == 0 {
+        return 0;
+    }
+    let from = i64::from(pitch);
+    let to = k.nearest(from.saturating_add(rows).clamp(0, 127));
+    let steps = k.degree_floor(to) - k.degree_floor(from);
+    // Down from an off-scale note, [`KeyScale::step`]'s first step reaches the scale pitch just
+    // below it, which `degree_floor` already counts as the note's degree: one step more is needed.
+    if !k.contains(i32::from(pitch)) && to < from { steps - 1 } else { steps }
 }
 
 /// Show `menu` under the selector `resp`, handing focus back to the selector when the menu
@@ -482,7 +488,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             } else {
                 st = (st + d.dx_ticks).max(0);
                 p = match (g.snap, d.scale_steps) {
-                    (Some(k), Some(steps)) => i32::from(k.clamp_midi(k.step(i64::from(p), steps))),
+                    (Some(k), Some(steps)) => i32::from(k.step_midi(p.clamp(0, 127) as u8, steps)),
                     _ => (p + d.dy_semi as i32).clamp(0, 127),
                 };
             }
@@ -677,16 +683,19 @@ mod tests {
 
     #[test]
     fn a_snapped_drag_lands_the_grabbed_note_on_the_scale_row_nearest_the_pointer() {
-        let c = KeyScale::new(0, Scale::Major);
-        for pitch in 0..=127u8 {
-            for rows in -20..=20i64 {
-                let steps = drag_scale_steps(c, pitch, rows);
-                let pointer = (i64::from(pitch) + rows).clamp(0, 127);
-                if c.contains(i32::from(pitch)) {
-                    // An in-scale note follows the pointer to its nearest in-scale row.
-                    assert_eq!(c.step(i64::from(pitch), steps), c.nearest(pointer), "{pitch} {rows}");
+        for root in 0..12 {
+            for scale in Scale::ALL {
+                let k = KeyScale::new(root, scale);
+                for pitch in 0..=127u8 {
+                    assert_eq!(drag_scale_steps(k, pitch, 0), 0, "no vertical movement, no step");
+                    for rows in (-20..=20i64).filter(|r| *r != 0) {
+                        let steps = drag_scale_steps(k, pitch, rows);
+                        let pointer = (i64::from(pitch) + rows).clamp(0, 127);
+                        // In or out of the scale, the grabbed note lands where the pointer is.
+                        let landed = k.clamp_midi(k.step(i64::from(pitch), steps));
+                        assert_eq!(landed, k.clamp_midi(k.nearest(pointer)), "{k:?} {pitch} {rows}");
+                    }
                 }
-                assert_eq!(steps == 0, c.nearest(pointer) == c.nearest(i64::from(pitch)), "{pitch} {rows}");
             }
         }
     }

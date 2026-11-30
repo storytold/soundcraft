@@ -208,6 +208,12 @@ impl KeyScale {
         u8::try_from(p).unwrap_or(0)
     }
 
+    /// MIDI `pitch` moved by `steps` scale degrees and kept within 0–127. Zero steps leave the
+    /// pitch as it is, in the scale or not.
+    pub fn step_midi(&self, pitch: u8, steps: i64) -> u8 {
+        if steps == 0 { pitch } else { self.clamp_midi(self.step(i64::from(pitch), steps)) }
+    }
+
     fn contains_i64(&self, pitch: i64) -> bool {
         let step = pitch.saturating_sub(i64::from(self.root)).rem_euclid(12);
         self.scale.intervals().iter().any(|i| i64::from(*i) == step)

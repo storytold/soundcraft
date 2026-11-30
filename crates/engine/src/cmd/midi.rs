@@ -306,7 +306,7 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         if idx.contains(&i) {
             n.start = n.start.saturating_add(dt).max(0);
             n.pitch = match steps {
-                Some((k, steps)) => k.clamp_midi(k.step(i64::from(n.pitch), steps)),
+                Some((k, steps)) => k.step_midi(n.pitch, steps),
                 None => i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8,
             };
         }
@@ -390,6 +390,15 @@ mod tests {
         // Far past the top, each note stops at the highest C-major pitch in MIDI range (127, G).
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1, 2], "scale_steps": i64::MAX})).unwrap();
         assert_eq!(pitches(&mut e, clip), [127, 127, 127]);
+    }
+
+    #[test]
+    fn a_move_of_zero_scale_steps_keeps_an_off_scale_pitch() {
+        let (mut e, clip) = c_major_chord();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 61, "start_ticks": 960})).unwrap();
+        // A drag that only moves notes in time sends zero steps.
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [3], "ticks": 480, "scale_steps": 0})).unwrap();
+        assert_eq!(pitches(&mut e, clip), [60, 64, 67, 61], "C♯ stays C♯");
     }
 
     #[test]
