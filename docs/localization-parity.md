@@ -1,9 +1,9 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-30 · **Change:** minor (Japanese catalog: 1,206 strings and 203 engine error templates, with the bundled Noto Sans JP face; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
-Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
+SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
+Simplified Chinese and Japanese. The Japanese catalog is partial (about 55 % of the catalog strings; the rest shows in English). The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
 the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
@@ -34,16 +34,16 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
 | Portuguese (Brazil) | pt-BR | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
-| Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
+| Japanese | ja | 🟡 1,206 of ~2,210 catalog strings (≈ 55 %), all menu labels, and 203 engine error templates | 🟡 partial | Kana and kanji ✅ (bundled Noto Sans JP, OFL); no IME testing | no (AI-assisted, native review pending) | partial | 4–8 (rest of the strings, native review) | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
-Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
+Other languages shipped: **3**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
 
 Per-language hours exclude the shared catalog and script work above. A Han face now ships for the
-desktop (system font, never redistributed) and the web (an OFL subset); Traditional Chinese and
-Japanese would need their own Han faces, since the fallback list is Simplified-first.
+desktop (system font, never redistributed) and the web (an OFL subset); Traditional Chinese would need its own
+Han face, since the fallback list is Simplified-first; Japanese bundles Noto Sans JP in every build.
 
 ## Usage
 

@@ -21,7 +21,8 @@ are bundled.
 
 ## Fonts
 
-SoundCraft ships one font file, for the web build only. Everything else is the default fonts
+SoundCraft ships two font files: a Simplified Chinese subset for the web build only, and Noto Sans JP
+for the Japanese interface in every build. Everything else is the default fonts
 shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font Licence 1.0; Hack: MIT; Noto Emoji:
 OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating system's own UI fonts when available
 (never redistributed).
@@ -33,6 +34,12 @@ Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to t
 (the zh-Hans catalog, GB 2312 level-1 common characters, ASCII, Latin-1 letters and the UI's
 punctuation, arrows and triangles; about 1.1 MiB). It is SIL Open Font License 1.1 — see
 `assets/fonts/OFL.txt`. Native builds never embed it and keep drawing with system fonts.
+
+The Japanese interface needs kana, which neither egui's faces nor the Simplified Chinese subset
+carry, and Han glyphs with Japanese shapes. `assets/fonts/NotoSansJP-Regular.otf` (Noto Sans JP, the
+`Sans/SubsetOTF/JP` build from https://github.com/notofonts/noto-cjk, Google and Adobe, SIL Open
+Font License 1.1; about 4.5 MB) is therefore compiled into every build (`crates/ui-egui/src/fonts.rs`).
+See `assets/fonts/OFL-NotoSansJP.txt`.
 
 ## Bundled egui font icons
 
@@ -58,6 +65,8 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `docs/brand/artcraft-mark-black.png` | ArtCraft Team | ArtCraft brand assets | ArtCraft brand terms |
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
+| `assets/fonts/NotoSansJP-Regular.otf` | The Noto Project Authors (Google, Adobe) | https://github.com/notofonts/noto-cjk (`Sans/SubsetOTF/JP`), unmodified | SIL Open Font License 1.1 (`assets/fonts/OFL-NotoSansJP.txt`) |
+| `assets/fonts/OFL-NotoSansJP.txt` | The Noto Project Authors | https://github.com/notofonts/noto-cjk (`Sans/LICENSE`) | OFL-1.1 (license text) |
 | `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-1024.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |

@@ -4,6 +4,8 @@
 mod es;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/ja/mod.rs"]
+mod ja;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "ja")]
+    Japanese,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Japanese];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Japanese => "ja",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Japanese => "Japanese",
         }
     }
 
@@ -66,7 +72,7 @@ impl Language {
         match self {
             Self::English => number.to_owned(),
             Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
-            Self::SimplifiedChinese => number.to_owned(),
+            Self::SimplifiedChinese | Self::Japanese => number.to_owned(),
         }
     }
 
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Japanese => ja::translate(source).unwrap_or(source),
         }
     }
 }
@@ -114,6 +121,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Japanese => ja::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -368,7 +376,7 @@ macro_rules! localized_format {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, Language, enter, error_text, format_named, format_positional, text};
+    use super::{Arg, Language, Piece, enter, error_text, format_named, format_positional, split_template, text};
 
     #[test]
     fn language_tags_are_stable_and_round_trip() {
@@ -382,6 +390,7 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" JA "), Some(Language::Japanese));
     }
 
     #[test]
@@ -390,7 +399,7 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish] {
+        for language in [Language::French, Language::Spanish, Language::Japanese] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -404,6 +413,65 @@ mod tests {
             assert_ne!(Language::SimplifiedChinese.text(language.native_name()), language.native_name(), "{language:?}");
         }
         assert_eq!(Language::SimplifiedChinese.text("Simplified Chinese"), "简体中文");
+    }
+
+    #[test]
+    fn japanese_translates_the_language_menu() {
+        for language in Language::ALL {
+            assert_ne!(Language::Japanese.text(language.native_name()), language.native_name(), "{language:?}");
+        }
+        assert_eq!(Language::Japanese.text("Japanese"), "日本語");
+        // Every other catalog names Japanese in its own language, so the menu never shows English there.
+        for language in [Language::PortugueseBrazil, Language::French, Language::Spanish, Language::SimplifiedChinese] {
+            assert_ne!(language.text("Japanese"), "Japanese", "{language:?}");
+        }
+    }
+
+    #[test]
+    fn japanese_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::ja::translate(label).is_some(), "missing ja menu label: {label}");
+            }
+        }
+    }
+
+    /// A translation that drops or renames a `{name}` placeholder would show the wrong value, or a
+    /// bare brace, in the interface. The English source says which placeholders each row must keep.
+    #[test]
+    fn japanese_rows_keep_their_placeholders() {
+        fn fields(text: &str) -> Vec<&str> {
+            let mut fields: Vec<&str> = split_template(text)
+                .into_iter()
+                .filter_map(|piece| match piece {
+                    Piece::Field(field) => Some(field),
+                    Piece::Literal(_) => None,
+                })
+                .collect();
+            fields.sort_unstable();
+            fields
+        }
+        for (source, translation) in super::ja::ERROR_TEMPLATES {
+            assert_eq!(fields(source), fields(translation), "ja error template {source:?}");
+        }
+        let catalog = include_str!("i18n/ja.tsv");
+        for line in catalog.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+            let mut columns = line.splitn(3, '\t');
+            let (_, Some(source), Some(translation)) = (columns.next(), columns.next(), columns.next()) else {
+                panic!("ja.tsv row without three columns: {line}");
+            };
+            assert_eq!(fields(source), fields(translation), "ja row {source:?}");
+        }
+    }
+
+    #[test]
+    fn japanese_engine_errors_keep_their_values() {
+        let _scope = enter(Language::Japanese);
+        assert_ne!(error_text("select a clip"), "select a clip");
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters"), "{wrapped}");
+        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
     }
 
     #[test]
