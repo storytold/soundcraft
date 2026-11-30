@@ -1,5 +1,5 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, clip_name_height, draw_clip, draw_live_take, draw_strip_silence, grid_lines};
+use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, HEADER_W, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
@@ -58,7 +58,8 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
-pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column]) {
+/// Draw one track with grid positions shared by all lanes in the current frame.
+pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column], grid: &GridLines) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let Some(track) = s.track(id) else { return };
@@ -84,7 +85,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {
-        grid_lines(&painter, &s, tl, lane);
+        grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     let auto_view = AutoParam::parse(&track.view)
@@ -92,18 +93,19 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let sorted = track.clips().is_sorted_by_key(|c| c.start);
     if let Some(point) = ui.ctx().pointer_hover_pos().filter(|point| cursor_is_in_lane(*point, lane, tl)) {
         let at = sample_at(&s, tl, point.x).max(0);
-        app.cursor_readout = Some((at, cursor_value(&s, track, auto_view.as_ref(), at, point.y, lane)));
+        app.cursor_readout = Some((at, cursor_value(&s, track, auto_view.as_ref(), at, point.y, lane, ui.ctx().pixels_per_point())));
     }
+    let cut_of = clip_cuts(track.clips());
     for clip in track.clips() {
         if !clip.range().overlaps(&view) {
             continue;
         }
-        draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, clip, auto_view.is_some());
+        draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, track, tl, lane);
     if s.edit.grid_lines {
-        grid_lines(&painter, &s, tl, lane);
+        grid.draw(&painter, lane);
     }
     if let Some(p) = &auto_view {
         draw_automation(&painter, &s, track, p, tl, lane);
@@ -133,7 +135,15 @@ fn cursor_is_in_lane(point: Pos2, lane: Rect, timeline: Rect) -> bool {
 }
 
 /// Formats the value beneath the edit cursor for the current track lane.
-fn cursor_value(s: &Session, track: &Track, automation: Option<&AutoParam>, at: Samples, pointer_y: f32, lane_rect: Rect) -> String {
+fn cursor_value(
+    s: &Session,
+    track: &Track,
+    automation: Option<&AutoParam>,
+    at: Samples,
+    pointer_y: f32,
+    lane_rect: Rect,
+    pixels_per_point: f32,
+) -> String {
     if let Some(param) = automation {
         let default = automation_base(track, param);
         let value = track.lane(param).map_or(default, |lane| lane.value_at(at, default));
@@ -150,12 +160,27 @@ fn cursor_value(s: &Session, track: &Track, automation: Option<&AutoParam>, at: 
         };
     }
     if track.kind == TrackKind::Audio {
-        if !track.clips().iter().any(|clip| clip.is_audio() && clip.range().contains(at)) {
+        let Some(clip) = track.clips().iter().rev().find(|clip| clip.range().contains(at)) else { return "—".into() };
+        let ClipContent::Audio { source, offset } = clip.content else { return "—".into() };
+        let Some(audio) = s.pool.get(source) else { return "—".into() };
+        let body_top = lane_rect.min.y + 1.0;
+        let body_bottom = lane_rect.max.y - 1.0;
+        let channels = track.channels().min(audio.peaks.len());
+        let source_at = offset as f64 + at.saturating_sub(clip.start) as f64 / clip.stretch;
+        if channels == 0
+            || !clip.stretch.is_finite()
+            || clip.stretch <= 0.0
+            || track.view == "blocks"
+            || pointer_y < body_top
+            || pointer_y > body_bottom
+            || !source_at.is_finite()
+            || source_at < 0.0
+            || source_at >= audio.frames() as f64
+        {
             return "—".into();
         }
-        let body_top = lane_rect.min.y + 1.0 + clip_name_height(s, lane_rect);
-        let body_bottom = lane_rect.max.y - 1.0;
-        let amplitude = cursor_audio_amplitude(pointer_y, body_top, body_bottom, track.channels(), s.edit.zoom.waveform_zoom);
+        let rectified = s.edit.flag("waveform.rectified") && s.edit.zoom.samples_per_px / f64::from(pixels_per_point.max(f32::EPSILON)) > 1.0;
+        let amplitude = cursor_audio_amplitude(pointer_y, body_top, body_bottom, channels, s.edit.zoom.waveform_zoom, rectified, pixels_per_point);
         return match s.bit_depth {
             soundcraft_model::BitDepthSetting::Int16 => format!("{:.0}", amplitude * f32::from(i16::MAX)),
             soundcraft_model::BitDepthSetting::Int24 => format!("{:.0}", amplitude * 8_388_607.0),
@@ -168,8 +193,7 @@ fn cursor_value(s: &Session, track: &Track, automation: Option<&AutoParam>, at: 
         ClipContent::Midi { sequence } => {
             let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
             let tick = s.tempo.samples_to_ticks(at, s.sample_rate).saturating_sub(base);
-            let name_h = clip_name_height(s, lane_rect);
-            let body = Rect::from_min_max(pos2(lane_rect.min.x, lane_rect.min.y + 1.0 + name_h), pos2(lane_rect.max.x, lane_rect.max.y - 1.0));
+            let body = Rect::from_min_max(pos2(lane_rect.min.x, lane_rect.min.y + 1.0), pos2(lane_rect.max.x, lane_rect.max.y - 1.0));
             let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), note| (lo.min(note.pitch), hi.max(note.pitch)));
             let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
             let span = f32::from(hi.saturating_sub(lo).max(1));
@@ -189,12 +213,25 @@ fn cursor_value(s: &Session, track: &Track, automation: Option<&AutoParam>, at: 
 }
 
 /// Maps a vertical pointer position to the audio amplitude shown by the waveform.
-fn cursor_audio_amplitude(pointer_y: f32, body_top: f32, body_bottom: f32, channels: usize, waveform_zoom: f32) -> f32 {
+fn cursor_audio_amplitude(
+    pointer_y: f32,
+    body_top: f32,
+    body_bottom: f32,
+    channels: usize,
+    waveform_zoom: f32,
+    rectified: bool,
+    pixels_per_point: f32,
+) -> f32 {
     let channels = channels.max(1);
     let channel_height = (body_bottom - body_top).max(1.0) / channels as f32;
     let channel = ((pointer_y - body_top) / channel_height).floor().clamp(0.0, channels.saturating_sub(1) as f32);
     let center = body_top + (channel + 0.5) * channel_height;
-    ((center - pointer_y) / (channel_height * 0.46) / waveform_zoom.max(f32::EPSILON)).clamp(-1.0, 1.0)
+    let pixels = pixels_per_point.max(f32::EPSILON);
+    let weight = pixels.round().max(1.0) / pixels;
+    let center = ((center - weight * 0.5) * pixels).round() / pixels + weight * 0.5;
+    let half = channel_height * 0.46;
+    let value = if rectified { (center + half - pointer_y) / (2.0 * half) } else { (center - pointer_y) / half };
+    (value / waveform_zoom.max(f32::EPSILON)).clamp(if rectified { 0.0 } else { -1.0 }, 1.0)
 }
 
 /// Returns the static mixer value used when an automation lane has no point.
@@ -253,8 +290,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         let sorted = track.clips().is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+        let cut_of = clip_cuts(&pl.clips);
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, false);
+            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, cut_of(c), false);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()
@@ -271,7 +309,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
                 let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": a, "end": b}));
             }
         }
-        resp.on_hover_text("Click a take (or the selection) to promote it to the main playlist");
+        resp.on_hover_text(crate::localization::text("Click a take (or the selection) to promote it to the main playlist"));
         y += LANE_H;
     }
 }
@@ -293,7 +331,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
     opts.extend(["volume", "pan", "mute"]);
     for o in opts {
-        if ui.selectable_label(track.view == o, view_label(o)).clicked() {
+        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(o))).clicked() {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
@@ -348,7 +386,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         .map(|track| (track.id.0, track.name.clone()))
         .collect();
     if !folders.is_empty() {
-        ui.menu_button("Move to Folder", |ui| {
+        ui.menu_button(crate::localization::text("Move to Folder"), |ui| {
             for (folder, name) in &folders {
                 if ui.button(name).clicked() {
                     let _ = app.run("track.move_to_folder", json!({"tracks": selection, "folder": folder}));
@@ -356,24 +394,26 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             }
         });
     }
-    if app.engine.session().track(id).is_some_and(|track| track.folder.is_some()) && ui.button("Remove from Folder").clicked() {
+    if app.engine.session().track(id).is_some_and(|track| track.folder.is_some())
+        && ui.button(crate::localization::text("Remove from Folder")).clicked()
+    {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
     // Only the track clicked: the command has one target, and the selection stays as it is.
-    if ui.button("Scroll Into View").clicked() {
+    if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
     }
     ui.separator();
-    ui.menu_button("Track Height", |ui| {
+    ui.menu_button(crate::localization::text("Track Height"), |ui| {
         for h in TrackHeight::ALL {
-            if ui.button(h.label()).clicked() {
+            if ui.button(crate::localization::text(h.label())).clicked() {
                 let own: Vec<TrackId> = selection.iter().map(|&t| TrackId(t)).collect();
                 let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
                 let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
             }
         }
     });
-    ui.menu_button("Track Color", |ui| {
+    ui.menu_button(crate::localization::text("Track Color"), |ui| {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
             ui.painter().rect_filled(r, 2.0, rgb(*c));
@@ -401,10 +441,36 @@ mod tests {
     /// Stereo waveform values use the center of the channel beneath the pointer.
     #[test]
     fn audio_cursor_value_follows_the_vertical_position_in_each_channel() {
-        assert_eq!(cursor_audio_amplitude(35.0, 10.0, 110.0, 2, 1.0), 0.0);
-        assert_eq!(cursor_audio_amplitude(85.0, 10.0, 110.0, 2, 1.0), 0.0);
-        assert_eq!(cursor_audio_amplitude(12.0, 10.0, 110.0, 2, 1.0), 1.0);
-        assert_eq!(cursor_audio_amplitude(58.0, 10.0, 110.0, 2, 1.0), -1.0);
-        assert!((cursor_audio_amplitude(23.5, 10.0, 110.0, 2, 2.0) - 0.25).abs() < f32::EPSILON);
+        assert_eq!(cursor_audio_amplitude(35.0, 10.0, 110.0, 2, 1.0, false, 2.0), 0.0);
+        assert_eq!(cursor_audio_amplitude(85.0, 10.0, 110.0, 2, 1.0, false, 2.0), 0.0);
+        assert_eq!(cursor_audio_amplitude(12.0, 10.0, 110.0, 2, 1.0, false, 2.0), 1.0);
+        assert_eq!(cursor_audio_amplitude(58.0, 10.0, 110.0, 2, 1.0, false, 2.0), -1.0);
+        assert!((cursor_audio_amplitude(23.5, 10.0, 110.0, 2, 2.0, false, 2.0) - 0.25).abs() < f32::EPSILON);
+    }
+
+    /// The value follows the loaded source bands and waveform mode, and disappears with the media.
+    #[test]
+    fn audio_readout_uses_source_channels_and_requires_visible_loaded_audio() -> Result<(), Box<dyn std::error::Error>> {
+        use soundcraft_model::{ChannelFormat, Clip, ClipId, SourceAudio, SourceId};
+        let mut session = Session::default();
+        let id = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let source = SourceId(1);
+        let lane = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 120.0));
+        let track = session.track_mut(id).ok_or("missing track")?;
+        track.playlist_mut().ok_or("missing playlist")?.clips.push(Clip::audio(ClipId(1), "Mono", source, 0, 0, 100));
+        let read = |s: &Session, y| s.track(id).map(|track| cursor_value(s, track, None, 50, y, lane, 1.0));
+        let center = lane.center().y + 0.5;
+        assert_eq!(read(&session, center).as_deref(), Some("—"));
+        session.pool.insert(source, std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer::new(session.sample_rate.hz(), 1, 100))));
+        assert_eq!(read(&session, center).and_then(|value| value.parse::<f32>().ok()), Some(0.0), "mono source fills one band on a stereo track");
+        session.edit.set_flag("waveform.rectified", true);
+        assert!(
+            read(&session, center).and_then(|value| value.parse::<f32>().ok()).is_some_and(|value| value > 0.0),
+            "rectified zero is below the center"
+        );
+        assert_eq!(read(&session, lane.min.y).as_deref(), Some("—"), "the clip header has no waveform value");
+        session.pool.remove(source);
+        assert_eq!(read(&session, center).as_deref(), Some("—"));
+        Ok(())
     }
 }

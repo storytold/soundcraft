@@ -46,8 +46,33 @@ impl Imports {
 }
 
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
-/// background. Anything else (several `paths`, no path, the browser) runs the command now.
+/// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
+    if !app.imports.busy() {
+        app.task_error = None;
+    }
+    // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
+    if !cfg!(target_arch = "wasm32")
+        && params.get("path").is_none()
+        && let Some(paths) = params.get("paths").and_then(Value::as_array)
+    {
+        let singles: Vec<Value> = paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|p| {
+                let mut one = params.clone();
+                if let Some(o) = one.as_object_mut() {
+                    o.remove("paths");
+                    o.insert("path".into(), Value::from(p));
+                }
+                one
+            })
+            .collect();
+        if !singles.is_empty() {
+            app.imports.queue.extend(singles);
+            return;
+        }
+    }
     if cfg!(target_arch = "wasm32") || params.get("path").and_then(Value::as_str).is_none() {
         run_now(app, params);
         return;
@@ -115,11 +140,14 @@ fn finish(app: &mut SoundApp) {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
             if run_now(app, params) {
-                app.ui.status = format!("Imported {name}");
+                app.ui.status = crate::localized_format!("Imported {name}", name = name);
             }
             app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => {
+            app.task_error = Some(e.clone());
+            app.ui.status = e;
+        }
     }
 }
 
@@ -128,6 +156,7 @@ fn run_now(app: &mut SoundApp, params: Value) -> bool {
     match app.run("file.import_audio", params) {
         Ok(_) => true,
         Err(e) => {
+            app.task_error = Some(e.clone());
             app.ui.status = e;
             false
         }
@@ -144,7 +173,7 @@ pub fn show(app: &SoundApp, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     let more = if waiting > 0 { format!(" ({waiting} more)") } else { String::new() };
-                    ui.label(format!("Importing {name}{more}"));
+                    ui.label(crate::localized_format!("Importing {name}{more}", name = name, more = more));
                 });
             });
         },
@@ -157,12 +186,20 @@ mod tests {
     use crate::{Services, SoundApp};
     use serde_json::json;
 
+    /// Failed imports remain available to the background-task indicator and its details window.
+    #[test]
+    fn failed_imports_are_retained_for_task_details() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(!run_now(&mut app, json!({})));
+        assert!(app.task_error.as_ref().is_some_and(|error| !error.is_empty()));
+    }
+
     fn tone_wav(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("sc-ui-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tone: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
-        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
-        let bytes = soundcraft_audio_io::encode(&buf, &soundcraft_audio_io::EncodeOptions::default()).unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
+        let bytes = craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         path.to_string_lossy().into_owned()
@@ -211,6 +248,20 @@ mod tests {
         assert_eq!(app.imports.label().map(|l| l.1), Some(1), "the second waits for the first");
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 1, "the good file still imports");
+    }
+
+    /// Issue #1089: several files picked in one Browse go to the queue, one entry each.
+    #[test]
+    fn several_paths_import_one_after_another() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (a, b, c) = (tone_wav("many-a.wav"), tone_wav("many-b.wav"), tone_wav("many-c.wav"));
+        start(&mut app, json!({"paths": [a, b, c]}));
+        assert_eq!(app.imports.queue.len(), 3);
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.label().map(|l| l.1), Some(2), "the other two wait for the first");
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 3);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde_json::Value;
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it.
 pub fn start(app: &mut SoundApp, params: &Value) {
     if app.bounce.is_some() {
-        app.ui.status = "A bounce is already running".into();
+        app.ui.status = crate::localization::text("A bounce is already running").into();
         return;
     }
     // Third-party plugins keep state the session can't see: store it first.
@@ -21,7 +21,7 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         Err(e) => {
             let error = e.to_string();
             app.task_error = Some(error.clone());
-            app.ui.status = error;
+            app.ui.status = crate::localization::error_text(&error);
         }
     }
 }
@@ -36,13 +36,17 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
         Ok(Some(done)) => {
-            app.task_error = None;
-            format!("Bounced {} (peak {:.1} dBFS, {:.1} LUFS)", job.path().file_name().unwrap_or_default().to_string_lossy(), done.peak_db, done.lufs)
+            crate::localized_format!(
+                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
+                job.path().file_name().unwrap_or_default().to_string_lossy(),
+                done.peak_db,
+                done.lufs
+            )
         }
         Err(e) => {
             let error = e.to_string();
             app.task_error = Some(error.clone());
-            error
+            crate::localization::error_text(&error)
         }
     };
     app.bounce = None;
@@ -52,7 +56,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
 /// out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if app.bounce.is_some() {
-        app.ui.status = "Finish or cancel the bounce first".into();
+        app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
     }
     app.bounce.is_some()
 }
@@ -77,20 +81,20 @@ fn slice() -> impl FnMut() -> bool {
 /// Shows how far the running bounce got, with Cancel (or Esc).
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &app.bounce else { return };
-    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut cancel = crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("bounce_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
         let name = job.path().file_name().unwrap_or_default().to_string_lossy();
-        ui.label(egui::RichText::new(format!("Bouncing {name}")).font(bold(13.0)));
+        ui.label(egui::RichText::new(crate::localized_format!("Bouncing {name}", name = name)).font(bold(13.0)));
         ui.add(egui::ProgressBar::new(job.progress()));
         ui.horizontal(|ui| {
-            cancel |= ui.button("Cancel").clicked();
+            cancel |= ui.button(crate::localization::text("Cancel")).clicked();
             ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
         });
     });
     if cancel {
         app.bounce = None;
-        app.ui.status = "Bounce cancelled".into();
+        app.ui.status = crate::localization::text("Bounce cancelled").into();
     }
 }

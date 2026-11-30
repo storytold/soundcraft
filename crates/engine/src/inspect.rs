@@ -3,13 +3,13 @@
 use crate::Engine;
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, Track, TrackId};
-use soundcraft_time::TimeFormat;
-use std::collections::HashSet;
+use soundcraft_time::{Samples, TimeFormat};
+use std::collections::{HashMap, HashSet};
 
 /// Whether media needed by the active playlists, and by the complete session, can be played.
 pub fn media_online(s: &Session) -> (bool, bool) {
     let audio: HashSet<_> = s.sources.iter().filter(|source| audio_source_online(s, source.id)).map(|source| source.id).collect();
-    let video: HashSet<_> = s.videos.iter().filter(|source| video_source_online(source)).map(|source| source.id).collect();
+    let video: HashMap<_, _> = s.videos.iter().filter(|source| video_source_online(source)).map(|source| (source.id, source)).collect();
     let playable = |clip: &Clip| match &clip.content {
         ClipContent::Audio { source, offset } => {
             let Some(loaded) = s.pool.get(*source).filter(|_| audio.contains(source)) else { return false };
@@ -17,13 +17,22 @@ pub fn media_online(s: &Session) -> (bool, bool) {
             let last = *offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
             clip.length > 0 && *offset >= 0 && last < loaded.frames() as f64
         }
-        ClipContent::Video { source, offset } => clip.length > 0 && *offset >= 0 && video.contains(source),
+        ClipContent::Video { source, offset } => {
+            video.get(source).is_some_and(|video| video_clip_in_bounds(clip, *offset, video, s.sample_rate.hz()))
+        }
         ClipContent::Midi { .. } => true,
     };
     let timeline = s.tracks.iter().flat_map(|track| track.clips()).all(playable);
     let session_sources = audio.len() == s.sources.len() && video.len() == s.videos.len();
     let session = session_sources && s.all_clips().all(playable);
     (timeline, session)
+}
+
+/// Whether every requested movie sample lies inside the source's duration, including fractional endpoints.
+pub(crate) fn video_clip_in_bounds(clip: &Clip, offset: Samples, video: &soundcraft_model::VideoSource, rate: u32) -> bool {
+    let frames = video.duration * f64::from(rate);
+    let last = offset.saturating_add(clip.length.saturating_sub(1));
+    clip.length > 0 && offset >= 0 && frames.is_finite() && frames > 0.0 && (last as f64) < frames
 }
 
 /// Returns whether a session audio source is loaded and structurally playable.

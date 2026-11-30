@@ -259,6 +259,11 @@ impl Plugin for Vst3Plugin {
         }
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        // `processMode`, set up by the next `prepare`.
+        self.inst.set_offline(offline);
+    }
+
     fn reset(&mut self) {
         // Keep pending releases and release whatever is still held, so the processor's voices stop
         // on the next block instead of sounding on while the host forgets them.
@@ -351,6 +356,33 @@ impl Plugin for Vst3Plugin {
     }
 
     fn latency(&self) -> usize {
+        self.latency
+    }
+
+    /// Flushes queued parameters in a zero-sample block while preserving notes and transport.
+    fn refresh_latency(&mut self) -> usize {
+        if !self.inst.is_active() || self.max_block == 0 {
+            return self.latency;
+        }
+        if !self.pending.is_empty() {
+            let result = self.inst.process(ProcessInput {
+                frames: 0,
+                inputs: &mut self.inputs,
+                outputs: &mut self.outputs,
+                params: &self.pending,
+                controls: &[],
+                notes: &[],
+                offset: 0,
+                project_time: self.position,
+                transport: self.transport.as_ref(),
+            });
+            match result {
+                Ok(()) => self.pending.clear(),
+                Err(error) => log::debug!("{}: {error}", self.info.id),
+            }
+        }
+        self.inst.host().latency_changed.store(false, Ordering::Relaxed);
+        self.latency = self.inst.latency() as usize;
         self.latency
     }
 

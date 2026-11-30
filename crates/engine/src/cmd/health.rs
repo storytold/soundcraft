@@ -67,10 +67,33 @@ fn check_audio_clip(
     }
 }
 
+/// Reports missing movie references and invalid video clip ranges in every playlist.
+fn check_video_clip(
+    ctx: &ClipContext<'_>,
+    clip: &soundcraft_model::Clip,
+    source: soundcraft_model::SourceId,
+    offset: i64,
+    metadata: Option<&soundcraft_model::VideoSource>,
+    issues: &mut Vec<Value>,
+) {
+    let problem = match metadata {
+        None => Some(("missing_video_source", "Movie source metadata is missing. Relink the movie or replace this clip.")),
+        Some(_) if clip.length <= 0 || offset < 0 => Some(("invalid_video_clip", "Movie clip length or offset is invalid. Replace this clip.")),
+        Some(video) => (!crate::inspect::video_clip_in_bounds(clip, offset, video, ctx.session_sample_rate))
+            .then_some(("video_source_bounds", "Movie clip extends outside its source. Trim the clip or replace the movie.")),
+    };
+    if let Some((code, message)) = problem {
+        issues.push(json!({"code": code, "message": message, "track": ctx.track.name, "track_id": ctx.track.id.0,
+            "playlist": ctx.playlist.name, "active": ctx.active, "clip": clip.name, "clip_id": clip.id.0,
+            "source_id": source.0, "path": metadata.map(|m| m.path.as_str())}));
+    }
+}
+
 /// Builds a read-only health report for audio clips and referenced movies.
 fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
     let sources: BTreeMap<_, _> = s.sources.iter().map(|source| (source.id, source)).collect();
+    let videos: BTreeMap<_, _> = s.videos.iter().map(|source| (source.id, source)).collect();
     let mut issues = Vec::new();
     if s.sample_rate.hz() == 0 {
         issues.push(json!({"code": "invalid_sample_rate", "track": "Session", "message": "Session sample rate is zero. Set a valid rate in Session Setup before playback.", "active": true}));
@@ -83,6 +106,10 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
             let active = index == track.active_playlist;
             let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz() };
             for clip in &playlist.clips {
+                if let ClipContent::Video { source, offset } = clip.content {
+                    check_video_clip(&ctx, clip, source, offset, videos.get(&source).copied(), &mut issues);
+                    continue;
+                }
                 let ClipContent::Audio { source, offset } = clip.content else { continue };
                 referenced_audio.insert(source);
                 clips += 1;
@@ -134,7 +161,7 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundcraft_model::{ChannelFormat, Clip, ClipId, SourceAudio, SourceId, TrackKind, VideoSource};
     use std::sync::Arc;
 
@@ -167,6 +194,44 @@ mod tests {
         assert_eq!(status["session_online"], false);
         let expected_timeline = e.session().tracks.iter().flat_map(|track| track.clips()).all(|clip| clip.source() != Some(id));
         assert_eq!(status["timeline_online"], expected_timeline);
+    }
+
+    /// Every video clip that makes media status unavailable has an actionable report entry.
+    #[test]
+    fn video_clip_references_and_bounds_are_checked_in_all_playlists() {
+        let mut e = Engine::default();
+        let track = e.session_mut().add_track(TrackKind::Video, ChannelFormat::Mono, None);
+        let source = SourceId(900);
+        let clip = Clip::video(ClipId(901), "Missing movie", source, 0, 0, 48_000);
+        e.session_mut().track_mut(track).unwrap().playlists.push(soundcraft_model::Playlist::new("Alternate"));
+        e.session_mut().track_mut(track).unwrap().playlists[1].clips.push(clip);
+        let before = e.session_arc();
+        let report = check(&mut e);
+        assert_eq!(report["issues"][0]["code"], "missing_video_source");
+        assert_eq!(report["issues"][0]["active"], false);
+        assert_eq!(*before, *e.session());
+        assert_eq!(e.execute("session.media_status", &json!({})).unwrap()["session_online"], false);
+        e.session_mut().videos.push(VideoSource {
+            id: source,
+            name: "Picture".into(),
+            path: String::new(),
+            width: 1,
+            height: 1,
+            frame_rate: 24.0,
+            duration: 0.5,
+            codec: "test".into(),
+            offline: None,
+        });
+        assert_eq!(check(&mut e)["issues"][0]["code"], "video_source_bounds");
+        e.session_mut().track_mut(track).unwrap().playlists[1].clips[0].content = ClipContent::Video { source, offset: -1 };
+        assert_eq!(check(&mut e)["issues"][0]["code"], "invalid_video_clip");
+        e.session_mut().track_mut(track).unwrap().playlists[1].clips[0].content = ClipContent::Video { source, offset: 0 };
+        e.session_mut().videos[0].duration = 47_999.5 / 48_000.0;
+        let report = check(&mut e);
+        assert!(
+            report["issues"].as_array().unwrap().iter().all(|issue| issue["code"] != "video_source_bounds"),
+            "the final sample can lie just before a fractional movie endpoint"
+        );
     }
 
     /// An orphaned source that status marks offline also appears in the diagnostic report.

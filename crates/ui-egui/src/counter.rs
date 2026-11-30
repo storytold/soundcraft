@@ -3,6 +3,7 @@
 use soundcraft_model::Session;
 use soundcraft_time::{MAX_POSITION, Samples, TimeFormat, Timecode, format_length, parse_position};
 
+/// The transport position or one boundary of the current edit selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CounterTarget {
     Main,
@@ -11,6 +12,7 @@ pub(crate) enum CounterTarget {
     Length,
 }
 
+/// A bounded provisional numeric entry, committed only through the engine commands.
 #[derive(Debug, Clone)]
 pub(crate) struct CounterEdit {
     pub target: CounterTarget,
