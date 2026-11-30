@@ -1046,6 +1046,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Start to Fill Selection" => "开头填充选区",
         "Start to Insertion" => "开头到插入点",
         "Starting Number" => "起始编号",
+        "Status bar" => "状态栏",
         "Step Input..." => "步进输入...",
         "Stereo" => "立体声",
         "Stop" => "停止",
