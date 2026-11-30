@@ -2,9 +2,9 @@
 //! this module starts and initialises for the multithreaded apartment ([`Com`]), so the interfaces
 //! it holds never meet another apartment.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -14,8 +14,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Other, AudioClientProperties,
-    DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
+    DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioClock, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
@@ -25,12 +25,15 @@ use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
+use crate::drive::{Drive, poll_interval_hns, queue_frames, room};
 use crate::format::{EXTENSIBLE_LEN, WaveFormat, Width, frames_to_hns, hns_to_frames};
 use crate::period::{DevicePeriod, refuses_period};
 use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, Mode, OpenError, Request, StreamError};
 
 /// How long a stream thread waits for the device's event before it looks at its stop flag again.
 const WAIT_MS: u32 = 200;
+/// How often a render stream reads its device position for the render queue (100 ns).
+const QUEUE_EVERY_HNS: u64 = 10_000_000;
 /// How long opening may take before the caller gives up on the stream thread.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -70,6 +73,30 @@ impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: the handle came from CreateEventW and is closed once, here.
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// What wakes a stream thread for its next pass ([`Drive`]).
+enum Wake {
+    /// The device's event (event-driven).
+    Event(Event),
+    /// A sleep of half the buffer (timer-driven; see [`crate::drive`]). `std::thread::sleep` on
+    /// Windows waits on a high-resolution waitable timer where the system has one, so a 1.5 ms
+    /// sleep is not rounded up to the 15.6 ms timer tick.
+    Sleep(Duration),
+}
+
+impl Wake {
+    /// Wait for the next pass; `false` when the event timed out (look at the stop flag, wait again).
+    fn wait(&self) -> bool {
+        match self {
+            // SAFETY: `e` is a live event handle.
+            Wake::Event(e) => (unsafe { WaitForSingleObject(e.0, WAIT_MS) }) == WAIT_OBJECT_0,
+            Wake::Sleep(d) => {
+                std::thread::sleep(*d);
+                true
+            }
+        }
     }
 }
 
@@ -278,36 +305,40 @@ struct Opened {
     periods: (u32, u32),
     /// `GetStreamLatency` (100 ns), read in [`start`].
     latency_hns: i64,
+    /// How the stream's thread is woken.
+    drive: Drive,
 }
 
-fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], period: i64) -> windows::core::Result<()> {
-    // SAFETY: `format` is a whole WAVEFORMATEXTENSIBLE that lives across the call; in exclusive
-    // event-driven mode the buffer duration equals the period.
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            period,
-            period,
-            format.as_ptr().cast::<WAVEFORMATEX>(),
-            None,
-        )
-    }
+/// Initialize exclusively at `period`. Event-driven: the event flag, and the buffer duration
+/// equal to the period, as Initialize requires. Timer-driven ([`Drive::Poll`], see
+/// [`crate::drive`]): no event flag, and a buffer duration of one period too.
+fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], period: i64, drive: Drive) -> windows::core::Result<()> {
+    let flags = match drive {
+        Drive::Event => AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        Drive::Poll => 0,
+    };
+    // SAFETY: `format` is a whole WAVEFORMATEXTENSIBLE that lives across the call.
+    unsafe { client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, period, period, format.as_ptr().cast::<WAVEFORMATEX>(), None) }
 }
 
 /// A new client initialised exclusively at `period`, or at the aligned period when the driver
 /// answers `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` (a client that failed Initialize can't try again,
 /// so the aligned one gets a new client). Returns the client and the period it runs.
-fn initialize_at(d: &IMMDevice, format: &[u8; EXTENSIBLE_LEN], period: i64, rate: u32) -> windows::core::Result<(IAudioClient, i64)> {
+fn initialize_at(
+    d: &IMMDevice,
+    format: &[u8; EXTENSIBLE_LEN],
+    (period, drive): (i64, Drive),
+    rate: u32,
+) -> windows::core::Result<(IAudioClient, i64)> {
     let client = activate_raw(d)?;
-    match initialize_exclusive(&client, format, period) {
+    match initialize_exclusive(&client, format, period, drive) {
         Ok(()) => Ok((client, period)),
         Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
             // SAFETY: GetBufferSize is valid after this Initialize failure (documented).
             let frames = unsafe { client.GetBufferSize() }?;
             let aligned = frames_to_hns(frames, rate);
             let client = activate_raw(d)?;
-            initialize_exclusive(&client, format, aligned)?;
+            initialize_exclusive(&client, format, aligned, drive)?;
             Ok((client, aligned))
         }
         Err(e) => Err(e),
@@ -330,7 +361,7 @@ fn open_exclusive(
     d: &IMMDevice,
     name: &str,
     candidates: &[WaveFormat],
-    want: Option<u32>,
+    (want, drive): (Option<u32>, Drive),
     (device_channels, width): (Option<u16>, Width),
 ) -> Result<Opened, OpenError> {
     let mut tried = Vec::new();
@@ -350,11 +381,11 @@ fn open_exclusive(
         }
         let mut refused_periods = Vec::new();
         for period in periods.candidates(want, f.rate) {
-            match initialize_at(d, &bytes, period, f.rate) {
+            match initialize_at(d, &bytes, (period, drive), f.rate) {
                 Ok((client, period)) => {
                     // SAFETY: the client is initialised.
                     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-                    let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate), latency_hns: 0 };
+                    let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate), latency_hns: 0, drive };
                     log_opened(name, &opened, (want, period, &refused_periods), (device_channels, width));
                     return Ok(opened);
                 }
@@ -391,8 +422,9 @@ fn log_opened(name: &str, o: &Opened, (want, period, refused): (Option<u32>, i64
         _ => String::new(),
     };
     let asked = want.map_or_else(|| "no buffer chosen: the default period".to_string(), |w| format!("{w} frames chosen"));
+    let timer = if o.drive == Drive::Poll { "; timer-driven (no event)" } else { "" };
     log::info!(
-        "WASAPI exclusive: “{name}” opened at {} (buffer {} frames = {ms:.2} ms, period {period} × 100 ns; {asked}; device periods: minimum {min}, default {default} frames){channels}",
+        "WASAPI exclusive: “{name}” opened at {} (buffer {} frames = {ms:.2} ms, period {period} × 100 ns; {asked}; device periods: minimum {min}, default {default} frames){channels}{timer}",
         f.describe(),
         o.frames
     );
@@ -436,29 +468,59 @@ fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Resul
     .map_err(|e| failed("IAudioClient::Initialize(shared)", &e))?;
     // SAFETY: the client is initialised.
     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), latency_hns: 0 })
+    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), latency_hns: 0, drive: Drive::Event })
 }
 
-/// Find, negotiate and initialise the endpoint, with its event set.
-fn start(id: &str, req: Request) -> Result<(Opened, Event), OpenError> {
+/// Find, negotiate and initialise the endpoint, with what wakes its thread: the event set
+/// (event-driven), or the sleep of half the buffer (timer-driven).
+fn start(id: &str, req: Request) -> Result<(Opened, Wake), OpenError> {
     let d = device(&enumerator()?, id)?;
     let name = friendly_name(&d).unwrap_or_else(|| id.to_owned());
     let mut opened = match req.mode {
         Mode::Exclusive => {
             let f = formats_of(&d)?;
             let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), req.rate, req.width);
-            open_exclusive(&d, &name, &candidates, req.buffer_frames, (f.device.map(|d| d.channels), req.width))?
+            let candidates = WaveFormat::with_sample(candidates, req.sample);
+            open_exclusive(&d, &name, &candidates, (req.buffer_frames, req.effective_drive()), (f.device.map(|d| d.channels), req.width))?
         }
         Mode::Shared => open_shared(&d, &name, false, req.buffer_frames)?,
         Mode::SharedRaw => open_shared(&d, &name, true, req.buffer_frames)?,
     };
-    let event = Event::new()?;
-    // SAFETY: the client is initialised event-driven; `event` outlives it (both live on the
-    // stream thread, the event dropped last).
-    unsafe { opened.client.SetEventHandle(event.0) }.map_err(|e| failed("IAudioClient::SetEventHandle", &e))?;
+    let wake = match opened.drive {
+        Drive::Event => {
+            let event = Event::new()?;
+            // SAFETY: the client is initialised event-driven; `event` outlives it (both live on
+            // the stream thread, the event dropped last).
+            unsafe { opened.client.SetEventHandle(event.0) }.map_err(|e| failed("IAudioClient::SetEventHandle", &e))?;
+            Wake::Event(event)
+        }
+        Drive::Poll => Wake::Sleep(Duration::from_nanos(poll_interval_hns(opened.frames, opened.format.rate) * 100)),
+    };
     // SAFETY: the client is initialised. Diagnostic only: 0 when the driver doesn't say.
     opened.latency_hns = unsafe { opened.client.GetStreamLatency() }.unwrap_or(0);
-    Ok((opened, event))
+    Ok((opened, wake))
+}
+
+/// The stream's `IAudioClock` and its frequency (none, 0 when the client has none or `measure`
+/// is off). Diagnostic only.
+fn clock_of(client: &IAudioClient, measure: bool) -> (Option<IAudioClock>, u64) {
+    if !measure {
+        return (None, 0);
+    }
+    // SAFETY: the client is initialised; COM is initialised on this thread.
+    let clock = unsafe { client.GetService::<IAudioClock>() }.ok();
+    // SAFETY: `c` is a live IAudioClock.
+    let hz = clock.as_ref().and_then(|c| unsafe { c.GetFrequency() }.ok()).unwrap_or(0);
+    (clock, hz)
+}
+
+/// The device's play position and the QPC time (100 ns) it was read at, with the clock's
+/// frequency: what [`queue_frames`] takes.
+fn position(clock: &IAudioClock, hz: u64) -> Option<(u64, u64, u64)> {
+    let (mut pos, mut qpc) = (0u64, 0u64);
+    // SAFETY: both pointers are to live locals.
+    unsafe { clock.GetPosition(&mut pos, Some(&mut qpc)) }.ok()?;
+    Some((pos, hz, qpc))
 }
 
 fn stream_error(e: &windows::core::Error) -> StreamError {
@@ -493,6 +555,17 @@ pub struct Stream {
     frames: u32,
     periods: (u32, u32),
     latency_hns: i64,
+    drive: Drive,
+    diag: Arc<Diag>,
+}
+
+/// What a stream thread measures for the probes while it runs.
+#[derive(Default)]
+struct Diag {
+    /// `IAudioClock::GetFrequency` (0 when the stream has no clock).
+    clock_hz: AtomicU64,
+    /// Render streams: the render queue in frames ([`queue_frames`]), once a second.
+    queue: Mutex<Vec<i64>>,
 }
 
 impl Stream {
@@ -517,6 +590,25 @@ impl Stream {
     pub fn stream_latency_hns(&self) -> i64 {
         self.latency_hns
     }
+
+    /// How the stream's thread is woken.
+    pub fn drive(&self) -> Drive {
+        self.drive
+    }
+
+    /// `IAudioClock::GetFrequency`: the units of the device position per second (0 when the
+    /// stream has no clock). Diagnostic only.
+    pub fn clock_hz(&self) -> u64 {
+        self.diag.clock_hz.load(Ordering::Acquire)
+    }
+
+    /// A render stream's queue so far, once a second: frames released to the render buffer
+    /// (the silent prefill included) less frames the device's `IAudioClock` position says have
+    /// played ([`crate::drive::queue_frames`]). Empty for a capture stream, or one whose clock
+    /// gave no position. Diagnostic only.
+    pub fn render_queue_frames(&self) -> Vec<i64> {
+        self.diag.queue.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 impl Drop for Stream {
@@ -531,16 +623,19 @@ impl Drop for Stream {
 /// Start `run` on a stream thread and wait until it has opened the stream (or failed to).
 fn spawn_stream(
     name: &str,
-    run: impl FnOnce(&AtomicBool, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
+    drive: Drive,
+    run: impl FnOnce(&AtomicBool, &Diag, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
 ) -> Result<Stream, OpenError> {
     let (tx, rx) = sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    let diag = Arc::new(Diag::default());
+    let measured = Arc::clone(&diag);
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             let _com = Com::init();
-            run(&flag, &|r| {
+            run(&flag, &measured, &|r| {
                 let _ = tx.send(r);
             });
         })
@@ -552,6 +647,8 @@ fn spawn_stream(
         frames: 0,
         periods: (0, 0),
         latency_hns: 0,
+        drive,
+        diag,
     };
     match rx.recv_timeout(OPEN_TIMEOUT) {
         Ok(Ok((format, frames, periods, latency))) => {
@@ -578,8 +675,8 @@ where
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
-    spawn_stream("wasapi capture", move |stop, opened| {
-        let (o, event) = match start(&id, req) {
+    spawn_stream("wasapi capture", req.effective_drive(), move |stop, diag, opened| {
+        let (o, wake) = match start(&id, req) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
         };
@@ -589,6 +686,7 @@ where
             Err(e) => return opened(Err(failed("GetService(IAudioCaptureClient)", &e))),
         };
         let mut on_block = make(&o.format);
+        diag.clock_hz.store(clock_of(&o.client, req.measure_clock).1, Ordering::Release);
         // SAFETY: the client is initialised.
         if let Err(e) = unsafe { o.client.Start() } {
             return opened(Err(failed("IAudioClient::Start", &e)));
@@ -599,10 +697,10 @@ where
         // Packets never exceed the endpoint buffer; room for twice that.
         let mut scratch = vec![0.0f32; (o.frames as usize).max(1024) * ch * 2];
         while !stop.load(Ordering::Acquire) {
-            // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            if !wake.wait() {
                 continue;
             }
+            // Event-driven or timer-driven alike: every packet GetNextPacketSize reports.
             if let Err(e) = drain_capture(&capture, &o.format, &mut scratch, &mut on_block) {
                 on_error(stream_error(&e));
                 break;
@@ -652,8 +750,9 @@ fn drain_capture(
 /// callback that `make` builds for the opened format render each period: interleaved f32, as many
 /// channels as the format has (the second argument), on the stream's own thread. `make` is called
 /// once there before the stream starts, so it may allocate. `on_error` hears once why the stream
-/// stopped, if it stops by itself. Exclusive mode renders the whole buffer each period; the shared
-/// modes (diagnostics) render what the engine has room for.
+/// stopped, if it stops by itself. Exclusive event-driven mode renders the whole buffer each
+/// period; the diagnostics (timer-driven exclusive, [`crate::drive`], and the shared modes) render
+/// what the padding leaves free.
 pub fn open_render<M, F, E>(id: &str, req: Request, make: M, mut on_error: E) -> Result<Stream, OpenError>
 where
     M: FnOnce(&WaveFormat) -> F + Send + 'static,
@@ -661,8 +760,8 @@ where
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
-    spawn_stream("wasapi render", move |stop, opened| {
-        let (o, event) = match start(&id, req) {
+    spawn_stream("wasapi render", req.effective_drive(), move |stop, diag, opened| {
+        let (o, wake) = match start(&id, req) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
         };
@@ -672,7 +771,10 @@ where
             Err(e) => return opened(Err(failed("GetService(IAudioRenderClient)", &e))),
         };
         let mut fill = make(&o.format);
-        // Start on a buffer of silence, as the exclusive event-driven model asks.
+        let (clock, hz) = clock_of(&o.client, req.measure_clock);
+        diag.clock_hz.store(hz, Ordering::Release);
+        // Start on a buffer of silence, as the exclusive event-driven model asks (and the
+        // timer-driven example fills the buffer before Start too).
         // SAFETY: the whole buffer is asked for and released at once, before Start.
         let primed = unsafe { render.GetBuffer(o.frames).and_then(|_| render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };
         // SAFETY: the client is initialised.
@@ -683,19 +785,20 @@ where
         let _task = ProAudio::join();
         let ch = usize::from(o.format.channels).max(1);
         let mut scratch = vec![0.0f32; o.frames as usize * ch];
-        let exclusive = req.mode == Mode::Exclusive;
+        let whole_buffer = req.mode == Mode::Exclusive && o.drive == Drive::Event;
+        // Frames released to the buffer (the prefill included), and when to read the position.
+        let (mut written, mut next_queue) = (u64::from(o.frames), now_100ns() + QUEUE_EVERY_HNS);
         while !stop.load(Ordering::Acquire) {
-            // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            if !wake.wait() {
                 continue;
             }
-            // Exclusive event-driven mode takes the whole buffer each period; shared mode what is
-            // free of it.
+            // Exclusive event-driven mode takes the whole buffer each period; timer-driven and
+            // shared mode what the padding leaves free of it.
             // SAFETY: the client is initialised.
-            let room = if exclusive { Ok(o.frames) } else { unsafe { o.client.GetCurrentPadding() }.map(|pad| o.frames.saturating_sub(pad)) };
-            let done = room.and_then(|n| {
+            let free = if whole_buffer { Ok(o.frames) } else { unsafe { o.client.GetCurrentPadding() }.map(|pad| room(o.frames, pad)) };
+            let done = free.and_then(|n| {
                 if n == 0 {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let out = scratch.get_mut(..n as usize * ch).unwrap_or_default();
                 // SAFETY: `n` frames are asked for (at most the buffer), written within their
@@ -709,10 +812,20 @@ where
                         render.ReleaseBuffer(n, 0)
                     })
                 }
+                .map(|()| n)
             });
-            if let Err(e) = done {
-                on_error(stream_error(&e));
-                break;
+            match done {
+                Ok(n) => written += u64::from(n),
+                Err(e) => {
+                    on_error(stream_error(&e));
+                    break;
+                }
+            }
+            if let Some(c) = clock.as_ref().filter(|_| now_100ns() >= next_queue) {
+                next_queue += QUEUE_EVERY_HNS;
+                if let Some(q) = position(c, hz).and_then(|p| queue_frames(written, p, o.format.rate, now_100ns())) {
+                    diag.queue.lock().unwrap_or_else(PoisonError::into_inner).push(q);
+                }
             }
         }
         // SAFETY: the client is initialised; stopping a stopped client is harmless.
