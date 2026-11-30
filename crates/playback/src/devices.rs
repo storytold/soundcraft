@@ -46,7 +46,8 @@ pub enum WasapiMode {
     #[default]
     Shared,
     /// The device alone, at its own format (every channel, the session's rate where the device
-    /// takes it) and with lower latency; other applications can't use it meanwhile.
+    /// takes it); other applications can't use it meanwhile. Latency depends on the driver: it
+    /// can be higher than in shared mode (#1942).
     Exclusive,
 }
 

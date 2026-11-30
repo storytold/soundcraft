@@ -2092,8 +2092,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Exclusive" => "Exclusivo",
         "unknown" => "desconhecido",
         "No audio output: {e}" => "Sem saída de áudio: {e}",
-        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it) and with lower latency; other applications can't use it meanwhile. Shared: other applications keep using the device, at the format Windows mixes in." => {
-            "Exclusivo: só o SoundCraft usa o dispositivo, no formato dele (todos os canais, na taxa da sessão quando o dispositivo a aceita) e com latência menor; enquanto isso, outros aplicativos não podem usá-lo. Compartilhado: outros aplicativos continuam usando o dispositivo, no formato em que o Windows faz a mixagem."
+        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in." => {
+            "Exclusivo: só o SoundCraft usa o dispositivo, no formato dele (todos os canais, na taxa da sessão quando o dispositivo a aceita); enquanto isso, outros aplicativos não podem usá-lo. A latência depende do driver. Compartilhado: outros aplicativos continuam usando o dispositivo, no formato em que o Windows faz a mixagem."
         }
         "“{track}” records {inputs}, but “{device}” has {n} input channel(s) in Shared mode. Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
             "“{track}” grava {inputs}, mas “{device}” tem {n} canal(is) de entrada no modo Compartilhado. Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."

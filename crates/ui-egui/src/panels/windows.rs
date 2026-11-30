@@ -495,7 +495,7 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
 }
 
 /// The help under the WASAPI mode choice: the trade-off between the two modes.
-pub(crate) const WASAPI_MODE_HELP: &str = "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it) and with lower latency; other applications can't use it meanwhile. Shared: other applications keep using the device, at the format Windows mixes in.";
+pub(crate) const WASAPI_MODE_HELP: &str = "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in.";
 
 /// WASAPI mode picker (Shared, Exclusive), labelled, with the trade-off as its hover text.
 fn wasapi_mode_combo(ui: &mut egui::Ui, value: &mut soundcraft_playback::devices::WasapiMode) {

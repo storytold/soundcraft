@@ -375,7 +375,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Equal Power" => "等功率",
         "Event" => "事件",
         "Exclusive" => "独占",
-        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it) and with lower latency; other applications can't use it meanwhile. Shared: other applications keep using the device, at the format Windows mixes in." => "独占：只有 SoundCraft 使用该设备，采用设备自身的格式（全部通道，在设备支持时采用会话采样率），延迟更低；这时其他应用无法使用该设备。非独占：其他应用仍可使用该设备，采用 Windows 混音所用的格式。",
+        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in." => "独占：只有 SoundCraft 使用该设备，采用设备自身的格式（全部通道，在设备支持时采用会话采样率）；这时其他应用无法使用该设备。延迟取决于驱动程序。非独占：其他应用仍可使用该设备，采用 Windows 混音所用的格式。",
         "Expanded" => "展开",
         "Expanded Sends" => "展开的发送",
         "Exponential" => "指数",
