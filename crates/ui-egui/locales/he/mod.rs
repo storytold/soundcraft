@@ -1470,7 +1470,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "the session has not been saved" => "ההפעלה לא נשמרה",
         "Loop-recorded {} take(s)" => "הוקלטו בלולאה {} טייקים",
         "Recorded {} clip(s)" => "הוקלטו {} קליפים",
-        "Recovered “{name}”. Save it to keep the changes." => "\"{name}\" שוחזר. יש לשמור אותו כדי לשמור את השינויים.",
+        "Recovered “{name}”. Save it to keep the changes." => "\"{name}\" שוחזר. יש לשמור אותו כדי לשמר את השינויים.",
         "Panel layout could not be restored: {error}" => "לא ניתן לשחזר את פריסת החלוניות: {error}",
         "Panel move was not applied: {error}" => "העברת החלונית לא בוצעה: {error}",
         "Panel windows could not be arranged: {error}" => "לא ניתן לסדר את חלונות הפאנלים: {error}",
@@ -1986,7 +1986,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "יש לחבר אותו מחדש, ולאחר מכן להשתמש ב״חיבור מחדש של התקן השמע״ תחת הגדרות › מנוע ניגון."
         }
         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "שוחזרה ההפעלה ״{name}״, אך חסרים {n} קובצי שמע. יש לשמור אותה כדי לשמור את השינויים."
+            "שוחזרה ההפעלה ״{name}״, אך חסרים {n} קובצי שמע. יש לשמור אותה כדי לשמר את השינויים."
         }
         "Renders and AudioSuite processes run to completion before returning." => "רינדורים ועיבודי AudioSuite רצים עד להשלמה לפני החזרה.",
         "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
@@ -2033,6 +2033,16 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "“{name}” has {what} from an earlier run, autosaved {age}." => "ל-״{name}״ יש {what} מהפעלה קודמת, שנשמר אוטומטית {age}.",
         _ => return error_translation(source),
     })
+}
+
+/// Returns the plural Hebrew time-unit noun when `n != 1` in relative recovery age strings.
+pub(super) fn plural_time_unit(source: &str) -> Option<&'static str> {
+    match source {
+        "minute" => Some("דקות"),
+        "hour" => Some("שעות"),
+        "day" => Some("ימים"),
+        _ => None,
+    }
 }
 
 macro_rules! error_templates {

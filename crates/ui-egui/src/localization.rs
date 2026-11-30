@@ -96,7 +96,8 @@ impl Language {
     /// Parses a language tag without checking font availability.
     pub fn parse_any(tag: &str) -> Option<Self> {
         let trimmed = tag.trim();
-        if trimmed.eq_ignore_ascii_case("iw") {
+        let primary = trimmed.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("iw") || primary.eq_ignore_ascii_case("he") {
             Some(Self::Hebrew)
         } else {
             Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(trimmed))
@@ -137,6 +138,14 @@ impl Language {
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
             Self::Hebrew => he::translate(source).unwrap_or(source),
+        }
+    }
+
+    /// Returns a language-specific plural unit override for relative age strings when `n != 1`.
+    pub(crate) fn plural_time_unit(self, unit: &str) -> Option<&'static str> {
+        match self {
+            Self::Hebrew => he::plural_time_unit(unit),
+            _ => None,
         }
     }
 }
@@ -447,7 +456,10 @@ mod tests {
         }
         assert_eq!(Language::parse_any(" PT-br "), Some(Language::PortugueseBrazil));
         assert_eq!(Language::parse_any(" he "), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("he-IL"), Some(Language::Hebrew));
         assert_eq!(Language::parse_any("iw"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("iw-IL"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("iw_IL.UTF-8"), Some(Language::Hebrew));
         assert_eq!(Language::parse_any(" FR "), Some(Language::French));
         assert_eq!(Language::parse_any("de"), None);
         assert_eq!(Language::parse_any(" ZH-hans "), Some(Language::SimplifiedChinese));
