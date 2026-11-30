@@ -1428,3 +1428,11 @@ automation	trim	微调
 	not reported	未报告
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
+	SoundCraft reopens it when it is back.	设备恢复后，SoundCraft 会重新打开它。
+	stopped providing audio at its configured rate	已无法按设定的采样率提供音频
+	asked to be reopened	请求重新打开
+	SoundCraft reopens it in a moment.	SoundCraft 即将重新打开它。
+	SoundCraft reopened it.	SoundCraft 已重新打开它。
+	is available again	已重新可用
+	Recording stopped: {what}. The take is kept up to there. {then}	录音已停止：{what}。此前的录音已保留。{then}
+	Audio input: {what}. {then}	音频输入：{what}。{then}
