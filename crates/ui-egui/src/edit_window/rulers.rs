@@ -131,6 +131,22 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
+/// The left and right locators as an "L" box ending just left of `l` and an
+/// "R" box starting just right of `r`, in the top part of the ruler row, clear of the selection
+/// arrow's shaft. Meeting locators sit back to back.
+pub(super) fn draw_locator_flags(painter: &egui::Painter, l: f32, r: f32, row: Rect, t: &Tokens) {
+    for (label, x, x0) in [("L", l, l - 5.0 - LOCATOR_FLAG), ("R", r, r + 5.0)] {
+        let rect = Rect::from_min_size(pos2(x0, row.min.y + 1.0), vec2(LOCATOR_FLAG, LOCATOR_FLAG));
+        painter.rect_filled(rect, 1.0, t.text);
+        // A short tie from the box to the locator's own line.
+        painter.line_segment([pos2(rect.min.x.min(x), rect.center().y), pos2(rect.max.x.max(x), rect.center().y)], Stroke::new(1.0, t.text));
+        painter.text(rect.center(), Align2::CENTER_CENTER, crate::localization::text(label), bold(9.0), t.window_bg);
+    }
+}
+
+/// The side of a locator's box, in px.
+const LOCATOR_FLAG: f32 = 11.0;
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -303,6 +319,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
         }
         if i == main {
+            let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+            draw_locator_flags(&painter, x_of(&s, tl, l), x_of(&s, tl, r), row, &t);
             let sel = s.edit.selection;
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its

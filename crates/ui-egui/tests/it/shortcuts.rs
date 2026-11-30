@@ -138,33 +138,31 @@ fn x_and_middle(app: &SoundApp, at: i64) -> (f32, f32) {
     (soundcraft_ui_egui::edit_window::x_of(app.engine.session(), tl, at), tl.center().x)
 }
 
+/// #1969: Left/Right centre the Edit window on the left/right locator, wherever the edit selection is.
 #[test]
-fn left_and_right_arrows_centre_the_edit_window_on_the_selected_clip() {
+fn left_and_right_arrows_centre_the_edit_window_on_the_locators() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    let (clip_id, clip) = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.start > 100_000).map(|c| (c.id, c.range())).unwrap();
+    let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.start > 100_000).map(|c| c.range()).unwrap();
     app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
     app.run("view.scroll", json!({"to": 0})).unwrap();
     for _ in 0..3 {
         app_frame(&ctx, &mut app, vec![]);
     }
-    app.run("edit.select", json!({"clips": [clip_id.0]})).unwrap();
-    assert!(x_and_middle(&app, clip.start).0 > app.edit_layout.timeline[2], "the clip starts off-screen");
+    for (at, id) in [(clip.start, "edit.left_locator_at_playhead"), (clip.end, "edit.right_locator_at_playhead")] {
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run(id, json!({})).unwrap();
+    }
+    app.run("edit.select", json!({"start": 0})).unwrap();
+    assert!(x_and_middle(&app, clip.start).0 > app.edit_layout.timeline[2], "L starts off-screen");
 
     app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
     let (x, middle) = x_and_middle(&app, clip.start);
-    assert!((x - middle).abs() < 1.0, "Left: the clip start at {x}, the middle at {middle}");
+    assert!((x - middle).abs() < 1.0, "Left: L at {x}, the middle at {middle}");
     app_frame(&ctx, &mut app, arrow(Key::ArrowRight));
     let (x, middle) = x_and_middle(&app, clip.end);
-    assert!((x - middle).abs() < 1.0, "Right: the clip end at {x}, the middle at {middle}");
-
-    // An insertion point alone leaves the view where it is.
-    app.run("edit.select", json!({"start": clip.start})).unwrap();
-    let scroll = app.engine.session().edit.zoom.scroll;
-    app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
-    app_frame(&ctx, &mut app, arrow(Key::ArrowRight));
-    assert_eq!(app.engine.session().edit.zoom.scroll, scroll);
+    assert!((x - middle).abs() < 1.0, "Right: R at {x}, the middle at {middle}");
 }
 
 /// Over the piano roll the arrows move the selected note and leave the Edit window's view alone.

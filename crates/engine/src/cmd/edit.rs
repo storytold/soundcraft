@@ -9,7 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId};
+use soundcraft_model::{Clip, ClipId, EditMode, EditState, Fade, FadeShape, Session, TrackId};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -54,6 +54,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
         cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups)}", always, select),
+        cmd!(noundo "edit.left_locator_at_playhead", "Set Left Locator at Playhead", [], None, "{} — moves the left locator (L) to the playhead", always, |e, _| locator_at_playhead(e, false)),
+        cmd!(noundo "edit.right_locator_at_playhead", "Set Right Locator at Playhead", [], None, "{} — moves the right locator (R) to the playhead", always, |e, _| locator_at_playhead(e, true)),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -537,6 +539,28 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         e.session_mut().edit = ed;
     }
     Ok(out)
+}
+
+/// `EditState::values` keys of the left and right locators, in samples.
+const LEFT_LOCATOR: &str = "locator.left";
+const RIGHT_LOCATOR: &str = "locator.right";
+
+/// The left and right locators (L, R): two session-wide positions of their own, saved with the
+/// session, which neither the edit selection, the timeline selection nor their link moves. L may
+/// lie after R. Both are at 0 until set.
+pub fn locators(edit: &EditState) -> (Samples, Samples) {
+    let at = |id| soundcraft_time::to_samples(edit.value(id, 0.0)).max(0);
+    (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
+}
+
+/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, the
+/// insertion point while stopped. Only that locator moves.
+fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
+    let at = if e.transport.playing { e.transport.position } else { e.session().edit.selection.start }.max(0);
+    let edit = &mut e.session_mut().edit;
+    edit.values.insert((if right { RIGHT_LOCATOR } else { LEFT_LOCATOR }).into(), at as f64);
+    let (left, right) = locators(edit);
+    Ok(json!({"left": left, "right": right}))
 }
 
 fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {

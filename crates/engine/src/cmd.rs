@@ -64,6 +64,7 @@ mod panic_probe {
 
 pub use file::bounce_job;
 
+pub use edit::locators;
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
