@@ -121,6 +121,9 @@ impl SoundApp {
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
+        if let Some(trim) = r.monitor.take_trim() {
+            log_monitor_trim(trim);
+        }
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
             if recording && lost > self.lost_shown {
@@ -159,6 +162,23 @@ impl SoundApp {
             p.close_editors();
         }
         self.reopen_audio();
+    }
+}
+
+/// Log a trim of the monitor input (see `InputRing::settle`). The one when the output starts
+/// reading is expected where the input opens first (it runs while the output opens), so it is
+/// information; one while monitoring ran means the input got ahead of the output.
+fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
+    let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
+    let (n, t) = (trim.frames, trim.target);
+    if trim.running {
+        log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
+    } else {
+        log::info!(
+            "monitor input was {n} frames behind when the output started ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)",
+            ms(n),
+            ms(t)
+        );
     }
 }
 

@@ -886,6 +886,43 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
 }
 
+/// A monitor input that piled up before the output's first callback is trimmed by that callback
+/// to one buffer (plus the frame the reader interpolates toward), also where a callback renders
+/// in two blocks (1024 frames, 512 at a time); and it stays there (#1737: an Apply while
+/// monitoring kept 8 to 28 buffers of input in line).
+#[test]
+fn the_output_trims_a_monitor_backlog_to_one_buffer() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    for n in [64usize, 256, 1024] {
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().mixer.input_monitor = true;
+        s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+            heard: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let ring = record::InputRing::new(1, 48_000);
+        ring.push(&[0.25; 20_000]);
+        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+        let mut out = vec![0.0f32; 2 * n];
+        for k in 0..50 {
+            // The input runs first in each device cycle.
+            ring.push(&vec![0.25; n]);
+            st.fill(&mut out, 2);
+            assert_eq!((ring.depth(), ring.target()), (n + 1, n + 1), "{n}: callback {k}");
+        }
+        assert_eq!(ring.trimmed(false), 20_000 - 1, "{n}");
+        assert!(out.iter().any(|x| x.abs() > 0.1), "{n}: the input is heard");
+    }
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
