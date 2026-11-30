@@ -34,4 +34,8 @@ ported to the `locales/` mechanism, matched against the current source strings (
 renamed to the current names, rows for strings that no longer exist dropped) and reviewed by C0uki.
 No translated string, glossary or translation memory from another product was copied.
 
+The strings the first catalog did not cover (about 900 UI strings and 80 engine error templates) were
+translated for this port, AI-assisted, with the term decisions recorded in `docs/i18n/glossary-ja.md`.
+One error template, whose `{plural}` suffix has no Japanese counterpart, stays in English.
+
 Review status: AI-assisted, not yet read by a native-speaking audio engineer.
