@@ -186,7 +186,7 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+mod record_mode_tests {
     use super::*;
 
     const MODES: [(&str, &str); 5] = [
