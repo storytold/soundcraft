@@ -149,16 +149,14 @@ unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32,
             if win.is_null() {
                 return false;
             }
-            let exact = if super::gui::on_main_thread() {
+            let main = super::gui::on_main_thread();
+            if main {
                 let (fw, fh) = super::hostwin::fit_client_at(win, f64::from(width), f64::from(height));
                 if (fw, fh) != (f64::from(width), f64::from(height)) {
                     return false;
                 }
-                true
-            } else {
-                false
-            };
-            s.gui_resize.store((if exact { GUI_RESIZE_EXACT } else { 0 }) | (u64::from(width) << 32) | u64::from(height), Ordering::Release);
+            }
+            s.gui_resize.store((if main { GUI_RESIZE_EXACT } else { 0 }) | (u64::from(width) << 32) | u64::from(height), Ordering::Release);
             true
         }
         _ => false,
