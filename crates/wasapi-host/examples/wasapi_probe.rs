@@ -1,13 +1,16 @@
-//! What a WASAPI endpoint does in exclusive mode (#1942): its device and mix formats, which
-//! formats `IsFormatSupported(EXCLUSIVE)` accepts, and a short exclusive capture of every channel
-//! with its peak per channel.
+//! What a WASAPI endpoint does in exclusive mode (#1942): its device and mix formats and periods,
+//! which formats `IsFormatSupported(EXCLUSIVE)` accepts (the channel ladder 12, 10, 8, 6, 4, 2 ch
+//! at the session rate, whatever Windows' default format has), the format SoundCraft would open,
+//! and a short exclusive capture of every channel with its peak per channel.
 //!
 //! `cargo run -p soundcraft-wasapi-host --example wasapi_probe -- [--device TEXT] [--seconds S]
-//! [--rate HZ] [--raw] [--no-capture]`
+//! [--rate HZ] [--buffer N] [--raw] [--no-capture]`
 //!
 //! - `--device TEXT`: capture endpoints whose name contains TEXT (default: every one).
 //! - `--seconds S`: capture length (default 3).
 //! - `--rate HZ`: the session rate tried first (default 48000).
+//! - `--buffer N`: the buffer in frames the capture asks for (the Playback Engine's buffer size;
+//!   default: the device's default period). The capture line says the buffer it runs at.
 //! - `--raw`: also capture in shared mode with `AUDCLNT_STREAMOPTIONS_RAW` (plan B for a driver
 //!   that refuses exclusive mode).
 //! - `--no-capture`: formats only.
@@ -28,8 +31,9 @@ fn main() {
 
 #[cfg(windows)]
 mod probe {
-    use soundcraft_wasapi_host::format::WaveFormat;
-    use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, endpoint_formats, endpoints, open_capture, supports_exclusive};
+    use soundcraft_wasapi_host::format::{CHANNEL_LADDER, Sample, WaveFormat, standard_mask};
+    use soundcraft_wasapi_host::period::DevicePeriod;
+    use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, Request, endpoint_formats, endpoints, open_capture, supports_exclusive};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -37,18 +41,20 @@ mod probe {
         device: Option<String>,
         seconds: f64,
         rate: u32,
+        buffer: Option<u32>,
         raw: bool,
         capture: bool,
     }
 
     fn args() -> Args {
-        let mut a = Args { device: None, seconds: 3.0, rate: 48_000, raw: false, capture: true };
+        let mut a = Args { device: None, seconds: 3.0, rate: 48_000, buffer: None, raw: false, capture: true };
         let mut it = std::env::args().skip(1);
         while let Some(x) = it.next() {
             match x.as_str() {
                 "--device" => a.device = it.next(),
                 "--seconds" => a.seconds = it.next().and_then(|s| s.parse().ok()).unwrap_or(3.0),
                 "--rate" => a.rate = it.next().and_then(|s| s.parse().ok()).unwrap_or(48_000),
+                "--buffer" => a.buffer = it.next().and_then(|s| s.parse().ok()),
                 "--raw" => a.raw = true,
                 "--no-capture" => a.capture = false,
                 other => eprintln!("ignoring unknown argument {other}"),
@@ -98,7 +104,11 @@ mod probe {
         want.is_none_or(|w| e.name.to_lowercase().contains(&w.to_lowercase()))
     }
 
-    fn show_formats(e: &Endpoint, rate: u32) {
+    fn answer(a: Result<(), String>) -> String {
+        a.map_or_else(|e| e, |()| "S_OK".into())
+    }
+
+    fn show_formats(e: &Endpoint, rate: u32, buffer: Option<u32>) {
         println!("  id: {}", e.id);
         let f = match endpoint_formats(&e.id) {
             Ok(f) => f,
@@ -107,8 +117,37 @@ mod probe {
         let show = |f: &Option<WaveFormat>| f.map_or_else(|| "(not readable)".into(), |f| format!("{} (mask 0x{:X})", f.describe(), f.channel_mask));
         println!("  device format (PKEY_AudioEngine_DeviceFormat): {}", show(&f.device));
         println!("  mix format (GetMixFormat): {}", show(&f.mix));
-        println!("  device period: default {} × 100 ns, minimum {} × 100 ns", f.period_hns.0, f.period_hns.1);
+        let periods = DevicePeriod { default_hns: f.period_hns.0, min_hns: f.period_hns.1 };
+        let (min, default) = periods.frames(rate);
+        println!(
+            "  device period: default {} × 100 ns ({default} frames at {rate} Hz), minimum {} × 100 ns ({min} frames)",
+            f.period_hns.0, f.period_hns.1
+        );
+        let asked: Vec<String> =
+            periods.candidates(buffer, rate).iter().map(|p| soundcraft_wasapi_host::format::hns_to_frames(*p, rate).to_string()).collect();
+        println!(
+            "  periods an exclusive open asks for, in order (buffer {}): {} frames",
+            buffer.map_or("default".into(), |b| b.to_string()),
+            asked.join(", ")
+        );
         println!("  device format differs from the mix format in channels or rate: {}", f.mismatched());
+        // The channel ladder at the session rate, independent of Windows' default format.
+        let mut ladder = Vec::new();
+        for ch in CHANNEL_LADDER {
+            for sample in [Sample::I24, Sample::I24In32, Sample::I16] {
+                ladder.push(WaveFormat { channels: ch, rate, sample, channel_mask: standard_mask(ch) });
+            }
+        }
+        match supports_exclusive(&e.id, &ladder) {
+            Ok(answers) => {
+                println!("  IsFormatSupported(EXCLUSIVE), channel ladder at {rate} Hz (standard masks, 0 above 8 ch):");
+                for (f, a) in ladder.iter().zip(answers) {
+                    println!("    {:<40} mask 0x{:<4X} {}", f.describe(), f.channel_mask, answer(a));
+                }
+            }
+            Err(err) => println!("  IsFormatSupported(EXCLUSIVE), channel ladder: error: {err}"),
+        }
+        // What an open tries, in order, and the first the driver takes.
         let candidates = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), Some(rate));
         let mut also = candidates.clone();
         for r in [44_100, 48_000, 96_000] {
@@ -121,28 +160,38 @@ mod probe {
         }
         match supports_exclusive(&e.id, &also) {
             Ok(answers) => {
-                println!("  IsFormatSupported(EXCLUSIVE):");
+                println!("  IsFormatSupported(EXCLUSIVE), in the order an exclusive open tries:");
+                let mut chosen = None;
                 for (f, a) in also.iter().zip(answers) {
-                    let tag = if candidates.contains(f) { "" } else { "  (extra rate, not tried on open)" };
-                    println!("    {:<40} {}{tag}", f.describe(), a.map_or_else(|e| e, |()| "S_OK".into()));
+                    let tried = candidates.contains(f);
+                    if tried && chosen.is_none() && a.is_ok() {
+                        chosen = Some(*f);
+                    }
+                    let tag = if tried { "" } else { "  (extra rate, not tried on open)" };
+                    println!("    {:<40} mask 0x{:<4X} {}{tag}", f.describe(), f.channel_mask, answer(a));
+                }
+                match (chosen, f.device) {
+                    (Some(c), Some(d)) if c.channels != d.channels => println!(
+                        "  exclusive open would choose: {} (Windows' default format has {} ch; exclusive mode does not need it changed)",
+                        c.describe(),
+                        d.channels
+                    ),
+                    (Some(c), _) => println!("  exclusive open would choose: {}", c.describe()),
+                    (None, _) => println!("  exclusive open would choose: none (no candidate is accepted)"),
                 }
             }
             Err(err) => println!("  IsFormatSupported(EXCLUSIVE): error: {err}"),
         }
     }
 
-    fn capture(e: &Endpoint, rate: u32, seconds: f64, mode: Mode) {
-        let label = match mode {
-            Mode::Exclusive => "exclusive",
-            Mode::SharedRaw => "shared RAW",
-        };
+    fn capture(e: &Endpoint, req: Request, seconds: f64) {
+        let label = req.mode.name();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let (s, er) = (Arc::clone(&stats), Arc::clone(&errors));
         let opened = open_capture(
             &e.id,
-            Some(rate),
-            mode,
+            req,
             move |_: &WaveFormat| move |b: &CaptureBlock<'_>| s.lock().unwrap_or_else(PoisonError::into_inner).add(b),
             move |err| er.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{} (device gone: {})", err.message, err.gone)),
         );
@@ -151,7 +200,14 @@ mod probe {
             Err(err) => return println!("  {label} capture: did not open: {err}"),
         };
         let f = stream.format();
-        println!("  {label} capture: opened at {} (buffer {} frames); recording {seconds} s …", f.describe(), stream.buffer_frames());
+        let asked = req.buffer_frames.map_or_else(|| "default".to_string(), |b| b.to_string());
+        let (min, default) = stream.device_periods();
+        println!(
+            "  {label} capture: opened at {} (buffer {} frames = {:.2} ms; asked {asked}; device periods: minimum {min}, default {default} frames); recording {seconds} s …",
+            f.describe(),
+            stream.buffer_frames(),
+            f64::from(stream.buffer_frames()) * 1000.0 / f64::from(f.rate.max(1))
+        );
         std::thread::sleep(Duration::from_secs_f64(seconds));
         drop(stream);
         let st = stats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -187,11 +243,11 @@ mod probe {
             };
             for e in list.iter().filter(|e| matches(e, a.device.as_deref())) {
                 println!("{title}: {}", e.name);
-                show_formats(e, a.rate);
+                show_formats(e, a.rate, a.buffer);
                 if flow == Flow::Capture && a.capture {
-                    capture(e, a.rate, a.seconds, Mode::Exclusive);
+                    capture(e, Request::exclusive(Some(a.rate), a.buffer), a.seconds);
                     if a.raw {
-                        capture(e, a.rate, a.seconds, Mode::SharedRaw);
+                        capture(e, Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: Mode::SharedRaw }, a.seconds);
                     }
                 }
             }

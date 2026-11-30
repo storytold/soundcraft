@@ -33,10 +33,12 @@ pub(crate) fn read_formats(device: &cpal::Device, input: &mut InputInfo) {
     }
 }
 
-/// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode at its device
-/// format (`cfg`'s rate, else the session's, first). When the device refuses, or the chosen device
-/// is missing, the player runs the silent clock and `open_error` says why; it never falls back to
-/// shared mode or to the default device.
+/// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode with every
+/// channel the driver takes (`cfg`'s rate, else the session's, first) at `cfg`'s buffer size (the
+/// period; see `soundcraft_wasapi_host::period`). The player reports the buffer the stream really
+/// runs at, so a buffer the driver raised gets the Playback Engine's note. When the device
+/// refuses, or the chosen device is missing, the player runs the silent clock and `open_error`
+/// says why; it never falls back to shared mode or to the default device.
 pub(crate) fn open_player(
     host: &cpal::Host,
     shared: Arc<Shared>,
@@ -50,14 +52,20 @@ pub(crate) fn open_player(
     let fault = Arc::new(Fault::default());
     // Only the chosen device: a missing one is not replaced by the default (see `devices::choose`).
     let opened = match devices::chosen_device(host, cfg.output.as_deref(), true, true) {
-        Ok(Some(device)) => open_stream(&device, rate, (rx, gtx), &shared, session, &fault),
+        Ok(Some(device)) => open_stream(&device, (rate, cfg.buffer_size), (rx, gtx), &shared, session, &fault),
         Ok(None) => Err("no output device".to_string()),
         Err(e) => Err(e),
     };
     match opened {
         Ok((stream, name)) => {
             let (f, frames) = (stream.format(), stream.buffer_frames());
-            log::info!("audio device: {name} @ {} Hz, {} ch, {}, WASAPI exclusive, buffer {frames}", f.rate, f.channels, f.sample.describe());
+            let chosen = cfg.buffer_size.map_or("default".to_string(), |n| n.to_string());
+            log::info!(
+                "audio device: {name} @ {} Hz, {} ch, {}, WASAPI exclusive, buffer {chosen} (runs at {frames})",
+                f.rate,
+                f.channels,
+                f.sample.describe()
+            );
             Player {
                 shared,
                 fault,
@@ -68,8 +76,12 @@ pub(crate) fn open_player(
                 device_name: name,
                 device_rate: f.rate,
                 device_channels: f.channels,
-                device_buffer: None,
-                device_buffer_range: Some((frames, frames)),
+                // The buffer asked for and the one the stream runs at: when the driver raised it
+                // (the minimum period, a refused period), the Playback Engine says so.
+                device_buffer: cfg.buffer_size,
+                // Exclusive mode has no upper limit to report: the minimum and default periods
+                // are logged at the open.
+                device_buffer_range: None,
                 device_buffer_running: Some(frames),
                 silent: false,
                 wasapi_mode: Some(WasapiMode::Exclusive),
@@ -88,11 +100,11 @@ pub(crate) fn open_player(
     }
 }
 
-/// Open `device` exclusively; the stream thread builds the callback state for the format it
-/// opened at.
+/// Open `device` exclusively at `rate` and `buffer` frames; the stream thread builds the callback
+/// state for the format it opened at.
 fn open_stream(
     device: &cpal::Device,
-    rate: u32,
+    (rate, buffer): (u32, Option<u32>),
     (rx, gtx): (Receiver<Cmd>, std::sync::mpsc::Sender<Vec<Box<dyn Plugin>>>),
     shared: &Arc<Shared>,
     session: &Arc<Session>,
@@ -116,6 +128,7 @@ fn open_stream(
         gone.gone.store(true, Ordering::Relaxed);
         log::warn!("audio stream error: {} (device gone: {})", e.message, e.gone);
     };
-    let stream = soundcraft_wasapi_host::open_render(&id, Some(rate), make, on_error).map_err(|e| e.to_string())?;
+    let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer);
+    let stream = soundcraft_wasapi_host::open_render(&id, req, make, on_error).map_err(|e| e.to_string())?;
     Ok((stream, name))
 }

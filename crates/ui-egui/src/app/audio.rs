@@ -52,13 +52,19 @@ impl SoundApp {
         if self.recorder.is_some() || self.input_error.is_some() || self.player.is_none() {
             return;
         }
-        let mut cfg = self.ui.audio.clone();
-        // Exclusive mode opens the input at the output's rate when none is chosen, so the two run
-        // together.
-        if cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive && cfg.sample_rate.is_none() {
-            cfg.sample_rate = self.player.as_ref().filter(|p| !p.silent).map(|p| p.device_rate);
+        let output = self.player.as_ref().filter(|p| !p.silent).map(|p| (p.device_rate, p.device_buffer_running));
+        let cfg = exclusive_input_config(&self.ui.audio, output);
+        let opened = soundcraft_playback::record::Recorder::open_with(&cfg);
+        if let (Ok(r), Some((_, Some(out)))) = (&opened, output)
+            && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)
+            && r.input.buffer.is_some_and(|n| n != out)
+        {
+            log::warn!(
+                "audio input: WASAPI exclusive input runs at {} frames, the output at {out}: the driver did not take the same period for both",
+                r.input.buffer.unwrap_or_default()
+            );
         }
-        self.input_opened(soundcraft_playback::record::Recorder::open_with(&cfg));
+        self.input_opened(opened);
     }
 
     /// Keep the input that opened, or why it did not.
@@ -292,6 +298,24 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
     open()
 }
 
+/// The settings the input opens with. In WASAPI Exclusive mode the input runs with the open
+/// output (`output`: its rate and the buffer it runs at): at its rate when none is chosen, and at
+/// the period it runs at, so a buffer the driver raised for the output is asked of the input too
+/// and both sides run at the same period (the reference DAW warns that differing periods in
+/// shared mode may cause errors, Reference Guide p. 114). Other modes and systems are unchanged.
+fn exclusive_input_config(cfg: &soundcraft_playback::AudioConfig, output: Option<(u32, Option<u32>)>) -> soundcraft_playback::AudioConfig {
+    let mut cfg = cfg.clone();
+    if cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive
+        && let Some((rate, running)) = output
+    {
+        cfg.sample_rate = cfg.sample_rate.or(Some(rate));
+        if cfg.buffer_size.is_some() {
+            cfg.buffer_size = running.or(cfg.buffer_size);
+        }
+    }
+    cfg
+}
+
 /// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2, and WASAPI in
 /// exclusive mode, which holds the device it opens), so the device in use must close before
 /// another (or the same one again) can be found.
@@ -425,7 +449,7 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod audio_input_tests {
-    use super::{inputs_label, missing_input_text, pass_warning_text, wants_audio_input};
+    use super::{exclusive_input_config, inputs_label, missing_input_text, pass_warning_text, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
     use soundcraft_playback::devices::WasapiMode;
     use soundcraft_playback::record::{InputInfo, PassWarning};
@@ -439,6 +463,27 @@ mod audio_input_tests {
             formats_differ: true,
             ..InputInfo::default()
         }
+    }
+
+    /// In Exclusive mode the input asks for the period the output runs at (the driver may have
+    /// raised the chosen buffer) and its rate; with no buffer chosen both take the device default;
+    /// Shared mode keeps the choice as it is.
+    #[test]
+    fn the_exclusive_input_follows_the_outputs_period() {
+        let chosen = soundcraft_playback::AudioConfig {
+            system: Some("WASAPI".into()),
+            buffer_size: Some(64),
+            wasapi_mode: WasapiMode::Exclusive,
+            ..soundcraft_playback::AudioConfig::default()
+        };
+        let cfg = exclusive_input_config(&chosen, Some((48_000, Some(144))));
+        assert_eq!((cfg.buffer_size, cfg.sample_rate), (Some(144), Some(48_000)), "the output's raised period and rate");
+        let silent = exclusive_input_config(&chosen, None);
+        assert_eq!(silent.buffer_size, Some(64), "no output open: the choice");
+        let default = soundcraft_playback::AudioConfig { buffer_size: None, ..chosen.clone() };
+        assert_eq!(exclusive_input_config(&default, Some((48_000, Some(480)))).buffer_size, None, "the device default on both sides");
+        let shared = soundcraft_playback::AudioConfig { wasapi_mode: WasapiMode::Shared, ..chosen };
+        assert_eq!(exclusive_input_config(&shared, Some((48_000, Some(480)))), shared, "Shared mode is unchanged");
     }
 
     #[test]

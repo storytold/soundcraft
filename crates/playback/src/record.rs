@@ -334,8 +334,10 @@ impl Recorder {
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32.
     ///
-    /// On WASAPI with Exclusive mode chosen, the input opens exclusively at the endpoint's device
-    /// format instead (every channel, at the chosen rate where the device takes it); when the
+    /// On WASAPI with Exclusive mode chosen, the input opens exclusively instead, with every
+    /// channel the driver takes (whatever Windows' default format has), at the chosen rate where
+    /// the device takes it and at the chosen buffer size (raised to the device's minimum period, or
+    /// to the next period the driver takes; `input.buffer` is the one it runs at); when the
     /// device refuses, or the chosen device is missing (the default never opens in its place), the
     /// error says why and nothing opens.
     #[cfg(not(target_os = "freebsd"))]
@@ -349,7 +351,7 @@ impl Recorder {
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         #[cfg(windows)]
         if exclusive {
-            return Recorder::open_exclusive(&device, name, audio.sample_rate);
+            return Recorder::open_exclusive(&device, name, (audio.sample_rate, audio.buffer_size));
         }
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
@@ -440,10 +442,11 @@ impl Recorder {
         }
     }
 
-    /// Open the WASAPI endpoint of `device` in exclusive mode at its device format, `rate` first.
+    /// Open the WASAPI endpoint of `device` in exclusive mode with every channel the driver takes,
+    /// `rate` first, at `buffer` frames (the period; the input reports the one it runs at).
     #[cfg(windows)]
-    fn open_exclusive(device: &cpal::Device, name: String, rate: Option<u32>) -> Result<Recorder, String> {
-        use soundcraft_wasapi_host::{CaptureBlock, Mode, StreamError, WaveFormat};
+    fn open_exclusive(device: &cpal::Device, name: String, (rate, buffer): (Option<u32>, Option<u32>)) -> Result<Recorder, String> {
+        use soundcraft_wasapi_host::{CaptureBlock, Request, StreamError, WaveFormat};
         let id = crate::wasapi::endpoint_id(device)?;
         // The rings are sized for the format the stream opens at; the stream thread makes them.
         let parts: Arc<Mutex<Option<(Arc<Shared>, Arc<InputRing>)>>> = Arc::default();
@@ -471,7 +474,7 @@ impl Recorder {
             }
             log::warn!("input stream error: {} (device gone: {})", e.message, e.gone);
         };
-        let stream = soundcraft_wasapi_host::open_capture(&id, rate, Mode::Exclusive, make, on_error).map_err(|e| e.to_string())?;
+        let stream = soundcraft_wasapi_host::open_capture(&id, Request::exclusive(rate, buffer), make, on_error).map_err(|e| e.to_string())?;
         let (shared, monitor) =
             parts.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("the exclusive input opened without its buffers")?;
         let f = stream.format();

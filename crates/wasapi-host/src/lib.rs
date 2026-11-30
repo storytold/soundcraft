@@ -4,13 +4,17 @@
 //! endpoint's device format and its own mix format. When the two differ (a 12-channel interface,
 //! an endpoint at 44.1 kHz while the engine stays at 48 kHz), the engine can deliver exact digital
 //! silence (#1942). Exclusive mode bypasses the engine: this crate opens a capture or render
-//! endpoint with `IAudioClient` in `AUDCLNT_SHAREMODE_EXCLUSIVE`, at the endpoint's device format
-//! (all of its channels) and the session's rate where the device takes it, event-driven at the
-//! device period.
+//! endpoint with `IAudioClient` in `AUDCLNT_SHAREMODE_EXCLUSIVE`, with every channel the driver
+//! takes, at the session's rate where the device takes it, event-driven at the period the
+//! caller's buffer asks for.
 //!
-//! Formats are tried in the order [`WaveFormat::exclusive_candidates`] gives; `Initialize`'s
-//! `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` is answered by asking again with the aligned period. A
-//! refused open ([`OpenError`]) says why and how to fix it; it never falls back to shared mode.
+//! Formats are tried in the order [`WaveFormat::exclusive_candidates`] gives: the most channels
+//! the driver takes, whatever Windows' default format for the endpoint has. The period is the
+//! caller's buffer, never below the device's minimum period; a period the driver refuses is
+//! followed by the next larger one up to the default ([`period::DevicePeriod::candidates`]), and
+//! the stream reports the buffer it runs at. `Initialize`'s `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`
+//! is answered by asking again with the aligned period. A refused open ([`OpenError`]) says why
+//! and how to fix it; it never falls back to shared mode.
 //! Capture blocks carry `GetBuffer`'s QPC position (100 ns units, the clock cpal's
 //! `InputCallbackInfo` timestamps use) and its `SILENT` and `DATA_DISCONTINUITY` flags.
 //!
@@ -22,13 +26,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod format;
+pub mod period;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
 
 #[cfg(windows)]
-pub use ffi::{Stream, endpoint_formats, endpoints, open_capture, open_render, supports_exclusive};
+pub use ffi::{Stream, endpoint_formats, endpoints, now_100ns, open_capture, open_render, supports_exclusive};
 pub use format::{Sample, WaveFormat};
 
 /// Capture or render.
@@ -38,14 +43,47 @@ pub enum Flow {
     Render,
 }
 
-/// How a capture stream opens.
+/// How a stream opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// `AUDCLNT_SHAREMODE_EXCLUSIVE` at the device format.
     Exclusive,
+    /// Shared mode at the mix format, through Windows' audio engine. A diagnostic (the latency
+    /// probe's comparison); SoundCraft opens shared mode through cpal.
+    Shared,
     /// Shared mode at the mix format with `AUDCLNT_STREAMOPTIONS_RAW` (no effects processing).
     /// A diagnostic for drivers that refuse exclusive mode; SoundCraft itself never opens it.
     SharedRaw,
+}
+
+impl Mode {
+    /// The mode as the probes print it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Exclusive => "exclusive",
+            Mode::Shared => "shared",
+            Mode::SharedRaw => "shared RAW",
+        }
+    }
+}
+
+/// What a stream asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// The session's rate, tried first in exclusive mode (`None`: the device format's).
+    pub rate: Option<u32>,
+    /// The buffer (the Playback Engine's buffer size) in frames; `None` for the device's default
+    /// period. In exclusive mode it is the period asked for, raised to the device's minimum; in
+    /// shared mode it is the buffer duration asked for (the engine keeps its own period).
+    pub buffer_frames: Option<u32>,
+    pub mode: Mode,
+}
+
+impl Request {
+    /// An exclusive stream at `rate` with a buffer of `buffer_frames`.
+    pub fn exclusive(rate: Option<u32>, buffer_frames: Option<u32>) -> Request {
+        Request { rate, buffer_frames, mode: Mode::Exclusive }
+    }
 }
 
 /// An active endpoint.
