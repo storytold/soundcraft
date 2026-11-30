@@ -46,24 +46,6 @@ impl Sample {
             Sample::F32 => "32-bit float",
         }
     }
-
-    /// The probe's name for the sample format (`--render-format`): `packed24`, `int24in32`,
-    /// `int16`, `int32`, `float32`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Sample::I16 => "int16",
-            Sample::I24 => "packed24",
-            Sample::I24In32 => "int24in32",
-            Sample::I32 => "int32",
-            Sample::F32 => "float32",
-        }
-    }
-
-    /// The sample format [`Sample::name`] names (case and surrounding space ignored).
-    pub fn from_name(s: &str) -> Option<Sample> {
-        let s = s.trim().to_ascii_lowercase();
-        [Sample::I24, Sample::I24In32, Sample::I16, Sample::I32, Sample::F32].into_iter().find(|x| x.name() == s)
-    }
 }
 
 /// A PCM or float stream format: what a `WAVEFORMATEXTENSIBLE` says, for the formats SoundCraft
@@ -196,16 +178,6 @@ impl WaveFormat {
             }
         }
         out
-    }
-
-    /// `candidates` with only the `sample` format, in the same order (all of them for `None`): an
-    /// exclusive open that must use one sample format (the latency probe's `--render-format`),
-    /// refused when the driver takes none of them rather than opened at another.
-    pub fn with_sample(candidates: Vec<WaveFormat>, sample: Option<Sample>) -> Vec<WaveFormat> {
-        match sample {
-            None => candidates,
-            Some(s) => candidates.into_iter().filter(|f| f.sample == s).collect(),
-        }
     }
 
     /// Decode the frames in `bytes` into `out` (interleaved f32, full scale ±1.0). Returns the
@@ -452,28 +424,6 @@ mod tests {
         let mut b = [0u8; 4];
         fmt(1, 48_000, Sample::I24In32).encode(&[0.5], &mut b);
         assert_eq!(b, [0x00, 0x00, 0x00, 0x40]);
-    }
-
-    /// The probe's format names read back, and a forced sample keeps only that sample's
-    /// candidates, in their order (channels and rates unchanged).
-    #[test]
-    fn a_forced_sample_format_keeps_only_its_candidates() {
-        for s in [Sample::I16, Sample::I24, Sample::I24In32, Sample::I32, Sample::F32] {
-            assert_eq!(Sample::from_name(s.name()), Some(s));
-        }
-        assert_eq!(Sample::from_name(" Packed24 "), Some(Sample::I24));
-        assert_eq!(Sample::from_name("int24"), None, "packed or in-32 must be said");
-        let stereo = WaveFormat { channels: 2, rate: 48_000, sample: Sample::I24, channel_mask: 0x3 };
-        let all = WaveFormat::exclusive_candidates(Some(&stereo), None, Some(48_000), Width::Fewest(2));
-        assert_eq!(WaveFormat::with_sample(all.clone(), None), all);
-        for s in [Sample::I16, Sample::I24, Sample::I24In32, Sample::F32] {
-            let only = WaveFormat::with_sample(all.clone(), Some(s));
-            assert!(!only.is_empty() && only.iter().all(|f| f.sample == s), "{s:?}");
-            assert_eq!(only[0].channels, 2, "{s:?}: still the fewest channels first");
-            let order: Vec<_> = all.iter().filter(|f| f.sample == s).copied().collect();
-            assert_eq!(only, order);
-        }
-        assert!(WaveFormat::with_sample(all, Some(Sample::I32)).is_empty(), "32-bit integer is not on the ladder");
     }
 
     /// Output clips at full scale, and NaN plays as silence.

@@ -23,12 +23,10 @@
 //! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate: `unsafe` is denied crate-wide
 //! and allowed only in the private `ffi` module (the COM calls, Windows only). Every COM call runs
 //! on a thread this crate starts and initialises for the multithreaded apartment, so a caller's
-//! own COM apartment never matters. Off Windows only the pure modules ([`format`], [`period`],
-//! [`drive`]) exist.
+//! own COM apartment never matters. Off Windows only the pure [`format`] module exists.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod drive;
 pub mod format;
 pub mod period;
 
@@ -36,7 +34,6 @@ pub mod period;
 #[allow(unsafe_code)]
 mod ffi;
 
-pub use drive::Drive;
 #[cfg(windows)]
 pub use ffi::{Stream, endpoint_formats, endpoints, now_100ns, open_capture, open_render, supports_exclusive};
 pub use format::{Sample, WaveFormat, Width};
@@ -85,29 +82,13 @@ pub struct Request {
     /// In exclusive mode, how many channels to open ([`Width`]); shared mode opens the mix
     /// format's.
     pub width: Width,
-    /// In exclusive mode, the only sample format to open at (`None`: the first candidate
-    /// the driver takes). A latency-probe diagnostic; SoundCraft asks for `None`.
-    pub sample: Option<Sample>,
-    /// How the stream thread is woken ([`Drive`]): SoundCraft's streams are event-driven; the
-    /// timer-driven [`Drive::Poll`] is a probe diagnostic, in exclusive mode only (the shared
-    /// modes are always event-driven).
-    pub drive: Drive,
-    /// Read the stream's `IAudioClock` (its frequency; on a render stream, the render queue once a
-    /// second: [`drive::queue_frames`]). A latency-probe diagnostic; SoundCraft leaves it off.
-    pub measure_clock: bool,
 }
 
 impl Request {
     /// An exclusive stream at `rate` with a buffer of `buffer_frames`, with every channel the
     /// driver takes ([`Width::Most`]: what an input opens with).
     pub fn exclusive(rate: Option<u32>, buffer_frames: Option<u32>) -> Request {
-        Request { rate, buffer_frames, mode: Mode::Exclusive, width: Width::Most, sample: None, drive: Drive::Event, measure_clock: false }
-    }
-
-    /// The drive the stream runs: the one asked for in exclusive mode; the shared modes are
-    /// event-driven whatever is asked.
-    pub fn effective_drive(&self) -> Drive {
-        if self.mode == Mode::Exclusive { self.drive } else { Drive::Event }
+        Request { rate, buffer_frames, mode: Mode::Exclusive, width: Width::Most }
     }
 
     /// The same request with `width`.
@@ -221,18 +202,6 @@ pub struct CaptureBlock<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// SoundCraft's own request is event-driven, at the candidates' first format, with no clock
-    /// reads; a timer-driven ask holds only in exclusive mode.
-    #[test]
-    fn soundcrafts_request_is_unchanged_and_poll_is_exclusive_only() {
-        let r = Request::exclusive(Some(48_000), Some(128)).with_width(Width::Fewest(2));
-        assert_eq!((r.drive, r.sample, r.measure_clock), (Drive::Event, None, false));
-        let poll = Request { drive: Drive::Poll, ..r };
-        assert_eq!(poll.effective_drive(), Drive::Poll);
-        assert_eq!(Request { mode: Mode::Shared, ..poll }.effective_drive(), Drive::Event);
-        assert_eq!(Request { mode: Mode::SharedRaw, ..poll }.effective_drive(), Drive::Event);
-    }
 
     /// An unplugged interface stops a running exclusive stream with RESOURCES_INVALIDATED (seen
     /// on a TASCAM Model 12) or DEVICE_INVALIDATED: both are a device gone; a format refusal is not.

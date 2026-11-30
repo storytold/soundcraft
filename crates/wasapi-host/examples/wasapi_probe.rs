@@ -1,7 +1,6 @@
 //! What a WASAPI endpoint does in exclusive mode (#1942): its device and mix formats and periods,
 //! which formats `IsFormatSupported(EXCLUSIVE)` accepts (the channel ladder 12, 10, 8, 6, 4, 2 ch
-//! × packed 24 / 24-in-32 / 16-bit / 32-bit float at the session rate, whatever Windows' default
-//! format has), the format SoundCraft would open,
+//! at the session rate, whatever Windows' default format has), the format SoundCraft would open,
 //! and a short exclusive capture of every channel with its peak per channel.
 //!
 //! `cargo run -p soundcraft-wasapi-host --example wasapi_probe -- [--device TEXT] [--seconds S]
@@ -135,7 +134,7 @@ mod probe {
         // The channel ladder at the session rate, independent of Windows' default format.
         let mut ladder = Vec::new();
         for ch in CHANNEL_LADDER {
-            for sample in [Sample::I24, Sample::I24In32, Sample::I16, Sample::F32] {
+            for sample in [Sample::I24, Sample::I24In32, Sample::I16] {
                 ladder.push(WaveFormat { channels: ch, rate, sample, channel_mask: standard_mask(ch) });
             }
         }
@@ -250,7 +249,7 @@ mod probe {
                 if flow == Flow::Capture && a.capture {
                     capture(e, Request::exclusive(Some(a.rate), a.buffer), a.seconds);
                     if a.raw {
-                        capture(e, Request { mode: Mode::SharedRaw, ..Request::exclusive(Some(a.rate), a.buffer) }, a.seconds);
+                        capture(e, Request { rate: Some(a.rate), buffer_frames: a.buffer, mode: Mode::SharedRaw, width: Width::Most }, a.seconds);
                     }
                 }
             }

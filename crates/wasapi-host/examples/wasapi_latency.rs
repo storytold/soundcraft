@@ -6,8 +6,7 @@
 //! `cargo run --release -p soundcraft-wasapi-host --example wasapi_latency -- --device TEXT
 //! [--mode exclusive|shared|raw] [--render-mode M] [--capture-mode M] [--buffer N]
 //! [--render-buffer N] [--capture-buffer N] [--render-channels N] [--capture-channels N]
-//! [--render-first] [--stagger-ms MS] [--render-format F] [--capture-format F]
-//! [--render-drive D] [--capture-drive D] [--in-channel K[,K…]] [--rate HZ] [--clicks N]
+//! [--render-first] [--stagger-ms MS] [--in-channel K[,K…]] [--rate HZ] [--clicks N]
 //! [--seconds S] [--amp A]`
 //!
 //! - `--device TEXT`: the render and capture endpoints whose names contain TEXT ("Model 12").
@@ -27,17 +26,6 @@
 //!   2000), as SoundCraft does (its output opens with the device, its input on the first record
 //!   or monitor); the clicks then start a second after the capture opened. By default the
 //!   capture opens first and the render right after it.
-//! - `--render-format F` / `--capture-format F` (exclusive mode): open at this sample format
-//!   only, `packed24`, `int24in32`, `int16`, `int32` or `float32`, instead of the first of the
-//!   candidates the driver takes. Before opening, the probe prints what
-//!   `IsFormatSupported(EXCLUSIVE)` answers for the first candidate of each of packed24,
-//!   int24in32, int16 and float32 (the channels and rate the open would ask for), and stops with
-//!   `format refused` when it refuses the one chosen.
-//! - `--render-drive D` / `--capture-drive D` (exclusive mode): `event` (default, as SoundCraft:
-//!   `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) or `poll` (timer-driven: no event flag, a buffer of one
-//!   period, the thread sleeps half of it and moves what `GetCurrentPadding` /
-//!   `GetNextPacketSize` allow; Microsoft's documented pattern, see
-//!   `soundcraft_wasapi_host::drive`).
 //! - `--in-channel K[,K…]`: the input channels (1-based) the click is looked for on (default 3).
 //! - `--rate HZ` (default 48000), `--clicks N` (default 20), `--seconds S`: the run length
 //!   (default: long enough for the clicks; give 30 for the glitch count), `--amp A`: the click's
@@ -49,14 +37,6 @@
 //! place in it): output buffering, the converters and the cable, and the input side up to the
 //! device. "to the app" adds the capture delivery (when the capture callback got the packet). The
 //! arrival is the first sample at half the click's peak within 0.45 s.
-//!
-//! Each stream's line gives `GetStreamLatency` (what the driver reports) and the
-//! `IAudioClock::GetFrequency`. The render queue is measured: once a second the render thread
-//! reads `IAudioClock::GetPosition` (the sample now playing, with its QPC time) and takes
-//! frames released to the render buffer (prefill included) less frames played; its median is
-//! `render_queue_frames` in `SUMMARY`. It includes the endpoint buffer the stream itself fills
-//! (up to two periods event-driven); the rest is what the driver holds below WASAPI, if its
-//! position reports the sample really playing.
 //!
 //! Glitches: capture packets flagged `DATA_DISCONTINUITY`, gaps in the capture timestamps,
 //! frames short of what the timestamps span, and callbacks that woke more than 1.5 periods after
@@ -164,10 +144,7 @@ fn main() {
 mod run {
     use crate::detect::{Capture, HNS, click_frames, detect, stats};
     use soundcraft_wasapi_host::format::WaveFormat;
-    use soundcraft_wasapi_host::{
-        CaptureBlock, Drive, Endpoint, Flow, Mode, Request, Sample, Stream, Width, endpoint_formats, endpoints, now_100ns, open_capture, open_render,
-        supports_exclusive,
-    };
+    use soundcraft_wasapi_host::{CaptureBlock, Endpoint, Flow, Mode, Request, Stream, Width, endpoints, now_100ns, open_capture, open_render};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -186,10 +163,6 @@ mod run {
         capture_width: Width,
         render_first: bool,
         stagger_ms: u64,
-        render_sample: Option<Sample>,
-        capture_sample: Option<Sample>,
-        render_drive: Drive,
-        capture_drive: Drive,
         inputs: Vec<usize>,
         rate: u32,
         clicks: usize,
@@ -209,15 +182,7 @@ mod run {
         }
     }
 
-    fn sample(s: &str) -> Result<Option<Sample>, String> {
-        Sample::from_name(s).map(Some).ok_or_else(|| format!("unknown sample format “{s}” (packed24, int24in32, int16, int32, float32)"))
-    }
-
-    fn drive(s: &str) -> Result<Drive, String> {
-        Drive::from_name(s).ok_or_else(|| format!("unknown drive “{s}” (event, poll)"))
-    }
-
-    fn args() -> Result<Args, String> {
+    fn args() -> Args {
         let mut a = Args {
             render: None,
             capture: None,
@@ -229,10 +194,6 @@ mod run {
             capture_width: Width::Most,
             render_first: false,
             stagger_ms: 2000,
-            render_sample: None,
-            capture_sample: None,
-            render_drive: Drive::Event,
-            capture_drive: Drive::Event,
             inputs: vec![3],
             rate: 48_000,
             clicks: 20,
@@ -265,10 +226,6 @@ mod run {
                 "--capture-channels" => a.capture_width = val().parse().map_or(a.capture_width, Width::Fewest),
                 "--render-first" => a.render_first = true,
                 "--stagger-ms" => a.stagger_ms = val().parse().unwrap_or(2000),
-                "--render-format" => a.render_sample = sample(&val())?,
-                "--capture-format" => a.capture_sample = sample(&val())?,
-                "--render-drive" => a.render_drive = drive(&val())?,
-                "--capture-drive" => a.capture_drive = drive(&val())?,
                 "--in-channel" => a.inputs = val().split(',').filter_map(|k| k.trim().parse().ok()).filter(|&k| k > 0).collect(),
                 "--rate" => a.rate = val().parse().unwrap_or(48_000),
                 "--clicks" => a.clicks = val().parse().unwrap_or(20),
@@ -277,7 +234,7 @@ mod run {
                 other => eprintln!("ignoring unknown argument {other}"),
             }
         }
-        Ok(a)
+        a
     }
 
     /// What the render side did.
@@ -317,50 +274,16 @@ mod run {
         let f = s.format();
         let (min, default) = s.device_periods();
         println!(
-            "{label}: “{}” opened {} at {} (buffer {} frames = {:.2} ms; asked {}; {}-driven; device periods: minimum {min}, default {default} frames; GetStreamLatency {} × 100 ns = {:.0} frames; IAudioClock frequency {} Hz)",
+            "{label}: “{}” opened {} at {} (buffer {} frames = {:.2} ms; asked {}; device periods: minimum {min}, default {default} frames; GetStreamLatency {} × 100 ns = {:.0} frames)",
             e.name,
             req.mode.name(),
             f.describe(),
             s.buffer_frames(),
             f64::from(s.buffer_frames()) * 1000.0 / f64::from(f.rate.max(1)),
             req.buffer_frames.map_or_else(|| "default".to_string(), |b| b.to_string()),
-            s.drive().name(),
             s.stream_latency_hns(),
-            s.stream_latency_hns() as f64 * f64::from(f.rate) / 1e7,
-            s.clock_hz()
+            s.stream_latency_hns() as f64 * f64::from(f.rate) / 1e7
         );
-    }
-
-    /// The sample formats `--render-format` / `--capture-format` are compared over.
-    const COMPARED: [Sample; 4] = [Sample::I24, Sample::I24In32, Sample::I16, Sample::F32];
-
-    /// In exclusive mode: print what `IsFormatSupported(EXCLUSIVE)` answers for the first
-    /// candidate of each compared sample format (the one an open forced to it asks for first),
-    /// and whether the forced one (`req.sample`) is accepted. `Err` with the reason when it is
-    /// refused or can't be checked.
-    fn check_formats(label: &str, e: &Endpoint, req: Request) -> Result<(), String> {
-        if req.mode != Mode::Exclusive {
-            return Ok(());
-        }
-        let f = endpoint_formats(&e.id).map_err(|err| format!("{label}: formats not readable: {err}"))?;
-        let all = WaveFormat::exclusive_candidates(f.device.as_ref(), f.mix.as_ref(), req.rate, req.width);
-        let mut first: Vec<WaveFormat> = COMPARED.iter().filter_map(|&s| WaveFormat::with_sample(all.clone(), Some(s)).first().copied()).collect();
-        if let Some(c) = req.sample.and_then(|s| WaveFormat::with_sample(all.clone(), Some(s)).first().copied()).filter(|c| !first.contains(c)) {
-            first.push(c);
-        }
-        let answers = supports_exclusive(&e.id, &first).map_err(|err| format!("{label}: IsFormatSupported failed: {err}"))?;
-        let shown: Vec<String> = first
-            .iter()
-            .zip(&answers)
-            .map(|(c, a)| format!("{} = {}: {}", c.sample.name(), c.describe(), a.clone().err().unwrap_or_else(|| "S_OK".into())))
-            .collect();
-        println!("{label} formats, IsFormatSupported(EXCLUSIVE) on the first candidate of each: {}", shown.join("; "));
-        let Some(want) = req.sample else { return Ok(()) };
-        match first.iter().zip(&answers).find(|(c, _)| c.sample == want) {
-            None => Err(format!("{label}: --{label}-format {}: no candidate has that sample format", want.name())),
-            Some((c, Err(hr))) => Err(format!("{label}: --{label}-format {} refused: {} answers {hr}", want.name(), c.describe())),
-            Some((_, Ok(()))) => Ok(()),
-        }
     }
 
     fn open_capture_side(
@@ -555,28 +478,16 @@ mod run {
     }
 
     pub fn run() {
-        let a = match args() {
-            Ok(a) => a,
-            Err(e) => {
-                println!("{e}");
-                println!("SUMMARY {{\"result\":\"bad argument\"}}");
-                return;
-            }
-        };
-        let fmt = |s: Option<Sample>| s.map_or("first accepted", Sample::name);
+        let a = args();
         println!(
-            "wasapi_latency {}: render {} ({:?}, buffer {}, format {}, {}-driven), capture {} ({:?}, buffer {}, format {}, {}-driven), {}, rate {} Hz, {} clicks at {:.0}% full scale",
+            "wasapi_latency {}: render {} ({:?}, buffer {}), capture {} ({:?}, buffer {}), {}, rate {} Hz, {} clicks at {:.0}% full scale",
             env!("CARGO_PKG_VERSION"),
             a.render_mode.name(),
             a.render_width,
             a.render_buffer.map_or_else(|| "default".to_string(), |b| b.to_string()),
-            fmt(a.render_sample),
-            a.render_drive.name(),
             a.capture_mode.name(),
             a.capture_width,
             a.capture_buffer.map_or_else(|| "default".to_string(), |b| b.to_string()),
-            fmt(a.capture_sample),
-            a.capture_drive.name(),
             if a.render_first { format!("render first, capture {} ms later", a.stagger_ms) } else { "capture first".to_string() },
             a.rate,
             a.clicks,
@@ -589,33 +500,8 @@ mod run {
         };
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let (rlog, clog) = (Arc::new(Mutex::new(RenderLog::default())), Arc::new(Mutex::new(CaptureLog::default())));
-        let creq = Request {
-            rate: Some(a.rate),
-            buffer_frames: a.capture_buffer,
-            mode: a.capture_mode,
-            width: a.capture_width,
-            sample: a.capture_sample,
-            drive: a.capture_drive,
-            measure_clock: true,
-        };
-        let rreq = Request {
-            rate: Some(a.rate),
-            buffer_frames: a.render_buffer,
-            mode: a.render_mode,
-            width: a.render_width,
-            sample: a.render_sample,
-            drive: a.render_drive,
-            measure_clock: true,
-        };
-        let checked = check_formats("render", &re, rreq).and_then(|()| check_formats("capture", &ce, creq));
-        if let Err(e) = checked {
-            println!("{e}; not opening");
-            let mut o = serde_like::Obj::default();
-            o.str("result", "format refused");
-            o.str("reason", &e);
-            println!("SUMMARY {}", o.json());
-            return;
-        }
+        let creq = Request { rate: Some(a.rate), buffer_frames: a.capture_buffer, mode: a.capture_mode, width: a.capture_width };
+        let rreq = Request { rate: Some(a.rate), buffer_frames: a.render_buffer, mode: a.render_mode, width: a.render_width };
         // By default the capture first, so it runs when the first click comes; with
         // --render-first the render first, the capture later, and the clicks a second after it.
         let (capture, render, first_s) = if a.render_first {
@@ -636,10 +522,6 @@ mod run {
         summary.num("render_buffer_asked", a.render_buffer.map_or(f64::NAN, f64::from));
         summary.num("capture_buffer_asked", a.capture_buffer.map_or(f64::NAN, f64::from));
         summary.str("order", if a.render_first { "render first" } else { "capture first" });
-        summary.str("render_format_asked", fmt(a.render_sample));
-        summary.str("capture_format_asked", fmt(a.capture_sample));
-        summary.str("render_drive", rreq.effective_drive().name());
-        summary.str("capture_drive", creq.effective_drive().name());
         let (Some(capture), Some(render)) = (capture, render) else {
             summary.str("result", "did not open");
             println!("SUMMARY {}", summary.json());
@@ -652,25 +534,19 @@ mod run {
             summary.raw(
                 k,
                 format!(
-                    "{{\"format\":\"{}\",\"sample\":\"{}\",\"channels\":{},\"buffer\":{},\"min_period\":{},\"default_period\":{},\"stream_latency_hns\":{},\"drive\":\"{}\",\"clock_hz\":{}}}",
+                    "{{\"format\":\"{}\",\"channels\":{},\"buffer\":{},\"min_period\":{},\"default_period\":{},\"stream_latency_hns\":{}}}",
                     f.describe(),
-                    f.sample.name(),
                     f.channels,
                     s.buffer_frames(),
                     s.device_periods().0,
                     s.device_periods().1,
-                    s.stream_latency_hns(),
-                    s.drive().name(),
-                    s.clock_hz()
+                    s.stream_latency_hns()
                 ),
             );
         }
         let needed = first_s + a.clicks as f64 * INTERVAL_S + 1.0;
         let seconds = a.seconds.unwrap_or(needed).max(needed);
         std::thread::sleep(Duration::from_secs_f64(seconds));
-        let queue: Vec<f64> = render.render_queue_frames().into_iter().map(|q| q as f64).collect();
-        let render_rate = render.format().rate;
-        let render_buffer = render.buffer_frames();
         drop(render);
         drop(capture);
         let r = rlog.lock().unwrap_or_else(PoisonError::into_inner);
@@ -694,24 +570,6 @@ mod run {
             c.discontinuities,
             if errs.is_empty() { "none".to_string() } else { errs.join("; ") }
         );
-        match stats(&queue) {
-            Some((med, min, max)) => {
-                println!(
-                    "render queue (frames released − frames played by IAudioClock, once a second): median {med:.0} frames ({:.2} ms), min {min:.0}, max {max:.0}, {} readings; less the render buffer ({render_buffer}): {:.0} frames",
-                    ms(med, render_rate),
-                    queue.len(),
-                    med - f64::from(render_buffer)
-                );
-                summary.num("render_queue_frames", med);
-                summary.num("render_queue_min", min);
-                summary.num("render_queue_max", max);
-            }
-            None => {
-                println!("render queue: not measured (the render stream gave no IAudioClock position)");
-                summary.num("render_queue_frames", f64::NAN);
-            }
-        }
-        summary.num("render_queue_readings", queue.len() as f64);
         summary.num("seconds", seconds);
         summary.num("render_late", r.late as f64);
         summary.num("capture_late", c.late as f64);
