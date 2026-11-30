@@ -293,7 +293,8 @@ pub struct SoundApp {
     punch: Option<Range>,
     recorder_failed: bool,
     /// When the audio devices were last reopened automatically after a device reset, so a device
-    /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`).
+    /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
+    /// a user's open (Apply, Reconnect).
     auto_reopened: Option<std::time::Instant>,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done.

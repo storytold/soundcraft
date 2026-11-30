@@ -11,12 +11,14 @@ impl SoundApp {
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
-    /// then stays the configuration of the open device.
+    /// then stays the configuration of the open device. Like Reconnect, a user's open ends the
+    /// guard against a device that keeps resetting (`reopen_after_reset`).
     pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
         self.ui.audio = cfg;
+        self.auto_reopened = None;
         // The new player starts stopped: so does the transport, as with Reconnect.
         if self.is_playing() {
             self.stop_play();
@@ -70,7 +72,7 @@ impl SoundApp {
     /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
         if let Some(cause) = self.reopen_pending.take() {
-            self.reconnect_audio();
+            self.reopen_devices();
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
             self.ui.status = reset_reopen_status(&cause, silent);
             return;
@@ -147,7 +149,9 @@ impl SoundApp {
     /// device does, so that the input of the same device, reporting its reset in this frame, joins
     /// the one reopen. Says what happens next. A device that asks again within [`AUTO_REOPEN_GAP`]
     /// of the last automatic reopen is left to the user, so a driver that keeps resetting cannot
-    /// keep the app reopening it.
+    /// keep the app reopening it. A user's open (Apply, Reconnect) ends that guard: ASIO4ALL asks
+    /// for a reset about 500 ms after an Apply, and a second Apply soon after would otherwise need
+    /// a Reconnect by hand.
     fn reopen_after_reset(&mut self, cause: &str) -> &'static str {
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play();
@@ -204,8 +208,17 @@ impl SoundApp {
         self.ui.status = input_status(recording, &what, then);
     }
 
-    /// Reopen the audio devices, keeping a take in progress.
+    /// Reopen the audio devices, keeping a take in progress (Setup › Playback Engine › Reconnect
+    /// audio device). A user's reopen ends the guard against a device that keeps resetting
+    /// (`reopen_after_reset`).
     pub fn reconnect_audio(&mut self) {
+        self.auto_reopened = None;
+        self.reopen_devices();
+    }
+
+    /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
+    /// after a device reset.
+    fn reopen_devices(&mut self) {
         // A reopen pending after a device reset is done now.
         self.reopen_pending = None;
         if self.is_playing() || self.engine.transport.recording {
@@ -368,6 +381,59 @@ mod reset_tests {
         assert!(!may_reopen(Some(now), now), "a device that resets again at once is left to the user");
         assert!(!may_reopen(Some(now), now + AUTO_REOPEN_GAP - Duration::from_millis(1)));
         assert!(may_reopen(Some(now), now + AUTO_REOPEN_GAP), "a later reset reopens it again");
+    }
+
+    const REOPENS: &str = "SoundCraft reopens it in a moment.";
+    const LEFT_TO_USER: &str = "Use Reconnect audio device in Setup › Playback Engine.";
+    const CAUSE: &str = "“ASIO4ALL v2” asked to be reopened";
+
+    /// An app whose device reset was just reopened automatically, as `watch_output` does on the
+    /// next frame.
+    fn app_after_an_automatic_reopen() -> super::SoundApp {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS);
+        app.watch_output();
+        assert!(app.reopen_pending.is_none(), "the pending reopen is done");
+        app
+    }
+
+    fn close(app: &mut super::SoundApp) {
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn a_driver_that_resets_again_on_its_own_is_left_to_the_user() {
+        let mut app = app_after_an_automatic_reopen();
+        assert_eq!(app.reopen_after_reset(CAUSE), LEFT_TO_USER);
+        assert!(app.reopen_pending.is_none(), "no second automatic reopen within the gap");
+        close(&mut app);
+    }
+
+    #[test]
+    fn a_reset_after_a_user_open_is_reopened_automatically() {
+        // ASIO4ALL asks for a reset about 500 ms after an Apply, so a second Apply within 10 s of
+        // an automatic reopen left the device closed until the user pressed Reconnect.
+        let mut app = app_after_an_automatic_reopen();
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after Apply");
+        app.watch_output();
+
+        app.reconnect_audio();
+        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after Reconnect");
+        app.watch_output();
+
+        let mut cfg = app.ui.audio.clone();
+        cfg.output = Some("Elsewhere".into());
+        app.apply_audio_config(cfg).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after a device change");
+        app.watch_output();
+
+        // The automatic reopens themselves still count: the driver resetting on its own now is
+        // left to the user.
+        assert_eq!(app.reopen_after_reset(CAUSE), LEFT_TO_USER);
+        close(&mut app);
     }
 
     #[test]
