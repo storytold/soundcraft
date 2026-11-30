@@ -296,8 +296,9 @@ fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], pe
 }
 
 /// A new client initialised exclusively at `period`, or at the aligned period when the driver
-/// answers `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` (a client that failed Initialize can't try again,
-/// so the aligned one gets a new client). Returns the client and the period it runs.
+/// answers `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`, in the steps `IAudioClient::Initialize`'s page
+/// gives: GetBufferSize, release the failed client, the aligned period, a new client, Initialize
+/// again. Returns the client and the period it runs.
 fn initialize_at(d: &IMMDevice, format: &[u8; EXTENSIBLE_LEN], period: i64, rate: u32) -> windows::core::Result<(IAudioClient, i64)> {
     let client = activate_raw(d)?;
     match initialize_exclusive(&client, format, period) {
@@ -305,6 +306,8 @@ fn initialize_at(d: &IMMDevice, format: &[u8; EXTENSIBLE_LEN], period: i64, rate
         Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
             // SAFETY: GetBufferSize is valid after this Initialize failure (documented).
             let frames = unsafe { client.GetBufferSize() }?;
+            // Released before the new client is activated.
+            drop(client);
             let aligned = frames_to_hns(frames, rate);
             let client = activate_raw(d)?;
             initialize_exclusive(&client, format, aligned)?;
