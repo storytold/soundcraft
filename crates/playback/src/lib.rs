@@ -138,6 +138,9 @@ enum Cmd {
     Recording(bool, u64),
     /// The next `Recording(true, _)` starts a MIDI-only pass ([`Player::set_recording_midi_only`]).
     MidiOnlyPass,
+    /// Recording on for a pass that records audio punched in at the given position, played in a
+    /// line: the loop that plays goes in the same callback ([`Player::set_recording_in_line`]).
+    RecordingInLine(Samples),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -534,6 +537,15 @@ impl Player {
     pub fn set_recording_midi_only(&self) {
         let _ = self.tx.send(Cmd::MidiOnlyPass);
         let _ = self.tx.send(Cmd::Recording(true, 0));
+    }
+
+    /// Switch recording on for a pass that records audio, punched in at `at` while playing. Pro
+    /// Tools ignores Loop Playback when recording (Reference Guide p.801), so the loop that plays,
+    /// if any, is dropped in the callback that starts recording, where no wrap can fall between
+    /// the two: the transport plays on in a line from `at`, and stays in a line after the
+    /// punch-out.
+    pub fn set_recording_in_line(&self, at: Samples) {
+        let _ = self.tx.send(Cmd::RecordingInLine(at));
     }
 
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The

@@ -1972,3 +1972,77 @@ fn a_midi_only_pass_leaves_armed_audio_tracks_playing_their_clips() {
     tx.send(Cmd::Recording(false, 0)).unwrap();
     assert!(heard(&mut st, 2));
 }
+
+/// A transport playing the loop 0..4096 (four callbacks of 1024 frames), with its shared state.
+fn playing_a_loop() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<Shared>) {
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+    });
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    (st, tx, shared)
+}
+
+/// Pro Tools ignores Loop Playback when recording (Reference Guide p.801): a pass that records
+/// audio, punched in while a loop plays, drops the loop in the callback that starts recording, so
+/// no wrap can fall between the punch-in and the drop. The transport plays on in a line past the
+/// end of the loop, and the loop stays off after the punch-out for the rest of that playback.
+#[test]
+fn a_pass_punched_in_in_a_line_drops_the_loop_in_the_callback_that_starts_recording() {
+    let (mut st, tx, shared) = playing_a_loop();
+    let mut out = vec![0.0f32; 2048];
+    // Three callbacks in: the next one ends the round.
+    (0..3).for_each(|_| st.fill(&mut out, 2));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 3072);
+    // What `Player::set_recording_in_line` sends.
+    tx.send(Cmd::RecordingInLine(3072)).unwrap();
+    // This callback reaches the end of the loop; the next one would start the next round.
+    st.fill(&mut out, 2);
+    (0..4).for_each(|_| st.fill(&mut out, 2));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 8192, "on in a line past the end of the loop");
+    // Punch-out: playback goes on, still in a line.
+    tx.send(Cmd::Recording(false, 0)).unwrap();
+    (0..4).for_each(|_| st.fill(&mut out, 2));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 12_288, "the loop stays off after the punch-out");
+}
+
+/// The UI punches in at the playhead it last read. When the loop went round before the audio
+/// thread reads the command, the pass still goes on in a line from the punch-in: the playhead
+/// moves on by the round, to where it would be had the loop not gone round, so the take (laid
+/// from the punch-in) and the timeline stay in step.
+#[test]
+fn a_pass_punched_in_just_before_the_loop_goes_round_goes_on_in_a_line_from_the_punch_in() {
+    let (mut st, tx, shared) = playing_a_loop();
+    let mut out = vec![0.0f32; 2048];
+    // The UI read 4000; by the time the command is read the loop went round to 1024.
+    (0..5).for_each(|_| st.fill(&mut out, 2));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 1024);
+    tx.send(Cmd::RecordingInLine(4000)).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.position.load(Ordering::Relaxed), 4096 + 2048, "in a line after 4000, not back at the loop start");
+    st.fill(&mut out, 2);
+    assert_eq!(shared.position.load(Ordering::Relaxed), 4096 + 3072);
+}
+
+/// A pass that records MIDI only goes on round the loop that plays, as before: Pro Tools
+/// loop-records MIDI with Loop Playback when no audio track is record-enabled (Reference Guide
+/// p.824–825).
+#[test]
+fn a_midi_only_pass_punched_in_while_a_loop_plays_goes_on_round_it() {
+    for midi_only in [true, false] {
+        let (mut st, tx, shared) = playing_a_loop();
+        let mut out = vec![0.0f32; 2048];
+        (0..3).for_each(|_| st.fill(&mut out, 2));
+        if midi_only {
+            tx.send(Cmd::MidiOnlyPass).unwrap();
+        }
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        (0..5).for_each(|_| st.fill(&mut out, 2));
+        let p = shared.position.load(Ordering::Relaxed);
+        assert!(p <= 4096, "midi_only {midi_only}: position {p} stays inside the loop");
+    }
+}

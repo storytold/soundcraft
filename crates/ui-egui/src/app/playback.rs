@@ -160,12 +160,9 @@ impl SoundApp {
         };
         self.lost_shown = 0;
         self.begin_midi_take();
-        if let Some(p) = &self.player {
-            // A pass whose audio tracks were not punched in records MIDI only: the armed audio
-            // tracks keep playing their clips instead of switching to their input.
-            if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
-        }
         let already_playing = self.is_playing();
+        let in_line = (audio_tracks && already_playing).then(|| self.position());
+        self.begin_pass(in_line, skipped_audio);
         self.engine.transport.recording = true;
         if already_playing {
             // Punch in on the fly at the current playhead.
@@ -196,6 +193,32 @@ impl SoundApp {
             let end = (!sel.is_empty()).then_some(sel.end + post);
             self.start_play(from, end, None);
             self.plan_recording(takes, None);
+        }
+    }
+
+    /// Tell the audio engine that a record pass begins. `in_line`: the pass records audio and is
+    /// punched in during playback, at that position. Pro Tools ignores Loop Playback when recording (Reference
+    /// Guide p.801: "The only way to loop while recording is to enable Loop Record mode"), so
+    /// the loop that plays is dropped where recording starts and the pass plays on in a line,
+    /// its MIDI too. The loop stays off after the punch-out, for the rest of that playback: the
+    /// guide does not say, and bringing it back would wrap at a place the user did not choose.
+    /// A MIDI-only pass keeps looping: Pro Tools loop-records MIDI in Normal Record mode with
+    /// Loop Playback on and no audio track record-enabled (p.824–825). `midi_only`: the armed
+    /// audio tracks were not punched in, so they keep playing their clips instead of switching
+    /// to their input.
+    fn begin_pass(&mut self, in_line: Option<Samples>, midi_only: bool) {
+        if let Some(p) = &self.player {
+            match in_line {
+                _ if midi_only => p.set_recording_midi_only(),
+                Some(at) => p.set_recording_in_line(at),
+                None => p.set_recording(true),
+            }
+        }
+        if in_line.is_some() {
+            self.play_loop = None;
+            if let Some(sim) = &mut self.sim {
+                sim.2 = None;
+            }
         }
     }
 
@@ -302,7 +325,8 @@ impl SoundApp {
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
         // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it. A
-        // pass punched in while a loop was playing went on round that loop.
+        // MIDI-only pass punched in while a loop was playing went on round that loop; one that
+        // records audio dropped the loop when it punched in (`begin_pass`).
         let midi_loop = match plan.pass {
             Some(len) => Some(Range::new(plan.start, plan.start.saturating_add(len))),
             None => self.play_loop,
@@ -659,6 +683,38 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// Pro Tools ignores Loop Playback when recording (Reference Guide p.801): a pass that records
+    /// audio, punched in while a loop plays, goes on in a line past the end of the loop, so its
+    /// take lines up with the timeline. The loop stays off after the punch-out (the guide does not
+    /// say; playback goes on from where the pass took it).
+    #[test]
+    fn an_audio_pass_punched_in_while_a_loop_plays_goes_on_in_a_line() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.start_play(72_000, None, Some(Range::new(0, 96_000)));
+        app.begin_pass(Some(72_000), false);
+        assert_eq!(app.play_loop, None, "MIDI recorded on the pass is laid out in a line too");
+        app.handle_transport(1.0);
+        assert_eq!(app.engine.transport.position, 120_000, "past the end of the loop");
+        app.finish_recording();
+        app.handle_transport(1.0);
+        assert_eq!(app.engine.transport.position, 168_000, "still in a line after the punch-out");
+    }
+
+    /// A pass that records MIDI only goes on round the loop that plays: Pro Tools loop-records MIDI
+    /// with Loop Playback when no audio track is record-enabled (Reference Guide p.824–825).
+    #[test]
+    fn a_midi_only_pass_punched_in_while_a_loop_plays_goes_on_round_it() {
+        for midi_only in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let l = Range::new(0, 96_000);
+            app.start_play(72_000, None, Some(l));
+            app.begin_pass(None, midi_only);
+            assert_eq!(app.play_loop, Some(l), "midi_only {midi_only}");
+            app.handle_transport(1.0);
+            assert_eq!(app.engine.transport.position, 0, "midi_only {midi_only}: round the loop");
+        }
     }
 
     /// A session playing with one record-enabled track of `kind` (`mono` audio or `midi`), and a
