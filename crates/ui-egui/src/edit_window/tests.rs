@@ -2089,6 +2089,47 @@ fn an_empty_selection_joins_the_halves_into_the_whole_arrow() {
     }
 }
 
+/// Off and on differ by shape, not only by colour: an off flag's pennant is an outline with no fill,
+/// an on flag's is filled.
+#[test]
+fn an_off_roll_flag_is_an_outline_and_an_on_flag_is_filled() {
+    let row = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 17.0));
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        for outward in [-1.0, 1.0] {
+            let off = roll_flag(&t, 100.0, row, outward, false);
+            assert!(fills(&off).is_empty(), "{name}: an off flag has no filled piece");
+            let lines = outlines(&off);
+            assert_eq!(lines.len(), 1, "{name}: an off flag's pennant is one outline");
+            assert_eq!(lines[0].0, egui::epaint::ColorMode::Solid(t.text_dim));
+            let on = roll_flag(&t, 100.0, row, outward, true);
+            let pieces = fills(&on);
+            assert_eq!(pieces.len(), 1, "{name}: an on flag's pennant is filled");
+            assert_eq!(pieces[0].0, t.meter_green);
+            // The same pennant both ways, pointing away from the selection.
+            assert_eq!(pieces[0].1, lines[0].2);
+            let (left, right, _, _) = extent(&pieces);
+            assert_eq!((left, right), if outward < 0.0 { (93.0, 100.0) } else { (100.0, 107.0) });
+        }
+    }
+}
+
+/// The flags are controls, so each state reads at 3:1 on the ruler in both themes (non-text
+/// contrast): the off outline itself, and the on flag by its fill, or by a dark edge that the fill
+/// in turn stands out from.
+#[test]
+fn the_roll_flags_read_at_three_to_one_on_the_ruler_in_both_themes() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let off = contrast(roll_flag_colour(&t, false), t.ruler_bg);
+        assert!(off >= 3.0, "{name}: the off flag's outline is only {off:.2}:1 on the ruler");
+        let fill = roll_flag_colour(&t, true);
+        let (on, edge, inside) = (contrast(fill, t.ruler_bg), contrast(t.text_dark, t.ruler_bg), contrast(fill, t.text_dark));
+        assert!(
+            on >= 3.0 || (edge >= 3.0 && inside >= 3.0),
+            "{name}: the on flag reads at {on:.2}:1, its edge {edge:.2}:1, fill on edge {inside:.2}:1"
+        );
+    }
+}
+
 /// Everything `draw_rulers` paints for a selection, with the clip rectangle of each shape. The
 /// timeline starts at x 100 and the view at sample `scroll`. Rulers are Bars|Beats (row y 3..20)
 /// over Min:Secs (row y 20..37); `main` picks which carries the markers.

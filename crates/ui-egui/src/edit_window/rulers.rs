@@ -133,18 +133,29 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
 
 /// Pre- and post-roll flags are green while Pre/Post-Roll is on and grey while it is off (Pro Tools
 /// Reference Guide, "Setting Pre- and Post-Roll").
-fn roll_flag_colour(t: &Tokens, on: bool) -> Color32 {
+pub(super) fn roll_flag_colour(t: &Tokens, on: bool) -> Color32 {
     if on { t.meter_green } else { t.text_dim }
 }
 
 /// A roll flag at `x`: a pole down the ruler row and a pennant at its top pointing away from the
-/// selection, `outward` -1 for the pre-roll flag and +1 for the post-roll one.
-fn roll_flag(x: f32, row: Rect, outward: f32, fill: Color32) -> [Shape; 2] {
+/// selection, `outward` -1 for the pre-roll flag and +1 for the post-roll one. Colour is not the only
+/// sign of on and off: an off flag's pennant is an outline, an on flag's is filled and edged with
+/// `text_dark` as the selection markers are, so it reads at 3:1 on the light ruler too.
+pub(super) fn roll_flag(t: &Tokens, x: f32, row: Rect, outward: f32, on: bool) -> Vec<Shape> {
+    let colour = roll_flag_colour(t, on);
     let top = row.min.y + 1.0;
-    [
-        Shape::line_segment([pos2(x, top), pos2(x, row.max.y)], Stroke::new(1.5, fill)),
-        Shape::convex_polygon(vec![pos2(x, top), pos2(x + outward * 7.0, top + 3.5), pos2(x, top + 7.0)], fill, Stroke::NONE),
-    ]
+    let pole = [pos2(x, top), pos2(x, row.max.y)];
+    let pennant = vec![pos2(x, top), pos2(x + outward * 7.0, top + 3.5), pos2(x, top + 7.0)];
+    if on {
+        let edge = Stroke::new(1.0, t.text_dark);
+        vec![
+            Shape::line_segment(pole, Stroke::new(3.0, t.text_dark)),
+            Shape::line_segment(pole, Stroke::new(1.5, colour)),
+            Shape::convex_polygon(pennant, colour, edge),
+        ]
+    } else {
+        vec![Shape::line_segment(pole, Stroke::new(1.5, colour)), Shape::closed_line(pennant, Stroke::new(1.0, colour))]
+    }
 }
 
 /// The pre-roll flag where playback starts before the selection (or insertion point) and, with a
@@ -156,7 +167,7 @@ fn roll_flag(x: f32, row: Rect, outward: f32, fill: Color32) -> [Shape; 2] {
 fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect) {
     let t = Tokens::current();
     let sel = s.edit.selection;
-    let colour = roll_flag_colour(&t, s.edit.pre_post_roll);
+    let on = s.edit.pre_post_roll;
     // Playback never starts before zero, so neither does the pre-roll flag.
     let mut flags = vec![("options.pre_roll", "Pre-roll flag", (sel.start - s.edit.pre_roll).max(0), -1.0)];
     if !sel.is_empty() {
@@ -170,10 +181,15 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         if !tl.x_range().contains(x) && !ui.ctx().is_being_dragged(id) {
             continue;
         }
-        painter.extend(roll_flag(x, row, outward, colour));
+        painter.extend(roll_flag(&t, x, row, outward, on));
         let hit = Rect::from_x_y_ranges(x - 5.0..=x + 5.0, row.y_range());
         let resp = ui.interact(hit, id, Sense::drag());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::localization::text(label)));
+        // The node says whether Pre/Post-Roll is on, as the flag's fill shows it.
+        resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::localization::text(label));
+            info.selected = Some(on);
+            info
+        });
         let resp = resp
             .on_hover_text(crate::localization::text("Drag to set the length. Alt-drag sets pre- and post-roll to the same length."))
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);

@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -207,6 +207,19 @@ fn alt_held_at_the_press_keeps_the_drag_an_alt_drag() {
     h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
     assert_eq!(roll(&h), (3 * SEC, 3 * SEC));
+}
+
+#[test]
+fn the_flags_say_whether_pre_and_post_roll_are_on() {
+    let mut h = harness("min_secs");
+    let toggled = |h: &Harness<'_, SoundApp>, label: &str| h.get_by_label(label).accesskit_node().toggled();
+    assert_eq!(toggled(&h, "Pre-roll flag"), Some(egui::accesskit::Toggled::False));
+    assert_eq!(toggled(&h, "Post-roll flag"), Some(egui::accesskit::Toggled::False));
+    h.state_mut().run("options.pre_post_roll", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.pre_post_roll);
+    assert_eq!(toggled(&h, "Pre-roll flag"), Some(egui::accesskit::Toggled::True));
+    assert_eq!(toggled(&h, "Post-roll flag"), Some(egui::accesskit::Toggled::True));
 }
 
 #[test]
