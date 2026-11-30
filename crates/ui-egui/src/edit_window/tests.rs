@@ -2377,3 +2377,30 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
+
+/// On macOS a drag on the status bar moves the window, as the title bar does; a drag that starts on
+/// the dock tabs just above it does not.
+#[cfg(target_os = "macos")]
+#[test]
+fn dragging_the_status_bar_moves_the_window() {
+    let drag_sends_start_drag = |at: Pos2| {
+        let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+        let mut sent = false;
+        // kittest runs one frame per queued event and keeps only the last frame's output.
+        for step in 0..4 {
+            if step == 0 {
+                h.drag_at(at);
+            } else {
+                h.hover_at(at + vec2(10.0 * step as f32, 0.0));
+            }
+            h.step();
+            sent |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::StartDrag));
+        }
+        sent
+    };
+    // The harness window is 900 high; the status bar is the bottom 22 points, the dock tabs the 22 above it.
+    let midi_tab = pos2(40.0, 900.0 - 22.0 - 11.0);
+    let below_tabs = pos2(400.0, 900.0 - 11.0);
+    assert!(drag_sends_start_drag(below_tabs), "the status bar should move the window");
+    assert!(!drag_sends_start_drag(midi_tab), "a dock tab keeps its own press");
+}
