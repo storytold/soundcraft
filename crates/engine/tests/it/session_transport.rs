@@ -55,3 +55,17 @@ fn locators_go_to_the_playhead_one_at_a_time_apart_from_the_selections() {
     assert_eq!(locators(&engine), (10_000, 144_000), "stopped, L goes to the insertion point");
     assert_eq!((engine.session().edit.selection, engine.session().edit.timeline_selection), (edit, timeline), "and moves no selection");
 }
+
+/// #1969: setting a locator is no undo step, so Undo and Redo of an earlier edit leave it where it is.
+#[test]
+fn undo_and_redo_of_other_edits_keep_the_locators() {
+    let mut engine = Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    engine.execute("edit.select", &json!({"start": 48_000})).unwrap();
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    let set = soundcraft_engine::cmd::locators(&engine.session().edit);
+    assert!(engine.undo(), "the new track is undone");
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), set, "Undo keeps L");
+    assert!(engine.redo(), "the new track is redone");
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), set, "Redo keeps L");
+}

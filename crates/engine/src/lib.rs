@@ -365,6 +365,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_locators(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -377,6 +378,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_locators(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -394,6 +396,14 @@ impl Engine {
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
             }
+        }
+    }
+
+    /// Undo and Redo of other edits leave the left and right locators where they are: setting one is
+    /// no undo step, so a snapshot taken before it must not move it back (#1969).
+    fn keep_locators(&mut self, from: &Session) {
+        if cmd::locator_values(&self.doc.edit) != cmd::locator_values(&from.edit) {
+            cmd::set_locator_values(&mut Arc::make_mut(&mut self.doc).edit, cmd::locator_values(&from.edit));
         }
     }
 

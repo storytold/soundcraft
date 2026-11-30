@@ -553,6 +553,20 @@ pub fn locators(edit: &EditState) -> (Samples, Samples) {
     (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
 }
 
+/// The stored locator values as they are (absent until set), for carrying them across Undo and Redo.
+pub(crate) fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
+    [LEFT_LOCATOR, RIGHT_LOCATOR].map(|id| edit.values.get(id).copied())
+}
+
+pub(crate) fn set_locator_values(edit: &mut EditState, values: [Option<f64>; 2]) {
+    for (id, v) in [LEFT_LOCATOR, RIGHT_LOCATOR].into_iter().zip(values) {
+        match v {
+            Some(v) => edit.values.insert(id.into(), v),
+            None => edit.values.remove(id),
+        };
+    }
+}
+
 /// Moves the left locator (or the `right` one) to the playhead: the play position while playing, the
 /// insertion point while stopped. Only that locator moves.
 fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
