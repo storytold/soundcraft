@@ -125,22 +125,13 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
 /// track's instrument through `mix.instrument`, leaving the insert slot empty (#372).
 #[test]
 fn instrument_tracks_list_instruments_in_the_insert_menu() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    app.run("view.edit_inserts_ae", json!({})).unwrap();
-    app.run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
-    let id = app.engine.session().track_by_name("VI").unwrap().id;
-    app.run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
     for _ in 0..6 {
         step(&mut h);
     }
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
     let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
     let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
 

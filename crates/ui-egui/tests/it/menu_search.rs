@@ -80,7 +80,7 @@ fn install_clap_fixture_now() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
+    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 7);
 }
 
 /// A row as the plugin search draws it: label, plugin id and whether it is an instrument row.
@@ -254,14 +254,17 @@ fn an_insert_search_on_an_instrument_track_picks_one_row() {
 }
 
 /// When a query matches instruments only, the empty effect side does not reset the highlight, so
-/// arrows still move the pick through the instrument rows. The actual scan rows are checked before
-/// typing: any hosted effect match would make the test exercise the wrong case.
+/// arrows still move the pick through the instrument rows. The two matching rows come from the
+/// controlled fixture instruments, whose shared token no fixture effect has.
 #[test]
 fn a_search_with_no_effect_matches_still_moves_the_highlight() {
     install_clap_fixture();
-    let query = "synth";
+    let query = "menu search isolation";
     let rows = search_rows(query);
     assert!(rows.len() >= 2, "the test needs two instrument rows");
+    for id in ["clap:org.soundcraft.test.menu_isolation_a", "clap:org.soundcraft.test.menu_isolation_b"] {
+        assert!(rows.iter().any(|r| r.id == id), "the controlled fixture instrument {id} is a row");
+    }
     assert!(rows.iter().all(|r| r.instrument), "the query must not match any effect rows: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
