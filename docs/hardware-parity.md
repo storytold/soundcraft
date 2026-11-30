@@ -55,7 +55,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | LTC / MTC chase, 9-pin machine control | ✅ (Ultimate) | ❌ |
 | Word clock / video reference awareness | ✅ via interface | ❌ |
 | Video output to a second display or video card | ✅ | ❌ (video window only) |
-| MIDI Beat Clock out | ✅ | 🟡 [Per-port routing and sample offsets](midi-input.md#send-midi-beat-clock-to-external-hardware). USB/DIN output verified on Windows. |
+| MIDI Beat Clock out | ✅ | 🟡 [Per-port routing and sample offsets](midi-input.md#send-midi-beat-clock-to-external-hardware). USB/DIN output measured on Windows (TASCAM Model 12 → Roland UM-ONE) and timing on macOS (CoreMIDI virtual port) before the merge with track MIDI output; not yet run on Linux. |
 | Satellite linking of systems | ✅ | ❌ |
 
 ## Performance
