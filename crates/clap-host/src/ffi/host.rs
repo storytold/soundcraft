@@ -24,6 +24,9 @@ pub(crate) struct HostState {
     pub gui_hide: AtomicBool,
     /// A size an embedded editor asked for (`width << 32 | height`; 0 = none pending).
     pub gui_resize: AtomicU64,
+    /// An embedded editor's host window exists and `idle` can resize it. A floating editor's
+    /// window belongs to the plugin, which resizes it itself — `request_resize` is refused.
+    pub gui_embedded: AtomicBool,
     /// Parameter changes the plugin reported (output events: typically edits in its GUI),
     /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<(u32, f64)>>,
@@ -47,6 +50,7 @@ impl Default for HostState {
             gui_show: AtomicBool::new(false),
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
+            gui_embedded: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
@@ -130,16 +134,17 @@ unsafe extern "C" fn host_state_mark_dirty(host: *const clap_host) {
 unsafe extern "C" fn host_gui_resize_hints_changed(_host: *const clap_host) {}
 
 unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32, height: u32) -> bool {
-    // Floating windows belong to the plugin, which resizes them itself; an embedded editor's host
-    // window is resized by the editor's `idle` on the main thread.
+    // Only an embedded editor's host window can be resized by the host — a floating editor's
+    // window belongs to the plugin, which resizes it itself. An accepted size is applied by
+    // the editor's `idle` on the main thread.
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) }
-        && width > 0
-        && height > 0
-    {
-        s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    match unsafe { state(host) } {
+        Some(s) if width > 0 && height > 0 && s.gui_embedded.load(Ordering::Relaxed) => {
+            s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+            true
+        }
+        _ => false,
     }
-    true
 }
 
 unsafe extern "C" fn host_gui_request_show(host: *const clap_host) -> bool {

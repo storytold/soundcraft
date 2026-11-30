@@ -14,6 +14,10 @@ pub(crate) struct PlugFrame {
     /// The host window (an `NSWindow*` on macOS, the X11 window id on Linux), not owned; null
     /// when there is none.
     window: std::sync::atomic::AtomicPtr<c_void>,
+    /// Set when `resizeView` told the view the size actually applied — including a `resizeView`
+    /// the plugin runs from inside `attached`, which `open` must not follow with a stale
+    /// negotiated `onSize`.
+    size_notified: std::sync::atomic::AtomicBool,
     #[cfg(all(unix, not(target_os = "macos")))]
     run_loop: run_loop::RunLoop,
 }
@@ -22,6 +26,7 @@ impl PlugFrame {
     fn new(window: *mut c_void) -> PlugFrame {
         PlugFrame {
             window: std::sync::atomic::AtomicPtr::new(window),
+            size_notified: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: run_loop::RunLoop::default(),
         }
@@ -77,31 +82,35 @@ impl IPlugFrameTrait for PlugFrame {
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
         // SAFETY: the plugin passes its own live view (or null, handled).
         let Some(v) = (unsafe { vst3::ComRef::from_raw(view) }) else { return sb::kInvalidArgument };
+        let win = self.window.load(Ordering::Relaxed);
         // #1448: negotiate before touching the host. The request is capped at the work area's
-        // fit, then `checkSizeConstraint` writes the nearest size the view supports — the size
-        // the window is moved to and the size `onSize` is told, so both sides agree. A view
-        // that refuses the fitted size keeps everything as it was.
+        // fit of the monitor this window is on, then `checkSizeConstraint` writes the nearest
+        // size the view supports — the size the window is moved to and the size `onSize` is
+        // told, so both sides agree. A view that refuses the fitted size keeps everything as
+        // it was.
         let (w, h) = rect_size(r);
-        let (fw, fh) = window::fit_client(w, h);
+        let (fw, fh) = window::fit_client_at(win, w, h);
         let mut fit = sb::ViewRect { left: r.left, top: r.top, right: r.left + fw as i32, bottom: r.top + fh as i32 };
         // SAFETY: valid view; `fit` is writable and the plugin may adjust it in place.
         if (fw, fh) != (w, h) && !ok(unsafe { v.checkSizeConstraint(&mut fit) }) {
             return sb::kResultFalse;
         }
         let (tw, th) = rect_size(&fit);
-        let win = self.window.load(Ordering::Relaxed);
-        let before = window::client_size(win);
+        // Where the window was, so a refused `onSize` restores it — position included, since
+        // keeping a grown window reachable may have moved it.
+        let before = window::bounds(win);
         let (aw, ah) = window::resize(win, tw, th);
         fit.right = fit.left + aw as i32;
         fit.bottom = fit.top + ah as i32;
         // SAFETY: valid view; `fit` is writable. A view that refuses the applied size gets its
-        // window restored, so the window and the view it holds stay the same size (#1448).
+        // window restored, so the window and the view it holds stay as they were (#1448).
         if !ok(unsafe { v.onSize(&mut fit) }) {
-            if let Some((bw, bh)) = before {
-                window::resize(win, bw, bh);
+            if let Some((bx, by, bw, bh)) = before {
+                window::resize_at(win, bx, by, bw, bh);
             }
             return sb::kResultFalse;
         }
+        self.size_notified.store(true, Ordering::Relaxed);
         sb::kResultOk
     }
 }
@@ -226,8 +235,10 @@ impl EditorLink {
             win.close();
             return Err("the editor could not attach to its window".into());
         }
-        if negotiated {
-            // SAFETY: valid, attached view; `r` is the size the plugin agreed to and got.
+        if negotiated && !frame.size_notified.load(Ordering::Relaxed) {
+            // SAFETY: valid, attached view; `r` is the size the plugin agreed to and got —
+            // unless a `resizeView` during `attached` already told it the size actually
+            // applied, which this notification would contradict.
             unsafe { view.onSize(&mut r) };
         }
         win.raise();
@@ -706,7 +717,8 @@ mod win_tests {
     }
 
     /// A view that refuses `onSize` gets `kResultFalse` and the window is restored to what it
-    /// was, so the window and the view it holds stay the same size (#1448).
+    /// was — position included, since keeping a grown window reachable may have moved it — so
+    /// the window and the view it holds stay as they were (#1448).
     #[test]
     fn a_refused_size_restores_the_window() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -714,12 +726,18 @@ mod win_tests {
             reset();
             REFUSE_SIZE.store(true, Ordering::Relaxed);
             let (win, frame, view, ptr) = fixture().unwrap();
+            // Park the window far outside every work area: the resize below must move it to
+            // keep its title bar reachable, so a rollback that only restored the size would
+            // leave it moved.
+            assert_eq!(window::resize_at(win.raw(), 60_000, 60_000, 400.0, 300.0), (400.0, 300.0));
+            let before = window::bounds(win.raw());
             let mut r = sb::ViewRect { left: 0, top: 0, right: 700, bottom: 500 };
             // SAFETY: as above.
             let result = unsafe { frame.resizeView(ptr, &mut r) };
             assert_eq!(result, sb::kResultFalse);
             assert_eq!(ONSIZE.load(Ordering::Relaxed), (700u64 << 32) | 500, "the view was still asked");
             assert_eq!(window::client_size(win.raw()), Some((400.0, 300.0)), "the window was restored");
+            assert_eq!(window::bounds(win.raw()), before, "the window's position was restored too");
             drop((frame, view));
             win.close();
         })

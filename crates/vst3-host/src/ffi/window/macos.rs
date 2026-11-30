@@ -88,6 +88,24 @@ pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
     (w, h)
 }
 
+/// Like [`fit_client`]: macOS hosts do not constrain editor windows to a work area, existing or
+/// new (#1448).
+pub fn fit_client_at(_window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// A host window's frame origin and content size — `(x, y, w, h)` as [`resize_at`] takes them
+/// (`window` from [`HostWindow::raw`]); main thread only. The origin is the frame's bottom-left
+/// in screen coordinates, the space [`resize_at`] restores it in. `None` for a dead window.
+pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
+    MainThreadMarker::new()?;
+    // SAFETY: null or a window the editor link keeps retained while the frame is attached.
+    let win = unsafe { window.cast::<NSWindow>().as_ref() }?;
+    let content = win.contentView()?.bounds().size;
+    let origin = win.frame().origin;
+    Some((origin.x as i32, origin.y as i32, content.width, content.height))
+}
+
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.
 /// Returns the applied size (the requested one — no constraint is applied here).
 pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
@@ -97,6 +115,22 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
     // SAFETY: null or a window the editor link keeps retained while the frame is attached.
     if let Some(win) = unsafe { window.cast::<NSWindow>().as_ref() } {
         win.setContentSize(NSSize::new(w, h));
+    }
+    (w, h)
+}
+
+/// Puts a host window back exactly where [`bounds`] found it — frame origin `x`,`y` and content
+/// size `w`×`h` (`window` from [`HostWindow::raw`]); main thread only. The rollback for a
+/// refused resize (#1448). Returns the applied client size.
+pub fn resize_at(window: *mut c_void, x: i32, y: i32, w: f64, h: f64) -> (f64, f64) {
+    if MainThreadMarker::new().is_none() {
+        return (w, h);
+    }
+    // SAFETY: as in `resize`.
+    if let Some(win) = unsafe { window.cast::<NSWindow>().as_ref() } {
+        let mut frame = win.frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
+        frame.origin = NSPoint::new(f64::from(x), f64::from(y));
+        win.setFrame_display(frame, true);
     }
     (w, h)
 }

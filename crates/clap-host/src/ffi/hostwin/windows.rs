@@ -161,7 +161,6 @@ impl HostWindow {
     }
 }
 
-/// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
 /// The largest client area that fits the work area of the monitor under the pointer, so a caller
 /// can negotiate a smaller GUI size before the window exists (#1448). The window chrome is ours,
 /// so it is subtracted from the work area rather than clamped.
@@ -169,7 +168,20 @@ pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
     let mut pt = POINT::default();
     // SAFETY: `pt` is valid, writable memory; a failed read still yields a valid work area.
     let _ = unsafe { GetCursorPos(&mut pt) };
-    let work = work_area_at(pt);
+    fit_to_work(w, h, work_area_at(pt))
+}
+
+/// Like [`fit_client`], but against the work area of the monitor `window` is on — for a window
+/// that already exists, where the pointer may be on another monitor (#1448).
+pub fn fit_client_at(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return fit_client(w, h);
+    }
+    fit_to_work(w, h, work_area_of(window))
+}
+
+/// The largest client area that fits `work`; the window chrome is subtracted, not clamped.
+fn fit_to_work(w: f64, h: f64, work: RECT) -> (f64, f64) {
     let (cw, ch) = outer_size(STYLE, 0, 0.0, 0.0);
     let fw = (work.right - work.left - cw).max(1);
     let fh = (work.bottom - work.top - ch).max(1);
@@ -178,13 +190,20 @@ pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
 
 /// A host window's current client size (`window` from [`HostWindow::raw`]); main thread only.
 pub fn client_size(window: *mut c_void) -> Option<(f64, f64)> {
+    bounds(window).map(|(_, _, w, h)| (w, h))
+}
+
+/// A host window's outer top-left and client size — `(x, y, w, h)` as [`resize_at`] takes them
+/// (`window` from [`HostWindow::raw`]); main thread only. `None` when the window is gone.
+pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
     if !on_main_thread() || window.is_null() {
         return None;
     }
-    let mut r = RECT::default();
-    // SAFETY: `IsWindow` accepts any value; `r` is valid, writable memory.
-    (unsafe { IsWindow(window) } != 0 && unsafe { GetClientRect(window, &mut r) } != 0)
-        .then(|| (f64::from(r.right - r.left), f64::from(r.bottom - r.top)))
+    let mut outer = RECT::default();
+    let mut inner = RECT::default();
+    // SAFETY: `IsWindow` accepts any value; both rects are valid, writable memory.
+    (unsafe { IsWindow(window) } != 0 && unsafe { GetWindowRect(window, &mut outer) } != 0 && unsafe { GetClientRect(window, &mut inner) } != 0)
+        .then(|| (outer.left, outer.top, f64::from(inner.right - inner.left), f64::from(inner.bottom - inner.top)))
 }
 
 /// Resizes a host window's client area to the negotiated `w`×`h` (`window` from
@@ -209,6 +228,23 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
     // SAFETY: as above; the window keeps its negotiated size and stays reachable.
     unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
     // Windows can cap a window's extent: report the client size it actually applied.
+    client_size(window).unwrap_or((w, h))
+}
+
+/// Puts a host window back exactly where [`bounds`] found it — outer top-left `x`,`y` and
+/// client size `w`×`h` (`window` from [`HostWindow::raw`]); main thread only. The rollback for
+/// a refused resize, where [`resize`] may have moved the window to keep it reachable (#1448).
+/// Returns the client size actually applied.
+pub fn resize_at(window: *mut c_void, x: i32, y: i32, w: f64, h: f64) -> (f64, f64) {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return (w, h);
+    }
+    // SAFETY: a live window of this thread; style values are read, not changed.
+    let (style, ex) = unsafe { (GetWindowLongPtrW(window, GWL_STYLE) as u32, GetWindowLongPtrW(window, GWL_EXSTYLE) as u32) };
+    let (ow, oh) = outer_size(style, ex, w, h);
+    // SAFETY: as above; the exact previous bounds, with no work-area adjustment.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
     client_size(window).unwrap_or((w, h))
 }
 
