@@ -193,7 +193,8 @@ pub struct InputPass {
     pub silent_takes: Vec<SilentTake>,
 }
 
-/// Why a finished pass is not plain success, though its takes were saved.
+/// Why a finished pass is not plain success: it delivered no frames (so no take holds audio,
+/// and no file or clip is left), or its takes, saved, hold only exact zeros.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassWarning {
     /// The input delivered no frames while armed.
@@ -659,6 +660,8 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         t.write_header();
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
+        // A file that got no frames holds no audio: it is removed and no clip is made of it. A
+        // pass with no frames at all is reported as such ([`PassWarning::NoFrames`]).
         if t.frames == 0 {
             let _ = std::fs::remove_file(&t.path);
         } else {

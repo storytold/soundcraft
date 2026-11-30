@@ -300,7 +300,7 @@ impl SoundApp {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
         // A WASAPI pass that delivered nothing, or digital silence while the device and mix
-        // formats differ, is not plain success (#1942); the takes are kept.
+        // formats differ, is not plain success (#1942); takes of digital silence are kept.
         if let Some(r) = &self.recorder
             && let Some(w) = r.last_pass().and_then(|pass| soundcraft_playback::record::pass_warning(&r.input, pass))
         {
