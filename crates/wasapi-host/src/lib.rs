@@ -15,7 +15,9 @@
 //! caller's buffer, never below the device's minimum period; a period the driver refuses is
 //! followed by the next larger one up to the default ([`period::DevicePeriod::candidates`]), and
 //! the stream reports the buffer it runs at. `Initialize`'s `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`
-//! is answered by asking again with the aligned period, on a new client. A refused open ([`OpenError`]) says why
+//! is answered by asking again with the aligned period, on a new client. Mono and stereo integer
+//! PCM is offered as a `WAVEFORMATEXTENSIBLE` and then as a stand-alone `WAVEFORMATEX`, as
+//! Microsoft's "Device Formats" asks; `Initialize` gets the form the driver took. A refused open ([`OpenError`]) says why
 //! and how to fix it; it never falls back to shared mode.
 //! Capture blocks carry `GetBuffer`'s QPC position (100 ns units, the clock cpal's
 //! `InputCallbackInfo` timestamps use) and its `SILENT` and `DATA_DISCONTINUITY` flags.

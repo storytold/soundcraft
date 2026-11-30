@@ -65,6 +65,8 @@ const TAG_FLOAT: u16 = 3;
 const TAG_EXTENSIBLE: u16 = 0xFFFE;
 /// The bytes of a `WAVEFORMATEXTENSIBLE`.
 pub const EXTENSIBLE_LEN: usize = 40;
+/// The bytes of a stand-alone `WAVEFORMATEX` (`cbSize` 0).
+pub const PLAIN_LEN: usize = 18;
 /// `KSDATAFORMAT_SUBTYPE_PCM` and `_IEEE_FLOAT` share these bytes after their first four, which
 /// hold the format tag (1 or 3).
 const SUBTYPE_TAIL: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
@@ -145,6 +147,38 @@ impl WaveFormat {
         put(24, &sub.to_le_bytes());
         put(28, &SUBTYPE_TAIL);
         b
+    }
+
+    /// The format as a stand-alone `WAVEFORMATEX` (`WAVE_FORMAT_PCM`, `cbSize` 0), for the formats
+    /// it describes exactly: 1 or 2 channels of integer PCM whose every bit carries audio, with no
+    /// speaker positions or the standard ones. `None` for the others (24-in-32-bit, float, more
+    /// channels, other speaker positions). Microsoft's "Device Formats" notes that some drivers
+    /// take a 1- or 2-channel PCM format only in this form and refuse the same format as a
+    /// `WAVEFORMATEXTENSIBLE`.
+    pub fn to_plain_bytes(&self) -> Option<[u8; PLAIN_LEN]> {
+        let exact = matches!(self.sample, Sample::I16 | Sample::I24 | Sample::I32);
+        let mask = self.channel_mask == 0 || self.channel_mask == standard_mask(self.channels);
+        if !(1..=2).contains(&self.channels) || !exact || !mask {
+            return None;
+        }
+        let block = u16::try_from(self.block_align()).ok()?;
+        let mut b = [0u8; PLAIN_LEN];
+        b[0..2].copy_from_slice(&TAG_PCM.to_le_bytes());
+        b[2..4].copy_from_slice(&self.channels.to_le_bytes());
+        b[4..8].copy_from_slice(&self.rate.to_le_bytes());
+        b[8..12].copy_from_slice(&self.rate.saturating_mul(u32::from(block)).to_le_bytes());
+        b[12..14].copy_from_slice(&block.to_le_bytes());
+        b[14..16].copy_from_slice(&self.sample.valid_bits().to_le_bytes());
+        Some(b)
+    }
+
+    /// The ways exclusive mode describes this format to the driver, in the order it asks:
+    /// `WAVEFORMATEXTENSIBLE` first, then, where it describes the same format
+    /// ([`WaveFormat::to_plain_bytes`]), the stand-alone `WAVEFORMATEX`. Microsoft's "Device
+    /// Formats" asks exclusive-mode applications to try both for 1- and 2-channel PCM. The bytes
+    /// the driver accepts are the ones `Initialize` gets.
+    pub fn exclusive_representations(&self) -> Vec<Vec<u8>> {
+        std::iter::once(self.to_bytes().to_vec()).chain(self.to_plain_bytes().map(|b| b.to_vec())).collect()
     }
 
     /// How the format reads in logs and messages ("12 ch, 48000 Hz, 24-in-32-bit integer").
@@ -442,6 +476,57 @@ mod tests {
         let mut out = [0.0f32; 8];
         assert_eq!(f.decode(&[0u8; 7], &mut out), 1, "7 bytes hold one 4-byte frame");
         assert_eq!(f.decode(&[0u8; 400], &mut out[..5]), 2, "room for two frames");
+    }
+
+    /// Stereo and mono integer PCM also go as a stand-alone `WAVEFORMATEX`: tag 1, the same
+    /// channels, rate, bytes per second, block and bits, `cbSize` 0, 18 bytes; it reads back as
+    /// the same format.
+    #[test]
+    fn mono_and_stereo_pcm_also_go_as_plain_waveformatex() {
+        let f = WaveFormat { channels: 2, rate: 48_000, sample: Sample::I24, channel_mask: 0x3 };
+        let b = f.to_plain_bytes().expect("stereo 24-bit PCM has a plain form");
+        let mut want = Vec::new();
+        for part in [&1u16.to_le_bytes()[..], &2u16.to_le_bytes(), &48_000u32.to_le_bytes(), &288_000u32.to_le_bytes(), &6u16.to_le_bytes()] {
+            want.extend_from_slice(part);
+        }
+        want.extend_from_slice(&24u16.to_le_bytes());
+        want.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(b.to_vec(), want);
+        assert_eq!(WaveFormat::parse(&b), Some(WaveFormat { channel_mask: 0, ..f }));
+        for sample in [Sample::I16, Sample::I24, Sample::I32] {
+            for channels in [1, 2] {
+                let g = WaveFormat { channels, rate: 44_100, sample, channel_mask: 0 };
+                assert_eq!(WaveFormat::parse(&g.to_plain_bytes().unwrap_or_default()), Some(g), "{g:?}");
+                let std = WaveFormat { channel_mask: standard_mask(channels), ..g };
+                assert!(std.to_plain_bytes().is_some(), "the standard speaker positions are what plain implies: {std:?}");
+            }
+        }
+    }
+
+    /// Only formats a plain `WAVEFORMATEX` describes exactly get one: not 24-in-32-bit (its
+    /// valid bits), not float, not more than 2 channels, not other speaker positions.
+    #[test]
+    fn other_formats_have_no_plain_form() {
+        let f = |channels, sample, channel_mask| WaveFormat { channels, rate: 48_000, sample, channel_mask };
+        assert_eq!(f(2, Sample::I24In32, 0x3).to_plain_bytes(), None);
+        assert_eq!(f(2, Sample::F32, 0x3).to_plain_bytes(), None);
+        assert_eq!(f(4, Sample::I16, 0).to_plain_bytes(), None);
+        assert_eq!(f(12, Sample::I24, 0).to_plain_bytes(), None);
+        assert_eq!(f(2, Sample::I16, 0x600).to_plain_bytes(), None, "side left/right");
+    }
+
+    /// Exclusive mode asks with `WAVEFORMATEXTENSIBLE` first, then with the plain form where
+    /// there is one; a format without one is asked about once.
+    #[test]
+    fn exclusive_mode_asks_extensible_first_then_plain() {
+        let stereo = WaveFormat { channels: 2, rate: 48_000, sample: Sample::I16, channel_mask: 0x3 };
+        let r = stereo.exclusive_representations();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], stereo.to_bytes().to_vec());
+        assert_eq!(r[1].len(), PLAIN_LEN);
+        assert_eq!(u16_at(&r[1], 0), Some(TAG_PCM));
+        let wide = WaveFormat { channels: 12, sample: Sample::I24, channel_mask: 0, ..stereo };
+        assert_eq!(wide.exclusive_representations(), [wide.to_bytes().to_vec()]);
     }
 
     /// The period asked for again after a misaligned buffer covers the frames the driver named.

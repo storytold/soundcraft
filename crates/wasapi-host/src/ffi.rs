@@ -25,7 +25,7 @@ use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
-use crate::format::{EXTENSIBLE_LEN, WaveFormat, Width, frames_to_hns, hns_to_frames};
+use crate::format::{WaveFormat, Width, frames_to_hns, hns_to_frames};
 use crate::period::{DevicePeriod, refuses_period};
 use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, Mode, OpenError, Request, StreamError};
 
@@ -250,23 +250,42 @@ pub fn endpoint_formats(id: &str) -> Result<EndpointFormats, OpenError> {
     on_com_thread(move || formats_of(&device(&enumerator()?, &id)?))
 }
 
-/// What `IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, …)` answers for each format: `Ok` for
-/// `S_OK`, else the HRESULT.
+/// What `IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, …)` answers for each format, asked in
+/// each of its representations ([`WaveFormat::exclusive_representations`]) until one is taken:
+/// `Ok` for `S_OK`, else the HRESULTs.
 pub fn supports_exclusive(id: &str, formats: &[WaveFormat]) -> Result<Vec<Result<(), String>>, OpenError> {
     let (id, formats) = (id.to_owned(), formats.to_vec());
     on_com_thread(move || {
         let client = activate(&device(&enumerator()?, &id)?)?;
         Ok(formats
             .iter()
-            .map(|f| {
-                let bytes = f.to_bytes();
-                // SAFETY: `bytes` is a whole WAVEFORMATEXTENSIBLE (packed, alignment 1) that lives
-                // across the call; no closest match is asked for.
-                let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, bytes.as_ptr().cast::<WAVEFORMATEX>(), None) };
-                if hr == S_OK { Ok(()) } else { Err(hr_name(hr)) }
-            })
+            .map(|f| accepted_representation(&client, f).map(|_| ()).map_err(|(hr, tried)| tried.unwrap_or_else(|| hr_name(hr))))
             .collect())
     })
+}
+
+/// The first of `f`'s representations the driver takes in exclusive mode, or the HRESULT that
+/// ends the search with what each representation was answered (`None` when only one was asked).
+fn accepted_representation(client: &IAudioClient, f: &WaveFormat) -> Result<Vec<u8>, (HRESULT, Option<String>)> {
+    let reps = f.exclusive_representations();
+    let mut answers = Vec::new();
+    let mut last = S_OK;
+    for bytes in &reps {
+        // SAFETY: `bytes` is a whole WAVEFORMATEXTENSIBLE or stand-alone WAVEFORMATEX (packed,
+        // alignment 1) that lives across the call; no closest match is asked for.
+        let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, bytes.as_ptr().cast::<WAVEFORMATEX>(), None) };
+        if hr == S_OK {
+            return Ok(bytes.clone());
+        }
+        let form = if bytes.len() == crate::format::PLAIN_LEN { "as WAVEFORMATEX" } else { "as WAVEFORMATEXTENSIBLE" };
+        answers.push(format!("{form} {}", hr_name(hr)));
+        last = hr;
+        // The device refused exclusive mode itself: no other representation can help.
+        if hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED || hr == AUDCLNT_E_DEVICE_IN_USE {
+            break;
+        }
+    }
+    Err((last, (answers.len() > 1).then(|| answers.join(", "))))
 }
 
 /// An initialised client, the format it runs, its buffer in frames and the device's minimum and
@@ -280,9 +299,10 @@ struct Opened {
     latency_hns: i64,
 }
 
-fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], period: i64) -> windows::core::Result<()> {
-    // SAFETY: `format` is a whole WAVEFORMATEXTENSIBLE that lives across the call; in exclusive
-    // event-driven mode the buffer duration equals the period.
+fn initialize_exclusive(client: &IAudioClient, format: &[u8], period: i64) -> windows::core::Result<()> {
+    // SAFETY: `format` is a whole WAVEFORMATEXTENSIBLE or stand-alone WAVEFORMATEX (the bytes
+    // IsFormatSupported took) that lives across the call; in exclusive event-driven mode the
+    // buffer duration equals the period.
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -299,7 +319,7 @@ fn initialize_exclusive(client: &IAudioClient, format: &[u8; EXTENSIBLE_LEN], pe
 /// answers `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`, in the steps `IAudioClient::Initialize`'s page
 /// gives: GetBufferSize, release the failed client, the aligned period, a new client, Initialize
 /// again. Returns the client and the period it runs.
-fn initialize_at(d: &IMMDevice, format: &[u8; EXTENSIBLE_LEN], period: i64, rate: u32) -> windows::core::Result<(IAudioClient, i64)> {
+fn initialize_at(d: &IMMDevice, format: &[u8], period: i64, rate: u32) -> windows::core::Result<(IAudioClient, i64)> {
     let client = activate_raw(d)?;
     match initialize_exclusive(&client, format, period) {
         Ok(()) => Ok((client, period)),
@@ -341,16 +361,16 @@ fn open_exclusive(
     let probe = activate(d)?;
     let periods = device_period(&probe)?;
     for f in candidates {
-        let bytes = f.to_bytes();
-        // SAFETY: as in `supports_exclusive`.
-        let hr = unsafe { probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, bytes.as_ptr().cast::<WAVEFORMATEX>(), None) };
-        if hr != S_OK {
-            if let Some(e) = refused(hr, name) {
-                return Err(e);
+        let bytes = match accepted_representation(&probe, f) {
+            Ok(bytes) => bytes,
+            Err((hr, answers)) => {
+                if let Some(e) = refused(hr, name) {
+                    return Err(e);
+                }
+                tried.push(format!("{}: {}", f.describe(), answers.unwrap_or_else(|| hr_name(hr))));
+                continue;
             }
-            tried.push(format!("{}: {}", f.describe(), hr_name(hr)));
-            continue;
-        }
+        };
         let mut refused_periods = Vec::new();
         for period in periods.candidates(want, f.rate) {
             match initialize_at(d, &bytes, period, f.rate) {
@@ -358,6 +378,9 @@ fn open_exclusive(
                     // SAFETY: the client is initialised.
                     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
                     let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate), latency_hns: 0 };
+                    if bytes.len() == crate::format::PLAIN_LEN {
+                        log::info!("WASAPI exclusive: “{name}” took {} only as a stand-alone WAVEFORMATEX", f.describe());
+                    }
                     log_opened(name, &opened, (want, period, &refused_periods), (device_channels, width));
                     return Ok(opened);
                 }
