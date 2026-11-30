@@ -183,10 +183,16 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     if clap.is_none() || vst3.is_none() {
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.small_button(crate::localization::text("Scan CLAP/VST3")).clicked() {
+            let retry = |ui: &mut Ui| {
                 // an explicit ask retries a scan that finished without caching (never while one runs)
                 HOSTED_SCAN.compare_exchange(2, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).ok();
                 start_hosted_scan(ui);
+            };
+            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
+                retry(ui);
+            }
+            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
+                retry(ui);
             }
         });
     }
@@ -303,7 +309,10 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
             }
         }
         None => {
-            ui.weak(crate::localization::text("Scanning plugins…"));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(crate::localization::text("Scan CLAP"));
+            });
         }
     });
     ui.menu_button(crate::localization::text("VST3"), |ui| match soundcraft_vst3_host::cached() {
@@ -316,7 +325,10 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
             }
         }
         None => {
-            ui.weak(crate::localization::text("Scanning plugins…"));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(crate::localization::text("Scan VST3"));
+            });
         }
     });
     if cfg!(target_os = "macos") {

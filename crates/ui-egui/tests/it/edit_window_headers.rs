@@ -411,14 +411,12 @@ fn an_insert_hosted_submenu_scans_in_the_background() {
     }
     // The submenu lists one menu_button per vendor of a cached effect, so a vendor label has to
     // be rendered for the results to count — a populated cache alone proves nothing.
+    let effects = || soundcraft_clap_host::cached().unwrap_or_default().into_iter().filter(|d| !d.is_instrument).collect::<Vec<_>>();
     let vendor_rendered = |h: &Harness<'_, SoundApp>| {
-        soundcraft_clap_host::cached()
-            .unwrap_or_default()
-            .iter()
-            .any(|d| !d.is_instrument && h.query_by_label(if d.vendor.is_empty() { "Unknown vendor" } else { d.vendor.as_str() }).is_some())
+        effects().iter().any(|d| h.query_by_label(if d.vendor.is_empty() { "Unknown vendor" } else { d.vendor.as_str() }).is_some())
     };
     assert!(
-        h.query_by_label("Scanning plugins…").is_some() || h.query_by_label("No CLAP plugins found").is_some() || vendor_rendered(&h),
+        h.query_by_label("Scan CLAP").is_some() || h.query_by_label("No CLAP plugins found").is_some() || vendor_rendered(&h),
         "the CLAP submenu is neither scanning nor listing results"
     );
     for _ in 0..200 {
@@ -434,8 +432,9 @@ fn an_insert_hosted_submenu_scans_in_the_background() {
     for _ in 0..10 {
         step(&mut h);
     }
-    assert!(
-        h.query_by_label("No CLAP plugins found").is_some() || vendor_rendered(&h),
-        "the scan finished but the reopened submenu still shows nothing"
-    );
+    if effects().is_empty() {
+        assert!(h.query_by_label("No CLAP plugins found").is_some(), "the scan found no effects but the submenu omits the empty state");
+    } else {
+        assert!(vendor_rendered(&h), "the scan found effects but the reopened submenu renders no vendor");
+    }
 }
