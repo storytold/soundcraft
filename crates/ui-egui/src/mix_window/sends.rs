@@ -446,10 +446,7 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             })
         },
         |ui| {
-            for (label, format) in [
-                (crate::localization::text("new mono bus"), "mono"),
-                (crate::localization::text("new stereo bus"), "stereo"),
-            ] {
+            for (label, format) in [(crate::localization::text("new mono bus"), "mono"), (crate::localization::text("new stereo bus"), "stereo")] {
                 if ui.button(label).clicked() {
                     ui.close();
                     return Some(SendFooter::NewBus(format));
