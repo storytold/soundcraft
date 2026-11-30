@@ -148,7 +148,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.add(egui::DragValue::new(&mut app.ops.identify_meter_num).range(1..=64))
                     .accessible_name(crate::localization::text("Identify meter numerator"));
                 ui.label(crate::localization::text("/"));
-                let den = craft_ui::ComboBox::from_id_salt("identify_den").selected_text(app.ops.identify_meter_den.to_string()).show_ui(ui, |ui| {
+                let den = egui::ComboBox::from_id_salt("identify_den").selected_text(app.ops.identify_meter_den.to_string()).show_ui(ui, |ui| {
                     for d in [2u32, 4, 8, 16] {
                         ui.selectable_value(&mut app.ops.identify_meter_den, d, d.to_string());
                     }
