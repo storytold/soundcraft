@@ -938,7 +938,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Store Plugin State" => "プラグインの状態を保存",
         "Strength %" => "強さ %",
         "Stretch..." => "伸縮...",
-        "Strip" => "除去",
+        "Strip" => "ストリップ",
         "Strip Silence" => "無音部分の除去",
         "Strip Silence Rectangles" => "無音除去の矩形",
         "Sub" => "サブ",
