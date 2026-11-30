@@ -851,7 +851,7 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// command, and only after the device change has been accepted. The result is the open device:
 /// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
 /// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
-/// device runs at its default buffer), a `buffer_note` when that is not the chosen size, its
+/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the chosen size, its
 /// sample rate, and delay compensation.
 /// `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
