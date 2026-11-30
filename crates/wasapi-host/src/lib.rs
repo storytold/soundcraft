@@ -17,7 +17,9 @@
 //! the stream reports the buffer it runs at. `Initialize`'s `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`
 //! is answered by asking again with the aligned period, on a new client. Mono and stereo integer
 //! PCM is offered as a `WAVEFORMATEXTENSIBLE` and then as a stand-alone `WAVEFORMATEX`, as
-//! Microsoft's "Device Formats" asks; `Initialize` gets the form the driver took. A refused open ([`OpenError`]) says why
+//! Microsoft's "Device Formats" asks; `Initialize` gets the form the driver took. A `GetBuffer`
+//! with no packet (`AUDCLNT_E_BUFFER_ERROR`) skips that pass and is counted; any other failure
+//! stops the stream. A refused open ([`OpenError`]) says why
 //! and how to fix it; it never falls back to shared mode.
 //! Capture blocks carry `GetBuffer`'s QPC position (100 ns units, the clock cpal's
 //! `InputCallbackInfo` timestamps use) and its `SILENT` and `DATA_DISCONTINUITY` flags.
@@ -187,6 +189,28 @@ pub fn is_device_gone(hresult: u32) -> bool {
     matches!(hresult, AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
 }
 
+/// `AUDCLNT_E_BUFFER_ERROR`: in exclusive mode, `GetBuffer` had no packet to hand out this pass.
+pub const AUDCLNT_E_BUFFER_ERROR: u32 = 0x8889_0018;
+
+/// What a stream does after `IAudioCaptureClient::GetBuffer` or `IAudioRenderClient::GetBuffer`
+/// fails with `hresult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetBufferFailure {
+    /// Skip this pass and wait for the next event; the stream keeps running. Microsoft's
+    /// `GetBuffer` pages: on `AUDCLNT_E_BUFFER_ERROR` in exclusive mode "the thread consuming the
+    /// audio samples must wait for the next processing pass". The skip is counted
+    /// (`Stream::buffer_errors`, Windows).
+    NextPass,
+    /// The stream stops and says why (a device gone, a reset, a call out of order, …).
+    Stop,
+}
+
+/// How a stream treats a failed `GetBuffer`: only `AUDCLNT_E_BUFFER_ERROR` waits for the next
+/// pass; every other failure, the invalidations among them, stops the stream.
+pub fn get_buffer_failure(hresult: u32) -> GetBufferFailure {
+    if hresult == AUDCLNT_E_BUFFER_ERROR { GetBufferFailure::NextPass } else { GetBufferFailure::Stop }
+}
+
 /// One captured packet, decoded.
 #[derive(Debug)]
 pub struct CaptureBlock<'a> {
@@ -213,6 +237,26 @@ mod tests {
         assert!(is_device_gone(0x8889_0004), "AUDCLNT_E_DEVICE_INVALIDATED");
         assert!(!is_device_gone(0x8889_0008), "AUDCLNT_E_UNSUPPORTED_FORMAT");
         assert!(!is_device_gone(0x8889_000E), "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED");
+    }
+
+    /// A `GetBuffer` that had no packet this pass (`AUDCLNT_E_BUFFER_ERROR`) waits for the next
+    /// one; a device gone, invalidated resources, a pending reset, a call out of order or a
+    /// stopped audio service stop the stream.
+    #[test]
+    fn only_a_buffer_error_waits_for_the_next_pass() {
+        assert_eq!(get_buffer_failure(0x8889_0018), GetBufferFailure::NextPass, "AUDCLNT_E_BUFFER_ERROR");
+        for stop in [
+            0x8889_0004u32, // AUDCLNT_E_DEVICE_INVALIDATED
+            0x8889_0026,    // AUDCLNT_E_RESOURCES_INVALIDATED
+            0x8889_000B,    // AUDCLNT_E_BUFFER_OPERATION_PENDING
+            0x8889_0007,    // AUDCLNT_E_OUT_OF_ORDER
+            0x8889_0006,    // AUDCLNT_E_BUFFER_TOO_LARGE
+            0x8889_0016,    // AUDCLNT_E_BUFFER_SIZE_ERROR
+            0x8889_0010,    // AUDCLNT_E_SERVICE_NOT_RUNNING
+            0x8000_4003,    // E_POINTER
+        ] {
+            assert_eq!(get_buffer_failure(stop), GetBufferFailure::Stop, "{stop:#010X}");
+        }
     }
 
     /// Only a channel or rate difference between the device and mix formats is the #1942 state;

@@ -889,8 +889,9 @@ pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
 
 /// The open input as `audio.health` and `ui.audio_device` report it: the device, its rate and
 /// channels, how it opened (audio system, WASAPI mode, sample format, buffer, and on WASAPI the
-/// endpoint's device format and Windows' shared mix format), the callbacks, frames and
-/// silent-marked packets since it opened, and the last pass with its warning, if any.
+/// endpoint's device format and Windows' shared mix format), the callbacks, frames,
+/// silent-marked packets and (WASAPI Exclusive) capture passes skipped for want of a packet
+/// since it opened, and the last pass with its warning, if any.
 pub(crate) fn input_json(r: &soundcraft_playback::record::Recorder) -> Value {
     let (callbacks, frames, silent_packets) = r.counts();
     let last_pass = r.last_pass().map(|pass| {
@@ -905,6 +906,7 @@ pub(crate) fn input_json(r: &soundcraft_playback::record::Recorder) -> Value {
         "callbacks": callbacks,
         "frames": frames,
         "silent_packets": silent_packets,
+        "skipped_passes": r.skipped_passes(),
         "last_pass": last_pass,
     })
 }

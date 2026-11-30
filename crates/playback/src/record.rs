@@ -508,6 +508,17 @@ impl Recorder {
         (sh.beats.load(Ordering::Relaxed), sh.frames.load(Ordering::Relaxed), sh.silent_packets.load(Ordering::Relaxed))
     }
 
+    /// Capture passes the WASAPI Exclusive input skipped since it opened because `GetBuffer`
+    /// had no packet (`AUDCLNT_E_BUFFER_ERROR`; the packets come with the next pass); 0 for other
+    /// inputs.
+    pub fn skipped_passes(&self) -> u64 {
+        match &self._stream {
+            #[cfg(windows)]
+            Some(InputStream::Exclusive { _stream: s }) => s.buffer_errors(),
+            _ => 0,
+        }
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {

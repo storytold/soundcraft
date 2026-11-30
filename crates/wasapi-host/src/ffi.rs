@@ -3,7 +3,7 @@
 //! it holds never meet another apartment.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -11,11 +11,11 @@ use std::time::Duration;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Other, AudioClientProperties,
-    DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
+    AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Other,
+    AudioClientProperties, DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
@@ -27,7 +27,10 @@ use windows::core::{HRESULT, Interface, PCWSTR, w};
 
 use crate::format::{WaveFormat, Width, frames_to_hns, hns_to_frames};
 use crate::period::{DevicePeriod, refuses_period};
-use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, Mode, OpenError, Request, StreamError};
+use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, GetBufferFailure, Mode, OpenError, Request, StreamError, get_buffer_failure};
+
+// The pure classification in lib.rs names the same HRESULT as the windows crate.
+const _: () = assert!(AUDCLNT_E_BUFFER_ERROR.0 as u32 == crate::AUDCLNT_E_BUFFER_ERROR);
 
 /// How long a stream thread waits for the device's event before it looks at its stop flag again.
 const WAIT_MS: u32 = 200;
@@ -514,6 +517,8 @@ impl Drop for ProAudio {
 /// A running stream on its own thread. Dropping it stops the stream and waits for the thread.
 pub struct Stream {
     stop: Arc<AtomicBool>,
+    /// Passes skipped because `GetBuffer` had no packet (`AUDCLNT_E_BUFFER_ERROR`).
+    buffer_errors: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     format: WaveFormat,
     frames: u32,
@@ -543,6 +548,17 @@ impl Stream {
     pub fn stream_latency_hns(&self) -> i64 {
         self.latency_hns
     }
+
+    /// Passes the stream skipped since it opened because `GetBuffer` had no packet for them
+    /// (`AUDCLNT_E_BUFFER_ERROR`, [`crate::GetBufferFailure::NextPass`]).
+    pub fn buffer_errors(&self) -> u64 {
+        self.buffer_errors.load(Ordering::Relaxed)
+    }
+
+    /// [`Stream::buffer_errors`] so far, counting afresh from here.
+    pub fn take_buffer_errors(&self) -> u64 {
+        self.buffer_errors.swap(0, Ordering::Relaxed)
+    }
 }
 
 impl Drop for Stream {
@@ -557,22 +573,24 @@ impl Drop for Stream {
 /// Start `run` on a stream thread and wait until it has opened the stream (or failed to).
 fn spawn_stream(
     name: &str,
-    run: impl FnOnce(&AtomicBool, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
+    run: impl FnOnce(&AtomicBool, &AtomicU64, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
 ) -> Result<Stream, OpenError> {
     let (tx, rx) = sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
+    let buffer_errors = Arc::new(AtomicU64::new(0));
+    let (flag, skipped) = (Arc::clone(&stop), Arc::clone(&buffer_errors));
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             let _com = Com::init();
-            run(&flag, &|r| {
+            run(&flag, &skipped, &|r| {
                 let _ = tx.send(r);
             });
         })
         .map_err(|e| OpenError::Failed(e.to_string()))?;
     let mut stream = Stream {
         stop,
+        buffer_errors,
         thread: Some(thread),
         format: WaveFormat { channels: 0, rate: 0, sample: crate::Sample::F32, channel_mask: 0 },
         frames: 0,
@@ -604,7 +622,7 @@ where
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
-    spawn_stream("wasapi capture", move |stop, opened| {
+    spawn_stream("wasapi capture", move |stop, skipped, opened| {
         let (o, event) = match start(&id, req) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
@@ -629,9 +647,15 @@ where
             if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
                 continue;
             }
-            if let Err(e) = drain_capture(&capture, &o.format, &mut scratch, &mut on_block) {
-                on_error(stream_error(&e));
-                break;
+            match drain_capture(&capture, &o.format, &mut scratch, &mut on_block) {
+                Ok(Drained::All) => {}
+                Ok(Drained::NoPacket) => {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    on_error(stream_error(&e));
+                    break;
+                }
             }
         }
         // SAFETY: the client is initialised; stopping a stopped client is harmless.
@@ -639,22 +663,38 @@ where
     })
 }
 
-/// Hand every packet the capture client holds to `on_block`.
+/// How a capture pass ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// Every packet the client held went to the callback.
+    All,
+    /// `GetBuffer` had no packet (`AUDCLNT_E_BUFFER_ERROR`): the rest waits for the next pass.
+    NoPacket,
+}
+
+/// Hand every packet the capture client holds to `on_block`. A `GetBuffer` with no packet ends
+/// the pass ([`GetBufferFailure::NextPass`]); any other failure, and a failed `ReleaseBuffer`,
+/// is returned.
 fn drain_capture(
     capture: &IAudioCaptureClient,
     format: &WaveFormat,
     scratch: &mut [f32],
     on_block: &mut impl FnMut(&CaptureBlock<'_>),
-) -> windows::core::Result<()> {
+) -> windows::core::Result<Drained> {
     let ch = usize::from(format.channels).max(1);
     loop {
         // SAFETY: `capture` is a live capture client of a started stream.
         if unsafe { capture.GetNextPacketSize() }? == 0 {
-            return Ok(());
+            return Ok(Drained::All);
         }
         let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
         // SAFETY: every pointer is to a live local; no device position is asked for.
-        unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) }?;
+        if let Err(e) = unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) } {
+            return match get_buffer_failure(e.code().0 as u32) {
+                GetBufferFailure::NextPass => Ok(Drained::NoPacket),
+                GetBufferFailure::Stop => Err(e),
+            };
+        }
         let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
         let samples = (frames as usize * ch).min(scratch.len());
         let out = scratch.get_mut(..samples).unwrap_or_default();
@@ -687,7 +727,7 @@ where
     E: FnMut(StreamError) + Send + 'static,
 {
     let id = id.to_owned();
-    spawn_stream("wasapi render", move |stop, opened| {
+    spawn_stream("wasapi render", move |stop, skipped, opened| {
         let (o, event) = match start(&id, req) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
@@ -724,17 +764,25 @@ where
                     return Ok(());
                 }
                 let out = scratch.get_mut(..n as usize * ch).unwrap_or_default();
-                // SAFETY: `n` frames are asked for (at most the buffer), written within their
-                // size and released at once.
-                unsafe {
-                    render.GetBuffer(n).and_then(|p| {
-                        fill(out, ch);
-                        if !p.is_null() {
-                            o.format.encode(out, std::slice::from_raw_parts_mut(p, n as usize * o.format.block_align()));
-                        }
-                        render.ReleaseBuffer(n, 0)
-                    })
+                // SAFETY: `n` frames are asked for (at most the buffer).
+                let p = match unsafe { render.GetBuffer(n) } {
+                    Ok(p) => p,
+                    // No packet this pass: nothing was handed out, so nothing is released; the
+                    // next event brings the next one.
+                    Err(e) if get_buffer_failure(e.code().0 as u32) == GetBufferFailure::NextPass => {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                fill(out, ch);
+                if !p.is_null() {
+                    // SAFETY: GetBuffer handed out `n` frames of `block_align` bytes at `p`, valid
+                    // until ReleaseBuffer below; they are written within their size.
+                    o.format.encode(out, unsafe { std::slice::from_raw_parts_mut(p, n as usize * o.format.block_align()) });
                 }
+                // SAFETY: releases exactly the packet GetBuffer handed out.
+                unsafe { render.ReleaseBuffer(n, 0) }
             });
             if let Err(e) = done {
                 on_error(stream_error(&e));

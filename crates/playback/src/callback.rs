@@ -32,7 +32,8 @@ pub(crate) struct Fault {
 pub struct AudioHealth {
     /// Device callbacks (none for the silent clock).
     pub callbacks: u64,
-    /// Underruns (dropouts) the device reported.
+    /// Underruns (dropouts) the device reported; in WASAPI Exclusive mode also render passes
+    /// skipped because the device had no buffer for them (`AUDCLNT_E_BUFFER_ERROR`).
     pub xruns: u64,
     /// Callbacks that overran their buffer period. Not every one is an audible gap, and the
     /// device may report the same overrun as an xrun too (CoreAudio does).

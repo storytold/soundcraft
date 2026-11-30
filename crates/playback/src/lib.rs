@@ -208,6 +208,27 @@ enum OutputStream {
     },
 }
 
+impl OutputStream {
+    /// Render passes the WASAPI Exclusive stream skipped because `GetBuffer` had no packet
+    /// (`AUDCLNT_E_BUFFER_ERROR`), counted afresh from here when `take`; 0 for other streams.
+    fn skipped_passes(&self, take: bool) -> u64 {
+        match self {
+            OutputStream::Cpal { .. } => {
+                let _ = take;
+                0
+            }
+            #[cfg(windows)]
+            OutputStream::Exclusive { _stream: s } => {
+                if take {
+                    s.take_buffer_errors()
+                } else {
+                    s.buffer_errors()
+                }
+            }
+        }
+    }
+}
+
 impl Player {
     /// Open the default output device. Never fails: without a device it runs a silent clock.
     pub fn new(session: Arc<Session>) -> Player {
@@ -239,15 +260,20 @@ impl Player {
 
     /// How the realtime path has kept up since the output opened or the last
     /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
-    /// worst callback load.
+    /// worst callback load. A WASAPI Exclusive render pass skipped because the device had no
+    /// buffer for it counts as an underrun.
     pub fn health(&self) -> AudioHealth {
-        self.fault.health()
+        let mut h = self.fault.health();
+        h.xruns += self._stream.as_ref().map_or(0, |s| s.skipped_passes(false));
+        h
     }
 
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
-        self.fault.take_health()
+        let mut h = self.fault.take_health();
+        h.xruns += self._stream.as_ref().map_or(0, |s| s.skipped_passes(true));
+        h
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
