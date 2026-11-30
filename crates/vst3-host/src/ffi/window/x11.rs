@@ -168,7 +168,7 @@ pub fn fit_client_at(_window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
     (w, h)
 }
 
-/// A host window's position and size — `(x, y, w, h)` as [`resize_at`] takes them (`window`
+/// A host window's root position and size — `(x, y, w, h)` as [`resize_at`] takes them (`window`
 /// from [`HostWindow::raw`]); main thread only. X11 host windows have no inner chrome, so the
 /// window's geometry is its client size. `None` without a display or for a dead window.
 pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
@@ -178,7 +178,8 @@ pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
         return None;
     }
     let g = xc.conn.get_geometry(id).ok()?.reply().ok()?;
-    Some((i32::from(g.x), i32::from(g.y), f64::from(g.width), f64::from(g.height)))
+    let root = xc.conn.translate_coordinates(id, xc.root, 0, 0).ok()?.reply().ok()?;
+    Some((i32::from(root.dst_x), i32::from(root.dst_y), f64::from(g.width), f64::from(g.height)))
 }
 
 /// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.
