@@ -38,8 +38,8 @@ pub struct OpsState {
     pub identify_beats: u32,
     pub identify_meter_num: u32,
     pub identify_meter_den: u32,
-    /// The selection start the meter fields were last read from (they follow the selection).
-    pub identify_meter_sel: Option<i64>,
+    /// The selection start and session meter the meter fields were last read from.
+    pub identify_meter_sel: Option<(i64, u32, u32)>,
 }
 
 impl Default for OpsState {
@@ -127,17 +127,16 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             });
             ui.separator();
             // The meter fields mirror the meter at the selection start (on open and whenever
-            // the selection moves), so untouched controls send the meter already there and
-            // Set Tempo writes no redundant meter event.
+            // the selection or that meter changes), so untouched controls send the meter already
+            // there and Set Tempo writes no redundant meter event.
             let sel_start = app.engine.session().edit.selection.start;
-            if app.ops.identify_meter_sel != Some(sel_start) {
+            let (meter_num, meter_den) = {
                 let s = app.engine.session();
                 let t0 = s.tempo.samples_to_ticks(sel_start.max(0), s.sample_rate);
                 let m = s.tempo.meter_at_tick(t0);
-                app.ops.identify_meter_num = m.numerator;
-                app.ops.identify_meter_den = m.denominator;
-                app.ops.identify_meter_sel = Some(sel_start);
-            }
+                (m.numerator, m.denominator)
+            };
+            sync_identify_meter_fields(&mut app.ops, sel_start, meter_num, meter_den);
             ui.horizontal(|ui| {
                 ui.label(crate::localization::text("Identify Beat: selection is"));
                 ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(0..=999))
@@ -174,6 +173,17 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
     app.ui.show_beat_detective = open;
+}
+
+/// Reload the Identify Beat meter only when the selection start or the session meter there
+/// changes; otherwise a user's edits survive frames and closing/reopening the window.
+fn sync_identify_meter_fields(ops: &mut OpsState, sel_start: i64, meter_num: u32, meter_den: u32) {
+    let key = (sel_start, meter_num, meter_den);
+    if ops.identify_meter_sel != Some(key) {
+        ops.identify_meter_num = meter_num;
+        ops.identify_meter_den = meter_den;
+        ops.identify_meter_sel = Some(key);
+    }
 }
 
 /// Command the Tempo Operations Apply button sends. Stretch uses `factor = start / end`
@@ -438,6 +448,24 @@ fn rtp_form_values(s: &soundcraft_model::Session, targets: &[soundcraft_model::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identify_meter_fields_follow_a_meter_change_at_the_same_selection() {
+        let mut ops = OpsState::default();
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+
+        // Same selection and session meter: an edit is kept, including across close/reopen.
+        ops.identify_meter_num = 5;
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (5, 8));
+
+        // A meter edit or undo at the unchanged selection still refreshes the controls.
+        sync_identify_meter_fields(&mut ops, 48_000, 7, 4);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (7, 4));
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+    }
 
     #[test]
     fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
