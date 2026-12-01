@@ -18,9 +18,24 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
+    rebind_streams(e.session_mut(), &p);
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
+}
+
+fn rebind_streams(s: &mut Session, saved: &Path) {
+    let rate = s.sample_rate.hz();
+    let mut files = DecodedFiles::new();
+    for src in s.sources.clone() {
+        if !s.pool.get(src.id).is_some_and(|a| soundcraft_mix::streamed(a).is_some()) {
+            continue;
+        }
+        let Ok(abs) = stored_path(&src.path, saved) else { continue };
+        if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
+            s.pool.insert(src.id, audio);
+        }
+    }
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
@@ -394,6 +409,38 @@ mod save_tests {
         let err = e.execute("track.split_into_mono", &json!({"tracks": ids})).unwrap_err().to_string();
         assert!(err.contains("too much audio"), "{err}");
         assert_eq!((e.session().tracks.len(), e.session().sources.len()), (tracks, sources));
+    }
+    #[test]
+    fn a_bounce_fails_when_a_streamed_block_cannot_be_read() {
+        let dir = Scratch::new("stream-bounce");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let e = reopen(&path);
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let out = dir.0.join("bounce.wav");
+        let r = Range::new(0, frames as i64);
+        let bounce = crate::io::Bounce::new(e.session_arc(), &out, r, &craft_audio::EncodeOptions::default(), None, false, false).unwrap();
+        let err = bounce.run().unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+    }
+    #[test]
+    fn save_as_moves_a_streamed_take_to_the_saved_copy() {
+        let dir = Scratch::new("stream-save-as");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let decoded = reopen(&path);
+        let range = Range::new(0, frames as i64);
+        let want = soundcraft_mix::render_range(decoded.session(), range, 1_024);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &moved).unwrap();
+        let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+        assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
+        std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
+        assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
     }
     #[test]
     fn saving_never_replaces_audio_of_another_session() {

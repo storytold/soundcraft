@@ -338,6 +338,7 @@ pub struct Bounce {
     /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
+    reads: u64,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -394,6 +395,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let reads = soundcraft_mix::read_failures(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -412,6 +414,7 @@ impl Bounce {
             meter,
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
+            reads,
         })
     }
 
@@ -439,6 +442,9 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
+                    if soundcraft_mix::read_failures(&self.session) > self.reads {
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                    }
                     fill(&mut self.block, chunk, n, self.fold, self.gain);
                     self.done += n;
                     if !self.measuring {
@@ -648,7 +654,11 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
+        let reads = soundcraft_mix::read_failures(s);
         let audio = soundcraft_mix::render_clips(s, t, c.range());
+        if soundcraft_mix::read_failures(s) > reads {
+            return Err(EngineError::Io(format!("{}: a streamed source could not be read", c.name)));
+        }
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
