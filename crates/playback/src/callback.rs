@@ -509,7 +509,7 @@ impl AudioState {
             feed,
             pos: pass.pos,
             lag,
-            floor: self.heard_from,
+            floor: pass.floor,
             looped: pass.looped,
             wraps: std::mem::take(&mut self.midi_wraps),
             running: pass.running,
@@ -746,6 +746,7 @@ impl AudioState {
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
             looped: self.looped,
+            floor: self.heard_from,
         };
         #[cfg(test)]
         if let Some(hook) = &mut self.before_capture {
@@ -876,6 +877,10 @@ struct Pass {
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,
+    /// The first position heard since the transport started or moved, at the start of the
+    /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
+    /// pass is where the next pass starts, not this one.
+    floor: Samples,
 }
 
 /// Writes one callback's MIDI into the take: gives each entry its timeline position and says

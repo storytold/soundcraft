@@ -2186,3 +2186,62 @@ fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_roun
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 2048 - 480)], "not moved up to where playback began: {rec:?}");
 }
+
+/// Runs a callback in which, after the MIDI queue was read, a key goes down 3 ms before the
+/// commands are read, and the UI moves the playhead to `to` and ends the record pass: both
+/// commands reach this one callback. Returns the take and the pass.
+fn a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(
+    st: &mut AudioState,
+    tx: &std::sync::mpsc::Sender<Cmd>,
+    feed: &Arc<midi::MidiFeed>,
+    to: Samples,
+) -> (Vec<midi::RecordedMidi>, u64) {
+    let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (f, tx2, e) = (Arc::clone(feed), tx.clone(), Arc::clone(&ended));
+    st.before_commands = Some(Box::new(move || {
+        if e.load(Ordering::Relaxed) == 0 {
+            f.set_clock(2_000);
+            f.receive(0, &[0x90, 60, 100]);
+            f.set_clock(5_000);
+            let pass = f.end_pass();
+            e.store(pass, Ordering::Relaxed);
+            let _ = tx2.send(Cmd::Locate(to));
+            let _ = tx2.send(Cmd::Recording(false, pass));
+        }
+    }));
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    st.before_commands = None;
+    let pass = ended.load(Ordering::Relaxed);
+    assert!(pass != 0 && feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    (rec, pass)
+}
+
+#[test]
+fn a_move_read_with_the_end_of_a_pass_does_not_move_what_the_pass_recorded() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // The callback renders from 1024; the key went down 3 ms (144 frames) before it read its
+    // commands. The move to 48 000 is the next pass's floor, not this one's.
+    let (rec, _) = a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, 48_000);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
+}
+
+#[test]
+fn a_move_read_with_the_end_of_a_loop_pass_does_not_move_where_the_pass_stopped() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    let (rec, pass) = a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, 6_000);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
+    assert_eq!(feed.stopped_at(pass), Some(1024), "where the pass stopped, not where the playhead moved to");
+}
