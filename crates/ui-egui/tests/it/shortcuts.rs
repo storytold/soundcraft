@@ -195,7 +195,7 @@ fn the_piano_roll_keeps_the_plain_arrows() {
 }
 
 /// The MIDI editor open behind another tab has no piano roll on screen: the panel in front of it takes no
-/// arrows, so they centre the Edit window there as anywhere else.
+/// arrows, so they centre the Edit window on the locators there as anywhere else.
 #[test]
 fn a_midi_editor_behind_another_tab_leaves_the_arrows_to_the_edit_window() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -217,11 +217,14 @@ fn a_midi_editor_behind_another_tab_leaves_the_arrows_to_the_edit_window() {
     assert!(app.ui.show_midi_editor, "the MIDI editor is still open");
     assert_ne!(app.ui.docking.layout().panel_state(&soundcraft_ui_egui::docking::Panel::Midi), craft_behavior::dock::PanelState::Front);
     app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(body.center())]);
+    // L at the clip's start (#1969: Left centres on L), and the clip selected as before.
+    app.run("edit.select", json!({"start": clip.start})).unwrap();
+    app.run("edit.left_locator_at_playhead", json!({})).unwrap();
     app.run("edit.select", json!({"clips": [clip_id.0]})).unwrap();
 
     app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
     let (x, middle) = x_and_middle(&app, clip.start);
-    assert!((x - middle).abs() < 1.0, "Left: the clip start at {x}, the middle at {middle}");
+    assert!((x - middle).abs() < 1.0, "Left: L at {x}, the middle at {middle}");
 }
 
 /// #1627: the MIDI editor open behind another tab isn't drawn, so its key handler doesn't run and
