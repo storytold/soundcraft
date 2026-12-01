@@ -1956,6 +1956,53 @@ fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
     assert_eq!(latency.get(), Some(std::time::Duration::ZERO), "zero is a report");
 }
 
+/// What cpal 0.18 reports as WASAPI's output latency (#1893, TASCAM Model 12, shared mode, 480-frame
+/// period): 2250 to 2650 frames at 48 kHz, a different figure each launch and each buffer asked for.
+fn wasapi_like_reports() -> impl Iterator<Item = Option<std::time::Duration>> {
+    [2_310u64, 2_655, 2_250, 2_620, 2_380, 2_480].into_iter().map(|frames| Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)))
+}
+
+#[test]
+fn a_wasapi_output_report_is_not_taken_as_the_output_latency() {
+    // cpal's WASAPI playback time is the frames written less the device position, which is
+    // already the sample at the speakers, plus the stream latency again: not the time to when a
+    // frame is heard, and not the same from one launch to the next.
+    let latency = OutputLatency::default();
+    for report in wasapi_like_reports() {
+        latency.observe(OutputLatency::report_of(Some("WASAPI"), report));
+    }
+    assert_eq!(latency.get(), None, "WASAPI's report is not a measurement: shown as not reported, and MIDI is not shifted");
+    // A stream whose audio system is not known is not shifted either.
+    latency.observe(OutputLatency::report_of(None, Some(std::time::Duration::from_millis(10))));
+    assert_eq!(latency.get(), None);
+    // Core Audio and ASIO report the time to the speakers (the driver's own figures).
+    for host in ["CoreAudio", "ASIO"] {
+        let latency = OutputLatency::default();
+        latency.observe(OutputLatency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))));
+        assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "{host}");
+    }
+}
+
+#[test]
+fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
+    // The rendered position less the event's age, as before #1893: the report changes nothing.
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    let mut reports = wasapi_like_reports();
+    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96]);
+}
+
 /// [`keyboard_session`] whose output stream has reported `frames` of output latency at 48 kHz
 /// (from a callback to when its first frame is heard), with the feed's clock standing at 1 ms.
 fn latent_keyboard_session(frames: u64) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>) {

@@ -63,6 +63,7 @@ where
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    let host = device.id().ok().map(|id| id.host().name());
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     device.build_output_stream(
@@ -70,7 +71,7 @@ where
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
             let t = info.timestamp();
-            guard.output_latency.observe(t.playback.checked_duration_since(t.callback));
+            guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {
