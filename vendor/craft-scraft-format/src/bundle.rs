@@ -47,6 +47,7 @@ pub fn write_bundle(session: &Session, limits: BundleLimits) -> Result<(Vec<u8>,
     let mut fresh = session.clone();
     let mut zip = Writer::new();
     let mut names = HashSet::new();
+    let mut next_suffix = HashMap::new();
     let mut count = 0usize;
     let mut total = 0u64;
 
@@ -56,10 +57,15 @@ pub fn write_bundle(session: &Session, limits: BundleLimits) -> Result<(Vec<u8>,
             .map_err(|e| BundleError::Audio(e.to_string()))?;
         let base = sanitize_name(&source.name);
         let mut target = format!("Audio Files/{base}.wav");
-        let mut suffix = 1usize;
-        while names.contains(&target) && suffix <= 9_999 {
-            target = format!("Audio Files/{base}_{suffix:02}.wav");
-            suffix += 1;
+        if names.contains(&target) {
+            let suffix = next_suffix.entry(base.clone()).or_insert(1usize);
+            loop {
+                target = format!("Audio Files/{base}_{suffix:02}.wav");
+                *suffix += 1;
+                if !names.contains(&target) {
+                    break;
+                }
+            }
         }
         account(&mut count, &mut total, bytes.len(), limits)?;
         zip.add(&target, &bytes, Compression::Stored).map_err(|e| BundleError::Invalid(e.to_string()))?;

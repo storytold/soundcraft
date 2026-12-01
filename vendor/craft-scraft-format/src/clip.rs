@@ -374,7 +374,7 @@ fn env_value(env: &[(Samples, f32)], at: Samples) -> f32 {
                 Some((pt, pv)) if t > pt => {
                     let elapsed = i128::from(at).saturating_sub(i128::from(pt));
                     let span = i128::from(t).saturating_sub(i128::from(pt));
-                    pv + (v - pv) * (elapsed as f32 / span as f32)
+                    (f64::from(pv) + (f64::from(v) - f64::from(pv)) * (elapsed as f64 / span as f64)) as f32
                 }
                 _ => v,
             };
@@ -485,6 +485,7 @@ mod tests {
         let mut c = Clip::audio(ClipId(1), "a", SourceId(1), 0, 0, 1000);
         c.gain_env = vec![(0, 0.0), (1000, -20.0)];
         assert!((c.gain_at(500) - db_to_gain(-10.0)).abs() < 1e-4);
+        assert_eq!(env_value(&[(0, -f32::MAX), (2, f32::MAX)], 1), 0.0);
     }
 
     #[test]

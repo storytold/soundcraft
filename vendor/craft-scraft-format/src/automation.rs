@@ -200,18 +200,19 @@ impl AutomationLane {
         if end <= start {
             return;
         }
-        let before = self.value_at(start.saturating_sub(1), default);
-        let after = self.value_at(end, default);
+        let before = start.checked_sub(1).map(|at| (at, self.value_at(at, default)));
+        let after = end.checked_add(1).map(|at| (at, self.value_at(at, default)));
         self.clear_range(start, end.saturating_add(1));
-        if start > 0 {
-            self.set_point(start - 1, before);
+        if let Some((at, value)) = before {
+            self.set_point(at, value);
         }
         self.set_point(start, value);
         self.set_point(end, value);
-        let anchor = end.saturating_add(1);
         // A real breakpoint already at `end + 1` keeps its own value.
-        if self.points.binary_search_by(|p| p.at.cmp(&anchor)).is_err() {
-            self.set_point(anchor, after);
+        if let Some((at, restore)) = after
+            && self.points.binary_search_by(|p| p.at.cmp(&at)).is_err()
+        {
+            self.set_point(at, restore);
         }
     }
 
@@ -228,11 +229,11 @@ impl AutomationLane {
         let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
         for i in 1..self.points.len() - 1 {
             let (Some(a), Some(b), Some(c)) = (self.points.get(last), self.points.get(i), self.points.get(i + 1)) else { continue };
-            let dt = b.at.saturating_sub(a.at) as f64;
+            let dt = (i128::from(b.at) - i128::from(a.at)) as f64;
             let rise = f64::from(b.value) - f64::from(a.value);
             lo = lo.max((rise - tolerance) / dt);
             hi = hi.min((rise + tolerance) / dt);
-            let slope = (f64::from(c.value) - f64::from(a.value)) / c.at.saturating_sub(a.at) as f64;
+            let slope = (f64::from(c.value) - f64::from(a.value)) / (i128::from(c.at) - i128::from(a.at)) as f64;
             if (lo..=hi).contains(&slope) {
                 if let Some(k) = keep.get_mut(i) {
                     *k = false;
@@ -336,6 +337,19 @@ mod tests {
     }
 
     #[test]
+    fn writing_before_zero_preserves_both_sides_of_a_ramp() {
+        let mut lane = AutomationLane::new(AutoParam::Volume);
+        lane.set_point(-20, -40.0);
+        lane.set_point(20, 0.0);
+        let original = lane.clone();
+        lane.write_range(-8, -2, -60.0, 0.0);
+        for sample in -20..=20 {
+            let expected = if (-8..=-2).contains(&sample) { -60.0 } else { original.value_at(sample, 0.0) };
+            assert_eq!(lane.value_at(sample, 0.0), expected);
+        }
+    }
+
+    #[test]
     fn thin_removes_collinear() {
         let mut l = AutomationLane::new(AutoParam::Volume);
         for i in 0..=10 {
@@ -343,6 +357,15 @@ mod tests {
         }
         assert_eq!(l.thin(0.01), 9);
         assert_eq!(l.points.len(), 2);
+    }
+
+    #[test]
+    fn thin_handles_the_full_signed_time_range() {
+        let mut lane = AutomationLane::new(AutoParam::Volume);
+        for at in [i64::MIN, 0, i64::MAX] {
+            lane.set_point(at, -4.0);
+        }
+        assert_eq!(lane.thin(0.0), 1);
     }
 
     #[test]

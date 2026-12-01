@@ -83,6 +83,12 @@ pub fn write_session_named(session: &Session, name: &str, limit: u64) -> Result<
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             let remaining = self.1.saturating_sub(u64::try_from(self.0.len()).unwrap_or(u64::MAX));
             let count = usize::try_from(remaining).unwrap_or(usize::MAX).min(bytes.len());
+            let needed = self.0.len().checked_add(count).ok_or_else(|| std::io::Error::other("session exceeds addressable memory"))?;
+            if needed > self.0.capacity() {
+                let limit = usize::try_from(self.1).unwrap_or(usize::MAX);
+                let target = self.0.capacity().saturating_mul(2).min(limit).max(needed);
+                self.0.try_reserve_exact(target - self.0.len()).map_err(std::io::Error::other)?;
+            }
             self.0.extend_from_slice(&bytes[..count]);
             self.2 |= count < bytes.len();
             Ok(count)
