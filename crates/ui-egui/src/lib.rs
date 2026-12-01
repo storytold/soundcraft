@@ -32,8 +32,6 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
-#[cfg(not(target_arch = "wasm32"))]
-mod wingman;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -42,6 +40,8 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+#[cfg(not(target_arch = "wasm32"))]
+mod wingman;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
