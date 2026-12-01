@@ -182,8 +182,8 @@ fn one_frame_request_reads_a_bounded_amount_of_samples() {
     }
     let src = Arc::new(PaddedSource { bytes, len: 3 << 30, largest: AtomicUsize::new(0), reads: AtomicUsize::new(0) });
     let mut m = Movie::open_source(src.clone()).unwrap();
-    assert_eq!(m.max_request_bytes, 2 << 30);
-    m.max_request_bytes = 64 * SAMPLE_BYTES as usize;
+    assert_eq!(m.max_request_bytes(), 2 << 30);
+    m.request_bytes_override = Some(64 * SAMPLE_BYTES as usize);
     src.reads.store(0, Ordering::Relaxed); // Don't count reads made when opening the movie.
     let r = m.frame(64);
     assert!(matches!(&r, Err(VideoError::Decode(e)) if e.contains("needs more than 2048 MiB of samples")), "{r:?}");

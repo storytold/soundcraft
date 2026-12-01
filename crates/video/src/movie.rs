@@ -148,7 +148,7 @@ pub struct Movie {
     pub decoded: u64,
     /// Unit tests can shrink the workload without bypassing the request guard.
     #[cfg(test)]
-    pub(crate) max_request_bytes: usize,
+    pub(crate) request_bytes_override: Option<usize>,
 }
 
 impl std::fmt::Debug for Movie {
@@ -287,7 +287,7 @@ impl Movie {
             thumbs: Lru::new(256),
             decoded: 0,
             #[cfg(test)]
-            max_request_bytes: Self::MAX_REQUEST_BYTES,
+            request_bytes_override: None,
         })
     }
 
@@ -488,6 +488,15 @@ impl Movie {
     /// at most 16, so a stream that produces nothing for this long will produce nothing.
     const MAX_SAMPLES_WITHOUT_PICTURE: usize = 256;
 
+    /// The request budget: [`Self::MAX_REQUEST_BYTES`], or a smaller one a unit test sets.
+    pub(crate) fn max_request_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = self.request_bytes_override {
+            return bytes;
+        }
+        Self::MAX_REQUEST_BYTES
+    }
+
     fn decode_h264(&mut self, index: usize) -> Result<Arc<Frame>> {
         let Codec::H264 { avcc } = &self.codec else { return Err(VideoError::Unsupported("not H.264".into())) };
         let target = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
@@ -503,10 +512,7 @@ impl Movie {
         }
         let total = self.order.len();
         let mut last_err: Option<String> = None;
-        #[cfg(not(test))]
-        let max_request_bytes = Self::MAX_REQUEST_BYTES;
-        #[cfg(test)]
-        let max_request_bytes = self.max_request_bytes;
+        let max_request_bytes = self.max_request_bytes();
         let (mut fed, mut without_picture) = (0usize, 0usize);
         // Bounded: each iteration feeds one sample, or flushes once at the end.
         for _ in 0..=total.saturating_add(1) {
