@@ -146,6 +146,9 @@ pub struct Movie {
     thumbs: Lru<(usize, u32)>,
     /// Decoded frames since open (statistics for tests and the UI).
     pub decoded: u64,
+    /// Unit tests can shrink the workload without bypassing the request guard.
+    #[cfg(test)]
+    pub(crate) max_request_bytes: usize,
 }
 
 impl std::fmt::Debug for Movie {
@@ -270,7 +273,22 @@ impl Movie {
             has_audio,
             quicktime: mp4.is_quicktime,
         };
-        Ok(Movie { src, mp4, track, info, codec, order, rank, times, h264: None, cache: Lru::new(12), thumbs: Lru::new(256), decoded: 0 })
+        Ok(Movie {
+            src,
+            mp4,
+            track,
+            info,
+            codec,
+            order,
+            rank,
+            times,
+            h264: None,
+            cache: Lru::new(12),
+            thumbs: Lru::new(256),
+            decoded: 0,
+            #[cfg(test)]
+            max_request_bytes: Self::MAX_REQUEST_BYTES,
+        })
     }
 
     pub fn info(&self) -> &MovieInfo {
@@ -485,6 +503,10 @@ impl Movie {
         }
         let total = self.order.len();
         let mut last_err: Option<String> = None;
+        #[cfg(not(test))]
+        let max_request_bytes = Self::MAX_REQUEST_BYTES;
+        #[cfg(test)]
+        let max_request_bytes = self.max_request_bytes;
         let (mut fed, mut without_picture) = (0usize, 0usize);
         // Bounded: each iteration feeds one sample, or flushes once at the end.
         for _ in 0..=total.saturating_add(1) {
@@ -502,7 +524,7 @@ impl Movie {
                 let pts = self.rank.get(s).copied().unwrap_or(0) as i64;
                 // The declared size is checked before the read allocates it. An error leaves no decoder
                 // behind that has stepped past this sample: the next request starts from its keyframe.
-                if fed.saturating_add(self.declared_size(s)) > Self::MAX_REQUEST_BYTES {
+                if fed.saturating_add(self.declared_size(s)) > max_request_bytes {
                     self.h264 = None;
                     return Err(VideoError::Decode(format!("frame {index} needs more than {} MiB of samples", Self::MAX_REQUEST_BYTES >> 20)));
                 }
