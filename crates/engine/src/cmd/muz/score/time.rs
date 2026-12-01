@@ -29,8 +29,8 @@ impl Rat {
         if frac.len() > 15 {
             return Err(err());
         }
-        let digits: i64 = format!("{whole}{frac}").parse().map_err(|_| err())?;
-        Self::new(digits.into(), 10_i128.pow(frac.len() as u32))
+        let digits: i128 = format!("{whole}{frac}").parse().map_err(|_| err())?;
+        Self::new(digits, 10_i128.pow(frac.len() as u32))
     }
     pub fn add(self, v: Self) -> Result<Self, String> {
         let n = (i128::from(self.0) * i128::from(v.1)).checked_add(i128::from(v.0) * i128::from(self.1)).ok_or("score time overflow")?;
@@ -40,7 +40,8 @@ impl Rat {
         Self::new(-i128::from(self.0), self.1.into())
     }
     pub fn sub(self, v: Self) -> Result<Self, String> {
-        self.add(v.neg()?)
+        let n = i128::from(self.0) * i128::from(v.1) - i128::from(v.0) * i128::from(self.1);
+        Self::new(n, i128::from(self.1) * i128::from(v.1))
     }
     pub fn mul(self, v: Self) -> Result<Self, String> {
         Self::new(i128::from(self.0) * i128::from(v.0), i128::from(self.1) * i128::from(v.1))

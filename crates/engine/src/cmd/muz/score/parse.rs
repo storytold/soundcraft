@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, rc::Rc};
 #[derive(Clone, Debug, PartialEq)]
 enum Kind<'a> {
     Id(&'a str),
-    Num(&'a str),
+    Num(Rat, bool),
     Str(String),
     P(char),
     Pair(&'a str),
@@ -19,6 +19,17 @@ fn where_at(s: &str, at: usize, msg: impl std::fmt::Display) -> String {
     let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
     let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
     format!("{line}:{col}: {msg}")
+}
+fn number(raw: &str) -> Res<(Rat, bool)> {
+    let end = raw.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(raw.len());
+    let x = Rat::parse(&raw[..end])?;
+    match &raw[end..] {
+        "" => Ok((x, false)),
+        "b" => Ok((x, true)),
+        "bar" | "bars" => Ok((x.mul(Rat::int(4))?, true)),
+        "%" => Ok((x.div(Rat::int(100))?, false)),
+        unit => Err(format!("unsupported unit: {unit}")),
+    }
 }
 fn lex(s: &str) -> Res<Vec<Tok<'_>>> {
     let b = s.as_bytes();
@@ -72,7 +83,8 @@ fn lex(s: &str) -> Res<Vec<Tok<'_>>> {
             if b.get(i) == Some(&b'%') {
                 i += 1
             }
-            Kind::Num(&s[at..i])
+            let (value, beats) = number(&s[at..i]).map_err(|e| where_at(s, at, e))?;
+            Kind::Num(value, beats)
         } else if c == b'"' || c == b'\'' {
             i += 1;
             let mut value = String::new();
@@ -266,17 +278,7 @@ impl<'a> Parser<'a> {
                     Node::Name(id)
                 }
             }
-            Kind::Num(raw) => {
-                let end = raw.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(raw.len());
-                let x = Rat::parse(&raw[..end])?;
-                Node::Literal(match &raw[end..] {
-                    "" => Val::Num(x, false),
-                    "b" => Val::Num(x, true),
-                    "bar" | "bars" => Val::Num(x.mul(Rat::int(4))?, true),
-                    "%" => Val::Num(x.div(Rat::int(100))?, false),
-                    u => return Err(format!("unsupported unit: {u}")),
-                })
-            }
+            Kind::Num(value, beats) => Node::Literal(Val::Num(value, beats)),
             Kind::Str(s) => Node::Literal(Val::Str(s.into())),
             Kind::P('(') => {
                 let (_, v) = self.expr(d + 1, 0)?;

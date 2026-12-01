@@ -129,17 +129,26 @@ fn duration(s: &str) -> Res<Rat> {
     }
     positive(base.mul(Rat::new((2i128 << dots) - 1, 1i128 << dots)?)?)
 }
-fn phrase(mut text: &str) -> Res<Pattern> {
+fn phrase(mut text: &str, budget: &mut Budget) -> Res<Pattern> {
+    // Reused strings of whitespace or bar separators still take time to scan.
+    budget.spend(text.len().div_ceil(64))?;
     let mut pat = Pattern::default();
     loop {
         text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
         if text.is_empty() {
             break;
         }
+        budget.spend(1)?;
         let pitches;
         if let Some(rest) = text.strip_prefix('[') {
             let (chord, end) = rest.split_once(']').ok_or("unclosed phrase chord")?;
-            pitches = chord.split_whitespace().map(pitch).collect::<Res<Vec<_>>>()?;
+            pitches = chord
+                .split_whitespace()
+                .map(|name| {
+                    budget.spend(1)?;
+                    pitch(name)
+                })
+                .collect::<Res<Vec<_>>>()?;
             if pitches.is_empty() {
                 return Err("empty chord".into());
             }
@@ -190,7 +199,7 @@ impl Budget {
     }
     fn call(&mut self, name: &str, args: &[Val]) -> Res<Val> {
         let val = match (name, args) {
-            ("phrase", [s]) => phrase(s.text()?)?,
+            ("phrase", [s]) => phrase(s.text()?, self)?,
             ("rest", [time]) => {
                 let span = time.beats()?;
                 span.ticks()?;
@@ -320,7 +329,9 @@ impl Budget {
                     if n.at.lt(hi) && lo.lt(end) {
                         let start = if n.at.lt(lo) { lo } else { n.at };
                         let stop = if hi.lt(end) { hi } else { end };
-                        notes.push(Tone { at: start.sub(lo)?, len: stop.sub(start)?, ..n });
+                        if start.lt(stop) {
+                            notes.push(Tone { at: start.sub(lo)?, len: stop.sub(start)?, ..n });
+                        }
                     }
                 }
                 out.notes = notes;

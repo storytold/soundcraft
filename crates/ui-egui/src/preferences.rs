@@ -171,6 +171,7 @@ struct PreferencesDraft {
     undo_levels: usize,
     sends_default: SendsDefault,
     show_wingman_pane: bool,
+    show_wingman_pane_edited: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
@@ -186,6 +187,7 @@ impl PreferencesDraft {
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
             show_wingman_pane: app.ui.show_wingman_pane,
+            show_wingman_pane_edited: false,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
@@ -195,6 +197,9 @@ impl PreferencesDraft {
 
     /// Pulls in scripted setting changes while retaining fields edited in this window.
     fn sync_unedited_from_live(&mut self, app: &SoundApp) {
+        if !self.show_wingman_pane_edited {
+            self.show_wingman_pane = app.ui.show_wingman_pane;
+        }
         if !self.theme_edited {
             self.theme = app.ui.theme;
         }
@@ -211,6 +216,7 @@ impl PreferencesDraft {
 
     /// Remembers which values the user changed during the current UI frame.
     fn remember_user_edits(&mut self, before: Self) {
+        self.show_wingman_pane_edited |= self.show_wingman_pane != before.show_wingman_pane;
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
@@ -1272,12 +1278,19 @@ mod tests {
         draft.remember_user_edits(before);
 
         app.ui.theme = ThemeMode::System;
+        app.ui.show_wingman_pane = true;
         app.ui.reduce_visual_effects = ReduceVisualEffects::Always;
         app.ui.undo_levels = 17;
         app.ui.sends_default = SendsDefault::Unity;
         draft.sync_unedited_from_live(&app);
 
         assert_eq!(draft.theme, ThemeMode::Light);
+        assert!(draft.show_wingman_pane);
+        let before = draft;
+        draft.show_wingman_pane = false;
+        draft.remember_user_edits(before);
+        draft.sync_unedited_from_live(&app);
+        assert!(!draft.show_wingman_pane);
         assert_eq!(draft.reduce_visual_effects, ReduceVisualEffects::Always);
         assert_eq!(draft.undo_levels, 17);
         assert_eq!(draft.sends_default, SendsDefault::Unity);

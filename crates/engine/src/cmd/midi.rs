@@ -92,9 +92,9 @@ fn add_phrase(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.add_phrase";
     let id = clip_id(p, CMD)?;
     let s = e.session();
-    let (_, clip) = s.find_clip(id).ok_or_else(|| bad(CMD, "no such clip"))?;
-    if !matches!(&clip.content, ClipContent::Midi { .. }) || clip.edit_locked || clip.time_locked {
-        return Err(bad(CMD, "an unlocked MIDI clip is required"));
+    let (track, clip) = s.find_clip(id).ok_or_else(|| bad(CMD, "no such clip"))?;
+    if !matches!(&clip.content, ClipContent::Midi { .. }) || clip.edit_locked || clip.time_locked || s.track(track).is_none_or(|t| t.frozen) {
+        return Err(bad(CMD, "an unlocked MIDI clip on an unfrozen track is required"));
     }
     let input = p["notes"].as_array().filter(|v| (1..=512).contains(&v.len())).ok_or_else(|| bad(CMD, "provide 1–512 notes"))?;
     let mut notes = Vec::with_capacity(input.len());

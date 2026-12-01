@@ -43,9 +43,31 @@ fn rejects_unsupported_programs_and_unbounded_expansion_before_applying() {
         let program = format!("song({{tracks:[track(\"unsafe\", {pattern}, synth(\"glass-lead\"))]}})");
         assert!(compile(&program).is_err(), "unexpected success: {pattern}");
     }
-    let deep = format!("{}1{}", "(".repeat(400), ")".repeat(400));
-    assert!(compile(&deep).is_err());
-    assert!(compile(&" ".repeat(65_537)).is_err());
+    let song = r#"song({tracks:[track("Part", note(60,1b), synth("glass-lead"))]})"#;
+    let nested = |n| format!("let s = {song}; {}s{}", "(".repeat(n), ")".repeat(n));
+    assert!(compile(&nested(48)).is_ok());
+    assert!(compile(&nested(49)).unwrap_err().contains("expression nested too deeply"));
+    let at_limit = format!("{song}{}", " ".repeat(64 * 1024 - song.len()));
+    assert!(compile(&at_limit).is_ok());
+    assert!(compile(&(at_limit + " ")).unwrap_err().contains("exceeds 64 KiB"));
+}
+
+#[test]
+fn phrase_budget_charges_rests_and_chord_members() {
+    for input in ["r r r", "[A3 C4 E4]"] {
+        assert!(matches!(super::phrase(input, &mut super::Budget(2)), Err(e) if e.contains("budget")));
+    }
+    assert!(matches!(super::phrase(&"| ".repeat(128), &mut super::Budget(2)), Err(e) if e.contains("budget")));
+}
+
+#[test]
+fn exact_numbers_and_zero_width_slices_preserve_the_score() {
+    use super::Rat;
+    assert_eq!(Rat::int(i64::MIN).sub(Rat::int(i64::MIN)).unwrap(), Rat::ZERO);
+    assert_eq!(Rat::parse("9223372036854775807.0").unwrap(), Rat::int(i64::MAX));
+    assert!(compile("note(60, 1/0b)").unwrap_err().starts_with("1:10:"));
+    let score = compile(r#"song({tracks:[track("Part",seq([note(60,1b).slice(0.5b,0.5b),note(64,1b)]),synth("glass-lead"))]})"#).unwrap();
+    assert_eq!(events(&score.tracks[0]), [(0, 960, 64, 91)]);
 }
 
 #[test]
