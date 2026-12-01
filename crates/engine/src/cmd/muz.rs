@@ -5,19 +5,16 @@ mod voicing;
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use score::{Score, Voice};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, Insert, Session, Track, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, Insert, MuzSource, Session, Track, TrackKind};
 use soundcraft_time::{MAX_POSITION, SampleRate, TICKS_PER_QUARTER, TempoMap};
-use std::ops::Range;
 
 const APPLY: &str = "muz.apply";
 const READ: &str = "muz.read";
 const CHECK: &str = "muz.check";
-const TAG: &str = "@soundcraft.muz/v1 ";
 const AUDITION_INSTRUMENT: &str = "subtractive_synth";
-pub const MAX_MUZ_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_MUZ_SOURCE_BYTES: usize = MuzSource::MAX_BYTES;
 const MAX_STORED_PER_APPLY: usize = 4 * 1024 * 1024;
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -69,42 +66,8 @@ fn check(_: &mut Engine, p: &Value) -> Result<Value> {
     )
 }
 
-// The .scraft wire format has no clip extension field. A single tagged JSON line on the created
-// track travels through ordinary session saves and undo. Never replace surrounding user comments
-// or infer ownership from a track name, a matching note list, or the current selection.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SourceRecord {
-    clip: u64,
-    voice: String,
-    source: String,
-}
-
-fn source_line(clip: ClipId, name: &str, src: &str) -> Result<String> {
-    let entry = json!({"clip":clip.0,"voice":name,"source":src});
-    Ok(format!("{TAG}{}", serde_json::to_string(&entry).map_err(|err| bad(APPLY, err.to_string()))?))
-}
-
-fn stored(track: &Track, clip: ClipId, cmd: &str) -> Result<(Range<usize>, SourceRecord)> {
-    let mut offset = 0;
-    let mut found = None;
-    for line in track.comments.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\r', '\n']);
-        if let Some(data) = body.strip_prefix(TAG) {
-            if data.len() > 6 * MAX_MUZ_SOURCE_BYTES + 8192 {
-                return Err(bad(cmd, "oversized .muz source record in track comments"));
-            }
-            let record: SourceRecord = serde_json::from_str(data).map_err(|_| bad(cmd, "invalid .muz source record in track comments"))?;
-            if record.source.len() > MAX_MUZ_SOURCE_BYTES || record.voice.len() > 128 {
-                return Err(bad(cmd, "invalid .muz source or voice length in track comments"));
-            }
-            if record.clip == clip.0 && found.replace((offset..offset + body.len(), record)).is_some() {
-                return Err(bad(cmd, "duplicate .muz source record for this clip"));
-            }
-        }
-        offset += line.len();
-    }
-    found.ok_or_else(|| bad(cmd, "this clip has no .muz source record on its track"))
+fn source_record(name: &str, src: &str) -> MuzSource {
+    MuzSource { voice: name.to_owned(), source: src.to_owned() }
 }
 
 fn track_clip<'a>(s: &'a Session, clip: ClipId, cmd: &str) -> Result<(&'a Track, &'a Clip)> {
@@ -120,14 +83,18 @@ fn read(e: &mut Engine, p: &Value) -> Result<Value> {
     fields(READ, p, &["clip"])?;
     let id = clip_id(p, READ)?;
     let (tr, c) = track_clip(e.session(), id, READ)?;
-    let (_, record) = stored(tr, id, READ)?;
+    let record = c.muz_source.as_deref().ok_or_else(|| bad(READ, "this clip has no .muz source"))?;
     let ClipContent::Midi { sequence } = &c.content else { return Err(bad(READ, "a MIDI clip is required")) };
     // A piano-roll edit doesn't rewrite authored expressions. Tell the caller when the two differ.
     let notes_match = score::compile(&record.source)
         .ok()
         .and_then(|score| score.tracks.iter().find(|v| v.name == record.voice).map(|v| notes(v) == sequence.notes))
         .unwrap_or(false);
-    Ok(json!({"track":tr.id,"clip":id,"source":record.source,"voice":record.voice,"revision":e.revision,"notes_match_source":notes_match}))
+    let s = e.session();
+    let start_tick = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    let end_tick = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
+    Ok(json!({"track":tr.id,"clip":id,"source":record.source,"voice":record.voice,"revision":e.revision,
+        "start_tick":start_tick,"span_ticks":end_tick.saturating_sub(start_tick),"notes_match_source":notes_match}))
 }
 
 fn notes(v: &Voice) -> Vec<Note> {
@@ -229,9 +196,10 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
         let track = s.track_mut(id).ok_or_else(|| bad(APPLY, "new track unavailable"))?;
         let audition = voicing::resolve(&voice.preset);
         track.instrument = Some(audition.instrument());
-        track.comments = source_line(cid, &voice.name, src)?;
         let seq = Sequence { notes: notes(voice), ..Sequence::default() };
-        track.playlist_mut().ok_or_else(|| bad(APPLY, "new playlist unavailable"))?.clips.push(Clip::midi(cid, &voice.name, start, end - start, seq));
+        let mut clip = Clip::midi(cid, &voice.name, start, end - start, seq);
+        clip.muz_source = Some(source_record(&voice.name, src).into());
+        track.playlist_mut().ok_or_else(|| bad(APPLY, "new playlist unavailable"))?.clips.push(clip);
         applied.push(json!({"track":id,"clip":cid,"voice":voice.name,"score_preset":voice.preset,
             "instrument":AUDITION_INSTRUMENT,"native_voicing":audition.name,"instrument_policy":"created"}));
     }
@@ -245,7 +213,7 @@ fn update(e: &mut Engine, p: &Value, src: &str, score: &Score) -> Result<Value> 
     if track.frozen || c.edit_locked || c.time_locked {
         return Err(bad(APPLY, "clip or track is locked"));
     }
-    let (line, original) = stored(track, cid, APPLY)?;
+    let original = c.muz_source.as_deref().ok_or_else(|| bad(APPLY, "this clip has no .muz source"))?;
     let name = match p.get("voice") {
         None => original.voice.as_str(),
         Some(v) => v.as_str().ok_or_else(|| bad(APPLY, "voice must be a declared track name"))?,
@@ -274,14 +242,12 @@ fn update(e: &mut Engine, p: &Value, src: &str, score: &Score) -> Result<Value> 
     }
     let id = track.id;
     let instrument = track.instrument.as_ref().map(|insert| insert.plugin.clone());
-    let record = source_line(cid, &voice.name, src)?;
     let s = e.session_mut();
     let c = s.find_clip_mut(cid).ok_or_else(|| bad(APPLY, "clip unavailable"))?;
     let ClipContent::Midi { sequence } = &mut c.content else { return Err(bad(APPLY, "a MIDI clip is required")) };
     sequence.notes = notes(voice);
     c.length = length;
-    let track = s.track_mut(id).ok_or_else(|| bad(APPLY, "track unavailable"))?;
-    track.comments.replace_range(line, &record);
+    c.muz_source = Some(source_record(&voice.name, src).into());
     Ok(json!({"clips":[{"track":id,"clip":cid,"voice":voice.name,"score_preset":voice.preset,
         "instrument":instrument,"instrument_policy":"preserved"}],"revision":e.revision}))
 }

@@ -42,8 +42,8 @@ fn revision_checked_update_changes_only_the_named_clip_and_keeps_user_comments()
     let other = e.session().track(other_id).unwrap().clone();
     let original_start = e.session().find_clip(ClipId(first)).unwrap().1.start;
     let stale = e.execute("muz.read", &json!({"clip":first})).unwrap();
-    let target = e.session_mut().track_mut(tid).unwrap();
-    target.comments = format!("Engineer note\r\n{}\r\nTake two\n", target.comments);
+    let comment = "Engineer note\r\nTake two\n";
+    e.execute("track.comments", &json!({"track":tid,"comments":comment})).unwrap();
     let revised = SOURCE.replace("D4:e", "A4:e");
     assert!(e.execute("muz.apply", &json!({"source":revised,"clip":first,"revision":stale["revision"]})).is_err());
     let read = e.execute("muz.read", &json!({"clip":first})).unwrap();
@@ -51,12 +51,35 @@ fn revision_checked_update_changes_only_the_named_clip_and_keeps_user_comments()
     assert_eq!(e.session().find_clip(ClipId(first)).unwrap().1.start, original_start);
     assert_eq!(e.session().track(other_id).unwrap(), &other);
     let comments = &e.session().track(tid).unwrap().comments;
-    assert!(comments.starts_with("Engineer note\r\n") && comments.ends_with("\r\nTake two\n"));
+    assert_eq!(comments, comment);
     let read = e.execute("muz.read", &json!({"clip":first})).unwrap();
     assert_eq!(read["source"], revised);
     assert_eq!(read["notes_match_source"], true);
     e.execute("midi.note_edit", &json!({"clip":first,"index":0,"pitch":35})).unwrap();
     assert_eq!(e.execute("muz.read", &json!({"clip":first})).unwrap()["notes_match_source"], false);
+}
+
+#[test]
+fn a_full_length_source_survives_replacing_comments_and_moving_its_clip_before_save() {
+    let mut e = Engine::default();
+    let limit = soundcraft_engine::cmd::MAX_MUZ_SOURCE_BYTES;
+    let long_source = format!("{}{}", " ".repeat(limit - SOURCE.len()), SOURCE);
+    let applied = e.execute("muz.apply", &json!({"source":long_source})).unwrap();
+    let clips = applied["clips"].as_array().unwrap();
+    let from = TrackId(clips[0]["track"].as_u64().unwrap());
+    let to = TrackId(clips[1]["track"].as_u64().unwrap());
+    let id = ClipId(clips[0]["clip"].as_u64().unwrap());
+    assert!(e.session().track(from).unwrap().comments.is_empty());
+    e.execute("track.comments", &json!({"track":from,"comments":"ordinary track notes"})).unwrap();
+    e.execute("track.comments", &json!({"track":from,"comments":""})).unwrap();
+    let destination = e.session().track(to).unwrap().clips()[0].end();
+    e.execute("edit.move_clips", &json!({"clip":id,"track":to,"to":destination})).unwrap();
+    let mut reopened = Engine::new(Session::from_json(&e.session().to_json().unwrap()).unwrap());
+    let read = reopened.execute("muz.read", &json!({"clip":id})).unwrap();
+    assert_eq!(read["track"], to.0);
+    assert_eq!(read["voice"], "ember");
+    assert_eq!(read["source"], long_source);
+    assert_eq!(read["notes_match_source"], true);
 }
 
 #[test]

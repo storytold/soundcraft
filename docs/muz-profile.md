@@ -34,9 +34,14 @@ External imports, plugins, sample assets, DSP/FX and general-purpose scripting
 are outside this score profile. The tool does not run a shell or download code.
 
 Create with `{source, at_tick?}`: the position is absolute, in ticks, not
-samples. The score must fit the session's conductor settings. Use the returned
+samples. A score at tick zero in a new session can set tempo and meter. In an
+existing session, omit those fields to follow the conductor, or match them
+throughout the passage. Use the returned
 clip ID with `muz_read` before editing. Revise with `{source, clip, revision}`;
 specify `voice` if choosing a different named voice from the revised score.
 Only that clip changes. If the revision is stale, read again. If
 `notes_match_source` is false, inspect `read_piano_roll` before replacing
 manual note edits. Apply is a single Undo step and is blocked while recording.
+The authored text lives on the MIDI clip, independently of track comments,
+and travels with the session. Saving through an older editor may drop that
+source; the notes remain editable in the piano roll.
