@@ -263,10 +263,6 @@ fn echo_key(bytes: &[u8]) -> Option<u32> {
     (bytes.len() >= len).then(|| u32::from_be_bytes([0, status, data(1), data(2)]))
 }
 
-/// The input port the MIDI Keyboard window plays under ([`MidiFeed::receive_keyboard`]). A
-/// track whose MIDI input is set to All devices takes it; one set to a named device does not.
-pub const KEYBOARD_PORT: &str = "MIDI Keyboard window";
-
 /// The path of MIDI events from the device threads to the audio thread, and of recorded events
 /// from the audio thread to the UI.
 pub struct MidiFeed {
@@ -281,8 +277,6 @@ pub struct MidiFeed {
     epoch: Instant,
     /// Open input ports.
     connected: AtomicUsize,
-    /// The MIDI Keyboard window is open: it plays in like a connected port.
-    keyboard: AtomicBool,
     /// Events received so far (low 32 bits: the last one), for the "is my keyboard seen" readout.
     activity: AtomicU64,
     /// Ports ([`midi_port_bit`]) whose events did not all reach the audio thread, until it asks.
@@ -331,7 +325,6 @@ impl Default for MidiFeed {
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
-            keyboard: AtomicBool::new(false),
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -368,16 +361,6 @@ impl MidiFeed {
         self.connected.store(ports, Ordering::Relaxed);
     }
 
-    /// Say whether the MIDI Keyboard window is open ([`Self::receive_keyboard`]).
-    pub fn set_keyboard_open(&self, open: bool) {
-        self.keyboard.store(open, Ordering::Relaxed);
-    }
-
-    /// Whether live MIDI can come in: an input port is open, or the MIDI Keyboard window is.
-    pub fn live(&self) -> bool {
-        self.connected() > 0 || self.keyboard.load(Ordering::Relaxed)
-    }
-
     /// Microseconds since the feed was made.
     fn now(&self) -> i64 {
         #[cfg(test)]
@@ -409,17 +392,6 @@ impl MidiFeed {
     /// (the engine, instruments, the recorded take) sees anything else.
     pub fn receive(&self, port: u8, bytes: &[u8]) {
         self.receive_from(None, port, bytes);
-    }
-
-    /// A message played in the MIDI Keyboard window (Window › MIDI Keyboard): it comes in as
-    /// from an input port named [`KEYBOARD_PORT`], so it plays, thrus and records on the tracks
-    /// whose MIDI input takes that port (All devices), like a hardware keyboard (Pro Tools
-    /// Reference Guide p.828). Dropped when every port slot is taken.
-    pub fn receive_keyboard(&self, bytes: &[u8]) {
-        let port = self.ports.assign(KEYBOARD_PORT);
-        if port != u8::MAX {
-            self.receive(port, bytes);
-        }
     }
 
     /// [`Self::receive`] for a connection that can be shut off: once `open` is false
@@ -1513,27 +1485,18 @@ mod tests {
     }
 
     #[test]
-    fn the_midi_keyboard_window_plays_in_as_a_port_of_its_own() {
+    fn input_the_app_feeds_in_under_a_port_name_of_its_own_thrus_with_no_device_connected() {
+        // Thru takes whatever comes in through `receive`, from a device thread or from the app
+        // itself (an on-screen keyboard), on the port it names, whether or not a device is open.
         let feed = MidiFeed::default();
-        assert_eq!(feed.ports().assign("Keys"), 0);
+        assert_eq!(feed.connected(), 0);
         feed.attach_thru(std::thread::current());
-        feed.receive_keyboard(&[0x90, 60, 100]);
-        feed.receive_keyboard(&[0x80, 60, 0]);
-        let port = feed.ports().assign(KEYBOARD_PORT);
-        assert_eq!(port, 1, "the next free slot, kept for later presses");
-        // The audio thread (instruments, recording) and the thru worker both get it, from that port.
-        let audio: Vec<(u8, u8, u8)> = std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.port, e.status, e.data1)).collect();
-        assert_eq!(audio, [(1, 0x90, 60), (1, 0x80, 60)]);
-        let thru: Vec<(u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.status)).collect();
-        assert_eq!(thru, [(1, 0x90), (1, 0x80)]);
-        assert_eq!(feed.activity().0, 2);
-        // Every slot taken by devices: the window's notes are dropped, not put on another port.
-        let full = MidiFeed::default();
-        for i in 0..soundcraft_mix::MAX_MIDI_PORTS {
-            full.ports().assign(&format!("Device {i}"));
-        }
-        full.receive_keyboard(&[0x90, 60, 100]);
-        assert!(full.next().is_none() && full.activity().0 == 0);
+        let port = feed.ports().assign("On-screen keys");
+        feed.receive(port, &[0x90, 60, 100]);
+        feed.receive(port, &[0x80, 60, 0]);
+        let thru: Vec<(u8, u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.status, e.data1)).collect();
+        assert_eq!(thru, [(port, 0x90, 60), (port, 0x80, 60)]);
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 2, "the audio thread gets them too");
     }
 
     #[test]

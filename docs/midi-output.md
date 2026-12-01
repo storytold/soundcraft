@@ -143,11 +143,10 @@ you play it. This is what Pro Tools calls MIDI Thru (Options › MIDI Thru, on b
   sustain pedal is shared the same way: it goes up only when the later of the two lifts it.
 - What you play is recorded as usual whether MIDI Thru is on or off. The MIDI Input Filter acts
   on the recording only.
-- No hardware keyboard: open **Window › MIDI Keyboard** (Shift+K), set the track's MIDI input to
-  All devices, record-enable it and click the keys. A key sounds while you hold it down, on
-  channel 1 (thru sends it on the output channel), and is recorded like a hardware key. With
-  no MIDI or instrument track record-enabled, a click step-enters the note into the selected clip
-  instead. The computer keyboard does not play it yet.
+- No hardware keyboard: **Window › MIDI Keyboard** (Shift+K) does not play live yet; its clicks
+  step-enter notes into the selected clip. Once it plays through the live MIDI input (#1764),
+  thru sends its notes to the outputs of record-enabled and input-monitored tracks whose MIDI
+  input is All devices, on their output channels, as it does a hardware keyboard's.
 - **Options › MIDI Thru** switches thru off for every track: the keyboard then plays neither the
   instruments nor the external outputs.
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken
