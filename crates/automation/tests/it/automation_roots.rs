@@ -366,22 +366,24 @@ fn the_record_folder_is_checked_as_it_is_stored() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let tail = "/link";
-        let pad_len = 199 - tail.chars().count();
-        let pad = "d".repeat(pad_len);
-        let rel = format!("{pad}{tail}");
-        assert_eq!(rel.chars().count(), 199, "the stored path is 199 characters");
-        let dir = cwd.join(&pad);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // The pad is a real directory in the working folder. Drop it when the test ends.
+        // A folder of our own in the working folder: `create_dir` fails rather than reuse one that
+        // is already there, so only what this run made is removed, and parallel runs don't meet.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let own = format!("sc-record-{}-{nanos}", std::process::id());
+        std::fs::create_dir(cwd.join(&own)).unwrap();
         struct RemoveDir(PathBuf);
         impl Drop for RemoveDir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let _cleanup = RemoveDir(dir.clone());
+        let _cleanup = RemoveDir(cwd.join(&own));
+        let tail = "/link";
+        let pad = "d".repeat(199 - own.len() - 1 - tail.len());
+        let rel = format!("{own}/{pad}{tail}");
+        assert_eq!(rel.chars().count(), 199, "the stored path is 199 characters");
+        let dir = cwd.join(&own).join(&pad);
+        std::fs::create_dir(&dir).unwrap();
         symlink(outside, dir.join("link")).unwrap();
         let input = format!("{rel} x");
         assert_eq!(input.chars().nth(199), Some(' '), "character 200 is a space");
