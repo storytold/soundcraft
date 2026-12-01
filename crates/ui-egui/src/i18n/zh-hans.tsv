@@ -1318,6 +1318,8 @@ automation	trim	微调
 	Couldn't recover “{name}”: {e}	无法恢复“{name}”：{e}
 	Cannot record: {err}	无法录音：{err}
 	Loop-recorded {} take(s)	循环录制的 {} 个版本
+	Loop take discarded: recording stopped before the middle of the first pass	已丢弃循环录音版本：录音在第一遍过半之前就停止了
+	Loop take not placed: its recorded file could not be read	未放置循环录音版本：无法读取其录音文件
 	Recorded {} clip(s)	已录制 {} 个片段
 	{} contributors · {} commits	{} 位贡献者 · {} 次提交
 	 "{name}" is used by {users}	 “{name}”被{users}使用
