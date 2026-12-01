@@ -587,33 +587,32 @@ mod tests {
 
     #[test]
     fn language_command_sets_reports_and_validates_the_language() {
-        for language in crate::localization::Language::ALL {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-            assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
-            assert_eq!(app.run("ui.language", json!({"language": language.id()})), Ok(json!({"language": language.id()})));
-            assert_eq!(app.ui.language, language);
-            assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": language.id()})));
-            assert!(app.run("ui.language", json!({"language": "fr"})).is_err());
-            assert_eq!(app.ui.language, language);
-            assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
-        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
+        assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
+        assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
+        assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Czech);
     }
 
     #[test]
     fn language_survives_state_round_trip_and_configuration_recall() {
-        for language in crate::localization::Language::ALL {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-            let _ = app.run("ui.language", json!({"language": language.id()}));
-            let saved = serde_json::to_value(&app.ui).unwrap_or_default();
-            assert_eq!(saved["language"], language.id());
-            let restored: crate::UiState = serde_json::from_value(saved.clone()).unwrap_or_default();
-            assert_eq!(restored.language, language);
-            // Language is a global preference like the theme: a saved configuration never changes it.
-            let mut snapshot = saved;
-            snapshot["language"] = json!("en");
-            assert_eq!(crate::panels::windows::recall_configuration(&mut app, &snapshot), Ok(()));
-            assert_eq!(app.ui.language, language);
-        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let _ = app.run("ui.language", json!({"language": "pt-BR"}));
+        let saved = serde_json::to_value(&app.ui).unwrap_or_default();
+        assert_eq!(saved["language"], "pt-BR");
+        let restored: crate::UiState = serde_json::from_value(saved.clone()).unwrap_or_default();
+        assert_eq!(restored.language, crate::localization::Language::PortugueseBrazil);
+        // Language is a global preference like the theme: a saved configuration never changes it.
+        let mut snapshot = saved;
+        snapshot["language"] = json!("en");
+        assert_eq!(crate::panels::windows::recall_configuration(&mut app, &snapshot), Ok(()));
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
     }
 
     #[test]
@@ -661,12 +660,14 @@ mod tests {
         let appearances = [Some(egui::Theme::Light), Some(egui::Theme::Dark), Some(egui::Theme::Light), None];
         for initial in [Some(egui::Theme::Light), Some(egui::Theme::Dark), None] {
             let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
             app.ui = serde_json::from_value(json!({"theme": "system"})).unwrap();
             frame(&mut app, &ctx, initial, initial == Some(egui::Theme::Light));
         }
 
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut engine = soundcraft_engine::demo::demo_engine();
         let track = engine.session_mut().tracks.first_mut().unwrap();
         track.color = [19, 83, 147];

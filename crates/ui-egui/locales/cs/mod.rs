@@ -51,6 +51,25 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Browse…" => "Procházet…",
         "Buffer size" => "Velikost bufferu",
+        "File path" => "Cesta k souboru",
+        "Folder path" => "Cesta ke složce",
+        "new mono bus" => "nová mono sběrnice",
+        "new stereo bus" => "nová stereo sběrnice",
+        "Report a problem" => "Nahlásit problém",
+        "Updated by ArtCraft Launcher." => "Aktualizace zajišťuje ArtCraft Launcher.",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "Nastavení zvuku bylo změněno mimo toto okno; vaše dosud neuplatněné změny byly nahrazeny."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => "Zařízení podporuje buffer {}–{} vzorků; běží s výchozím bufferem.",
+        "The device did not take {} samples; it runs at its default buffer." => "Zařízení nepřijalo buffer {} vzorků; běží s výchozím bufferem.",
+        "The device runs only at {} samples." => "Zařízení běží jen s bufferem {} vzorků.",
+        "The device runs at {} samples, not {}." => "Zařízení běží s bufferem {} vzorků, ne {}.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "Zařízení podporuje buffer {}–{} vzorků; běží s výchozím bufferem {} vzorků."
+        }
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "Zařízení nepřijalo buffer {} vzorků; běží s výchozím bufferem {} vzorků."
+        }
         "Built-in" => "Vestavěné",
         "Busses" => "Sběrnice",
         "Bypass" => "Obejít",
@@ -1750,12 +1769,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Povolit dialog poznámek ke stopě",
         "Czech" => "Čeština",
         "English" => "Angličtina",
+        "French" => "Francouzština",
+        "Spanish" => "Španělština",
+        "Simplified Chinese" => "Zjednodušená čínština",
         "Portuguese (Brazil)" => "Portugalština (Brazílie)",
-        "key:Space" => "key:mezerník",
-        "key:Up" => "key:nahoru",
-        "key:Down" => "key:dolů",
-        "key:Left" => "key:vlevo",
-        "key:Right" => "key:vpravo",
+        "key:Space" => "Mezerník",
+        "key:Up" => "Nahoru",
+        "key:Down" => "Dolů",
+        "key:Left" => "Vlevo",
+        "key:Right" => "Vpravo",
         "SHUFFLE" => "SHUFFLE",
         "SLIP" => "SLIP",
         "SPOT" => "SPOT",
