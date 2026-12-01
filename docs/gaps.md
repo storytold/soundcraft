@@ -84,7 +84,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   and chase the arriving track; a missing port reads "unavailable" on the selector and in the
   status line, with its tracks named, and an unplugged port is noticed and reopened. User guide:
   [midi-output.md](midi-output.md). Played on macOS to a Kurzweil PC1X through a Roland UM-ONE and
-  to the IAC bus; **not yet on Linux or Windows**.
+  to the IAC bus, and on Windows to a virtual port and a TASCAM Model 12 over USB; **not yet on
+  Linux**.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
   several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
   Playback Offset, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
