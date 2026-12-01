@@ -68,8 +68,21 @@ the track's instrument, with the transport stopped or running.
 
 ## 4. Record
 
-Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
-**Play**). No audio input is needed for a pass that records MIDI only.
+Record-enable one or more MIDI or instrument tracks and record as usual: **Record** arms the
+transport (Record Ready: the button flashes and nothing moves), then **Play** or Space starts the
+pass; Record again or Stop disarms. F12 or Cmd+Space (Ctrl+Space on Windows and Linux) record at
+once. No audio input is needed for a pass that records MIDI only.
+
+With **Count Off** on (Transport window MIDI controls, or Options › Count Off), the pass counts off
+first: it waits the bars Setup › Click/Countoff sets (`countoff_bars`, 2 by default) in the meter
+and at the tempo where the pass starts, with the counter standing at the start point. You hear the
+count-off when Options › Click is on; with the click off it still waits, silently, and the status
+line says so. The transport starts on the sample the count-off ends: recording starts there, or,
+with a selected punch range and pre-roll on, the pre-roll plays first and recording starts at the
+punch-in point. What you play during the count-off is heard but not recorded, except a key still
+held when recording starts: it is recorded from the start point, as after a pre-roll. Stop during
+the count-off records nothing. Record pressed again during the count-off punches out of the pass
+before it starts: it records nothing either, but the count-off and playback go on, out of record.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and

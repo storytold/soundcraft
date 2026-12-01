@@ -1423,3 +1423,17 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# Record Ready (Record from stop arms the transport).
+	Record Ready (record at once: F12 or Cmd+Space)	录音就绪（立即录音：F12 或 Cmd+Space）
+	Record Ready (record at once: F12 or Ctrl+Space)	录音就绪（立即录音：F12 或 Ctrl+Space）
+	Record Ready cancelled: {cause} {then}	录音就绪已取消：{cause} {then}
+
+# Count Off (the transport and toolbar MIDI buttons, the status line).
+	Count Off {bar}/{bars}	预备拍 {bar}/{bars}
+	bar {bar}/{bars}	小节 {bar}/{bars}
+	Counting off: bar {bar} of {bars}	预备拍：第 {bar} 小节，共 {bars} 小节
+	Counting off: bar {bar} of {bars} (the click is off: Options > Click)	预备拍：第 {bar} 小节，共 {bars} 小节（节拍器已关闭：选项 > 节拍器）
+	Stopped during the count-off: nothing was recorded.	在预备拍期间停止：未录制任何内容。
+	Punched out during the count-off: nothing was recorded.	在预备拍期间穿插结束：未录制任何内容。
+	Count-off stopped: {cause} Nothing was recorded. {then}	预备拍已停止：{cause} 未录制任何内容。{then}

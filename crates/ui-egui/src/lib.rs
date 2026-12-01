@@ -462,8 +462,25 @@ pub struct SoundApp {
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Transport simulation when there is no player (tests, offscreen renders).
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
+    /// The count-off the simulated transport still waits (frames) before it moves.
+    sim_countoff: Samples,
+    /// The count-off running before the transport moves (Options › Count Off), and the status
+    /// line message it shows.
+    countoff_run: Option<(soundcraft_playback::CountOff, String)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
+    /// When a lost device stopped a count-off (uptime) and what was lost: the other side of the
+    /// same device, lost a moment later, adds to that message instead of replacing it. Cleared
+    /// when the transport starts or the devices reopen.
+    countoff_lost: Option<(f64, String)>,
+    /// The output and input lost since the devices were last opened (what the status line said of
+    /// each): a pass that needs one is refused until Reconnect or a device change.
+    lost_output: Option<String>,
+    lost_input: Option<String>,
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
