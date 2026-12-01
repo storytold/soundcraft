@@ -401,8 +401,9 @@ impl AudioState {
     /// transport speed `speed`. The device buffer is filled with whole blocks, so the next frame
     /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
-    fn heard_lag(&self, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * self.session.sample_rate.as_f64() * speed).round() as i64)
+    /// `rate` is the session's sample rate the frames are counted at.
+    fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -459,7 +460,7 @@ impl AudioState {
     /// is later than that (the port overflowed, played on and was then closed), that later loss
     /// keeps its own mark.
     fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
-        let lag = self.heard_lag(speed);
+        let lag = self.heard_lag(pass.rate, speed);
         let Some(feed) = &self.midi else { return pass.pos };
         // The loss flags first, then the time they stand for: see `MidiFeed::take_lost`.
         let mut input_lost = feed.take_lost();
@@ -493,13 +494,15 @@ impl AudioState {
                 *t = at;
             }
         }
-        let per_us = self.session.sample_rate.as_f64() / 1e6 * speed;
+        let per_us = pass.rate / 1e6 * speed;
         let frames = |since: i64| (now.saturating_sub(since).max(0) as f64 * per_us) as i64;
         // For the take, ages are counted up to when the transport stopped, if it has: the
         // playhead stands still since then, and the time gone by since is not part of an age.
         let take_now = now.min(pass.until);
         let take_frames = |since: i64| (take_now.saturating_sub(since).max(0) as f64 * per_us) as i64;
         self.midi_delay = callback;
+        // The rounds owed are the pass's (`Pass::wraps`): what is left owed is counted anew.
+        self.midi_wraps = 0;
         if input_lost != 0 {
             // What is already waiting from those ports came before the loss.
             self.midi_pending.retain(|(_, e)| input_lost & midi_port_bit(e.port) == 0);
@@ -511,7 +514,7 @@ impl AudioState {
             lag,
             floor: pass.floor,
             looped: pass.looped,
-            wraps: std::mem::take(&mut self.midi_wraps),
+            wraps: pass.wraps,
             running: pass.running,
             playing: pass.playing,
             begun: pass.begun,
@@ -747,12 +750,15 @@ impl AudioState {
             pos: self.pos,
             looped: self.looped,
             floor: self.heard_from,
+            wraps: self.midi_wraps,
+            rate: self.session.sample_rate.as_f64(),
         };
         #[cfg(test)]
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
         let _ = self.capture_midi(callback, age_speed, pass);
+        let owed = self.midi_wraps;
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
             hook();
@@ -770,7 +776,9 @@ impl AudioState {
             let quiet = feed.as_ref().and_then(|f| f.hold_writers());
             // A pass that was started by a command of this same callback (while the transport
             // was running) is still that pass here, though it no longer waits to be started.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), ..pass };
+            // The rounds it still owes are those the first read of the queue left owed: a Play
+            // or a new pass read with the end forgets them for what comes next, not for this.
+            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
                 feed.capture_done(ended, heard);
@@ -881,6 +889,13 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
+    /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
+    /// new pass read with the end starts the count anew for the next pass.
+    wraps: u8,
+    /// The session's sample rate the pass was rendered at, that ages and the output latency are
+    /// counted in: a session at another rate read with the end of the pass is the next one's.
+    rate: f64,
 }
 
 /// Writes one callback's MIDI into the take: gives each entry its timeline position and says

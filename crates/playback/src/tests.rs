@@ -2188,24 +2188,25 @@ fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_roun
 }
 
 /// Runs a callback in which, after the MIDI queue was read, a key goes down 3 ms before the
-/// commands are read, and the UI moves the playhead to `to` and ends the record pass: both
+/// commands are read, and the UI sends `first` (a move, say) and ends the record pass: both
 /// commands reach this one callback. Returns the take and the pass.
-fn a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(
+fn a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(
     st: &mut AudioState,
     tx: &std::sync::mpsc::Sender<Cmd>,
     feed: &Arc<midi::MidiFeed>,
-    to: Samples,
+    first: Cmd,
 ) -> (Vec<midi::RecordedMidi>, u64) {
     let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (f, tx2, e) = (Arc::clone(feed), tx.clone(), Arc::clone(&ended));
+    let mut first = Some(first);
     st.before_commands = Some(Box::new(move || {
-        if e.load(Ordering::Relaxed) == 0 {
+        if let Some(first) = first.take() {
             f.set_clock(2_000);
             f.receive(0, &[0x90, 60, 100]);
             f.set_clock(5_000);
             let pass = f.end_pass();
             e.store(pass, Ordering::Relaxed);
-            let _ = tx2.send(Cmd::Locate(to));
+            let _ = tx2.send(first);
             let _ = tx2.send(Cmd::Recording(false, pass));
         }
     }));
@@ -2229,7 +2230,7 @@ fn a_move_read_with_the_end_of_a_pass_does_not_move_what_the_pass_recorded() {
     st.fill(&mut out, 2);
     // The callback renders from 1024; the key went down 3 ms (144 frames) before it read its
     // commands. The move to 48 000 is the next pass's floor, not this one's.
-    let (rec, _) = a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, 48_000);
+    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate(48_000));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
 }
 
@@ -2241,7 +2242,44 @@ fn a_move_read_with_the_end_of_a_loop_pass_does_not_move_where_the_pass_stopped(
     tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
-    let (rec, pass) = a_key_then_a_move_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, 6_000);
+    let (rec, pass) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate(6_000));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
     assert_eq!(feed.stopped_at(pass), Some(1024), "where the pass stopped, not where the playhead moved to");
+}
+
+#[test]
+fn a_play_read_with_the_end_of_a_loop_pass_keeps_the_round_the_player_was_still_hearing() {
+    // 2048 frames from a callback to when its first frame is heard.
+    let (mut st, tx, feed) = latent_keyboard_session(2048);
+    let l = Range::new(0, 8192);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(l) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // Nine callbacks: the render has gone round once and stands at 1024, while the player still
+    // hears 7168 of the first round. That round is owed to what arrives next.
+    (0..9).for_each(|_| st.fill(&mut out, 2));
+    // The key went down 144 frames before the callback read its commands, at 1024 - 144 - 2048
+    // of the round the player was hearing. The Play read with the end of the pass starts the
+    // next one; it does not take back the round this one still owes.
+    let (rec, pass) =
+        a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Play { from: 0, end: None, looped: Some(l) });
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 2048 + 8192)]);
+    assert_eq!(feed.stopped_at(pass), Some(1024 - 2048 + 8192), "where the player was when the pass stopped");
+}
+
+#[test]
+fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it_was_heard() {
+    // 480 frames (10 ms) at 48 kHz from a callback to when its first frame is heard.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // The pass was rendered at 48 kHz: the key, 3 ms (144 frames) before the commands, was heard
+    // at 1024 - 144 - 480. A session at 96 kHz read with the end of the pass does not count its
+    // age and the latency in frames of the new rate.
+    let mut s = soundcraft_model::Session::clone(&st.session);
+    s.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new()));
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 480)]);
 }
