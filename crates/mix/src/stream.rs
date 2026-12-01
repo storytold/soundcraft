@@ -3,7 +3,7 @@ use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 /// Frames per block a streamed source is read and cached in.
 pub const STREAM_BLOCK: usize = 1 << 15;
@@ -66,6 +66,7 @@ pub struct StreamedAudio {
     hints: [AtomicU64; HINTS],
     next_hint: AtomicUsize,
     misses: AtomicU64,
+    failed: AtomicU64,
     overview: Vec<Vec<(f32, f32)>>,
 }
 
@@ -116,6 +117,10 @@ impl StreamedAudio {
     /// Samples the audio thread wanted before they were read: each played as silence.
     pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
+    }
+
+    pub fn read_failures(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
@@ -265,7 +270,7 @@ fn read_frames(dec: &mut Decoder<'static>, start: u64, len: usize, channels: usi
 enum Reader<'a> {
     Live { st: &'a StreamedAudio, cache: MutexGuard<'a, Cache>, last: usize },
     Busy(&'a StreamedAudio),
-    Blocking { st: &'a StreamedAudio, cur: Option<(u64, Block)> },
+    Blocking { st: &'a StreamedAudio, cur: Option<(u64, Option<Block>)> },
 }
 
 impl Reader<'_> {
@@ -304,9 +309,13 @@ impl Reader<'_> {
                     return 0.0;
                 }
                 if cur.as_ref().is_none_or(|c| c.0 != idx) {
-                    *cur = st.load(idx).map(|b| (idx, b));
+                    let b = st.load(idx);
+                    if b.is_none() {
+                        st.failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    *cur = Some((idx, b));
                 }
-                cur.as_ref().map_or(0.0, |c| sample(&c.1))
+                cur.as_ref().and_then(|c| c.1.as_ref()).map_or(0.0, sample)
             }
         }
     }
@@ -315,7 +324,48 @@ impl Reader<'_> {
 type Streams = Vec<(Weak<SourceAudio>, Arc<StreamedAudio>)>;
 
 static STREAMS: RwLock<Streams> = RwLock::new(Vec::new());
-static WORKER: OnceLock<bool> = OnceLock::new();
+static WORKER: Mutex<bool> = Mutex::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ensure_worker() -> bool {
+    #[cfg(test)]
+    if TEST_NO_WORKER.with(std::cell::Cell::get) {
+        return false;
+    }
+    let mut started = lock(&WORKER);
+    if !*started {
+        *started = std::thread::Builder::new().name("soundcraft-stream".into()).spawn(worker).is_ok();
+    }
+    *started
+}
+
+fn reap() {
+    let gone = {
+        let mut streams = STREAMS.write().unwrap_or_else(PoisonError::into_inner);
+        let (live, gone): (Streams, Streams) = std::mem::take(&mut *streams).into_iter().partition(|(w, _)| w.strong_count() > 0);
+        *streams = live;
+        gone
+    };
+    drop(gone);
+}
+
+/// Blocks that offline reads of the streamed sources in `s` could not get from their files.
+pub fn read_failures(s: &soundcraft_model::Session) -> u64 {
+    let ids: std::collections::BTreeSet<_> = s
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips())
+        .filter_map(|c| match c.content {
+            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
+            _ => None,
+        })
+        .collect();
+    ids.into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
+}
 
 fn is_stub(audio: &SourceAudio) -> bool {
     !audio.buffer.channels.is_empty() && audio.buffer.channels.iter().all(Vec::is_empty)
@@ -388,14 +438,21 @@ pub fn cue_streams(s: &soundcraft_model::Session, pos: soundcraft_time::Samples)
     }
 }
 
-fn worker() {
-    loop {
+fn worker_step() {
+    reap();
+    {
         let live: Vec<Arc<StreamedAudio>> =
             STREAMS.read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(w, _)| w.strong_count() > 0).map(|(_, s)| Arc::clone(s)).collect();
         for st in &live {
             st.prefetch();
         }
         drop(live);
+    }
+}
+
+fn worker() {
+    loop {
+        worker_step();
         std::thread::sleep(WORKER_PERIOD);
     }
 }
@@ -454,14 +511,14 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         hints: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_hint: AtomicUsize::new(0),
         misses: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
         overview,
     });
-    {
-        let mut streams = STREAMS.write().unwrap_or_else(PoisonError::into_inner);
-        streams.retain(|(w, _)| w.strong_count() > 0);
-        streams.push((Arc::downgrade(&stub), st));
+    if !ensure_worker() {
+        return Ok(None);
     }
-    WORKER.get_or_init(|| std::thread::Builder::new().name("soundcraft-stream".into()).spawn(worker).is_ok());
+    reap();
+    STREAMS.write().unwrap_or_else(PoisonError::into_inner).push((Arc::downgrade(&stub), st));
     Ok(Some(stub))
 }
 
@@ -589,6 +646,51 @@ mod tests {
         let mem = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 10]] }));
         assert!(streamed(&mem).is_none());
         assert!(Arc::ptr_eq(&whole(&mem).unwrap(), &mem));
+    }
+
+    #[test]
+    fn an_offline_read_that_fails_is_counted_once_per_block_and_not_hidden() {
+        let dir = Scratch::new("offline-fail");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (s, t) = session(Arc::clone(&stub));
+        assert_eq!(read_failures(&s), 0);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4_096).unwrap();
+        let st = streamed(&stub).unwrap();
+        lock(&st.cache).blocks.clear();
+        *lock(&st.reader) = None;
+        let out = render_clips(&s, t, Range::new(STREAM_BLOCK as i64, STREAM_BLOCK as i64 + 4_096));
+        assert!(out.iter().flatten().all(|&v| v == 0.0));
+        let n = read_failures(&s);
+        assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+    }
+
+    #[test]
+    fn closed_sessions_streams_are_released_by_the_worker_without_another_open() {
+        let dir = Scratch::new("reap");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let ptr = Arc::as_ptr(&st) as usize;
+        drop(st);
+        let held = |ptr: usize| STREAMS.read().unwrap().iter().any(|(_, s)| Arc::as_ptr(s) as usize == ptr);
+        assert!(held(ptr));
+        drop(stub);
+        assert!(held(ptr), "the registry still owns it");
+        worker_step();
+        assert!(!held(ptr), "released with no further open");
+    }
+
+    #[test]
+    fn a_worker_that_cannot_start_leaves_the_file_to_be_decoded() {
+        let dir = Scratch::new("no-worker");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        TEST_NO_WORKER.with(|c| c.set(true));
+        let none = open_streamed(&path, 48_000, 0);
+        TEST_NO_WORKER.with(|c| c.set(false));
+        assert!(none.unwrap().is_none(), "no stub is published without a worker");
+        assert!(open_streamed(&path, 48_000, 0).unwrap().is_some(), "a later open streams again");
     }
 
     #[test]
