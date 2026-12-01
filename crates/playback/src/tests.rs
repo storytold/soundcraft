@@ -1998,28 +1998,78 @@ fn start_waited_pass(st: &mut AudioState, tx: &std::sync::mpsc::Sender<Cmd>, fee
 
 /// More events while waiting than the audio thread holds for the pass: the take says that
 /// input was lost after what it held (the key's release may be among it), as for a full queue.
+/// The held room is that of the queue to the UI ([`callback::MIDI_HELD`]), so what it held fills
+/// that queue: the mark that does not fit is counted, and goes in ahead of the next event.
 #[test]
 fn wait_for_note_marks_a_loss_when_more_comes_than_it_holds() {
     let (mut st, tx, feed, ..) = keyboard_session();
     let mut out = vec![0.0f32; 2048];
     let mut ports = [0u64; 16];
     ports[0] = u64::MAX;
+    st.fill(&mut out, 2); // the audio thread has the feed (it reads the queue from the next callback)
     feed.wait_for_event(ports, 1 << (0x9 & 7));
     feed.set_clock(1_000);
     feed.receive(0, &[0x90, 60, 100]);
-    for i in 0..callback::MIDI_EVENTS as i64 {
+    // In batches the incoming queue takes, so it is the held room that runs out.
+    for i in 0..callback::MIDI_HELD as i64 {
         feed.set_clock(1_001 + i);
         feed.receive(0, &[0xB0, 1, 20]);
+        if i % 1000 == 999 {
+            st.fill(&mut out, 2);
+        }
     }
-    feed.set_clock(5_000);
+    feed.set_clock(20_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    assert_eq!(feed.dropped(), 0, "the incoming queue never overflowed");
+    let mut rec = start_waited_pass(&mut st, &tx, &feed);
+    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    assert_eq!(rec.len(), callback::MIDI_HELD, "all it held, and nothing more");
+    assert!(rec.iter().all(|e| !e.is_lost() && e.status != 0x80), "the release did not fit");
+    assert_eq!(feed.take_recorded_lost(), 1, "the loss after it is counted");
+    let held_last = rec[rec.len() - 1].at;
+    feed.set_clock(22_000);
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded(&mut rec);
+    assert!(rec[0].is_lost() && rec[0].at >= held_last, "the mark, after what it held: {:?}", &rec[..rec.len().min(2)]);
+    assert_eq!((rec[1].status, rec[1].data1), (0x90, 62));
+}
+
+/// A burst right after the waited key, read over several callbacks before the pass starts (the
+/// UI starts it a frame later): all of it is in the take, the key's release too, as in a pass
+/// started with Play.
+#[test]
+fn wait_for_note_keeps_a_burst_that_spans_callbacks_before_the_pass_starts() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    st.fill(&mut out, 2); // the audio thread has the feed (it reads the queue from the next callback)
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    for i in 0..2000i64 {
+        feed.set_clock(1_001 + i * 10);
+        feed.receive(0, &[0xB0, 1, (i & 0x7F) as u8]);
+        if i % 500 == 499 {
+            st.fill(&mut out, 2);
+        }
+    }
+    feed.set_clock(20_100);
     feed.receive(0, &[0x80, 60, 0]);
     st.fill(&mut out, 2);
     let rec = start_waited_pass(&mut st, &tx, &feed);
-    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    assert_eq!(feed.dropped(), 0, "the queue never overflowed");
     let lost: Vec<_> = rec.iter().filter(|e| e.is_lost()).collect();
-    assert_eq!(lost.len(), 1, "{:?}", &rec[rec.len().saturating_sub(3)..]);
-    assert!(rec.iter().all(|e| e.status != 0x80), "the release did not fit");
-    assert!(lost[0].at >= rec[rec.len() - 2].at, "after what it held");
+    assert!(lost.is_empty(), "nothing was lost: {lost:?}");
+    assert_eq!((rec[0].status, rec[0].data1, rec[0].at), (0x90, 60, 48_000));
+    let cc: Vec<u8> = rec.iter().filter(|e| e.status == 0xB0).map(|e| e.data2).collect();
+    assert_eq!(cc.len(), 2000, "every controller");
+    assert!(cc.iter().enumerate().all(|(i, v)| usize::from(*v) == i & 0x7F), "in order");
+    let off = rec.iter().find(|e| e.status == 0x80 && e.data1 == 60).expect("the key's release");
+    assert_eq!(off.at, 48_000 + 916, "where it was released: 19.1 ms after the key");
 }
 
 /// A port that loses its input while waiting (its queue overflowed, or it was closed): the take

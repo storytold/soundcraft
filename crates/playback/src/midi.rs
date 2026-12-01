@@ -43,7 +43,7 @@ use std::time::Instant;
 /// More than that marks the port as having lost events (see the module text).
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
-const RECORDED: usize = 16_384;
+pub(crate) const RECORDED: usize = 16_384;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {

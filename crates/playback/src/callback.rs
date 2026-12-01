@@ -188,7 +188,8 @@ pub(crate) struct AudioState {
     /// Wait for Note: the events that arrived since the one that starts the pass, while the
     /// transport is stopped ([`midi::MidiFeed::waited_event`]), and the losses of input among them
     /// (entries of status [`midi::RecordedMidi::LOST`]). The pass is not running yet; the command
-    /// that starts it ([`Cmd::PlayFromEvent`]) writes them into the take.
+    /// that starts it ([`Cmd::PlayFromEvent`]) writes them into the take. Room for
+    /// [`MIDI_HELD`], allocated here and never grown.
     midi_held: Vec<(i64, LiveMidi)>,
     /// Wait for Note: when `midi_held` was full, the first event that did not fit and the ports
     /// ([`midi_port_bit`]) of all that did not: the take says input was lost there.
@@ -214,6 +215,14 @@ pub(crate) struct AudioState {
 /// Live MIDI events one device callback can take in. More than that in one callback counts as
 /// lost input for the ports concerned (see `take_midi`).
 pub(crate) const MIDI_EVENTS: usize = 256;
+
+/// Wait for Note: live MIDI events (and losses) held from the waited event until the pass
+/// starts. The wait lasts until the UI notices the event and its command arrives: a frame and a
+/// few callbacks, not one callback. So it holds as much as the recorded queue
+/// ([`midi::RECORDED`]): a pass that a note starts keeps a burst played right after the key, as
+/// a pass started with Play does. Allocated with the state (16 bytes an event, 256 KiB), never
+/// on the audio thread.
+pub(crate) const MIDI_HELD: usize = midi::RECORDED;
 
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
@@ -262,7 +271,7 @@ impl AudioState {
             midi_ended: None,
             midi_stopped: None,
             midi_started: false,
-            midi_held: Vec::with_capacity(MIDI_EVENTS),
+            midi_held: Vec::with_capacity(MIDI_HELD),
             midi_held_lost: None,
             #[cfg(test)]
             before_commands: None,
