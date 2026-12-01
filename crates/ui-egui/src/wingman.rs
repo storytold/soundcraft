@@ -1,4 +1,5 @@
 //! Narrow views of the live session; mix and clip edits use the native undoable commands.
+mod muz;
 mod studio;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -232,6 +233,7 @@ impl Host for SoundApp {
             .section("Playlist"),
         ];
         tools.extend(studio::tools());
+        tools.extend(muz::tools());
         tools
     }
     fn call(&mut self, name: &str, p: &Value) -> Result<Value, String> {
@@ -239,6 +241,9 @@ impl Host for SoundApp {
             && !matches!(
                 name,
                 "find_sound_command"
+                    | "muz_reference"
+                    | "muz_check"
+                    | "muz_read"
                     | "list_sound_plugins"
                     | "read_piano_roll"
                     | "read_sound_studio"
@@ -250,6 +255,9 @@ impl Host for SoundApp {
             )
         {
             return Err("Stop recording before editing the session".into());
+        }
+        if let Some(result) = muz::call(self, name, p) {
+            return result;
         }
         if let Some(result) = studio::call(self, name, p) {
             return result;

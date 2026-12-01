@@ -10,7 +10,14 @@ fn command_index_matches_the_advertised_host_contract() {
     let index = include_str!("../../../../docs/wingman-commands.md");
     let documented: BTreeSet<_> = index.lines().filter_map(|line| line.strip_prefix("| `")?.split_once("` |").map(|(name, _)| name)).collect();
     assert_eq!(names, documented, "update the command index with the editor contract");
-    for (name, writes) in [("session_info", false), ("write_midi_phrase", true)] {
+    for (name, writes) in [
+        ("session_info", false),
+        ("write_midi_phrase", true),
+        ("muz_reference", false),
+        ("muz_check", false),
+        ("muz_read", false),
+        ("muz_apply", true),
+    ] {
         assert_eq!(tools.iter().find(|tool| tool.name() == name).map(Tool::writes), Some(writes), "{name} access");
     }
 }

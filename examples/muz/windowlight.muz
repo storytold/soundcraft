@@ -1,0 +1,10 @@
+let pulse = phrase("A3:e C4:e E4:q r:e G4:e E4:q");
+let bass = phrase("A2:h E2:q r:q");
+song({
+    title: "Windowlight",
+    tempo: 120,
+    tracks: [
+        track("Glass", pulse.repeat(2), synth("glass-lead")),
+        track("Steps", bass.repeat(2), synth("pulse-bass"))
+    ]
+})

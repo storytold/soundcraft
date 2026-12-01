@@ -92,6 +92,7 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
         Command::Convert(a) => convert(&a, out)?,
         Command::Run(a) => run_cmds(&a, out, err)?,
         Command::Script(a) => script(&a, out, err)?,
+        Command::Muz { action } => session::muz(&action, out, err)?,
         Command::Commands(a) => commands(&a, out),
         Command::Describe(a) => describe(&a, out)?,
         Command::App(a) => app(&a, out)?,

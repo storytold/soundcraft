@@ -45,7 +45,7 @@ fn the_example_writes_the_files_the_packages_install() {
     let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     written.sort();
     let completions = ["soundcraft-cli.bash", "_soundcraft-cli", "soundcraft-cli.fish", "soundcraft-cli.elv", "_soundcraft-cli.ps1"];
-    let subcommands = ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins"];
+    let subcommands = ["info", "convert", "run", "script", "muz", "commands", "describe", "app", "mcp", "parity", "plugins"];
     let mut expected: Vec<String> = completions.map(String::from).into();
     expected.push("soundcraft-cli.1".into());
     expected.extend(subcommands.iter().map(|s| format!("soundcraft-cli-{s}.1")));

@@ -20,6 +20,10 @@ The demo session's audio (drums, bass, pad) and its MIDI parts are synthesised i
 `crates/engine/src/demo.rs` by the SoundCraft contributors (MIT OR Apache-2.0). No sample files
 are bundled.
 
+`examples/muz/windowlight.muz` is an original two-voice score written for SoundCraft's
+composition tools (SoundCraft contributors, MIT OR Apache-2.0). The audition settings in
+`crates/engine/src/cmd/muz/voicing.rs` are original settings for SoundCraft's built-in synth.
+
 ## Fonts
 
 SoundCraft ships one font file, for the web build only. Everything else is the default fonts
