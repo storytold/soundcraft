@@ -109,12 +109,18 @@ struct Shared {
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
     failed: Mutex<Option<String>>,
+    /// Frames of silence each take opens with, or [`LEAD_PENDING`] until [`Recorder::lead`]
+    /// says.
+    lead: AtomicU64,
 }
+
+/// [`Shared::lead`] while it is not known yet.
+const LEAD_PENDING: u64 = u64::MAX;
 
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed }
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed, lead: AtomicU64::new(0) }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -290,9 +296,40 @@ impl Recorder {
         Err("recording is not supported on this platform yet".into())
     }
 
+    /// A recorder with no input device, for tests and for running without one: it records
+    /// `channels` channels at `sample_rate`, and its input comes through [`Self::receive`].
+    pub fn without_device(name: &str, sample_rate: u32, channels: usize) -> Recorder {
+        let channels = channels.max(1);
+        let ring = CaptureRing::new((sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+        Recorder {
+            shared: Arc::new(Shared::new(ring)),
+            monitor: InputRing::new(channels, sample_rate),
+            #[cfg(not(target_os = "freebsd"))]
+            _stream: None,
+            device_name: name.into(),
+            sample_rate,
+            channels,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+
+    /// Input for a recorder [`without a device`](Self::without_device), interleaved: what the
+    /// input callback would take in, recorded while armed.
+    pub fn receive(&self, data: &[f32]) {
+        let mut owed = 0;
+        self.shared.guarded(|| {
+            if self.shared.armed.load(Ordering::Acquire) {
+                self.shared.capture(data, &mut owed);
+            }
+        });
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
-    /// input channels into a new file, and into further files as `files` says.
-    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+    /// input channels into a new file, and into further files as `files` says. With
+    /// `lead_later`, each take opens with the silence [`Self::lead`] gives once it is known,
+    /// and what the input takes in until then waits for it.
+    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, lead_later: bool) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
@@ -304,6 +341,7 @@ impl Recorder {
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.lead.store(if lead_later { LEAD_PENDING } else { 0 }, Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
@@ -314,6 +352,13 @@ impl Recorder {
             }
         }
         Ok(())
+    }
+
+    /// The takes armed with `lead_later` open with `frames` of silence: their input started
+    /// that long after their start (a Loop Record pass that Wait for Note started is armed after
+    /// the playhead left the loop start, and the loop cannot move). Once only.
+    pub fn lead(&self, frames: u64) {
+        let _ = self.shared.lead.compare_exchange(LEAD_PENDING, frames.min(LEAD_PENDING - 1), Ordering::AcqRel, Ordering::Relaxed);
     }
 
     /// What the take recording onto `track` holds so far.
@@ -363,10 +408,24 @@ impl Drop for Recorder {
     }
 }
 
+/// Stream the captured input into `takes`, after the silence they open with ([`Shared::lead`]).
 fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> Takes {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
+    let mut led = false;
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
+        if !led {
+            // A pass stopped before its lead was given has none.
+            let lead = shared.lead.load(Ordering::Acquire);
+            if lead != LEAD_PENDING || stopping {
+                let lead = if lead == LEAD_PENDING { 0 } else { lead };
+                takes.iter_mut().for_each(|t| t.write_silence(lead, channels));
+                led = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+        }
         // The ring holds interleaved samples and a pop can end mid-frame: write whole frames and
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
@@ -463,6 +522,18 @@ impl TakeWriter {
                 Err(e) => self.fail(e),
             }
             block = rest;
+        }
+    }
+
+    /// Append `frames` of silence to this take.
+    fn write_silence(&mut self, frames: u64, channels: usize) {
+        let channels = channels.max(1);
+        let zeros = vec![0.0f32; 4096 * channels];
+        let mut left = frames;
+        while left > 0 && self.error.is_none() {
+            let n = left.min(4096);
+            self.write(zeros.get(..usize::try_from(n).unwrap_or(0) * channels).unwrap_or_default(), channels);
+            left -= n;
         }
     }
 
@@ -666,6 +737,34 @@ mod tests {
         assert_eq!((done.len(), problem), (2, None));
         assert_eq!(decode(&done[0].1), vec![channel(1), channel(2)]);
         assert_eq!(decode(&done[1].1), vec![[vec![0.5; 100], vec![0.25; 50], channel(0)].concat()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Loop Record pass that Wait for Note started is armed `lead` frames after the loop
+    /// start, which the playhead was placed at. The take opens with that much silence, so each
+    /// pass's input sits at its place in the loop, where a pass armed at the loop start has it.
+    #[test]
+    fn a_take_armed_after_its_start_opens_with_that_much_silence() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-lead-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (pass, pulse, lead) = (4_800usize, 1_000usize, 337usize);
+        let mut r = Recorder::without_device("Mic In", 48_000, 2);
+        r.arm(vec![(TrackId(1), vec![1], dir.join("Vox_01.wav"))], ONE_FILE, true).unwrap();
+        // Three passes of a pulse 1000 frames into the loop, on channel 1, as the input hears
+        // them from `lead` frames into the first pass. The lead is known after the first blocks.
+        let heard: Vec<f32> = (lead..3 * pass).flat_map(|n| [0.0, if n % pass == pulse { 1.0 } else { 0.0 }]).collect();
+        let mut blocks = heard.chunks(2 * 256);
+        blocks.by_ref().take(2).for_each(|block| r.receive(block));
+        std::thread::sleep(Duration::from_millis(30));
+        r.lead(lead as u64);
+        blocks.for_each(|block| r.receive(block));
+        let (done, problem) = r.finish();
+        assert_eq!(problem, None);
+        let take = &decode(&done[0].1)[0];
+        assert_eq!(take.len(), 3 * pass);
+        let pulses: Vec<usize> = take.iter().enumerate().filter(|(_, v)| **v > 0.5).map(|(n, _)| n).collect();
+        assert_eq!(pulses, [pulse, pass + pulse, 2 * pass + pulse]);
+        assert!(take[..lead].iter().all(|v| *v == 0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

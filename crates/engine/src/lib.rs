@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use dirty::same_document;
 
-pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
+pub use cmd::{CommandInfo, CommandSpec, WAIT_FOR_NOTE, command_specs, find_command};
 pub use soundcraft_model as model;
 
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
@@ -96,6 +96,10 @@ pub enum TransportRequest {
     PlaySelection,
     Pause,
     HalfSpeed,
+    /// The Record button: from stop, arm the transport (Record Ready) or disarm it again; while
+    /// the transport runs, the same as [`TransportRequest::Record`]. `Record` itself records now:
+    /// from stop it starts the pass at once (F12, Cmd+Space), while playing it punches in.
+    RecordReady,
     Scrub(Samples),
     AllNotesOff,
 }
@@ -105,6 +109,12 @@ pub enum TransportRequest {
 pub struct TransportStatus {
     pub playing: bool,
     pub recording: bool,
+    /// Record Ready: Record was pressed with the transport stopped, and Play starts the pass. Only
+    /// while stopped; the host clears it when a pass or playback starts.
+    pub record_ready: bool,
+    /// Record Ready with Wait for Note on: the first MIDI event a record-enabled MIDI or
+    /// instrument track listens to starts the pass. The host sets it.
+    pub waiting_for_note: bool,
     pub position: Samples,
 }
 
@@ -302,6 +312,9 @@ impl Engine {
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
+        if self.transport.record_ready {
+            log::info!("Record Ready off (the session was replaced)");
+        }
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);

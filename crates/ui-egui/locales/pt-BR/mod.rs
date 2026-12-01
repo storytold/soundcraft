@@ -203,7 +203,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quit" => "Sair",
         "Recall" => "Recuperar",
         "Reconnect audio device" => "Reconectar dispositivo de áudio",
-        "Record (F12 or Cmd+Space)" => "Gravar (F12 ou Cmd+Espaço)",
+        "Record Ready (record at once: F12 or Cmd+Space)" => "Pronto para gravar (gravar já: F12 ou Cmd+Espaço)",
+        "Record Ready (record at once: F12 or Ctrl+Space)" => "Pronto para gravar (gravar já: F12 ou Ctrl+Espaço)",
+        "Record Ready (F12 or Cmd+Space too, with Wait for Note on)" => "Pronto para gravar (com Aguardar nota, F12 ou Cmd+Espaço também esperam)",
+        "Record Ready (F12 or Ctrl+Space too, with Wait for Note on)" => "Pronto para gravar (com Aguardar nota, F12 ou Ctrl+Espaço também esperam)",
         "Recover" => "Recuperar",
         "Recover Unsaved Work" => "Recuperar trabalho não salvo",
         "Reduce motion" => "Reduzir animações",
@@ -1142,6 +1145,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Promote to Main Playlist" => "Promover à playlist principal",
         "Recall Memory Location" => "Reativar localização de memória",
         "Record" => "Gravar",
+        "Record Ready" => "Pronto para gravar",
+        "Record Ready: press Play or Space to record. Record again or Stop cancels." => {
+            "Pronto para gravar: pressione Reproduzir ou Espaço para gravar. Gravar de novo ou Parar cancela."
+        }
         "Record Enable" => "Ativar gravação",
         "Redo" => "Refazer",
         "Remove Insert" => "Remover insert",
@@ -1317,6 +1324,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
         "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
+        "Record Ready off: Record was pressed again." => "Pronto para gravar desligado: Gravar foi pressionado de novo.",
+        "Record Ready off: Stop was pressed." => "Pronto para gravar desligado: Parar foi pressionado.",
+        "Record Ready cancelled: {cause} {then}" => "Pronto para gravar cancelado: {cause} {then}",
+        "Record Ready cancelled: {what} {then}" => "Pronto para gravar cancelado: {what} {then}",
         "Remove configuration" => "Remover configuração",
         "Render Clip Gain" => "Renderizar ganho do clipe",
         "SENDS A-E" => "ENVIOS A-E",
@@ -1985,6 +1996,26 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "UI Theme" => "Tema da interface",
         "Use Absolute Pan Linking" => "Usar vinculação de pan absoluta",
         "Use F11 for Wait for Note" => "Usar F11 para Aguardar nota",
+        "Wait for Note" => "Aguardar nota",
+        "Wait for Note: recording starts with the first MIDI event you play. Stop or Record again cancels." => {
+            "Aguardar nota: a gravação começa com o primeiro evento MIDI que você tocar. Parar ou Gravar de novo cancela."
+        }
+        "Record Ready: Wait for Note waits only for MIDI, and no MIDI or instrument track is record-enabled. Press Play or Space to record." => {
+            "Pronto para gravar: Aguardar nota só espera por MIDI, e nenhuma faixa MIDI ou de instrumento está habilitada para gravação. Pressione Reproduzir ou Espaço para gravar."
+        }
+        "Wait for Note cancelled: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them)." => {
+            "Aguardar nota cancelado: nenhum dispositivo de entrada MIDI conectado é escutado por uma faixa habilitada para gravação (Configuração > Mecanismo de reprodução os lista)."
+        }
+        "Cannot wait for a note: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them)." => {
+            "Não é possível aguardar uma nota: nenhum dispositivo de entrada MIDI conectado é escutado por uma faixa habilitada para gravação (Configuração > Mecanismo de reprodução os lista)."
+        }
+        "Wait for Note: Record from stop waits, and the first MIDI event you play starts the pass at the start point" => {
+            "Aguardar nota: Gravar com o transporte parado espera, e o primeiro evento MIDI que você tocar inicia a passagem no ponto inicial"
+        }
+        "F11 turns Wait for Note on and off. On a Mac, F11 is the system's Show Desktop key first: free it in System Settings › Keyboard › Keyboard Shortcuts." => {
+            "F11 liga e desliga Aguardar nota. No Mac, F11 é antes a tecla Mostrar Mesa do sistema: libere-a em Ajustes do Sistema › Teclado › Atalhos de Teclado."
+        }
+        "F11 turns Wait for Note on and off." => "F11 liga e desliga Aguardar nota.",
         "Use MIDI to Tap Tempo" => "Usar MIDI para marcar o andamento",
         "User Media and Settings Location" => "Local da mídia e das configurações do usuário",
         "Use Separate Play and Stop Keys" => "Usar teclas separadas de reproduzir e parar",

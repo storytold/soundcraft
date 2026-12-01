@@ -1423,3 +1423,14 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# Record Ready (Record from stop arms the transport).
+	Record Ready (record at once: F12 or Cmd+Space)	录音就绪（立即录音：F12 或 Cmd+Space）
+	Record Ready (record at once: F12 or Ctrl+Space)	录音就绪（立即录音：F12 或 Ctrl+Space）
+	Record Ready (F12 or Cmd+Space too, with Wait for Note on)	录音就绪（等待音符：F12 或 Cmd+Space 也先等待）
+	Record Ready (F12 or Ctrl+Space too, with Wait for Note on)	录音就绪（等待音符：F12 或 Ctrl+Space 也先等待）
+	Record Ready cancelled: {cause} {then}	录音就绪已取消：{cause} {then}
+
+# Wait for Note (the transport and toolbar MIDI buttons).
+	Wait for Note	等待音符
+	Wait for Note: Record from stop waits, and the first MIDI event you play starts the pass at the start point	等待音符：从停止状态录音时先等待，你演奏的第一个 MIDI 事件将从起始点开始本轮录音

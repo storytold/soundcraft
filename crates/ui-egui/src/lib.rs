@@ -151,6 +151,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// F11 turns Wait for Note on and off (Preferences › MIDI). Off by default: on macOS F11 is
+    /// the system's Show Desktop key.
+    pub f11_wait_for_note: bool,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -230,6 +233,7 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            f11_wait_for_note: false,
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,
@@ -464,6 +468,25 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
+    /// The output and input lost since the devices were last opened (what the status line said of
+    /// each): a pass that needs one is refused until Reconnect or a device change.
+    lost_output: Option<String>,
+    lost_input: Option<String>,
+    /// Wait for Note: the transport was waiting for a MIDI event last frame (the inputs that
+    /// count are handed to the MIDI feed every frame while it waits).
+    note_wait: bool,
+    /// Wait for Note: while the pass that a MIDI event started is set up, when that event
+    /// arrived (the clock of the MIDI feed). The pass begins from it and the playhead is placed
+    /// by it.
+    note_start: Option<i64>,
+    /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
+    /// until the audio engine says how far past the start point it started the playhead.
+    /// Holds the delay measured here, for a pass stopped before that.
+    note_lead: Option<i64>,
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
