@@ -210,6 +210,7 @@ pub(super) fn prepare_reasoning(messages: &mut [Value], choice: &Value, retain: 
     for (i, m) in messages.iter_mut().enumerate() {
         if let Some(obj) = m.as_object_mut() {
             let previous = obj.remove(THINKING_TAG);
+            obj.remove("_wingman_separate_reasoning");
             if !retain || previous.as_ref() != Some(choice) || (i < current && (choice.as_bool() == Some(false) || choice.as_str() == Some("none"))) {
                 obj.remove("reasoning_content");
             }
@@ -238,13 +239,13 @@ pub(super) fn payload(a: &Agent, mut messages: Vec<Value>, tools: Vec<Value>) ->
     if a.protocol == Protocol::Ollama {
         // Zed documents 4096 as the Ollama default when neither per-model
         // max_tokens nor the provider's context_window is configured.
-        let mut options = json!({"num_ctx":a.max_tokens.unwrap_or(4096)});
-        if let Some(n) = a.max_output_tokens {
+        let mut options = json!({"num_ctx":a.context_tokens()});
+        if let Some(n) = a.output_limit() {
             options["num_predict"] = n.into();
         }
         body["options"] = options;
     } else {
-        if let Some(n) = a.max_output_tokens {
+        if let Some(n) = a.output_limit() {
             body[if a.legacy_limit { "max_tokens" } else { "max_completion_tokens" }] = n.into();
         }
     }
@@ -398,13 +399,32 @@ type Listings = (Vec<Agent>, Vec<String>);
 
 pub fn summarize(a: &Agent, messages: Vec<Value>, limit: u32, ctx: egui::Context) -> Result<Job, String> {
     let mut a = a.clone();
-    a.max_output_tokens = Some(a.max_output_tokens.unwrap_or(limit).min(limit));
+    a.max_output_tokens = Some(a.max_output_for_summary(limit));
     start(&a, messages, Vec::new(), ctx, None)
 }
-pub struct Discovery(Task<Listings>);
+type ModelList = Vec<(String, Option<u32>)>;
+#[derive(Clone)]
+struct LastListing {
+    config: [u8; 32],
+    account: [u8; 32],
+    protocol: Protocol,
+    endpoint: String,
+    models: Arc<ModelList>,
+}
+type ListingCache = HashMap<String, LastListing>;
+pub struct Discovery {
+    task: Task<(Listings, ListingCache)>,
+    ctx: egui::Context,
+    key: egui::Id,
+}
 impl Discovery {
     pub fn poll(&mut self) -> Option<Result<Listings, String>> {
-        self.0.poll()
+        self.task.poll().map(|result| {
+            result.map(|(listing, cache)| {
+                self.ctx.data_mut(|d| d.insert_temp(self.key, cache));
+                listing
+            })
+        })
     }
 }
 // Only serving limits belong here. Training context and output-token limits
@@ -416,7 +436,7 @@ fn served_context(model: &Value) -> Option<u32> {
         .min()
 }
 
-async fn list(h: &Host) -> Result<Vec<(String, Option<u32>)>, String> {
+async fn list(h: &Host) -> Result<ModelList, String> {
     let a = &h.template;
     let native = a.protocol == Protocol::Ollama;
     let req = client(a)?.get(format!("{}/{}", a.endpoint, if native { "api/tags" } else { "models" })).timeout(Duration::from_secs(10));
@@ -433,31 +453,69 @@ async fn list(h: &Host) -> Result<Vec<(String, Option<u32>)>, String> {
         })
         .collect())
 }
+fn reconcile_listing(
+    host: &Host,
+    reply: Result<ModelList, String>,
+    old: &ListingCache,
+    cache: &mut ListingCache,
+    declared: &mut Vec<Agent>,
+    issues: &mut Vec<String>,
+) {
+    let template = &host.template;
+    let name = &template.provider;
+    let listing = match reply {
+        Ok(models) => LastListing {
+            config: host.config_digest,
+            account: template.credential_identity,
+            protocol: template.protocol,
+            endpoint: template.endpoint.clone(),
+            models: Arc::new(models),
+        },
+        Err(e) => {
+            let previous = old.get(name).filter(|c| {
+                c.config == host.config_digest
+                    && c.account == template.credential_identity
+                    && c.protocol == template.protocol
+                    && c.endpoint == template.endpoint
+            });
+            issues.push(if previous.is_some() { format!("{name}: {e} Keeping the last model list.") } else { format!("{name}: {e}") });
+            let Some(previous) = previous else { return };
+            previous.clone()
+        }
+    };
+    for (id, limit) in listing.models.iter() {
+        let mut existing = declared.iter_mut().filter(|a| a.provider == *name && a.matches_model(id)).peekable();
+        if existing.peek().is_some() {
+            for a in existing {
+                a.reported_context = *limit;
+                if a.input_token_budget() == 0 {
+                    issues.push(format!("{name} / {id}: the served window leaves no room for input and output."));
+                } else if a.output_limit() != a.max_output_tokens
+                    && let Some(reserve) = a.output_limit()
+                {
+                    issues.push(format!("{name} / {id}: limiting the reply reserve to {reserve} tokens to fit the served window."));
+                }
+            }
+        } else {
+            let mut a = template.clone();
+            a.name.clone_from(id);
+            a.model.clone_from(id);
+            a.reported_context = *limit;
+            declared.push(a);
+        }
+    }
+    cache.insert(name.clone(), listing);
+}
 /// Discovery can cap a context budget; it never grants capabilities or changes credentials.
 pub fn discover(ctx: egui::Context) -> Result<Discovery, String> {
     let mut catalog = settings::catalog()?;
-    Ok(Discovery(spawn(ctx, async move {
+    let key = egui::Id::unique(("wingman-discovery", ctx.viewport_id()));
+    let old = ctx.data(|d| d.get_temp::<ListingCache>(key)).unwrap_or_default();
+    let task = spawn(ctx.clone(), async move {
         let mut issues = Vec::new();
+        let mut cache = ListingCache::new();
         for h in catalog.hosts.iter().filter(|h| h.discover) {
-            match list(h).await {
-                Ok(models) => {
-                    for (id, limit) in models {
-                        let mut existing = catalog.declared.iter_mut().filter(|a| a.provider == h.template.provider && a.model == id).peekable();
-                        if existing.peek().is_some() {
-                            for agent in existing {
-                                agent.reported_context = limit;
-                            }
-                        } else {
-                            let mut a = h.template.clone();
-                            a.name.clone_from(&id);
-                            a.model = id;
-                            a.reported_context = limit;
-                            catalog.declared.push(a);
-                        }
-                    }
-                }
-                Err(e) => issues.push(format!("{}: {e}", h.template.provider)),
-            }
+            reconcile_listing(h, list(h).await, &old, &mut cache, &mut catalog.declared, &mut issues);
         }
         catalog.sort();
         if catalog.declared.is_empty() && issues.is_empty() {
@@ -470,13 +528,50 @@ pub fn discover(ctx: egui::Context) -> Result<Discovery, String> {
                 .into(),
             );
         }
-        Ok((catalog.declared, issues))
-    })?))
+        Ok(((catalog.declared, issues), cache))
+    })?;
+    Ok(Discovery { task, ctx, key })
 }
 
 #[cfg(test)]
 mod vision_tests {
     use super::*;
+
+    #[test]
+    fn discovery_reuses_only_matching_listings_and_keeps_declared_model_policy() {
+        let configured = |url: &str| {
+            settings::fixture_catalog(json!({
+                "language_models":{"ollama":{"api_url":url,"context_window":8192,
+                    "available_models":[{"name":"toolsmith","supports_tools":false,"max_output_tokens":4096}]}}
+            }))
+        };
+        let offer = |mut c: settings::Catalog, reply, previous: &ListingCache| {
+            let mut issues = vec![];
+            let mut cache = ListingCache::new();
+            reconcile_listing(&c.hosts[0], reply, previous, &mut cache, &mut c.declared, &mut issues);
+            (c.declared, cache, issues)
+        };
+        let local = "http://localhost:11434";
+        let (first, cache, notes) =
+            offer(configured(local), Ok(vec![("toolsmith:latest".into(), Some(4096)), ("toolsmith:q4".into(), None)]), &ListingCache::new());
+        assert_eq!(first.len(), 2);
+        assert!(!first[0].supports_tools);
+        assert_eq!(first[0].model, "toolsmith");
+        assert!(first[0].input_token_budget() > 0);
+        assert!(first[0].output_limit().unwrap() < 4096 && !notes.is_empty());
+        let wire = payload(&first[0], vec![], vec![]).unwrap();
+        assert_eq!(wire["options"]["num_predict"], first[0].output_limit().unwrap());
+        let transient = || Err("timeout".into());
+        let (retained, _, _) = offer(configured(local), transient(), &cache);
+        assert_eq!(retained[1].model, "toolsmith:q4");
+        let mut switched = configured(local);
+        switched.hosts[0].template.credential_identity[0] ^= 1;
+        assert_eq!(offer(switched, transient(), &cache).0.len(), 1);
+        assert_eq!(offer(configured("http://localhost:11435"), transient(), &cache).0.len(), 1);
+        let (fresh, _, _) = offer(configured(local), Ok(vec![("toolsmith".into(), Some(8192))]), &cache);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].output_limit(), Some(4096));
+    }
 
     #[test]
     fn discovery_uses_the_loaded_slot_not_architecture_or_output_size() {

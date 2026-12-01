@@ -17,7 +17,12 @@ impl Action {
     }
 
     pub fn find<'a>(actions: &'a [Self], name: &str) -> Result<&'a Self, String> {
-        actions.iter().find(|a| a.id.replace('.', "_") == name).ok_or_else(|| "Unknown tool".into())
+        let mut matches = actions.iter().filter(|a| a.id.replace('.', "_") == name);
+        let action = matches.next().ok_or("Unknown tool")?;
+        if matches.next().is_some() {
+            return Err("Conflicting host tool name.".into());
+        }
+        Ok(action)
     }
 
     pub fn tool(&self, description: &str) -> Tool {
@@ -36,7 +41,8 @@ impl Action {
                 "index" => json!({"type":"integer","minimum":0}),
                 "text" => json!({"type":"string","maxLength":65536}),
                 "string" => json!({"type":"string","maxLength":1024}),
-                _ => json!({"type":kind}),
+                "integer" | "number" | "boolean" | "object" => json!({"type":kind}),
+                _ => Value::Bool(false),
             };
             properties.insert(name.to_owned(), schema);
             if !field.ends_with('?') {
@@ -61,6 +67,9 @@ impl Action {
         }
         for field in self.fields.split_whitespace() {
             let (key, kind) = field.split_once(':').unwrap_or((field, "string"));
+            if !matches!(kind, "rect" | "series" | "strings" | "ids" | "index" | "integer" | "number" | "boolean" | "object" | "text" | "string") {
+                return Err(format!("Unsupported field type for {key}"));
+            }
             let Some(v) = values.get(key.trim_end_matches('?')) else {
                 if key.ends_with('?') {
                     continue;
@@ -73,19 +82,20 @@ impl Action {
                     a.len() <= 32
                         && a.iter().all(|s| {
                             s.as_object().is_some_and(|m| m.len() == 2)
-                                && s["name"].as_str().is_some_and(|s| s.len() <= 256)
+                                && s["name"].as_str().is_some_and(|s| s.chars().count() <= 256)
                                 && s["values"].as_array().is_some_and(|n| n.len() <= 256 && n.iter().all(Value::is_number))
                         })
                 }),
-                "strings" => v.as_array().is_some_and(|a| a.len() <= 256 && a.iter().all(|s| s.as_str().is_some_and(|s| s.len() <= 1024))),
+                "strings" => v.as_array().is_some_and(|a| a.len() <= 256 && a.iter().all(|s| s.as_str().is_some_and(|s| s.chars().count() <= 1024))),
                 "ids" => v.as_array().is_some_and(|a| a.len() <= 256 && a.iter().all(Value::is_u64)),
                 "index" => v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
                 "integer" => v.is_i64(),
                 "number" => v.is_number(),
                 "boolean" => v.is_boolean(),
                 "object" => v.is_object(),
-                "text" => v.as_str().is_some_and(|s| s.len() <= 65536),
-                _ => v.as_str().is_some_and(|s| s.len() <= 1024),
+                "text" => v.as_str().is_some_and(|s| s.chars().count() <= 65536),
+                "string" => v.as_str().is_some_and(|s| s.chars().count() <= 1024),
+                _ => false,
             };
             if !valid {
                 return Err(format!("Invalid {key}"));
@@ -155,4 +165,18 @@ pub fn ribbon_tile(ui: &mut egui::Ui, open: &mut bool, label: &str, compact: boo
         ui.painter().text(caption, anchor, label, FontId::proportional(13.0), style.text_color());
     }
     response.on_hover_text(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_aliases_and_unknown_field_types_fail_closed() {
+        let actions = [Action::new("a.b", "A", true, ""), Action::new("a_b", "B", false, "")];
+        assert!(Action::find(&actions, "a_b").is_err());
+        let bad = Action::new("a.b", "A", true, "typo?:booolean");
+        assert!(bad.validate(&json!({})).is_err());
+        assert!(bad.validate(&json!({"typo":"yes"})).is_err());
+    }
 }

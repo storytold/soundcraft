@@ -161,8 +161,9 @@ async fn invoke(session: &Peer<RoleClient>, tool: String, arguments: serde_json:
         s[..end].to_owned()
     };
     let structured = r.structured_content.as_ref().map(|v| take(&v.to_string()));
-    let text: Vec<_> = r.content.iter().filter_map(|c| c.as_text()).take(32).map(|c| take(&c.text)).collect();
-    Ok(json!({"isError":r.is_error.unwrap_or(false),"structuredJsonText":structured,"text":text,"truncated":truncated || r.content.len()>32,
+    let mut blocks = r.content.iter().filter_map(|c| c.as_text());
+    let text: Vec<_> = blocks.by_ref().take(32).map(|c| take(&c.text)).collect();
+    Ok(json!({"isError":r.is_error.unwrap_or(false),"structuredJsonText":structured,"text":text,"truncated":truncated || blocks.next().is_some(),
         "omittedNonText":r.content.iter().any(|c|c.as_text().is_none())}))
 }
 
@@ -205,7 +206,9 @@ async fn serve(
                 match request {
                     Request::Refresh(tx) => {
                         let listed = catalog(&peer, &cfg, &name).await;
-                        confirmed = listed.as_ref().ok().cloned();
+                        if let Ok(items) = &listed {
+                            confirmed = Some(items.clone());
+                        }
                         let _ = tx.send(listed);
                     }
                     Request::Call(mut c) => {
@@ -234,7 +237,9 @@ async fn serve(
     // The UI never waits for shutdown. Let the transport close the session/reap the child
     // even when the operator disconnects in the middle of discovery or a tool invocation.
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), ended).await;
+    // rmcp allows five seconds for HTTP session cleanup, or three seconds each
+    // after EOF and SIGTERM for stdio. Leave time for the final child reap.
+    let _ = tokio::time::timeout(Duration::from_secs(10), ended).await;
 }
 
 pub(super) fn start(name: String, cfg: ServerConfig, ctx: egui::Context) -> Result<Connection, String> {
@@ -254,4 +259,42 @@ pub(super) fn start(name: String, cfg: ServerConfig, ctx: egui::Context) -> Resu
         })
         .map_err(|_| "Cannot start MCP worker.")?;
     Ok(Connection { stop: Some(stop), calls, catalog: Some(catalog) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wingman::mcp::{Catalog as State, Hub, Live};
+
+    #[test]
+    fn refresh_blocks_new_offers_and_failed_discovery_can_retry_on_the_same_connection() {
+        let mut hub = Hub::default();
+        let (calls, mut worker) = mpsc::channel(1);
+        let original =
+            Arc::new(Entry { server: "local".into(), tool: "search".into(), description: String::new(), schema: json!({"type":"object"}) });
+        hub.settings.insert("local".into(), serde_json::from_value(json!({"command":"fixture"})).unwrap());
+        hub.live
+            .insert("local".into(), Live { conn: Connection { stop: None, calls, catalog: None }, catalog: State::Ready(vec![original.clone()]) });
+        for success in [false, true] {
+            hub.live.get_mut("local").unwrap().conn.refresh().unwrap();
+            assert!(hub.offer(&mut Vec::new()).is_err());
+            let Request::Refresh(result) = worker.try_recv().unwrap() else { panic!("expected discovery") };
+            let refreshed = if success { Ok(vec![Arc::new((*original).clone())]) } else { Err("temporary error".into()) };
+            assert!(result.send(refreshed).is_ok());
+            hub.tick();
+            assert!(hub.live.contains_key("local"));
+            let offered = hub.offer(&mut Vec::new());
+            if success {
+                assert!(offered.unwrap().contains_key(&original.wire_name()));
+                assert!(hub.call(&original, "stale".into(), "{}").is_err());
+            } else {
+                assert!(offered.is_err());
+                let _approved = hub.call(&original, "already-offered".into(), "{}").unwrap();
+                assert!(matches!(worker.try_recv(), Ok(Request::Call(_))));
+            }
+        }
+        drop(worker);
+        hub.tick();
+        assert!(!hub.live.contains_key("local"));
+    }
 }

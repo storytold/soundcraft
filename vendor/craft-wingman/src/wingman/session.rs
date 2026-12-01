@@ -31,44 +31,36 @@ pub(super) fn sections(tools: &[Tool], mode: Mode) -> BTreeSet<String> {
     tabs
 }
 fn receipt(result: Result<Value, String>) -> String {
+    const LIMIT: usize = 64 * 1024;
     let v = result.unwrap_or_else(|e| json!({"error":e}));
     let text = v.to_string();
-    if text.len() <= 64 * 1024 {
-        text
-    } else {
-        json!({"truncated":true,"preview":&text[..text.floor_char_boundary(60*1024)],"hint":"Request a smaller selection or page."}).to_string()
+    if text.len() <= LIMIT {
+        return text;
     }
+    let wrap = |s: &str| json!({"truncated":true,"preview":s,"hint":"Request a smaller selection or page."}).to_string();
+    let mut room = LIMIT - wrap("").len();
+    let mut end = 0;
+    // The input is serialized JSON: only quotes and backslashes expand when
+    // embedded in the preview string. Count the final wire bytes.
+    for c in text.chars() {
+        let bytes = c.len_utf8() + usize::from(matches!(c, '"' | '\\'));
+        if bytes > room {
+            break;
+        }
+        room -= bytes;
+        end += c.len_utf8();
+    }
+    wrap(&text[..end])
 }
+
 /// Explicit mentions only: ignore code spans, email addresses, and longer unknown names.
 pub(super) fn mentions<'a>(text: &str, choices: &'a [&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
-    let mut ticks = 0;
-    let mut iter = text.char_indices().peekable();
-    while let Some((pos, c)) = iter.next() {
-        if c == '`' {
-            let mut n = 1;
-            while iter.peek().is_some_and(|(_, x)| *x == '`') {
-                iter.next();
-                n += 1;
-            }
-            if ticks == 0 {
-                ticks = n
-            } else if ticks == n {
-                ticks = 0
-            }
-            continue;
-        }
-        if ticks != 0 || c != '@' || text[..pos].chars().next_back().is_some_and(|b| b.is_alphanumeric() || matches!(b, '@' | '_' | '\\')) {
-            continue;
-        }
-        let tail = &text[pos + 1..];
-        let name = tail.split(|x: char| !x.is_alphanumeric() && x != '_' && x != '-').next().unwrap_or("");
-        if let Some(&entry) = choices.iter().find(|v| v.trim_start_matches('@') == name)
-            && !out.contains(&entry)
-        {
+    super::references::matching(text, choices, |_, entry| {
+        if !out.contains(&entry) {
             out.push(entry);
         }
-    }
+    });
     out
 }
 
@@ -187,6 +179,10 @@ impl Wingman {
         let mut schemas = Vec::new();
         if !t.final_answer && self.mode != Mode::Chat && t.agent.supports_tools {
             let tools = h.tools();
+            let mut names = BTreeSet::new();
+            if let Some(duplicate) = tools.iter().find(|tool| !names.insert(tool.name())) {
+                return Err(format!("Conflicting host tool name: {}.", duplicate.name()));
+            }
             let tabs = sections(&tools, self.mode);
             if tabs.len() > 1 {
                 let tab = Tool::new(
@@ -340,11 +336,7 @@ impl Wingman {
                     if !h.tools().iter().any(|tool| tool.name == call.name && tool.writes == writes) {
                         Err("This tool is no longer available for the target.".into())
                     } else {
-                        let r = h.call(&call.name, &v);
-                        if r.is_ok() {
-                            t.target = h.target();
-                        }
-                        r
+                        h.call(&call.name, &v)
                     }
                 }
                 _ => Err("Expected tool arguments to be a JSON object.".into()),
@@ -354,6 +346,13 @@ impl Wingman {
         };
         let call = t.queue.pop_front().ok_or("The pending tool request changed.")?;
         self.append_result(t, &call.id, &call.name, receipt(result));
+        let target = h.target();
+        if target != t.target {
+            for pending in std::mem::take(&mut t.queue) {
+                self.append_result(t, &pending.id, &pending.name, receipt(Err("Not applied: the target changed. Request fresh tools.".into())));
+            }
+            t.target = target;
+        }
         Ok(())
     }
     pub(super) fn decide(&mut self, h: &mut impl Host, allow: bool, ctx: &Context) {
@@ -485,5 +484,17 @@ impl Wingman {
         }
         self.request(t, h, ctx)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    #[test]
+    fn quoted_multibyte_previews_fit_the_serialized_receipt_limit() {
+        let text = super::receipt(Ok(serde_json::json!({"text": "\\\"界".repeat(24*1024)})));
+        assert!(text.len() <= 64 * 1024);
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["truncated"], true);
+        assert!(v["preview"].as_str().unwrap().ends_with(['界', '\\', '"']));
     }
 }

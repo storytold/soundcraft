@@ -84,9 +84,8 @@ impl Wingman {
                                 p.selected = (p.selected + choices.len() - 1) % choices.len();
                                 move_focus = true;
                             } else {
-                                let v = choices[p.selected];
-                                let exact =
-                                    self.draft[start..cursor].strip_prefix('@').unwrap_or(&self.draft[start..cursor]) == v.trim_start_matches('@');
+                                let prefix = &self.draft[start..cursor];
+                                let exact = choices.iter().any(|v| v.trim_start_matches('@') == prefix.trim_start_matches('@'));
                                 complete = plain_key(ui, Key::Tab) || send && (on_row || !exact);
                                 if complete {
                                     send = false;
@@ -175,8 +174,7 @@ impl Wingman {
                 }
                 if let Some(v) = pick {
                     let mut token = if v.starts_with('/') { v.to_owned() } else { format!("@{}", v.trim_start_matches('@')) };
-                    let end = cursor
-                        + self.draft[cursor..].find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').unwrap_or(self.draft.len() - cursor);
+                    let end = completion_end(&self.draft, cursor, v.starts_with('/'));
                     let reuse_space = self.draft[end..].starts_with(' ');
                     if !reuse_space {
                         token.push(' ');
@@ -223,14 +221,49 @@ fn completions<'a>(text: &str, cursor: usize, refs: &'a [&str]) -> Option<(usize
         let choices: Vec<_> = COMMANDS.iter().copied().filter(|v| v.starts_with(before)).collect();
         return (!choices.is_empty()).then_some((0, choices));
     }
-    let start = before.rfind('@')?;
-    if before[..start].chars().next_back().is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[')) {
-        return None;
-    }
+    let mut start = None;
+    super::references::tokens(before, |token| {
+        if token.end == cursor {
+            start = Some(token.start);
+        }
+    });
+    let start = start?;
     let prefix = &before[start + 1..];
-    if prefix.chars().any(|c| !c.is_alphanumeric() && c != '_' && c != '-') {
-        return None;
-    }
-    let choices: Vec<_> = refs.iter().copied().filter(|r| r.trim_start_matches('@').starts_with(prefix)).take(12).collect();
+    let choices: Vec<_> = refs
+        .iter()
+        .copied()
+        .filter(|r| r.trim_start_matches('@') == prefix)
+        .chain(refs.iter().copied().filter(|r| r.trim_start_matches('@') != prefix && r.trim_start_matches('@').starts_with(prefix)))
+        .take(12)
+        .collect();
     (!choices.is_empty()).then_some((start, choices))
+}
+
+fn completion_end(text: &str, cursor: usize, slash: bool) -> usize {
+    cursor
+        + text[cursor..]
+            .find(|c: char| if slash { matches!(c, '\r' | '\n') } else { !c.is_alphanumeric() && !matches!(c, '_' | '-') })
+            .unwrap_or(text.len() - cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_respects_prose_boundaries_and_existing_command_arguments() {
+        let choices = ["documentary", "document"];
+        for text in ["help+@doc", "user@doc", "\\@doc", "`@doc", "```rs\n@doc", "~~~\n@doc"] {
+            assert!(completions(text, text.len(), &choices).is_none(), "{text}");
+        }
+        assert_eq!(completions("(@document", 10, &choices).unwrap().1, ["document", "documentary"]);
+        let escaped = r"\` see @doc";
+        assert!(completions(escaped, escaped.len(), &choices).is_some());
+        let mut draft = String::from("/mode write");
+        draft.replace_range(..completion_end(&draft, 3, true), "/mode read");
+        assert_eq!(draft, "/mode read");
+        let mut prose = String::from("See @documen later.");
+        prose.replace_range(4..completion_end(&prose, 7, false), "@document");
+        assert_eq!(prose, "See @document later.");
+    }
 }

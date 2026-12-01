@@ -259,8 +259,10 @@ impl Assembly {
         if let Some(s) = c["function"]["name"].as_str() {
             call.name.push_str(s);
         }
-        if let Some(s) = c["function"]["arguments"].as_str() {
-            call.arguments.push_str(s);
+        match &c["function"]["arguments"] {
+            Value::String(s) => call.arguments.push_str(s),
+            Value::Null => {}
+            _ => return Err("Expected tool argument fragments to be strings; no calls were applied.".into()),
         }
         if call.id.len() > 1024 || call.name.len() > 256 || call.arguments.len() > ARG_LIMIT {
             return Err("Tool call exceeds the size limit.".into());
@@ -322,6 +324,9 @@ impl Assembly {
         if !wire.is_empty() {
             message["tool_calls"] = Value::Array(wire);
         }
+        if !retain_reasoning && !self.reasoning.is_empty() {
+            message["_wingman_separate_reasoning"] = true.into();
+        }
         if retain_reasoning && !self.reasoning.is_empty() {
             message["reasoning_content"] = self.reasoning.into();
         }
@@ -337,6 +342,7 @@ pub(super) enum Frames {
     JsonLines,
 }
 pub(super) struct Lines {
+    first_line: bool,
     frames: Frames,
     native: bool,
     skip_lf: bool,
@@ -346,7 +352,7 @@ pub(super) struct Lines {
 }
 impl Lines {
     pub(super) fn new(frames: Frames, native: bool) -> Self {
-        Self { frames, native, skip_lf: false, pending: Vec::new(), data: Vec::new(), done: false }
+        Self { frames, native, first_line: true, skip_lf: false, pending: Vec::new(), data: Vec::new(), done: false }
     }
     pub(super) fn push(&mut self, chunk: &[u8], a: &mut Assembly, notify: &impl Fn(Delta<'_>)) -> Result<(), String> {
         let sse = self.frames == Frames::Sse;
@@ -371,12 +377,17 @@ impl Lines {
     }
     fn line(&mut self, a: &mut Assembly, notify: &impl Fn(Delta<'_>)) -> Result<(), String> {
         let line = std::mem::take(&mut self.pending);
+        let line = if std::mem::take(&mut self.first_line) && self.frames == Frames::Sse {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
+        } else {
+            line.as_slice()
+        };
         if self.frames == Frames::JsonLines {
             if !line.trim_ascii().is_empty() {
                 if self.native {
-                    a.ollama(&decode(&line)?, notify)?;
+                    a.ollama(&decode(line)?, notify)?;
                 } else {
-                    a.completion(&decode(&line)?, notify)?;
+                    a.completion(&decode(line)?, notify)?;
                 }
             }
             self.done = self.native && a.finished();

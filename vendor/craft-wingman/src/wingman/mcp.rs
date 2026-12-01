@@ -159,7 +159,20 @@ fn poll<T>(rx: &mut oneshot::Receiver<Result<T, String>>) -> Option<Result<T, St
 }
 struct Live {
     conn: connection::Connection,
-    tools: Option<Vec<Arc<Entry>>>,
+    catalog: Catalog,
+}
+enum Catalog {
+    Connecting,
+    Ready(Vec<Arc<Entry>>),
+    Unavailable { last: Vec<Arc<Entry>>, error: String },
+}
+impl Catalog {
+    fn entries(&self) -> &[Arc<Entry>] {
+        match self {
+            Self::Ready(entries) | Self::Unavailable { last: entries, .. } => entries,
+            _ => &[],
+        }
+    }
 }
 #[derive(Default)]
 pub struct Hub {
@@ -192,11 +205,12 @@ impl Hub {
             if let Some(msg) = l.conn.catalog.as_mut().and_then(poll) {
                 l.conn.catalog = None;
                 match msg {
-                    Ok(v) => l.tools = Some(v),
-                    Err(e) => {
+                    Ok(v) => l.catalog = Catalog::Ready(v),
+                    Err(e) if matches!(l.catalog, Catalog::Connecting) => {
                         self.error = format!("{name}: {e}");
                         return false;
                     }
+                    Err(error) => l.catalog = Catalog::Unavailable { last: l.catalog.entries().to_vec(), error },
                 }
             }
             if l.conn.calls.is_closed() {
@@ -212,8 +226,12 @@ impl Hub {
         }
         for (name, cfg) in &self.settings {
             let active = self.live.get(name);
-            let state =
-                active.map(|a| a.tools.as_ref().map_or_else(|| l.tr("Connecting…").to_string(), |v| format!("{} {}", v.len(), l.tr("tools"))));
+            let state = active.map(|a| match &a.catalog {
+                Catalog::Connecting => l.tr("Connecting…").to_string(),
+                _ if a.conn.catalog.is_some() => l.tr("Refreshing tools…").to_string(),
+                Catalog::Ready(v) => format!("{} {}", v.len(), l.tr("tools")),
+                Catalog::Unavailable { error, .. } => error.clone(),
+            });
             let is_live = active.is_some();
             ui.push_id(name, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -223,15 +241,15 @@ impl Hub {
                     }
                     if is_live {
                         if let Some(live) = self.live.get_mut(name)
-                            && let Some(tools) = &live.tools
+                            && !matches!(live.catalog, Catalog::Connecting)
                         {
                             let refresh = ui
                                 .menu_button(l.tr("Tools"), |ui| {
                                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                                        for t in tools {
+                                        for t in live.catalog.entries() {
                                             ui.label(&t.tool).on_hover_text(&t.description);
                                         }
-                                        if tools.is_empty() {
+                                        if matches!(&live.catalog, Catalog::Ready(v) if v.is_empty()) {
                                             ui.weak(l.tr("No matching tools."));
                                         }
                                     });
@@ -263,7 +281,7 @@ impl Hub {
                         }
                         match connection::start(name.clone(), cfg.clone(), ui.ctx().clone()) {
                             Ok(conn) => {
-                                self.live.insert(name.clone(), Live { conn, tools: None });
+                                self.live.insert(name.clone(), Live { conn, catalog: Catalog::Connecting });
                                 self.error.clear();
                             }
                             Err(e) => self.error = format!("{name}: {e}"),
@@ -277,16 +295,19 @@ impl Hub {
         }
     }
     pub fn offer(&self, schemas: &mut Vec<Value>) -> Result<Offered, String> {
-        if self.live.values().any(|v| v.tools.is_none()) {
+        if self.live.values().any(|v| v.conn.catalog.is_some()) {
             return Err("MCP discovery is still in progress. Send after the tool list is ready.".into());
+        }
+        if self.live.values().any(|v| matches!(v.catalog, Catalog::Unavailable { .. })) {
+            return Err("MCP discovery failed. Refresh tools or disconnect the affected server before sending.".into());
         }
         let mut offered = Offered::new();
         let mut size = 0;
         for server in self.settings.keys() {
-            let Some(entries) = self.live.get(server).and_then(|l| l.tools.as_ref()) else {
+            let Some(live) = self.live.get(server) else {
                 continue;
             };
-            for e in entries {
+            for e in live.catalog.entries() {
                 let name = e.wire_name();
                 let s = json!({"type":"function","function":{"name":name,"description":format!("External tool {}. {}",e.label(),e.description),"parameters":e.schema}});
                 size += s.to_string().len();
@@ -303,7 +324,7 @@ impl Hub {
     }
     pub fn call(&self, entry: &Arc<Entry>, id: String, arguments: &str) -> Result<Pending, String> {
         let live = self.live.get(&entry.server).ok_or("MCP server is disconnected.")?;
-        if !live.tools.as_ref().is_some_and(|v| v.iter().any(|e| Arc::ptr_eq(e, entry))) {
+        if !live.catalog.entries().iter().any(|e| Arc::ptr_eq(e, entry)) {
             return Err("MCP catalog changed; send a new request.".into());
         }
         if arguments.len() > 64 * 1024 {

@@ -298,7 +298,10 @@ fn check_caps(latex: &str) -> Result<(), MathError> {
                         if let Some(n) = alignat_columns(latex.get(i + 6..).unwrap_or_default())
                             && n > MAX_ALIGNAT_PAIRS
                         {
-                            return Err(too_many_cells(i..i + 6));
+                            return Err(MathError::new(
+                                format!("An alignment can declare at most {MAX_ALIGNAT_PAIRS} column pairs."),
+                                Some(i..i + 6),
+                            ));
                         }
                         grids.push(Grid::new());
                         Some(true)

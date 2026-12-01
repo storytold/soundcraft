@@ -15,53 +15,64 @@ pub(super) fn reference_layout(ui: &Ui, text: &str, refs: &[&str]) -> egui::text
     let normal = ui.visuals().text_color();
     let link = ui.visuals().hyperlink_color;
     let mut at = 0;
-    for (i, _) in text.match_indices('@') {
-        if i < at || text[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        let name = text[i + 1..].split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').next().unwrap_or("");
-        if !refs.iter().any(|r| r.trim_start_matches('@') == name) {
-            continue;
-        }
-        job.append(&text[at..i], 0., egui::TextFormat::simple(font.clone(), normal));
-        at = i + 1 + name.len();
-        job.append(&text[i..at], 0., egui::TextFormat::simple(font.clone(), link));
-    }
+    super::references::matching(text, refs, |range, _| {
+        job.append(&text[at..range.start], 0., egui::TextFormat::simple(font.clone(), normal));
+        at = range.end;
+        job.append(&text[range], 0., egui::TextFormat::simple(font.clone(), link));
+    });
     job.append(&text[at..], 0., egui::TextFormat::simple(font, normal));
     job
 }
 fn literal(ui: &mut Ui, text: &str, refs: &[&str]) {
-    ui.add(egui::Label::new(reference_layout(ui, text, refs)).wrap().selectable(true));
+    if !text.is_empty() {
+        ui.add(egui::Label::new(reference_layout(ui, text, refs)).wrap().selectable(true));
+    }
 }
 fn prose(ui: &mut Ui, text: &str, refs: &[&str]) {
     if text.is_empty() {
         return;
     }
     let mut pos = 0;
-    for span in message_math::spans(text, 12, 0, &[]) {
-        if pos < span.outer.start {
-            literal(ui, &text[pos..span.outer.start], refs);
+    let spans = message_math::spans(text, 12, 0, &[]);
+    let mut remaining = spans.as_slice();
+    loop {
+        let (inline, displays) = remaining.split_at(remaining.iter().take_while(|s| !s.display).count());
+        let end = displays.first().map_or(text.len(), |span| span.outer.start);
+        if inline.is_empty() {
+            literal(ui, &text[pos..end], refs);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                for span in inline {
+                    literal(ui, &text[pos..span.outer.start], refs);
+                    if math_preview::inline(ui, &text[span.body.clone()]).is_err() {
+                        literal(ui, &text[span.outer.clone()], refs);
+                    }
+                    pos = span.outer.end;
+                }
+                literal(ui, &text[pos..end], refs);
+            });
         }
-        let src = &text[span.body];
-        let result = if span.display { math_preview::show(ui, src) } else { math_preview::inline(ui, src) };
-        if result.is_err() {
-            literal(ui, &text[span.outer.clone()], refs);
+        let Some((display, next)) = displays.split_first() else { break };
+        if math_preview::show(ui, &text[display.body.clone()]).is_err() {
+            literal(ui, &text[display.outer.clone()], refs);
         }
-        pos = span.outer.end;
-    }
-    if pos < text.len() {
-        literal(ui, &text[pos..], refs);
+        pos = display.outer.end;
+        remaining = next;
     }
 }
 fn rich(ui: &mut Ui, text: &str, refs: &[&str]) {
     const MAX: usize = 32 * 1024;
     let end = text.floor_char_boundary(text.len().min(MAX));
-    let shown = &text[..end];
-    transcript::message_parts(shown, |language, offset, part, closed| {
+    transcript::preview_parts(text, end, |language, offset, part, closed| {
+        if offset >= end {
+            return;
+        }
+        let shown = &part[..part.len().min(end - offset)];
         if let Some(lang) = language {
-            ui.push_id(offset, |ui| block(ui, lang, part, closed));
+            ui.push_id(offset, |ui| block(ui, lang, part, shown, closed && shown.len() == part.len()));
         } else {
-            prose(ui, part, refs);
+            prose(ui, shown, refs);
         }
     });
     if end < text.len() {
@@ -71,7 +82,7 @@ fn rich(ui: &mut Ui, text: &str, refs: &[&str]) {
         }
     }
 }
-fn block(ui: &mut Ui, lang: &str, body: &str, closed: bool) {
+fn block(ui: &mut Ui, lang: &str, body: &str, shown: &str, closed: bool) {
     if ui.small_button("Copy code").clicked() {
         ui.ctx().copy_text(body.to_owned());
     }
@@ -83,7 +94,7 @@ fn block(ui: &mut Ui, lang: &str, body: &str, closed: bool) {
         };
     let source = |ui: &mut Ui| {
         use egui_extras::syntax_highlighting::{CodeTheme, highlight};
-        let src = &body[..body.floor_char_boundary(body.len().min(8192))];
+        let src = &shown[..shown.floor_char_boundary(shown.len().min(8192))];
         let theme = CodeTheme::from_style(ui.style());
         let job = highlight(ui.ctx(), ui.style(), &theme, src, lang);
         ui.add(egui::Label::new(job).wrap().selectable(true));

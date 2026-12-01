@@ -6,6 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 
 const TOO_LARGE: &str = "This equation is too large to draw.";
 const MAX_PAINTED: usize = 128;
+const PAINT_FULL: &str = "Too many equations to preview.";
 
 // Remember cheap intrinsic sizes (and failures) separately from the much larger glyph/path
 // lists. Visiting an old equation for scroll geometry does not pin its paint data.
@@ -38,15 +39,15 @@ impl Layouts {
             self.painted.clear(); // contrast depends on the background, dimensions do not
             self.background = Some(bg);
         }
-        if near && self.painted.len() >= MAX_PAINTED && !self.painted.contains_key(src) && self.painted.values().all(|(used, _)| *used) {
-            return Err("Too many equations to preview.");
-        }
         if let Some((used, size)) = self.sizes.get_mut(src) {
             *used = true;
             return size.map(|s| (Some(s), None));
         }
         if !near {
             return Ok((None, None));
+        }
+        if self.painted.len() >= MAX_PAINTED && !self.painted.contains_key(src) && self.painted.values().all(|(used, _)| *used) {
+            return Err(PAINT_FULL);
         }
         let result = prepare(src, bg).map(Arc::new);
         let size = result.as_ref().map(|l| vec2(l.width, l.total_height())).map_err(|e| *e);
@@ -64,7 +65,7 @@ impl Layouts {
         }
         if self.painted.len() >= MAX_PAINTED {
             // Earlier this pass only painted rows were pinned, never offscreen measurements.
-            let key = self.painted.iter().find(|(_, (used, _))| !*used).map(|(key, _)| key.clone()).ok_or("Too many equations to preview.")?;
+            let key = self.painted.iter().find(|(_, (used, _))| !*used).map(|(key, _)| key.clone()).ok_or(PAINT_FULL)?;
             self.painted.remove(&key);
         }
         let list = match fresh {
@@ -152,10 +153,15 @@ fn draw(ui: &mut Ui, src: &str, display: bool) -> Result<(), &'static str> {
     response.widget_info(|| WidgetInfo::labeled(Role::Math, true, src));
     response.on_hover_text(src);
     if ui.is_rect_visible(rect) {
-        let list = ui.memory_mut(|m| m.caches.cache::<Layouts>().for_paint(src, bg, fresh))?;
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, bg);
-        equation::paint_at(&painter, rect.center() - ink_size / 2.0, &list, ui.visuals().text_color(), scale);
+        match ui.memory_mut(|m| m.caches.cache::<Layouts>().for_paint(src, bg, fresh)) {
+            Ok(list) => equation::paint_at(&painter, rect.center() - ink_size / 2.0, &list, ui.visuals().text_color(), scale),
+            Err(PAINT_FULL) => {
+                painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, src, TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -183,6 +189,7 @@ mod tests {
     fn scrolling_past_a_full_view_keeps_its_geometry_but_admits_the_new_reply() {
         let bg = Color32::WHITE;
         let mut layouts = Layouts::default();
+        let (reserved, _) = layouts.measure("a+b", bg, true).unwrap();
         let mut older = Vec::new();
         for i in 0..MAX_PAINTED {
             let src = format!("x_{i}");
@@ -190,6 +197,8 @@ mod tests {
             layouts.for_paint(&src, bg, fresh).unwrap();
             older.push((src, size.unwrap()));
         }
+        assert_eq!(layouts.measure("a+b", bg, true).unwrap().0, reserved);
+        assert!(matches!(layouts.for_paint("a+b", bg, None), Err(PAINT_FULL)));
         for _ in 0..2 {
             layouts.update();
             for (src, original) in &older {

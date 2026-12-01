@@ -28,8 +28,10 @@ impl egui::cache::ComputerMut<&str, Result<Arc<Diagram>>> for Parser {
 }
 
 fn parse(source: &str) -> Result<Diagram> {
-    // Split statements conservatively. Semicolons inside a quoted label aren't separators.
+    // Only flowchart labels quote semicolons. Sequence message text may contain
+    // an unpaired quotation mark (for example, an inch mark).
     let mut statements = Vec::new();
+    let mut sequence = false;
     for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if line.starts_with("%%{") {
             return Err("Diagram configuration directives are not supported in the inline preview.");
@@ -37,10 +39,13 @@ fn parse(source: &str) -> Result<Diagram> {
         if line.starts_with("%%") {
             continue;
         }
+        if statements.is_empty() {
+            sequence = line.split(';').next().is_some_and(|s| s.trim() == "sequenceDiagram");
+        }
         let mut quoted = false;
         let mut start = 0;
         for (offset, ch) in line.char_indices() {
-            if ch == '"' {
+            if ch == '"' && !sequence {
                 quoted = !quoted;
             } else if ch == ';' && !quoted {
                 let statement = line[start..offset].trim();
@@ -218,6 +223,7 @@ mod tests {
 
     #[test]
     fn treats_sequence_activations_as_unsupported_not_as_participant_names() {
+        assert!(matches!(parse("sequenceDiagram\nA->>B: Use a 5\" spacer"), Ok(Diagram::Sequence(_))));
         assert!(parse("sequenceDiagram\nReader->>+Ledger: begin").is_err());
         assert!(matches!(parse("sequenceDiagram\nactor R as Reader\nR->>Page: Fetch\nPage-->>R: Done"), Ok(Diagram::Sequence(_))));
     }

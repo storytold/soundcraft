@@ -114,7 +114,9 @@ pub fn spans(text: &str, limit: usize, offset: usize, refs: &[Range<usize>]) -> 
                     let tail = &rest[row + digits..];
                     // A plain $x2 also starts a valid equation such as "$x2 + 1$".
                     // Claim it as a cell only on an explicit row marker or a range/operator boundary.
-                    let address = row == col + 2 || tail.starts_with(b":") || (tail.get(1) == Some(&b'$') && tail[0].is_ascii_punctuation());
+                    let address = row == col + 2
+                        || tail.starts_with(b":")
+                        || (tail.first().is_some_and(u8::is_ascii_punctuation) && tail.get(1) == Some(&b'$') && starts_cell(&tail[2..]));
                     if digits > 0 && address {
                         i += row + digits;
                         continue;
@@ -133,6 +135,11 @@ pub fn spans(text: &str, limit: usize, offset: usize, refs: &[Range<usize>]) -> 
         }
     }
     found
+}
+
+fn starts_cell(text: &[u8]) -> bool {
+    let col = text.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    (1..=3).contains(&col) && matches!(text.get(col + usize::from(text.get(col) == Some(&b'$'))), Some(b'1'..=b'9'))
 }
 
 #[cfg(test)]
@@ -154,6 +161,14 @@ mod tests {
         let spans = spans(text, 32, 0, std::slice::from_ref(&(start..end)));
         assert_eq!(spans.len(), 1);
         assert_eq!(&text[spans[0].body.clone()], "x2 + 1");
+    }
+
+    #[test]
+    fn factorial_at_the_end_of_a_formula_is_not_a_cell_reference() {
+        let text = "$A1:$B2 and $A1+$B2, then $x2!$.";
+        let found = spans(text, 8, 0, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&text[found[0].body.clone()], "x2!");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod message_math;
 mod panel;
 pub mod pixels;
 pub mod provider;
+mod references;
 mod session;
 pub mod snap;
 mod transcript;
@@ -263,6 +264,9 @@ impl Wingman {
     fn recover(&mut self, turn: Turn, reason: &str) {
         let external = turn.external.map(|mut e| {
             let outcome = e.poll();
+            if !matches!(&outcome, Some(Ok(_))) {
+                self.approval = Approval::Ask;
+            }
             interrupted_external(&e.id, outcome)
         });
         if let Some(wire) = interrupted_history(turn.wire, external, turn.queue, reason) {

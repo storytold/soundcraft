@@ -89,13 +89,13 @@ struct Config {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Models {
-    openai_compatible: BTreeMap<String, Provider>,
-    ollama: Option<Provider>,
+    openai_compatible: BTreeMap<String, serde_json::Value>,
+    ollama: Option<serde_json::Value>,
     #[serde(alias = "lm_studio")]
-    lmstudio: Option<Provider>,
+    lmstudio: Option<serde_json::Value>,
     #[serde(rename = "llama.cpp")]
-    llama_cpp: Option<Provider>,
-    openai: Option<Provider>,
+    llama_cpp: Option<serde_json::Value>,
+    openai: Option<serde_json::Value>,
 }
 #[derive(Default, Deserialize)]
 struct DefaultAgent {
@@ -196,6 +196,23 @@ pub(super) enum Protocol {
 }
 
 impl Agent {
+    pub(super) fn matches_model(&self, id: &str) -> bool {
+        fn untag_latest(id: &str) -> &str {
+            id.strip_suffix(":latest").filter(|base| !base.rsplit('/').next().unwrap_or_default().contains(':')).unwrap_or(id)
+        }
+        self.model == id || (self.protocol == Protocol::Ollama && untag_latest(&self.model) == untag_latest(id))
+    }
+
+    pub(super) fn output_limit(&self) -> Option<u32> {
+        self.max_output_tokens.map(|configured| match self.reported_context {
+            Some(cap) if cap > 1 && configured >= cap => (cap / 4).max(1),
+            _ => configured,
+        })
+    }
+
+    pub(crate) fn max_output_for_summary(&self, limit: u32) -> u32 {
+        self.output_limit().unwrap_or(limit).min(limit)
+    }
     pub(super) fn retain_reasoning(&self) -> bool {
         self.thinking.supports_reasoning_history() && (self.reasoning_history || self.protocol == Protocol::Ollama)
     }
@@ -215,7 +232,7 @@ impl Agent {
 
     pub fn input_token_budget(&self) -> usize {
         let context = self.context_tokens();
-        context.saturating_sub(self.max_output_tokens.unwrap_or(context / 4)) as usize
+        context.saturating_sub(self.output_limit().unwrap_or(context / 4)) as usize
     }
 
     /// Include the actual served window even when it is not a power of two.
@@ -232,7 +249,7 @@ impl Agent {
     }
 
     pub fn allows_context_choice(&self, n: u32) -> bool {
-        n > self.max_output_tokens.unwrap_or(0) && self.known_context().is_none_or(|cap| n <= cap)
+        n > self.output_limit().unwrap_or(0) && self.known_context().is_none_or(|cap| n <= cap)
     }
 }
 
@@ -240,6 +257,7 @@ impl Agent {
 pub(super) struct Host {
     pub(super) template: Agent,
     pub(super) discover: bool,
+    pub(super) config_digest: [u8; 32],
 }
 
 pub(super) struct Catalog {
@@ -350,7 +368,14 @@ fn key_variable(name: &str) -> String {
 }
 
 impl Host {
-    fn from_config(name: String, cfg: &Provider, default_url: Option<&str>, key_name: Option<&str>, protocol: Protocol) -> Result<Self, String> {
+    fn from_config(
+        name: String,
+        cfg: &Provider,
+        default_url: Option<&str>,
+        key_name: Option<&str>,
+        protocol: Protocol,
+        config_digest: [u8; 32],
+    ) -> Result<Self, String> {
         if name.trim().is_empty() {
             return Err("A provider name is empty.".into());
         }
@@ -404,7 +429,7 @@ impl Host {
             headers,
             idle_secs,
         };
-        Ok(Self { template, discover: cfg.auto_discover.unwrap_or(true) })
+        Ok(Self { template, discover: cfg.auto_discover.unwrap_or(true), config_digest })
     }
 
     fn model(&self, m: &Model) -> Result<Agent, String> {
@@ -442,6 +467,11 @@ pub(super) fn catalog() -> Result<Catalog, String> {
     build_catalog(config()?)
 }
 
+#[cfg(test)]
+pub(super) fn fixture_catalog(config: serde_json::Value) -> Catalog {
+    build_catalog(serde_json::from_value(config).unwrap()).unwrap()
+}
+
 fn build_catalog(config: Config) -> Result<Catalog, String> {
     let global_profile = profile(config.agent.default_profile)?;
     let mut catalog = Catalog { hosts: Vec::new(), declared: Vec::new(), preferred: config.agent.default_model };
@@ -465,7 +495,12 @@ fn build_catalog(config: Config) -> Result<Catalog, String> {
         if !provider_names.insert(name.clone()) {
             return Err(format!("Provider name {name} occurs twice."));
         }
-        let mut h = Host::from_config(name, &p, url, key, protocol)?;
+        // Identify the exact discovery configuration without retaining another
+        // copy of headers or credentials in the transient catalog cache.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(p.to_string().as_bytes());
+        let p: Provider = serde_json::from_value(p).map_err(|_| format!("Invalid settings for provider {name}."))?;
+        let mut h = Host::from_config(name, &p, url, key, protocol, digest.into())?;
         h.template.default_profile.clone_from(&global_profile);
         for m in &p.available_models {
             catalog.declared.push(h.model(m)?);
@@ -475,13 +510,18 @@ fn build_catalog(config: Config) -> Result<Catalog, String> {
     // A default_model is itself an explicit model id; it does not require a
     // running discovery endpoint or a second entry in available_models.
     if let Some(r) = &catalog.preferred
-        && !catalog.declared.iter().any(|a| r.provider == a.provider && r.model == a.model)
+        && !provider_names.contains(&r.provider)
+    {
+        return Err(format!("Unknown provider {} in agent.default_model.", r.provider));
+    }
+    if let Some(r) = &catalog.preferred
+        && !catalog.declared.iter().any(|a| r.provider == a.provider && a.matches_model(&r.model))
         && let Some(h) = catalog.hosts.iter().find(|h| r.provider == h.template.provider)
     {
         catalog.declared.push(h.model(&Model { name: r.model.clone(), ..Model::default() })?);
     }
     if let Some(r) = &catalog.preferred {
-        for a in catalog.declared.iter_mut().filter(|a| a.provider == r.provider && a.model == r.model) {
+        for a in catalog.declared.iter_mut().filter(|a| a.provider == r.provider && a.matches_model(&r.model)) {
             a.thinking.preference(a.protocol, r.enable_thinking, r.effort.as_deref()).map_err(|e| format!("agent.default_model: {e}"))?;
         }
     }
@@ -503,7 +543,7 @@ impl Catalog {
         }
         let r = alias.target;
         // An alias inherits model settings, never a preceding alias's instructions or thinking preference.
-        let mut a = if let Some(a) = self.declared[..base_models].iter().find(|a| r.provider == a.provider && r.model == a.model) {
+        let mut a = if let Some(a) = self.declared[..base_models].iter().find(|a| r.provider == a.provider && a.matches_model(&r.model)) {
             a.clone()
         } else {
             self.hosts
@@ -520,7 +560,7 @@ impl Catalog {
         Ok(())
     }
     pub(super) fn sort(&mut self) {
-        self.declared.sort_by_key(|a| !self.preferred.as_ref().is_some_and(|m| m.provider == a.provider && m.model == a.model));
+        self.declared.sort_by_key(|a| !self.preferred.as_ref().is_some_and(|m| m.provider == a.provider && a.matches_model(&m.model)));
     }
 }
 fn profile(name: Option<String>) -> Result<Option<String>, String> {

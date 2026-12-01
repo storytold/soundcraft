@@ -22,6 +22,16 @@ enum Choice {
 }
 
 impl Choice {
+    fn declared(name: &str, protocol: Protocol) -> Result<Self, String> {
+        if protocol != Protocol::Ollama {
+            return Self::parse(name, protocol);
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err("Invalid Ollama thinking level.".into());
+        }
+        Ok(Self::Level(name.into()))
+    }
     fn parse(raw: &str, protocol: Protocol) -> Result<Self, String> {
         let name = raw.trim();
         match name.to_ascii_lowercase().as_str() {
@@ -96,13 +106,13 @@ impl Thinking {
             match levels {
                 Levels::Csv(s) => {
                     for name in s.split(',') {
-                        out.add_listed(Choice::parse(name, protocol)?)?;
+                        out.add_listed(Choice::declared(name, protocol)?)?;
                     }
                 }
                 Levels::List(values) => {
                     for v in values {
                         let choice = match v {
-                            Value::String(s) => Choice::parse(s, protocol)?,
+                            Value::String(s) => Choice::declared(s, protocol)?,
                             Value::Bool(b) if protocol == Protocol::Ollama => {
                                 if *b {
                                     Choice::On
@@ -121,9 +131,14 @@ impl Thinking {
             out = Self::manual(protocol);
         }
         if let Some(s) = scalar {
-            out.choose(Choice::parse(s, protocol)?)?;
+            out.choose(out.resolve(s, protocol)?)?;
         }
         Ok(out)
+    }
+
+    fn resolve(&self, value: &str, protocol: Protocol) -> Result<Choice, String> {
+        let literal = Choice::Level(value.trim().into());
+        if protocol == Protocol::Ollama && self.listed && self.choices.contains(&literal) { Ok(literal) } else { Choice::parse(value, protocol) }
     }
 
     fn add_listed(&mut self, choice: Choice) -> Result<(), String> {
@@ -165,7 +180,7 @@ impl Thinking {
             return self.choose(Choice::Off);
         }
         if let Some(level) = effort {
-            let choice = Choice::parse(level, protocol)?;
+            let choice = self.resolve(level, protocol)?;
             if enabled == Some(true) && choice == Choice::Off {
                 return Err("enable_thinking=true conflicts with an off effort.".into());
             }
@@ -233,6 +248,18 @@ impl Thinking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ollama_declared_strings_do_not_change_wire_type() {
+        let choices = Levels::List(vec![json!(true), json!("on"), json!("med")]);
+        let mut t = Thinking::configured(Protocol::Ollama, None, None, Some(&choices)).unwrap();
+        for value in ["med", "on"] {
+            t.preference(Protocol::Ollama, None, Some(value)).unwrap();
+            assert_eq!(t.wire(Protocol::Ollama), json!(value));
+        }
+        t.preference(Protocol::Ollama, None, Some("true")).unwrap();
+        assert_eq!(t.wire(Protocol::Ollama), json!(true));
+    }
 
     #[test]
     fn manual_menus_follow_each_protocol_but_explicit_capabilities_take_precedence() {

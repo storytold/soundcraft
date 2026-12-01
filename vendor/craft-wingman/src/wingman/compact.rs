@@ -99,7 +99,7 @@ fn append_record(s: &mut String, message: &Value) {
         let _ = writeln!(s, "{calls}");
     }
     if let Some(text) = message["content"].as_str() {
-        s.push_str(if role == "assistant" { super::transcript::assistant_parts("", text, true).1 } else { text });
+        s.push_str(if role == "assistant" && !has_separate_reasoning(message) { super::transcript::assistant_parts("", text, true).1 } else { text });
     } else if let Some(parts) = message["content"].as_array() {
         for part in parts {
             s.push_str(part["text"].as_str().unwrap_or("[image omitted]"));
@@ -114,6 +114,10 @@ struct Prefix {
     // 1..wire_end contains only *complete* assistant/tool exchanges; keep the current user verbatim.
     wire_end: usize,
     archive: String,
+}
+
+fn has_separate_reasoning(message: &Value) -> bool {
+    message["_wingman_separate_reasoning"].as_bool() == Some(true) || message["reasoning_content"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 pub struct Work {
@@ -153,7 +157,7 @@ impl ContextTurn for super::Turn {
 impl Work {
     pub fn begin<T: ContextTurn>(thread: &impl History, turn: &T, fixed: usize, force: bool, ctx: &Context) -> Result<Option<Self>, String> {
         let manual = turn.manual();
-        let mut work = Self::plan(thread, turn.messages(), if manual { 0 } else { fixed }, budget(turn.agent()), manual, force)?;
+        let mut work = Self::plan(thread, turn.messages(), fixed, budget(turn.agent()), manual, force)?;
         if let Some(w) = &mut work {
             w.guide = T::GUIDE;
             w.start(turn.agent(), ctx)?;
@@ -233,7 +237,7 @@ impl Work {
         // Each chunk is small enough to summarize even when the original request overflowed.
         // Leave room for message framing and one output. Never split a UTF-8 character.
         let prior = format!("Previous handoff:\n{}\n\nNext transcript excerpt:\n", self.summary);
-        let room = agent.input_token_budget().saturating_sub(96 + self.guide.len() + prior.len().div_ceil(2));
+        let room = self.chunk_room(agent, &self.summary);
         if room < 128 {
             return Err("The context is too small to summarize safely. Increase Context or reduce the output reserve.".into());
         }
@@ -255,6 +259,12 @@ impl Work {
         Ok(())
     }
 
+    fn chunk_room(&self, agent: &Agent, prior: &str) -> usize {
+        let reserve = agent.max_output_for_summary(self.reply_tokens) as usize;
+        let framing = "Previous handoff:\n\n\nNext transcript excerpt:\n".len();
+        (agent.context_tokens() as usize).saturating_sub(reserve + 96 + self.guide.len() + (framing + prior.len()).div_ceil(2))
+    }
+
     pub fn poll(&mut self, agent: &Agent, ctx: &Context) -> Result<bool, String> {
         let job = self.job.as_mut().ok_or("No summary request is active.")?;
         for _ in 0..64 {
@@ -269,9 +279,17 @@ impl Work {
                     }
                     let reply = reply.map_err(|e| format!("Could not summarize; conversation retained. {e}"))?;
                     self.retries = 0;
-                    let text = super::transcript::assistant_parts("", &reply.content, true).1.trim();
+                    let text = if has_separate_reasoning(&reply.message) {
+                        reply.content.as_str()
+                    } else {
+                        super::transcript::assistant_parts("", &reply.content, true).1
+                    }
+                    .trim();
                     if text.is_empty() || !reply.tool_calls.is_empty() || text.len() > (self.reply_tokens as usize * 12).min(24 * 1024) {
                         return Err("The provider did not return a bounded text summary. Conversation retained.".into());
+                    }
+                    if self.cursor < self.prefix.archive.len() && self.chunk_room(agent, text) < 128 {
+                        return Err("The handoff leaves no room for the next excerpt. Conversation retained.".into());
                     }
                     self.summary = text.to_owned();
                     if self.cursor == self.prefix.archive.len() {
@@ -302,6 +320,17 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archiving_preserves_literal_think_tags_when_reasoning_was_separate() {
+        let literal = "<think>an example</think> answer";
+        let mut record = String::new();
+        append_record(&mut record, &json!({"role":"assistant","content":literal,"_wingman_separate_reasoning":true}));
+        assert!(record.contains(literal));
+        record.clear();
+        append_record(&mut record, &json!({"role":"assistant","content":literal}));
+        assert!(!record.contains("an example") && record.contains(" answer"));
+    }
 
     #[test]
     fn maintenance_preserves_the_user_and_whole_recent_batches() {

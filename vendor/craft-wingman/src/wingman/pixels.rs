@@ -1,7 +1,6 @@
-use egui::epaint::text::{Fonts, Galley};
+use egui::epaint::text::{Fonts, Galley, LayoutJob};
 use egui::{Align2, Color32, FontId, Pos2, Vec2};
 use image::{Pixel, Rgba, RgbaImage};
-use std::sync::Arc;
 
 /// A local, one-pixel-per-point text surface; no access to the desktop or GPU framebuffer.
 pub struct TextRaster(Fonts);
@@ -17,7 +16,7 @@ impl TextRaster {
         Self(Fonts::new(Default::default(), Default::default()))
     }
 
-    fn layout(&mut self, text: &str, font: FontId, width: f32) -> Option<Arc<Galley>> {
+    fn layout(&mut self, text: &str, font: FontId, width: f32) -> Option<Galley> {
         if text.len() > 64 * 1024 || !font.size.is_finite() || !(1.0..=256.0).contains(&font.size) || width.is_nan() || width <= 0.0 {
             return None;
         }
@@ -26,7 +25,8 @@ impl TextRaster {
         if text.chars().any(|c| !c.is_whitespace() && seen.insert(c) && !fonts.has_glyph(&font, c)) {
             return None;
         }
-        Some(fonts.layout(text.to_owned(), font, Color32::WHITE, width))
+        let job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, width);
+        Some(self.0.layout_uncached(1.0, job.into()))
     }
 
     pub fn measure(&mut self, text: &str, font: FontId, width: f32) -> Option<Vec2> {

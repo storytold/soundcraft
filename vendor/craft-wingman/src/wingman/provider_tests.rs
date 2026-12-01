@@ -30,6 +30,12 @@ fn event(delta: Value, finish: Value) -> String {
 }
 
 #[test]
+fn sse_accepts_a_split_initial_byte_order_mark() {
+    let s = format!("\u{feff}{}data: [DONE]\n\n", event(json!({"content":"one"}), json!("stop")));
+    assert_eq!(receive(s.as_bytes(), false).unwrap().content, "one");
+}
+
+#[test]
 fn context_recovery_recognizes_streamed_errors_without_echoing_the_prompt() {
     let expected = super::super::compact::OVERFLOW;
     let sse = br#"data: {"error":{"code":"context_length_exceeded","message":"private prompt"}}
