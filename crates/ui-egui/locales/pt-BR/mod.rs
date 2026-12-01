@@ -1627,6 +1627,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "the session has no tracks" => "a sessão não tem faixas",
         "the session has not been saved" => "a sessão não foi salva",
         "Loop-recorded {} take(s)" => "Gravadas em loop: {} tomada(s)",
+        "Loop take discarded: recording stopped before the middle of the first pass" => {
+            "Tomada em loop descartada: a gravação parou antes do meio da primeira passagem"
+        }
+        "Loop take not placed: its recorded file could not be read" => "Tomada em loop não colocada: o arquivo gravado não pôde ser lido",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
@@ -1722,6 +1726,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Convert Copied Files to Session Format" => "Converter arquivos copiados para o formato da sessão",
         "Convert Imported WAV Files to Broadcast Wave" => "Converter arquivos WAV importados para Broadcast Wave",
         "Create New Playlists when Loop Recording" => "Criar novas playlists na gravação em loop",
+        "Loop Record also copies each take to a new playlist of its track." => {
+            "A gravação em loop também copia cada tomada para uma nova playlist da faixa."
+        }
         "Current Session 5.x to 7.x/9.x" => "Sessão atual 5.x para 7.x/9.x",
         "Current Session 7.x/9.x to 5.x" => "Sessão atual 7.x/9.x para 5.x",
         "Current Session Fold Down" => "Downmix da sessão atual",
