@@ -1055,6 +1055,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Bounce Mix…" => "Renderizar mixagem…",
         "Bounce Stems..." => "Renderizar stems...",
         "Bypass Insert" => "Desativar insert",
+        "Cancel Record Take" => "Cancelar tomada de gravação",
         "Cancel Zoom Toggle" => "Cancelar alternância de zoom",
         "Clear All Mutes" => "Limpar todos os mutes",
         "Clear All Solos" => "Limpar todos os solos",
@@ -1630,6 +1631,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
             "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes. Salve para manter as alterações."
         }
+        "Record take cancelled: nothing was kept" => "Tomada de gravação cancelada: nada foi mantido",
+        "Loop record cancelled: every take of the pass was discarded" => "Gravação em loop cancelada: todas as tomadas da passagem foram descartadas",
+        "Cannot cancel the take while Destructive Record is on" => "Não é possível cancelar a tomada com a Gravação destrutiva ativada",
+        "could not delete {files}" => "não foi possível excluir {files}",
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "O SoundCraft encontrou um erro interno (consulte o registro). Suas alterações foram salvas automaticamente: salve-as e reinicie o SoundCraft."
         }

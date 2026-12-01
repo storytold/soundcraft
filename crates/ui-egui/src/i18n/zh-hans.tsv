@@ -1421,3 +1421,9 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# Cancel the record take (Cmd+. / Ctrl+.).
+	Record take cancelled: nothing was kept	录音已取消：未保留任何内容
+	Loop record cancelled: every take of the pass was discarded	循环录音已取消：本轮的所有版本均已丢弃
+	Cannot cancel the take while Destructive Record is on	破坏性录音开启时无法取消本次录音
+	could not delete {files}	无法删除 {files}
