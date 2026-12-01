@@ -1,4 +1,6 @@
 craft-wingman
+SoundCraft ships the crates/wingman source at 555e3fea5f643e3c239ddcaa9fdde8e39f35aebc
+from CommanderTurtle/craft-libs. Only its manifest is adapted to this workspace.
 Copyright (c) 2026 ArtCraft Team and the GridCraft and craft-libs contributors.
 
 Wingman's provider, MCP client, conversation maintenance, diagram and math previews,
