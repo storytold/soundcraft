@@ -62,8 +62,11 @@ impl Rig {
 }
 
 #[test]
+/// A distinct Sub format leaves Main unchanged.
 fn the_sub_counter_menu_changes_its_format() {
     let mut r = Rig::new();
+    r.app.run("view.main_counter", serde_json::json!({"format": "timecode"})).unwrap();
+    r.frames(2);
     let main = r.app.engine.session().edit.main_counter;
     assert_eq!(r.app.engine.session().edit.sub_counter, Some(TimeFormat::Samples));
     let sub = r.text("Sub").expect("the Sub counter is in the toolbar");
@@ -74,4 +77,17 @@ fn the_sub_counter_menu_changes_its_format() {
     r.click(item);
     assert_eq!(r.app.engine.session().edit.sub_counter, Some(TimeFormat::MinSecs));
     assert_eq!(r.app.engine.session().edit.main_counter, main, "the Main counter keeps its format");
+}
+
+/// Choosing Main's format for Sub swaps the two, as the counter specification requires.
+#[test]
+fn choosing_the_main_format_for_sub_swaps_the_formats() {
+    let mut r = Rig::new();
+    let main = r.app.engine.session().edit.main_counter;
+    let sub = r.app.engine.session().edit.sub_counter.expect("visible Sub counter");
+    assert_ne!(main, sub);
+    r.click(r.text("Sub").expect("Sub label"));
+    r.click(r.text(main.label()).expect("Main format in the Sub menu"));
+    assert_eq!(r.app.engine.session().edit.main_counter, sub);
+    assert_eq!(r.app.engine.session().edit.sub_counter, Some(main));
 }

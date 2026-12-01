@@ -14,8 +14,15 @@ pub fn start(app: &mut SoundApp, params: &Value) {
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
-        Ok(job) => app.bounce = Some(job),
-        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Ok(job) => {
+            app.task_error = None;
+            app.bounce = Some(job);
+        }
+        Err(e) => {
+            let error = e.to_string();
+            app.task_error = Some(error.clone());
+            app.ui.status = crate::localization::error_text(&error);
+        }
     }
 }
 
@@ -36,7 +43,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.lufs
             )
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
+        Err(e) => {
+            let error = e.to_string();
+            app.task_error = Some(error.clone());
+            crate::localization::error_text(&error)
+        }
     };
     app.bounce = None;
 }

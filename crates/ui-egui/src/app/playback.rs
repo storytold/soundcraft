@@ -484,10 +484,10 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Locate(at) => {
+                    if let Some(p) = &self.player {
+                        p.locate(at);
+                    }
                     if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            p.locate(at);
-                        }
                         if let Some(sim) = &mut self.sim {
                             sim.0 = at;
                         }

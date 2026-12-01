@@ -1423,3 +1423,19 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# Counter/status English source fallbacks; translation is pending.
+counter-status English fallback	All audio clips and referenced movies are available.	All audio clips and referenced movies are available.
+counter-status English fallback	Checks loaded audio and referenced movie files, not signal levels, plugins or routing.	Checks loaded audio and referenced movie files, not signal levels, plugins or routing.
+counter-status English fallback	Cursor	Cursor
+counter-status English fallback	Cursor position	Cursor position
+counter-status English fallback	Cursor value	Cursor value
+counter-status English fallback	Dismiss	Dismiss
+counter-status English fallback	Hidden	Hidden
+counter-status English fallback	Importing audio…	Importing audio…
+counter-status English fallback	Last task failed: {error}	Last task failed: {error}
+counter-status English fallback	Main	Main
+counter-status English fallback	Main counter format	Main counter format
+counter-status English fallback	Renders and offline processing run to completion before returning.	Renders and offline processing run to completion before returning.
+counter-status English fallback	Session Media Health	Session Media Health
+counter-status English fallback	Sub counter format	Sub counter format

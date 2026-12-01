@@ -66,22 +66,21 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "view.main_counter", "Main Counter", ["View", "Main Counter"], None, "{format: bars_beats|min_secs|timecode|feet_frames|samples}", always, |e, p| {
             let f = str_param(p, "format").and_then(TimeFormat::from_id).ok_or_else(|| bad("view.main_counter", "unknown format"))?;
             let edit = &mut e.session_mut().edit;
-            edit.main_counter = f;
-            let scale = grid_scale(f);
-            if edit.grid_follow_main && edit.grid.scale() != scale {
-                edit.grid = GridValue::for_scale(scale);
+            if edit.sub_counter == Some(f) {
+                edit.sub_counter = Some(edit.main_counter);
             }
-            if edit.grid_follow_main {
-                edit.grid_clips_markers = false;
-            }
-            if edit.nudge_follow_main && edit.nudge.scale() != scale {
-                edit.nudge = GridValue::for_scale(scale);
-            }
+            set_main_counter(edit, f);
             Ok(json!({"format": f}))
         }),
         cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: … | null}", always, |e, p| {
             let f = str_param(p, "format").and_then(TimeFormat::from_id);
-            e.session_mut().edit.sub_counter = f;
+            let edit = &mut e.session_mut().edit;
+            if f == Some(edit.main_counter) {
+                let replacement = edit.sub_counter.filter(|candidate| *candidate != edit.main_counter)
+                    .unwrap_or_else(|| TimeFormat::ALL.into_iter().find(|candidate| *candidate != edit.main_counter).unwrap_or(TimeFormat::MinSecs));
+                set_main_counter(edit, replacement);
+            }
+            edit.sub_counter = f;
             Ok(json!({"format": f}))
         }),
         cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples|clips_markers, follow_main?: bool, lines?: bool}", always, |e, p| {
@@ -183,6 +182,21 @@ fn value_or_step(p: &Value, current: GridValue) -> Option<GridValue> {
     Some((0..step.unsigned_abs().min(16)).fold(current, |g, _| g.stepped(step > 0)))
 }
 
+/// Applies a Main format change and keeps linked Grid and Nudge scales consistent.
+fn set_main_counter(edit: &mut soundcraft_model::EditState, f: TimeFormat) {
+    edit.main_counter = f;
+    let scale = grid_scale(f);
+    if edit.grid_follow_main && edit.grid.scale() != scale {
+        edit.grid = GridValue::for_scale(scale);
+    }
+    if edit.grid_follow_main {
+        edit.grid_clips_markers = false;
+    }
+    if edit.nudge_follow_main && edit.nudge.scale() != scale {
+        edit.nudge = GridValue::for_scale(scale);
+    }
+}
+
 /// Maps a counter format to the corresponding Grid/Nudge scale.
 fn grid_scale(format: TimeFormat) -> GridScale {
     match format {
@@ -266,6 +280,37 @@ mod tests {
         assert_eq!(grid_param(&json!({"v": {"timecode": "quarter_frame"}}), "v"), Some(GridValue::Timecode(TimecodeValue::QuarterFrame)));
         assert_eq!(grid_param(&json!({"v": {"feet_frames": "foot"}}), "v"), Some(GridValue::FeetFrames(FeetFramesValue::Foot)));
         assert_eq!(grid_param(&json!({"v": "nonsense"}), "v"), None);
+    }
+
+    /// Selecting the other counter's format swaps instead of duplicating it.
+    #[test]
+    fn choosing_a_counter_format_already_in_use_swaps_the_two_formats() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
+        e.execute("view.sub_counter", &json!({"format": "samples"})).unwrap();
+        e.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+        assert_eq!(e.session().edit.main_counter, TimeFormat::Samples);
+        assert_eq!(e.session().edit.sub_counter, Some(TimeFormat::Timecode));
+        e.execute("view.sub_counter", &json!({"format": "samples"})).unwrap();
+        assert_eq!(e.session().edit.main_counter, TimeFormat::Timecode);
+        assert_eq!(e.session().edit.sub_counter, Some(TimeFormat::Samples));
+    }
+
+    /// A Sub format that swaps Main also updates the linked editing scales.
+    #[test]
+    fn counter_swaps_keep_grid_and_nudge_following_main() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
+        e.execute("view.sub_counter", &json!({"format": "samples"})).unwrap();
+        for command in ["view.grid", "view.nudge"] {
+            e.execute(command, &json!({"follow_main": true})).unwrap();
+        }
+        e.execute("view.sub_counter", &json!({"format": "timecode"})).unwrap();
+        let edit = &e.session().edit;
+        assert_eq!(edit.main_counter, TimeFormat::Samples);
+        assert_eq!(edit.grid.scale(), GridScale::Samples);
+        assert_eq!(edit.nudge.scale(), GridScale::Samples);
+        assert!(edit.grid_follow_main && edit.nudge_follow_main);
     }
 
     /// Explicit values and formats retain Follow Main only when the selected scale still matches.

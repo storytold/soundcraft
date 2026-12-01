@@ -210,6 +210,11 @@ pub trait Plugin: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// Applies pending control changes without advancing audio, then reports current latency.
+    /// Hosts that queue parameter updates override this on the audio thread.
+    fn refresh_latency(&mut self) -> usize {
+        self.latency()
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0
