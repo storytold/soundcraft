@@ -91,7 +91,7 @@ craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-li
 craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 egui = { version = "0.37" }
-# Resizable table columns (About ▸ Contributors / Models); no image loaders.
+# Resizable table columns (About â–¸ Contributors / Models); no image loaders.
 egui_extras = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
 # Monotonic clock on native and the browser (the `web_time::Instant` panics-free equivalent).
@@ -116,8 +116,12 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep hot DSP code at opt-level = 1 so audio processing tests stay fast.
+[profile.dev.package.soundcraft-dsp]
+opt-level = 1
 
 # symphonia's FLAC decoder overflows an i32 add on 32-bit LPC FLAC; the wrapped value is correct
 # (craft-audio README, "symphonia").
