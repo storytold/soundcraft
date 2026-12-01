@@ -63,11 +63,12 @@ impl Language {
 
     /// The supported language a POSIX or BCP 47 locale tag asks for.
     ///
-    /// `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` ask for Simplified Chinese; a Traditional Chinese
-    /// tag (`zh_TW`, `zh-HK`, `zh-MO`, `zh-Hant`) names no catalog this build ships, so it
-    /// resolves to `None` rather than drawing Simplified characters. `pt`, `fr` and `es` with any
-    /// region name their only catalog. `C`, `POSIX`, a language with no catalog here and text that
-    /// names no language at all resolve to `None`.
+    /// `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` ask for Simplified Chinese, and an explicit script
+    /// subtag wins over the region: `zh-Hans-TW` and `zh-Hans-HK` are Simplified Chinese, while
+    /// `zh-Hant-CN` is not. A Traditional Chinese tag (`zh_TW`, `zh-HK`, `zh-MO`, `zh-Hant`) names
+    /// no catalog this build ships, so it resolves to `None` rather than drawing Simplified
+    /// characters. `pt`, `fr` and `es` with any region name their only catalog. `C`, `POSIX`, a
+    /// language with no catalog here and text that names no language at all resolve to `None`.
     pub fn from_locale(locale: &str) -> Option<Self> {
         let tag = locale.trim();
         if tag.is_empty() {
@@ -77,8 +78,18 @@ impl Language {
         let mut subtags = tag.split('-');
         match subtags.next()? {
             "zh" => {
-                let traditional = subtags.any(|subtag| matches!(subtag, "hant" | "tw" | "hk" | "mo"));
-                (!traditional).then_some(Self::SimplifiedChinese)
+                let mut script = None;
+                let mut region_traditional = false;
+                for subtag in subtags {
+                    match subtag {
+                        "hans" => script = Some(false),
+                        "hant" => script = Some(true),
+                        // A region only predicts the script; an explicit script subtag overrides it.
+                        "tw" | "hk" | "mo" => region_traditional = true,
+                        _ => {}
+                    }
+                }
+                (!script.unwrap_or(region_traditional)).then_some(Self::SimplifiedChinese)
             }
             "pt" => Some(Self::PortugueseBrazil),
             "fr" => Some(Self::French),
@@ -442,6 +453,11 @@ mod tests {
         // Traditional Chinese is a different script, not a region of the catalog we ship.
         assert_eq!(Language::from_locale("zh_TW.UTF-8"), None);
         assert_eq!(Language::from_locale("zh-Hant"), None);
+        // An explicit script wins over the region.
+        assert_eq!(Language::from_locale("zh-Hans-TW"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hans-HK"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hant-CN"), None);
+        assert_eq!(Language::from_locale("zh-Hant-SG"), None);
         assert_eq!(Language::from_locale("de_DE.UTF-8"), None);
         assert_eq!(Language::from_locale("C"), None);
         assert_eq!(Language::from_locale(" "), None);
