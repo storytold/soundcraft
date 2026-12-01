@@ -16,6 +16,10 @@ impl Action {
         Self { id, section, writes, fields }
     }
 
+    pub const fn writes(&self) -> bool {
+        self.writes
+    }
+
     pub fn find<'a>(actions: &'a [Self], name: &str) -> Result<&'a Self, String> {
         let mut matches = actions.iter().filter(|a| a.id.replace('.', "_") == name);
         let action = matches.next().ok_or("Unknown tool")?;

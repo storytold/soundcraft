@@ -8,6 +8,7 @@ fn references_are_explicit_and_unique() {
     assert_eq!(mentions(text, &choices), ["document", "selection"]);
     let literal = "help+@document.test user!@document.test @@document \\@document\n~~~txt\n@document\n~~~\n(`@document`) [@selection]";
     assert_eq!(mentions(literal, &choices), ["selection"]);
+    assert_eq!(mentions("A lone ` still permits @selection; ``ignore @document``.", &choices), ["selection"]);
 }
 #[test]
 fn inspection_cannot_reveal_write_only_sections() {

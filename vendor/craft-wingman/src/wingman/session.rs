@@ -8,6 +8,39 @@ const TAB: &str = "change_tab";
 const VISUAL: &str = "inspect_visual";
 const EXTERNAL: &str = "External tools";
 
+fn visual_schema(h: &impl Host) -> Value {
+    let mut fields = json!({});
+    if let Some(n) = h.visual_pages() {
+        fields["page"] = json!({"type":"integer","minimum":1,"maximum":n,"description":"One-based page number; omit for current page."});
+    }
+    if h.supports_visual_selection() {
+        fields["scope"] =
+            json!({"type":"string","enum":["selection"],"description":"Send only the currently selected pixels. Do not combine with page."});
+    }
+    json!({"type":"object","properties":fields,"maxProperties":1,"additionalProperties":false})
+}
+
+fn asks_for_selection(h: &impl Host, args: &Value) -> bool {
+    args.as_object().is_some_and(|f| (f.len() == 1 && args["scope"] == "selection") || (f.is_empty() && h.visual_defaults_to_selection()))
+}
+
+fn render_visual(h: &impl Host, args: &Value) -> Result<Vec<u8>, String> {
+    let fields = args.as_object().ok_or("Expected preview arguments.")?;
+    if asks_for_selection(h, args) {
+        return if h.supports_visual_selection() { h.visual_selection_png() } else { Err("No selected content is available to send.".into()) };
+    }
+    if fields.is_empty() {
+        return h.visual_png();
+    }
+    if fields.len() == 1
+        && let Some(page) =
+            args["page"].as_u64().and_then(|v| usize::try_from(v).ok()).filter(|p| h.visual_pages().is_some_and(|n| (1..=n).contains(p)))
+    {
+        return h.visual_page_png(page);
+    }
+    Err("Invalid preview arguments.".into())
+}
+
 // Only an explicitly approved host render enters the next provider request; neither
 // the image nor its data URL is retained in the thread or its summary.
 fn document_preview(model: &str, bytes: Vec<u8>) -> Result<(Value, usize, Value), String> {
@@ -208,9 +241,8 @@ impl Wingman {
                 schemas.push(
                     Tool::new(
                         VISUAL,
-                        "Ask permission to attach a native preview. For a scanned PDF, inspect one page per request and transcribe its visible text.",
-                        if let Some(n)=h.visual_pages(){json!({"type":"object","properties":{"page":{"type":"integer","minimum":1,"maximum":n,"description":"One-based page number; omit for current page."}},"additionalProperties":false})}
-                        else{json!({"type":"object","properties":{},"additionalProperties":false})},
+                        "Ask permission to see a native image. Use scope:selection when offered to inspect only highlighted content; for a scanned PDF request one page.",
+                        visual_schema(h),
                         false,
                     )
                     .schema(),
@@ -302,21 +334,18 @@ impl Wingman {
                     let render = if !h.supports_visual() || !t.agent.supports_images {
                         Err("Visual input unavailable.".into())
                     } else if t.visual.is_some() {
-                        Err("Inspect one page per request.".into())
-                    } else if v.as_object().is_some_and(|o| o.is_empty()) {
-                        h.visual_png()
-                    } else if v.as_object().is_some_and(|o| o.len() == 1) {
-                        v["page"]
-                            .as_u64()
-                            .and_then(|i| usize::try_from(i).ok())
-                            .filter(|i| h.visual_pages().is_some_and(|n| (1..=n).contains(i)))
-                            .ok_or_else(|| "Invalid preview page.".to_owned())
-                            .and_then(|i| h.visual_page_png(i))
+                        Err("Inspect one image per request.".into())
                     } else {
-                        Err("Invalid preview arguments.".into())
+                        render_visual(h, &v)
                     };
                     let preview = render.and_then(|bytes| document_preview(&t.agent.model, bytes));
-                    preview.map(|(message, tokens, receipt)| {
+                    preview.map(|(message, tokens, mut receipt)| {
+                        if asks_for_selection(h, &v) {
+                            receipt["scope"] = json!("selection");
+                            if let Some([x, y, width, height]) = h.visual_selection_bounds() {
+                                receipt["sourceRect"] = json!({ "x": x, "y": y, "width": width, "height": height });
+                            }
+                        }
                         t.visual = Some((message, tokens));
                         receipt
                     })
@@ -489,6 +518,45 @@ impl Wingman {
 
 #[cfg(test)]
 mod receipt_tests {
+    #[test]
+    fn selected_image_requests_never_fall_back_to_the_whole_document() {
+        use super::{Host, Tool, Value, json, render_visual};
+        struct Canvas(bool);
+        impl Host for Canvas {
+            fn app_name(&self) -> &'static str {
+                "canvas"
+            }
+            fn target(&self) -> String {
+                String::new()
+            }
+            fn tools(&self) -> Vec<Tool> {
+                vec![]
+            }
+            fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+                unreachable!()
+            }
+            fn references(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn reference(&self, _: &str) -> Option<Value> {
+                None
+            }
+            fn supports_visual_selection(&self) -> bool {
+                self.0
+            }
+            fn visual_selection_png(&self) -> Result<Vec<u8>, String> {
+                Ok(vec![1])
+            }
+            fn visual_png(&self) -> Result<Vec<u8>, String> {
+                panic!("selection request disclosed canvas")
+            }
+        }
+        let selected = json!({"scope":"selection"});
+        assert!(render_visual(&Canvas(true), &selected).is_ok());
+        assert!(render_visual(&Canvas(false), &selected).is_err());
+        assert!(render_visual(&Canvas(true), &json!({"page":1,"scope":"selection"})).is_err());
+    }
+
     #[test]
     fn quoted_multibyte_previews_fit_the_serialized_receipt_limit() {
         let text = super::receipt(Ok(serde_json::json!({"text": "\\\"界".repeat(24*1024)})));

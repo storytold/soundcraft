@@ -57,6 +57,12 @@ impl Choice {
             Self::Level(name) => name,
         }
     }
+
+    fn picker_label(&self, listed: bool, lang: impl Labels) -> String {
+        // Quoted levels are model-defined strings; booleans and the server
+        // default are picker controls, even when both are spelled "On".
+        if listed && let Self::Level(name) = self { format!("“{name}”") } else { lang.tr(self.label()).to_owned() }
+    }
 }
 
 /// The selected choice is copied with the agent at the start of a turn. Configuration
@@ -209,15 +215,15 @@ impl Thinking {
         });
         let label = ui.label(lang.tr("Thinking mode"));
         ui.add_enabled_ui(!self.disabled, |ui| {
-            let value = if self.disabled { "Disabled by configuration" } else { self.selected.label() };
-            egui::containers::menu::MenuButton::from_button(egui::Button::new(format!("{} ▾", lang.tr(value))).truncate())
+            let value = if self.disabled { lang.tr("Disabled by configuration").to_owned() } else { self.selected.picker_label(self.listed, lang) };
+            egui::containers::menu::MenuButton::from_button(egui::Button::new(format!("{value} ▾")).truncate())
                 .ui(ui, |ui| {
                     if !self.listed {
                         ui.weak(why);
                         ui.separator();
                     }
                     for choice in std::iter::once(&Choice::Default).chain(&self.choices) {
-                        super::super::panel::option(ui, &mut self.selected, choice.clone(), lang.tr(choice.label()));
+                        super::super::panel::option(ui, &mut self.selected, choice.clone(), choice.picker_label(self.listed, lang));
                     }
                 })
                 .0

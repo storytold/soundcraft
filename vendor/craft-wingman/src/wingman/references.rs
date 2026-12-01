@@ -9,6 +9,17 @@ pub(super) fn tokens(text: &str, mut visit: impl FnMut(Range<usize>)) {
         if language.is_some() {
             return;
         }
+        // A lone delimiter is literal prose. Index the last possible closer of
+        // each width in one pass rather than searching the tail at each opener.
+        let mut last_run = std::collections::HashMap::new();
+        let mut raw = prose.bytes().enumerate().peekable();
+        while let Some((at, b'`')) = raw.find(|&(_, b)| b == b'`') {
+            let mut n = 1;
+            while raw.next_if(|&(_, b)| b == b'`').is_some() {
+                n += 1;
+            }
+            last_run.insert(n, at);
+        }
         let mut ticks = 0;
         let mut chars = prose.char_indices().peekable();
         while let Some((at, c)) = chars.next() {
@@ -22,7 +33,7 @@ pub(super) fn tokens(text: &str, mut visit: impl FnMut(Range<usize>)) {
                 }
                 if ticks == n {
                     ticks = 0;
-                } else if ticks == 0 {
+                } else if ticks == 0 && last_run.get(&n).is_some_and(|&last| last > at) {
                     ticks = n;
                 }
             } else if ticks == 0 && c == '@' && prose[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[')) {

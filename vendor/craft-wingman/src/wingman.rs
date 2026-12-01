@@ -49,6 +49,20 @@ pub trait Host {
     fn visual_png(&self) -> Result<Vec<u8>, String> {
         Err("This editor has no visual snapshot.".into())
     }
+    /// A selection preview contains only the selected content, including nonrectangular masks.
+    fn supports_visual_selection(&self) -> bool {
+        false
+    }
+    fn visual_defaults_to_selection(&self) -> bool {
+        false
+    }
+    /// Source x, y, width and height in document pixels before thumbnail scaling.
+    fn visual_selection_bounds(&self) -> Option<[i32; 4]> {
+        None
+    }
+    fn visual_selection_png(&self) -> Result<Vec<u8>, String> {
+        Err("This editor has no selection preview.".into())
+    }
 }
 
 #[derive(Clone)]

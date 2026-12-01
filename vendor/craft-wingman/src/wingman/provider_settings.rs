@@ -195,12 +195,19 @@ pub(super) enum Protocol {
     Ollama,
 }
 
+impl Protocol {
+    pub(super) fn model_key(self, id: &str) -> &str {
+        if self == Self::Ollama {
+            id.strip_suffix(":latest").filter(|base| !base.rsplit('/').next().unwrap_or_default().contains(':')).unwrap_or(id)
+        } else {
+            id
+        }
+    }
+}
+
 impl Agent {
     pub(super) fn matches_model(&self, id: &str) -> bool {
-        fn untag_latest(id: &str) -> &str {
-            id.strip_suffix(":latest").filter(|base| !base.rsplit('/').next().unwrap_or_default().contains(':')).unwrap_or(id)
-        }
-        self.model == id || (self.protocol == Protocol::Ollama && untag_latest(&self.model) == untag_latest(id))
+        self.protocol.model_key(&self.model) == self.protocol.model_key(id)
     }
 
     pub(super) fn output_limit(&self) -> Option<u32> {

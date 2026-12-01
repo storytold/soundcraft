@@ -217,8 +217,20 @@ fn a_new_effort_drops_old_private_reasoning_but_keeps_matching_tool_continuation
         json!({"role":"assistant","reasoning_content":"ongoing","_wingman_thinking":"low"}),
         json!({"role":"tool","content":"result"}),
     ];
-    prepare_reasoning(&mut messages, &json!("low"), true);
+    prepare_reasoning(&mut messages, &json!("low"), true, Protocol::Completions);
     assert!(messages[0].get("reasoning_content").is_none());
     assert_eq!(messages[2]["reasoning_content"], "ongoing");
     assert!(messages.iter().all(|m| m.get("_wingman_thinking").is_none()));
+}
+
+#[test]
+fn prior_reasoning_distinguishes_an_ollama_named_level_from_an_off_switch() {
+    for (protocol, choice, retained) in
+        [(Protocol::Ollama, json!("none"), true), (Protocol::Ollama, json!(false), false), (Protocol::Completions, json!("none"), false)]
+    {
+        let mut messages =
+            [json!({"role":"assistant","reasoning_content":"earlier","_wingman_thinking":choice}), json!({"role":"user","content":"follow up"})];
+        prepare_reasoning(&mut messages, &choice, true, protocol);
+        assert_eq!(messages[0].get("reasoning_content").is_some(), retained);
+    }
 }

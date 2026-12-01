@@ -29,6 +29,9 @@ impl egui::cache::CacheTrait for Layouts {
 }
 
 impl Layouts {
+    fn can_paint(&self, src: &str) -> bool {
+        self.painted.len() < MAX_PAINTED || self.painted.contains_key(src) || self.painted.values().any(|(used, _)| !used)
+    }
     /// For a new row near the viewport, measure once and pass its list straight to the
     /// painter if the allocated rectangle is actually visible.
     fn measure(&mut self, src: &str, bg: Color32, near: bool) -> Result<(Option<Vec2>, Option<Arc<MathList>>), &'static str> {
@@ -46,7 +49,7 @@ impl Layouts {
         if !near {
             return Ok((None, None));
         }
-        if self.painted.len() >= MAX_PAINTED && !self.painted.contains_key(src) && self.painted.values().all(|(used, _)| *used) {
+        if !self.can_paint(src) {
             return Err(PAINT_FULL);
         }
         let result = prepare(src, bg).map(Arc::new);
@@ -137,7 +140,13 @@ fn draw(ui: &mut Ui, src: &str, display: bool) -> Result<(), &'static str> {
     let last_top = if display { cursor.top() } else { cursor.bottom() + ui.spacing().item_spacing.y };
     let clip = ui.clip_rect();
     let near = ui.is_visible() && cursor.top() <= clip.bottom() && last_top + height_limit + 1.0 >= clip.top();
-    let (known, fresh) = ui.memory_mut(|m| m.caches.cache::<Layouts>().measure(src, bg, near))?;
+    let (known, fresh) = ui.memory_mut(|m| {
+        let layouts = m.caches.cache::<Layouts>();
+        let measured = layouts.measure(src, bg, near)?;
+        // Let the caller wrap the original source before reserving a compact
+        // fraction-sized rectangle, even when its intrinsic size is cached.
+        if near && !layouts.can_paint(src) { Err(PAINT_FULL) } else { Ok(measured) }
+    })?;
     // A never-seen offscreen row gets a one-line estimate until it approaches the viewport.
     // Once measured, even an evicted list keeps its natural width and height while scrolling.
     let size = known.unwrap_or_else(|| vec2((src.chars().take(32).count() as f32 * 0.5).min((available - 2.0 * pad) / em).max(0.1), 1.0));
@@ -155,13 +164,8 @@ fn draw(ui: &mut Ui, src: &str, display: bool) -> Result<(), &'static str> {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, bg);
-        match ui.memory_mut(|m| m.caches.cache::<Layouts>().for_paint(src, bg, fresh)) {
-            Ok(list) => equation::paint_at(&painter, rect.center() - ink_size / 2.0, &list, ui.visuals().text_color(), scale),
-            Err(PAINT_FULL) => {
-                painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, src, TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
-            }
-            Err(e) => return Err(e),
-        }
+        let list = ui.memory_mut(|m| m.caches.cache::<Layouts>().for_paint(src, bg, fresh))?;
+        equation::paint_at(&painter, rect.center() - ink_size / 2.0, &list, ui.visuals().text_color(), scale);
     }
     Ok(())
 }

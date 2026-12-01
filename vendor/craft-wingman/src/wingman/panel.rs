@@ -98,6 +98,12 @@ fn block(ui: &mut Ui, lang: &str, body: &str, shown: &str, closed: bool) {
         let theme = CodeTheme::from_style(ui.style());
         let job = highlight(ui.ctx(), ui.style(), &theme, src, lang);
         ui.add(egui::Label::new(job).wrap().selectable(true));
+        if let Some(rest) = shown.strip_prefix(src).filter(|s| !s.is_empty()) {
+            ui.weak("Syntax highlighting limited to 8 KiB.");
+            ui.collapsing("Show remaining code in preview", |ui| {
+                ui.add(egui::Label::new(RichText::new(rest).monospace()).wrap().selectable(true));
+            });
+        }
     };
     if rendered {
         ui.collapsing("Source", source);

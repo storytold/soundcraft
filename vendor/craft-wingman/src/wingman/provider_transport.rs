@@ -205,13 +205,17 @@ fn native_history(messages: &mut [Value]) -> Result<(), String> {
 // This private marker is held only in the in-memory transcript. Preserve reasoning for
 // tool continuations that require it, never forward provider state from a different mode.
 const THINKING_TAG: &str = "_wingman_thinking";
-pub(super) fn prepare_reasoning(messages: &mut [Value], choice: &Value, retain: bool) {
+pub(super) fn prepare_reasoning(messages: &mut [Value], choice: &Value, retain: bool, protocol: Protocol) {
+    let off = match protocol {
+        Protocol::Completions => choice.as_str() == Some("none"),
+        Protocol::Ollama => choice.as_bool() == Some(false),
+    };
     let current = messages.iter().rposition(|m| m["role"] == "user").unwrap_or(messages.len());
     for (i, m) in messages.iter_mut().enumerate() {
         if let Some(obj) = m.as_object_mut() {
             let previous = obj.remove(THINKING_TAG);
             obj.remove("_wingman_separate_reasoning");
-            if !retain || previous.as_ref() != Some(choice) || (i < current && (choice.as_bool() == Some(false) || choice.as_str() == Some("none"))) {
+            if !retain || previous.as_ref() != Some(choice) || (i < current && off) {
                 obj.remove("reasoning_content");
             }
         }
@@ -225,7 +229,7 @@ pub(super) fn payload(a: &Agent, mut messages: Vec<Value>, tools: Vec<Value>) ->
         return Err("The model's context limit leaves no room for input. Lower max_output_tokens in wingman.json and reload.".into());
     }
     let thinking = a.thinking.wire(a.protocol);
-    prepare_reasoning(&mut messages, &thinking, a.retain_reasoning());
+    prepare_reasoning(&mut messages, &thinking, a.retain_reasoning(), a.protocol);
     if a.protocol == Protocol::Ollama {
         native_history(&mut messages)?;
     }
@@ -288,7 +292,7 @@ async fn chat(
         && let Some((cache, needed)) = projection
     {
         let mut locked = cache.lock().ok();
-        let saved = super::super::snap::project(&mut body, native, REQUEST_LIMIT, &a.model, locked.as_deref_mut());
+        let saved = super::super::snap::project_saving(&mut body, native, REQUEST_LIMIT, &a.model, locked.as_deref_mut(), needed);
         if saved < needed {
             return Err(super::super::compact::SNAP_INSUFFICIENT.into());
         }
@@ -322,6 +326,10 @@ async fn chat(
     }
 }
 
+fn unlabelled_sse(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start().starts_with(b"data:")
+}
+
 async fn receive(mut r: Response, native: bool, reasoning: bool, notify: impl Fn(Delta<'_>)) -> Result<Completion, String> {
     let media = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim();
     let frames = if media.eq_ignore_ascii_case("text/event-stream") {
@@ -335,7 +343,7 @@ async fn receive(mut r: Response, native: bool, reasoning: bool, notify: impl Fn
     let Some(frames) = frames else {
         let raw = bytes(r, REPLY_LIMIT).await?;
         // A few local runtimes emit SSE without setting its content type.
-        if raw.trim_ascii_start().starts_with(b"data:") {
+        if unlabelled_sse(&raw) {
             let mut lines = Lines::new(Frames::Sse, false);
             lines.push(&raw, &mut a, &notify)?;
             let done = lines.end(&mut a, &notify)?;
@@ -403,6 +411,22 @@ pub fn summarize(a: &Agent, messages: Vec<Value>, limit: u32, ctx: egui::Context
     start(&a, messages, Vec::new(), ctx, None)
 }
 type ModelList = Vec<(String, Option<u32>)>;
+
+fn merge_alias_limits(protocol: Protocol, models: ModelList) -> ModelList {
+    let mut seen = HashMap::<String, usize>::new();
+    let mut combined = ModelList::new();
+    for (id, cap) in models {
+        let key = protocol.model_key(&id);
+        if let Some(&index) = seen.get(key) {
+            let old = &mut combined[index].1;
+            *old = (*old).into_iter().chain(cap).min();
+        } else {
+            seen.insert(key.to_owned(), combined.len());
+            combined.push((id, cap));
+        }
+    }
+    combined
+}
 #[derive(Clone)]
 struct LastListing {
     config: [u8; 32],
@@ -469,7 +493,7 @@ fn reconcile_listing(
             account: template.credential_identity,
             protocol: template.protocol,
             endpoint: template.endpoint.clone(),
-            models: Arc::new(models),
+            models: Arc::new(merge_alias_limits(template.protocol, models)),
         },
         Err(e) => {
             let previous = old.get(name).filter(|c| {
@@ -538,6 +562,13 @@ mod vision_tests {
     use super::*;
 
     #[test]
+    fn unlabelled_event_stream_accepts_a_bom_but_never_json() {
+        assert!(unlabelled_sse(b"\xef\xbb\xbfdata: {}\n\n"));
+        assert!(unlabelled_sse(b"\ndata: {}\n\n"));
+        assert!(!unlabelled_sse(b"\xef\xbb\xbf{\"data\":1}"));
+    }
+
+    #[test]
     fn discovery_reuses_only_matching_listings_and_keeps_declared_model_policy() {
         let configured = |url: &str| {
             settings::fixture_catalog(json!({
@@ -552,8 +583,16 @@ mod vision_tests {
             (c.declared, cache, issues)
         };
         let local = "http://localhost:11434";
-        let (first, cache, notes) =
-            offer(configured(local), Ok(vec![("toolsmith:latest".into(), Some(4096)), ("toolsmith:q4".into(), None)]), &ListingCache::new());
+        let (first, cache, notes) = offer(
+            configured(local),
+            Ok(vec![
+                ("toolsmith:latest".into(), Some(4096)),
+                ("toolsmith".into(), None),
+                ("toolsmith".into(), Some(8192)),
+                ("toolsmith:q4".into(), None),
+            ]),
+            &ListingCache::new(),
+        );
         assert_eq!(first.len(), 2);
         assert!(!first[0].supports_tools);
         assert_eq!(first[0].model, "toolsmith");
@@ -561,6 +600,7 @@ mod vision_tests {
         assert!(first[0].output_limit().unwrap() < 4096 && !notes.is_empty());
         let wire = payload(&first[0], vec![], vec![]).unwrap();
         assert_eq!(wire["options"]["num_predict"], first[0].output_limit().unwrap());
+        assert_eq!(wire["options"]["num_ctx"], 4096);
         let transient = || Err("timeout".into());
         let (retained, _, _) = offer(configured(local), transient(), &cache);
         assert_eq!(retained[1].model, "toolsmith:q4");
