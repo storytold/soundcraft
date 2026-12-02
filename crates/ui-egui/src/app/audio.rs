@@ -349,8 +349,8 @@ mod reset_tests {
 
     #[test]
     fn a_reset_reopen_that_found_no_output_says_to_reconnect() {
-        // The reopen falls back to the silent clock when no output stream starts; the status line
-        // said "SoundCraft reopened it." while nothing played, and nothing later corrected it.
+        // The reopen falls back to the silent clock when no output stream starts: then nothing
+        // plays, and the status line says to reconnect instead of "SoundCraft reopened it.".
         let cause = "“Model Mixer ASIO” asked to be reopened";
         assert_eq!(reset_reopen_status(cause, false), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
         assert_eq!(
@@ -361,8 +361,9 @@ mod reset_tests {
 
     #[test]
     fn an_idle_recovery_says_whether_the_device_is_back() {
-        // On a Model 12 put in USB STORAGE mode or unplugged and plugged back, the status line kept
-        // "use Reconnect audio device" after SoundCraft had reopened the device on its own.
+        // A device that goes away while idle (a Model 12 switched to its USB storage mode, or
+        // unplugged) and comes back is reopened by SoundCraft on its own: the status line says
+        // whether it is back instead of keeping the advice to reconnect.
         assert_eq!(idle_recovery_status(IdleRecovery::None, "Model Mixer ASIO"), None, "a quiet frame keeps the status");
         assert_eq!(
             idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO").as_deref(),
@@ -413,8 +414,8 @@ mod reset_tests {
 
     #[test]
     fn a_reset_after_a_user_open_is_reopened_automatically() {
-        // ASIO4ALL asks for a reset about 500 ms after an Apply, so a second Apply within 10 s of
-        // an automatic reopen left the device closed until the user pressed Reconnect.
+        // ASIO4ALL asks for a reset about 500 ms after an Apply: a user's open ends the guard, so
+        // that reset is reopened automatically even within `AUTO_REOPEN_GAP` of an automatic one.
         let mut app = app_after_an_automatic_reopen();
         app.apply_audio_config(app.ui.audio.clone()).unwrap();
         assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after Apply");

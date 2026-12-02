@@ -269,7 +269,8 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
 
 #[test]
 fn sustained_slow_asio_callbacks_request_idle_recovery() {
-    // Successive 256-frame callbacks captured at 48 kHz after USB STORAGE.
+    // Gaps between successive 256-frame callbacks at 48 kHz, measured after the interface was
+    // switched to its USB storage mode.
     let gaps_us = [251415, 250779, 251056, 251436, 250864, 251117, 250825, 250922];
     let mut now = std::time::Instant::now();
     let mut cadence = asio_recovery::Cadence::default();
