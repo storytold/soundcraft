@@ -129,6 +129,26 @@ impl Dialogs {
         }
     }
 
+    /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
+    /// session can reuse those ids for other objects.
+    pub(crate) fn session_replaced(&mut self) {
+        if matches!(
+            self.open,
+            Some(
+                Dialog::RenameTrack { .. }
+                    | Dialog::RenameClip { .. }
+                    | Dialog::RenameMarker { .. }
+                    | Dialog::ClearClips { .. }
+                    | Dialog::Unloop { .. }
+                    | Dialog::AutoRename { .. }
+                    | Dialog::Spot(_)
+                    | Dialog::Group { .. }
+            )
+        ) {
+            self.open = None;
+        }
+    }
+
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
     }
@@ -177,6 +197,11 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
+        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
+            return false;
+        }
         self.after_save = None;
         let home = default_dir();
         let name = e.session().name.clone();
@@ -185,13 +210,7 @@ impl Dialogs {
                 let ed = &e.session().edit;
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
-            "clip.unloop" => {
-                let clips = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
-                if !clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
-                    return false;
-                }
-                Dialog::Unloop { clips }
-            }
+            "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -1287,6 +1306,33 @@ mod tests {
         assert_eq!(params["mode"], "remove");
         e.execute(&cmd, &params).unwrap();
         assert_eq!(count(&e), before - 2, "Remove keeps only the source clip");
+    }
+
+    #[test]
+    fn unloop_without_a_looped_clip_keeps_the_pending_save_action() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
+        let clip = e.session().track_by_name("Snare").unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"));
+        assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    #[test]
+    fn replacing_the_session_closes_dialogs_that_hold_its_ids() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");
+        app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none());
+        app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
+        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });
+        app.document_replaced();
+        assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }
 
     #[test]
