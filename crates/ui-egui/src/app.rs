@@ -2,8 +2,9 @@ use super::services::Services;
 use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId, TransportRequest,
-    Trouble, UiState, Value, VecDeque, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus, midi_editor, mix_window, ops_windows,
-    palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track, video_window, windows,
+    Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus, midi_editor, mix_window,
+    ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track, video_window,
+    windows,
 };
 
 mod audio;
@@ -11,6 +12,7 @@ mod commands;
 mod control;
 mod files;
 mod input;
+mod midi;
 mod playback;
 mod plugins;
 
@@ -33,12 +35,19 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            opened_name: None,
             engine,
             player,
             recorder: None,
             record_start: 0,
             punch: None,
             recorder_failed: false,
+            midi_inputs: None,
+            midi_scan_at: 0.0,
+            midi_take: Vec::new(),
+            midi_take_lost: 0,
+            midi_take_inputs: Vec::new(),
+            play_loop: None,
             lost_shown: 0,
             take_plan: None,
             ui: UiState::default(),
@@ -54,6 +63,7 @@ impl SoundApp {
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
+            aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
@@ -72,6 +82,7 @@ impl SoundApp {
             synthetic_batch: None,
             synthetic_pointer_active: false,
             cancel_synthetic_pointer: false,
+            injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
             input_before_scroll: None,
@@ -102,6 +113,9 @@ impl SoundApp {
             system_fonts: true,
             theme_applied: None,
             docking_context: None,
+            docks: crate::docking::LiveDocks::default(),
+            framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            framework_host: crate::framework::host(),
             sim: None,
             record_hint: None,
             quit_requested: false,
@@ -116,6 +130,7 @@ impl SoundApp {
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
+            last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
@@ -134,12 +149,11 @@ impl SoundApp {
     /// The window title naming the open document and marking unsaved changes. The document is the
     /// opened file's name once the session has a path; the session name is the unsaved fallback.
     pub fn window_title(&self) -> String {
+        let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
         let name = self
-            .engine
-            .path
-            .as_deref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .opened_name
+            .clone()
+            .or_else(|| self.engine.path.as_deref().and_then(file_name))
             .unwrap_or_else(|| self.engine.session().name.clone());
         format!("{name}{} — SoundCraft", if self.engine.is_dirty() { " •" } else { "" })
     }
@@ -152,8 +166,15 @@ impl SoundApp {
     /// Each host iteration starts with `raw_input_hook`; its editor-poll admission prevents an
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
+        // (the list is newest first) and have the host save the corrected list.
+        if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
+            self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
+            self.recent_changed = true;
+        }
         // Fonts set now take effect next frame, so draw only from the frame after.
         if !self.fonts_ready {
             if self.fonts_installed {
@@ -185,7 +206,7 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
-        crate::control::expire_gestures(self);
+        crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
@@ -219,10 +240,8 @@ impl SoundApp {
         self.autosave_changes();
         self.write_automation();
         self.autosave();
-        if self.recorder.is_none()
-            && !self.recorder_failed
-            && self.engine.session().tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)
-        {
+        self.service_midi(self.uptime);
+        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
@@ -257,6 +276,7 @@ impl SoundApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
         // egui just processed the scripted key events. A scripted release while the host still
         // physically holds the key would report it up; put the host-only state back before any
@@ -319,7 +339,7 @@ impl SoundApp {
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
-        self.wants_keyboard = ctx.egui_wants_keyboard_input();
+        self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         // The integration creates this Ui before logic resolves the current frame's palette.
         ui.set_style(ctx.global_style());
         if !self.fonts_ready {
@@ -358,9 +378,13 @@ impl SoundApp {
         score_editor::show(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);
+        aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
+        self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
+        crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget
         // side effects, even when it then asks for another layout pass. `received_synthetic` was
         // captured before menus and widgets, so a widget that consumed the event from InputState
