@@ -128,7 +128,10 @@ impl SoundApp {
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
     /// are plugged in or removed. Collects what is played while recording.
     pub(crate) fn service_midi(&mut self, now: f64) {
-        let Some(p) = &self.player else { return };
+        let Some(p) = &self.player else {
+            self.say_midi_news();
+            return;
+        };
         match &mut self.midi_inputs {
             None => {
                 let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
@@ -153,6 +156,31 @@ impl SoundApp {
                 }
             }
         }
+        self.say_midi_news();
+    }
+
+    /// Tell the user on the status line about MIDI input devices that went away or came back: a
+    /// keyboard knocked out mid-take goes silent, and this says why.
+    fn say_midi_news(&mut self) {
+        let Some(news) = self.midi_inputs.as_mut().map(MidiInputs::take_news).filter(|n| !n.is_empty()) else { return };
+        let quoted = |names: &[String]| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+        let mut said = Vec::new();
+        match news.gone.len() {
+            0 => {}
+            1 => {
+                said.push(crate::localized_format!("MIDI input {name} was disconnected. Notes held on it were released.", name = quoted(&news.gone)))
+            }
+            _ => said.push(crate::localized_format!(
+                "MIDI inputs {names} were disconnected. Notes held on them were released.",
+                names = quoted(&news.gone)
+            )),
+        }
+        match news.back.len() {
+            0 => {}
+            1 => said.push(crate::localized_format!("MIDI input {name} is connected again.", name = quoted(&news.back))),
+            _ => said.push(crate::localized_format!("MIDI inputs {names} are connected again.", names = quoted(&news.back))),
+        }
+        self.ui.status = said.join(" ");
     }
 
     /// Use or ignore a MIDI input port. Remembered in the UI prefs.

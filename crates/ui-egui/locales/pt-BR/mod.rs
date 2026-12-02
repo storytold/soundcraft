@@ -1571,6 +1571,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "All devices" => "Todos os dispositivos",
         "No MIDI input device found" => "Nenhum dispositivo de entrada MIDI encontrado",
         "{name} (not connected)" => "{name} (não conectado)",
+        "MIDI input {name} was disconnected. Notes held on it were released." => {
+            "A entrada MIDI {name} foi desconectada. As notas mantidas nela foram liberadas."
+        }
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "As entradas MIDI {names} foram desconectadas. As notas mantidas nelas foram liberadas."
+        }
+        "MIDI input {name} is connected again." => "A entrada MIDI {name} está conectada novamente.",
+        "MIDI inputs {names} are connected again." => "As entradas MIDI {names} estão conectadas novamente.",
         "Click to add a MIDI clip to {name} at the insertion point." => "Clique para adicionar um clipe MIDI a {name} no ponto de inserção.",
         "Could not open {path}: {e}" => "Não foi possível abrir {path}: {e}",
         "Couldn't recover “{name}”: {e}" => "Não foi possível recuperar “{name}”: {e}",
