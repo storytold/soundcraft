@@ -192,6 +192,9 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// Where this session's automatic backups go: chosen when it is opened (or first saved), so a
+    /// new session beside a legacy one keeps the new folder and the legacy session keeps `Backups/`.
+    pub(crate) backup_folder: Option<std::path::PathBuf>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -233,6 +236,7 @@ impl Engine {
             transport: TransportStatus::default(),
             journal: std::collections::VecDeque::new(),
             path: None,
+            backup_folder: None,
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
