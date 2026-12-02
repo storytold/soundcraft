@@ -26,7 +26,6 @@ mod logging;
 mod native_menu;
 mod nightly_session;
 mod process_identity;
-mod profile_root;
 mod switch;
 
 use env::Env;
@@ -251,36 +250,34 @@ fn report_launch_profile_error(error: &str) {
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // The trusted Launcher protocol is decided before the logger, updates, fonts or saved state.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: answered before root validation, process identity, IPC or any window, as
-    // `SoundCraft <version> (nightly-v1)` on standard output with nothing on standard error.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv))
-    {
+    // Plain `--version` / `-V` on Nightly: answered before canonical root resolution, validation,
+    // process identity, IPC or any window, even in environments without HOME/LOCALAPPDATA.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "SoundCraft {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| {
-                launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref())
-            })
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare(argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    // Launcher's `--launch-profile nightly-v1 --profile-root <dir> [--] --version`:
+    // `craft_nightly::prepare_launch` skips root validation and profile installation for version queries.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "SoundCraft {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    if let Err(error) = initialize_nightly_process_identity() {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     let identity = if early.profile.is_nightly() { os_window::LaunchIdentity::NightlyV1 } else { os_window::LaunchIdentity::Stable };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| os_window::select_identity(identity)) {
+    if let Err(error) = os_window::select_identity(identity) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 fn main() -> eframe::Result {
