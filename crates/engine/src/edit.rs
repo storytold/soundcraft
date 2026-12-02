@@ -1312,13 +1312,14 @@ pub fn crossfaded(a: &Clip, b: &Clip) -> bool {
 fn replace_crossfades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> (usize, Vec<(Clip, Clip)>) {
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return (0, Vec::new()) };
     // ponytail: Only a range inside the pair's outer edges and clear of the clips around it is a
-    // replacement; any other (a whole clip, Select All) leaves the crossfade as it is. A pair with MIDI (a start trim must re-anchor the notes,
-    // which takes the tempo map), a locked clip or a stretched one (`trim_start_to` ignores the stretch)
-    // is left alone too.
+    // replacement; any other (a whole clip, Select All) leaves the crossfade as it is. A pair with
+    // MIDI (a start trim must re-anchor the notes, which takes the tempo map), a locked clip or a
+    // stretched one (`trim_start_to` ignores the stretch) is left alone too.
     // Upgrade: build the new crossfade from the pair without cutting it back first.
-    // The far-side fades (the earlier clip's fade-in, the later one's fade-out) are set aside while the
-    // pair is cut back, so that they neither shrink nor hold the new crossfade short; `restore_cut_back`
-    // gives them back.
+    //
+    // The far-side fades (the earlier clip's fade-in, the later one's fade-out) are set aside while
+    // the pair is cut back, so that they neither shrink nor hold the new crossfade short;
+    // `restore_cut_back` gives them back.
     let plain = |c: &Clip| !locked(c) && (c.stretch - 1.0).abs() < 1e-9 && !matches!(c.content, ClipContent::Midi { .. });
     pl.sort();
     let mut reshaped = 0;
