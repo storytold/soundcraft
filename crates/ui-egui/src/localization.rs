@@ -114,6 +114,14 @@ pub fn error_text(message: &str) -> String {
 
 const MAX_ERROR_DEPTH: usize = 4;
 
+/// Field names whose captured value is itself an error message — a reason or an underlying
+/// error the raising code composed — as opposed to a name, path or value the message talks
+/// about. Only these captures are translated recursively: anything else is data, so a track
+/// named "no clips" keeps its name instead of being replaced by the translation of the
+/// "no clips" message. The catalogs name their message fields from this set; a template that
+/// embeds a nested message uses one of these names for it.
+const MESSAGE_FIELDS: &[&str] = &["why", "e", "err", "error", "verr", "aerr", "source"];
+
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
@@ -135,7 +143,8 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let captures: Vec<(String, String)> = captures
         .into_iter()
         .map(|(name, value)| {
-            let value = if depth < MAX_ERROR_DEPTH { error_text_in(language, &value, depth + 1) } else { value };
+            let value =
+                if depth < MAX_ERROR_DEPTH && MESSAGE_FIELDS.contains(&name.as_str()) { error_text_in(language, &value, depth + 1) } else { value };
             (name, value)
         })
         .collect();
@@ -528,6 +537,20 @@ mod tests {
         let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
         assert!(ratio.contains("12,500"), "{ratio}");
         assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+    }
+
+    /// A captured name is data, not a message: a track named "no clips" keeps its name when a
+    /// template embeds it, while a capture that carries a nested error message (here `why`)
+    /// is still translated, including one nested inside `bad parameters`.
+    #[test]
+    fn error_text_keeps_identifier_captures_untranslated() {
+        let _scope = enter(Language::Japanese);
+        assert_eq!(error_text("no clips: no audio"), "no clips: オーディオがありません");
+        assert_eq!(error_text("not opened: no such track"), "開けません: そのトラックはありません");
+        assert_eq!(
+            error_text("bad parameters for `track.new`: `name` required"),
+            "`track.new` のパラメーターが正しくありません: `name` を指定してください"
+        );
     }
 
     #[test]

@@ -1255,7 +1255,7 @@
 @error	`{v1}` has no parameter(s): {v2}	`{v1}` に次のパラメーターはありません: {v2}
 @error	`{v1}` is not a Video track	`{v1}` はビデオトラックではありません
 @error	`{v1}` is not a built-in instrument	`{v1}` は内蔵のインストゥルメントではありません
-@error	`{v1}` is not available: {v2}	`{v1}` は使えません: {v2}
+@error	`{v1}` is not available: {why}	`{v1}` は使えません: {why}
 @error	a bus named `{name}` exists	`{name}` という名前のバスがすでにあります
 @error	a bus named `{to}` exists	`{to}` という名前のバスがすでにあります
 @error	a group named `{n}` already exists	`{n}` という名前のグループがすでにあります
@@ -1278,7 +1278,7 @@
 @error	automation path rejected: reserved device names are not allowed: {v1}	オートメーションのパスは使えません。予約されたデバイス名は使えません: {v1}
 @error	bad feet	フィートの値が正しくありません
 @error	bad frames	フレームの値が正しくありません
-@error	bad parameters for `{v1}`: {v2}	`{v1}` のパラメーターが正しくありません: {v2}
+@error	bad parameters for `{v1}`: {why}	`{v1}` のパラメーターが正しくありません: {why}
 @error	bit_depth must be 16, 24 or 32f	bit_depth には 16、24、32f のいずれかを指定してください
 @error	bounces are limited to 4 hours	バウンスは4時間までです
 @error	can't make room inside a crossfade	クロスフェードの内側には余白を作れません
@@ -1304,7 +1304,7 @@
 @error	give `start` and `length` or `end`	`start` と、`length` または `end` を指定してください
 @error	index out of range	index が範囲外です
 @error	internal error (see the log)	内部エラーが発生しました（ログを確認してください）
-@error	internal error in `{v1}`: {v2}	`{v1}` で内部エラーが発生しました: {v2}
+@error	internal error in `{v1}`: {why}	`{v1}` で内部エラーが発生しました: {why}
 @error	leave Shuffle mode before locking it	ロックする前に詰め移動モードを終了してください
 @error	length must be a positive sample count	length には1以上のサンプル数を指定してください
 @error	make a timeline selection first	先にタイムライン上で範囲を選択してください
