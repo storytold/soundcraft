@@ -156,12 +156,12 @@ pub(crate) fn open_device(
 }
 
 /// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
-/// another rate, and say whether it did (the caller then lists the devices again). Used on ASIO
+/// another rate, and say whether it tried (the caller then lists the devices again). Used on ASIO
 /// only: cpal's ASIO host keeps the channel counts and buffer range a driver reported when it was
-/// listed, and sets a new rate only when a stream is built. A stereo output at the driver's
-/// default buffer is built for that and dropped at once, never started; the driver keeps the
-/// rate. Windows 12-02, RME Fireface UFX on its own driver: listed again at 96 kHz after a rate
-/// set this way it reports 22 inputs and outputs and 512..=512 frames, against 30 and 256..=256
+/// listed, and sets a new rate only when a stream is built. An output of up to two channels at the
+/// driver's default buffer is built for that and dropped at once, never started; the driver keeps
+/// the rate. An RME Fireface UFX on its own driver on Windows 11, listed again at 96 kHz after a
+/// rate set this way, reports 22 inputs and outputs and 512..=512 frames, against 30 and 256..=256
 /// at 48 kHz.
 pub(crate) fn set_driver_rate(device: &cpal::Device, rates: &[u32]) -> bool {
     use cpal::traits::DeviceTrait;

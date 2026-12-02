@@ -65,7 +65,7 @@ impl SoundApp {
     }
 
     /// An input opened: a "Cannot record" for want of one that the status line still shows is no
-    /// longer true (Windows 12-02, RME native ASIO: back at 48 kHz from a rate the input had not
+    /// longer true (Windows 11, RME native ASIO: back at 48 kHz from a rate the input had not
     /// opened at, the input recorded but the status line kept "Cannot record: no audio input
     /// device"). Anything shown since stays.
     fn input_back(&mut self) {
@@ -256,9 +256,9 @@ mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
 
-    /// Windows 12-02 (RME native ASIO): back at 48 kHz from a rate the input had not opened at, the
-    /// input recorded but the status line still said "Cannot record: no audio input device". An
-    /// input that opens clears it; a newer status stays.
+    /// Measured on Windows 11 (RME native ASIO): back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line still said "Cannot record: no audio input
+    /// device". An input that opens clears it; a newer status stays.
     #[test]
     fn an_input_that_opens_clears_the_cannot_record_it_caused() {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());

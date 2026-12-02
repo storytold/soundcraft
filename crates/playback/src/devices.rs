@@ -171,11 +171,11 @@ fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<Strin
 /// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
 ///
 /// Before the input opens first, `set_rate` gets the output device and brings its driver to the
-/// rate about to open; when it did (`true`), both devices are looked up again. A device looked up
+/// rate about to open; when it tried (`true`), both devices are looked up again. A device looked up
 /// is what its driver reported then: cpal's ASIO host keeps the channel counts and the buffer
 /// range it read while listing, at the rate the driver ran at. An RME Fireface UFX on its own ASIO
 /// driver offers 30 inputs and outputs and 256 frames at 48 kHz, but 22 and only 512 frames at
-/// 96 kHz (Windows 12-02, its buffer setting at 256). An input opened at 96 kHz on the device
+/// 96 kHz (Windows 11, its buffer setting at 256). An input opened at 96 kHz on the device
 /// listed at 48 kHz asked for the 30 inputs and was refused ("input parameter invalid"), and the
 /// output then opened alone. Listed again at the new rate, both open with what the driver offers.
 ///
@@ -426,7 +426,7 @@ mod tests {
         assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
     }
 
-    /// A fake ASIO driver like the RME Fireface UFX on its own driver (Windows 12-02, its buffer
+    /// A fake ASIO driver like the RME Fireface UFX on its own driver (Windows 11, its buffer
     /// setting at 256): 30 inputs and outputs and only 256 frames at single speed (44.1 and
     /// 48 kHz), 22 and only 512 frames at double speed (96 kHz). A device listed from it keeps what
     /// the driver offered then, as cpal's ASIO host does; a stream sets the driver's rate first and
@@ -493,9 +493,9 @@ mod tests {
         open_in_order("ASIO", find, name, settle, open_input, open_output)
     }
 
-    /// Windows 12-02 (#1737, RME native ASIO): Apply at 96 kHz from 48 kHz opened the input first
-    /// on the device listed at 48 kHz, asking for its 30 inputs: "audio input not opened with the
-    /// output: input parameter invalid", and the output ran alone. The driver is now brought to the
+    /// Measured on Windows 11 (RME native ASIO): Apply at 96 kHz from 48 kHz opened the input
+    /// first on the device listed at 48 kHz, asking for its 30 inputs: "audio input not opened with
+    /// the output: input parameter invalid", and the output ran alone. The driver is brought to the
     /// new rate and the device listed again first, so both open, at every step of a rate cycle,
     /// with the channels and the buffer the driver offers at that rate.
     #[test]
