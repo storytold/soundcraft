@@ -136,7 +136,7 @@ impl SoundApp {
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
-        if let Some(trim) = r.monitor.take_trim() {
+        while let Some(trim) = r.monitor.take_trim() {
             log_monitor_trim(trim);
         }
         let Some(trouble) = r.trouble() else {

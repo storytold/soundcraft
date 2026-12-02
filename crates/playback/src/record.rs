@@ -920,8 +920,11 @@ pub struct InputRing {
     target: AtomicUsize,
     /// Input frames dropped to keep the target since the ring was made or the count was taken.
     trimmed: AtomicU64,
-    /// A trim of more than two output buffers not reported yet: frames << 1 | running.
-    notice: AtomicU64,
+    /// A trim of more than two output buffers not reported yet, when the output started reading
+    /// and while monitoring ran, each in a slot of its own so neither replaces the other: the
+    /// frames dropped << 32 | the target depth then (see [`pack_trim`]); 0 for none.
+    started_notice: AtomicU64,
+    running_notice: AtomicU64,
     /// A trim while monitoring ran was reported already: later ones are only counted.
     warned: AtomicBool,
 }
@@ -945,7 +948,8 @@ impl InputRing {
             depth: AtomicUsize::new(0),
             target: AtomicUsize::new(0),
             trimmed: AtomicU64::new(0),
-            notice: AtomicU64::new(0),
+            started_notice: AtomicU64::new(0),
+            running_notice: AtomicU64::new(0),
             warned: AtomicBool::new(false),
         })
     }
@@ -1059,7 +1063,8 @@ impl InputRing {
             // More than two buffers is worth a line in the log: the first time the output reads,
             // and the first time while monitoring runs (later ones are only counted).
             if excess > 2 * need && !(running && self.warned.swap(true, Ordering::Relaxed)) {
-                self.notice.store(((excess as u64) << 1) | u64::from(running), Ordering::Relaxed);
+                let slot = if running { &self.running_notice } else { &self.started_notice };
+                slot.store(pack_trim(excess, target), Ordering::Relaxed);
             }
         }
         self.depth.store(held - excess, Ordering::Relaxed);
@@ -1081,17 +1086,27 @@ impl InputRing {
         if reset { self.trimmed.swap(0, Ordering::Relaxed) } else { self.trimmed.load(Ordering::Relaxed) }
     }
 
-    /// A trim of more than two output buffers not reported yet: the first one when the output
-    /// started reading, and the first one while monitoring ran.
+    /// A trim of more than two output buffers not reported yet, with the target of the callback
+    /// that made it: the first one when the output started reading, and the first one while
+    /// monitoring ran. One per call, the one when the output started first.
     pub fn take_trim(&self) -> Option<MonitorTrim> {
-        let n = self.notice.swap(0, Ordering::Relaxed);
-        (n != 0).then(|| MonitorTrim {
-            frames: usize::try_from(n >> 1).unwrap_or(usize::MAX),
-            target: self.target(),
-            rate: self.rate,
-            running: n & 1 == 1,
+        [(&self.started_notice, false), (&self.running_notice, true)].into_iter().find_map(|(slot, running)| {
+            let n = slot.swap(0, Ordering::Relaxed);
+            (n != 0).then(|| MonitorTrim {
+                frames: usize::try_from(n >> 32).unwrap_or(usize::MAX),
+                target: usize::try_from(n & u64::from(u32::MAX)).unwrap_or(usize::MAX),
+                rate: self.rate,
+                running,
+            })
         })
     }
+}
+
+/// A trim notice: `frames` dropped << 32 | `target`, each saturated to 32 bits. Never 0: only
+/// trims of more than two output buffers are noted.
+fn pack_trim(frames: usize, target: usize) -> u64 {
+    let part = |n: usize| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    (part(frames) << 32) | part(target)
 }
 
 #[cfg(test)]
@@ -1245,6 +1260,27 @@ mod ring_tests {
             assert_eq!(ring.trimmed(true), (20_000 - LOOKAHEAD) as u64);
             assert_eq!(ring.trimmed(false), 0, "{n}: the count was taken");
         }
+    }
+
+    /// A trim when the output started that the UI has not read yet is not replaced by one while
+    /// monitoring runs: each is reported, with the target of the callback that made it.
+    #[test]
+    fn a_trim_when_the_output_started_and_one_while_monitoring_are_both_reported() {
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&[0.0; 20_000]);
+        ring.settle(64.0, 48_000);
+        // A backlog while monitoring runs, at 256 frames now: trimmed once it stayed for a window
+        // (20 callbacks of 256 frames are 0.107 s).
+        ring.push(&[0.0; 20_000]);
+        for _ in 0..20 {
+            ring.settle(256.0, 48_000);
+        }
+        let started = ring.take_trim().unwrap();
+        assert_eq!((started.frames, started.target, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
+        let running = ring.take_trim().unwrap();
+        assert_eq!((running.target, running.running), (256 + LOOKAHEAD, true), "the target when it was trimmed");
+        assert!(running.frames > 2 * 256, "{}", running.frames);
+        assert_eq!(ring.take_trim(), None);
     }
 
     /// The same backlog without the trim stays in line for good: what #1737's Apply measured.
