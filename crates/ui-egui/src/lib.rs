@@ -310,6 +310,13 @@ pub enum Gesture {
     ZoomBox { start: f32 },
 }
 
+/// The side of the audio devices a device problem is about (see `SoundApp::device_back`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceSide {
+    Input,
+    Output,
+}
+
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
@@ -342,18 +349,18 @@ pub struct SoundApp {
     /// When the audio devices were reopened automatically after device resets, so a device that
     /// keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by a
     /// user's open (Apply, Reconnect).
-    auto_reopens: Vec<std::time::Instant>,
+    auto_reopens: Vec<web_time::Instant>,
     /// When SoundCraft last opened the audio devices (at startup, Apply, Reconnect or an
     /// automatic reopen), and whether a device reset came since: the first one soon after is
     /// the driver answering that open (see `follows_own_open`).
-    opened_at: Option<std::time::Instant>,
+    opened_at: Option<web_time::Instant>,
     reset_since_open: bool,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
-    /// The device problem the status line shows, if it still does: it goes once the devices
-    /// open again (see `SoundApp::device_back`).
-    device_problem: Option<String>,
+    /// The device problem the status line shows, if it still does, and the side it is about: it
+    /// goes once that side opens again (see `SoundApp::device_back`).
+    device_problem: Option<(String, DeviceSide)>,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
     input_problem: Option<String>,

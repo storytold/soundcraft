@@ -31,7 +31,7 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
-        let opened_at = player.is_some().then(std::time::Instant::now);
+        let opened_at = player.is_some().then(web_time::Instant::now);
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
