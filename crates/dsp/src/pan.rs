@@ -196,14 +196,23 @@ fn pair_power(layout: &[SpeakerPos], height: bool, az: f32, weight: f32, pow: &m
 /// without heights folds to the bed at -3 dB. Writes `out[..layout.len()]`.
 pub fn direction_gains(layout: &[SpeakerPos], az: f32, el: f32, out: &mut [f32]) {
     let mut pow = [0.0f32; MAX_SPEAKERS];
-    let height = fin(el, 0.0) > 1.0;
-    if height && !pair_power(layout, true, az, 1.0, &mut pow) {
-        pair_power(layout, false, az, 0.5, &mut pow);
-    } else if !height {
-        pair_power(layout, false, az, 1.0, &mut pow);
+    let elevation = fin(el, 0.0);
+    let speakers = layout.iter().take(MAX_SPEAKERS).filter(|s| !s.lfe);
+    let nearest = speakers.min_by(|a, b| (a.el - elevation).abs().total_cmp(&(b.el - elevation).abs()));
+    if let Some(nearest) = nearest {
+        let height = nearest.el > 1.0;
+        let has_bed = layout.iter().take(MAX_SPEAKERS).any(|s| !s.lfe && s.el <= 1.0);
+        let has_height = layout.iter().take(MAX_SPEAKERS).any(|s| !s.lfe && s.el > 1.0);
+        if height || !has_bed {
+            pair_power(layout, height, az, 1.0, &mut pow);
+        } else if has_height {
+            pair_power(layout, false, az, 1.0, &mut pow);
+        } else {
+            pair_power(layout, false, az, if elevation > 1.0 { 0.5 } else { 1.0 }, &mut pow);
+        }
     }
-    for (o, p) in out.iter_mut().zip(pow.iter()) {
-        *o = p.max(0.0).sqrt();
+    for (i, o) in out.iter_mut().take(layout.len().min(MAX_SPEAKERS)).enumerate() {
+        *o = pow.get(i).copied().unwrap_or(0.0).max(0.0).sqrt();
     }
 }
 
@@ -319,6 +328,28 @@ mod tests {
 
     fn params(x: f32, y: f32) -> SurroundParams {
         SurroundParams { x, y, z: 0.0, divergence: 0.0, center: 1.0 }
+    }
+
+    #[test]
+    fn direction_gains_height_only_and_bed_fallback() {
+        let height = [SpeakerPos { az: 0.0, el: 45.0, lfe: false }];
+        let mut out = [7.0; 2];
+        direction_gains(&height, 0.0, 0.0, &mut out);
+        assert_eq!(out, [1.0, 7.0]);
+        let bed = [SpeakerPos { az: 0.0, el: 0.0, lfe: false }];
+        let mut out = [0.0];
+        direction_gains(&bed, 0.0, 45.0, &mut out);
+        assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direction_gains_selects_nearest_elevation_layer() {
+        let layout = [SpeakerPos { az: 0.0, el: 0.0, lfe: false }, SpeakerPos { az: 0.0, el: 45.0, lfe: false }];
+        let mut out = [0.0; 2];
+        direction_gains(&layout, 0.0, 2.0, &mut out);
+        assert_eq!(out, [1.0, 0.0]);
+        direction_gains(&layout, 0.0, 40.0, &mut out);
+        assert_eq!(out, [0.0, 1.0]);
     }
 
     #[test]

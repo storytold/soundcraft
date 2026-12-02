@@ -55,10 +55,13 @@ impl PeakMeter {
         if peak_db >= self.hold_db {
             self.hold_db = peak_db;
             self.hold_left = self.hold_secs;
-        } else if self.hold_left > 0.0 {
-            self.hold_left -= dt;
         } else {
-            self.hold_db = (self.hold_db - self.release_db_per_sec * dt).max(self.level_db);
+            let held = self.hold_left.min(dt);
+            self.hold_left -= held;
+            let decay_dt = dt - held;
+            if decay_dt > 0.0 {
+                self.hold_db = (self.hold_db - self.release_db_per_sec * decay_dt).max(self.level_db);
+            }
         }
     }
 
@@ -360,7 +363,7 @@ impl LoudnessMeter {
 
     /// Short-term loudness (3 s window, or what is available so far), LUFS.
     pub fn short_term_lufs(&self) -> f32 {
-        if self.sub_filled < 4 { MIN_DB } else { lufs(self.recent_energy(SUB_BLOCKS)) }
+        if self.sub_filled == 0 { MIN_DB } else { lufs(self.recent_energy(SUB_BLOCKS)) }
     }
 
     /// Highest momentary loudness seen.
@@ -429,6 +432,26 @@ mod tests {
             }
         }
         tp
+    }
+
+    #[test]
+    fn peak_hold_decays_for_time_after_expiration_in_same_block() {
+        let mut m = PeakMeter::new(48_000.0);
+        m.set_hold_secs(0.125);
+        m.set_release_db_per_sec(20.0);
+        m.feed(1.0, 1);
+        m.feed(0.0, 12_000);
+        assert!((m.peak_hold_db() + 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn short_term_lufs_uses_available_subblocks_but_momentary_waits_for_four() {
+        let mut m = LoudnessMeter::new(48_000.0, 1);
+        let mut block = vec![0.0; 4_800];
+        block[4_799] = 1.0;
+        m.process(&[block], 4_800);
+        assert!(m.short_term_lufs() > MIN_DB);
+        assert_eq!(m.momentary_lufs(), MIN_DB);
     }
 
     #[test]
