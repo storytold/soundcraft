@@ -5,8 +5,10 @@
 //! lands can still publish its own load and count itself (but not the counts from before).
 //!
 //! A callback that takes longer than its buffer lasts is *late*: the device ran out of audio
-//! before the callback returned, which is heard as a dropout. cpal doesn't report the device's
-//! own overload notices, so late callbacks are counted here instead.
+//! before the callback returned, which is heard as a dropout. The callback's timing also feeds
+//! `Fault::note_callback` (`audio.health`), which counts the same late callbacks over the whole
+//! stream and adds the underruns the device reports; this meter adds the half-second average and
+//! peak the System Usage window shows, with a reset of its own.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
