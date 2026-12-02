@@ -94,19 +94,81 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
 /// systems probe each device): call it when the settings window opens, not every frame.
-pub fn audio_systems() -> Vec<AudioSystem> {
+///
+/// `in_use` is the audio system the open output or input runs on, if any. ASIO cannot list its
+/// drivers while this process holds one: cpal loads each driver in turn to read what it offers,
+/// ASIO allows one loaded driver per process, and cpal ends the list at the first other driver.
+/// So while ASIO is in use, its list is the last one taken while it was not, brought up to date
+/// with what can still be listed (see [`remembered`]).
+pub fn audio_systems(in_use: Option<&str>) -> Vec<AudioSystem> {
     let default_id = cpal::default_host().id();
     cpal::available_hosts()
         .into_iter()
         .filter_map(|id| {
             let host = cpal::host_from_id(id).ok()?;
-            let def_out = host.default_output_device().as_ref().and_then(device_name);
-            let def_in = host.default_input_device().as_ref().and_then(device_name);
-            let outputs = host.output_devices().map(|ds| ds.filter_map(|d| describe(&d, def_out.as_deref(), true)).collect()).unwrap_or_default();
-            let inputs = host.input_devices().map(|ds| ds.filter_map(|d| describe(&d, def_in.as_deref(), false)).collect()).unwrap_or_default();
-            Some(AudioSystem { name: id.name().to_string(), is_default: id == default_id, outputs, inputs })
+            let (outputs, inputs) = list(&host);
+            let name = id.name();
+            let (outputs, inputs) = if lists_only_when_idle(name) {
+                let held = in_use.is_some_and(|u| u.eq_ignore_ascii_case(name));
+                remember(name, outputs, inputs, held)
+            } else {
+                (outputs, inputs)
+            };
+            Some(AudioSystem { name: name.to_string(), is_default: id == default_id, outputs, inputs })
         })
         .collect()
+}
+
+/// The output and input devices `host` lists now.
+fn list(host: &cpal::Host) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let def_out = host.default_output_device().as_ref().and_then(device_name);
+    let def_in = host.default_input_device().as_ref().and_then(device_name);
+    let outputs = host.output_devices().map(|ds| ds.filter_map(|d| describe(&d, def_out.as_deref(), true)).collect()).unwrap_or_default();
+    let inputs = host.input_devices().map(|ds| ds.filter_map(|d| describe(&d, def_in.as_deref(), false)).collect()).unwrap_or_default();
+    (outputs, inputs)
+}
+
+/// Whether audio system `system` lists its devices only while none of them is open in this
+/// process (see [`audio_systems`]).
+fn lists_only_when_idle(system: &str) -> bool {
+    system.eq_ignore_ascii_case("ASIO")
+}
+
+/// The last list of each audio system that lists only while idle: `(system, outputs, inputs)`.
+static LISTED: std::sync::Mutex<Vec<(String, Vec<DeviceInfo>, Vec<DeviceInfo>)>> = std::sync::Mutex::new(Vec::new());
+
+/// What to show for `system`, which lists only while idle, given what it listed now; and keep it
+/// for the next time. `held`: one of its devices is open, so the list may have ended early.
+fn remember(system: &str, outputs: Vec<DeviceInfo>, inputs: Vec<DeviceInfo>, held: bool) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (outputs, inputs) = match listed.iter().find(|(s, ..)| s == system) {
+        Some((_, kept_out, kept_in)) if held => (remembered(kept_out, outputs), remembered(kept_in, inputs)),
+        _ => (outputs, inputs),
+    };
+    listed.retain(|(s, ..)| s != system);
+    listed.push((system.to_string(), outputs.clone(), inputs.clone()));
+    (outputs, inputs)
+}
+
+/// Before a device of `host` is opened: when it lists only while idle and has not been listed
+/// yet in this process, list it now, while nothing of it is open (at launch, or the first time
+/// it is chosen), so that the settings window has its devices while one of them is in use.
+pub(crate) fn list_before_opening(host: &cpal::Host) {
+    let name = host.id().name();
+    if !lists_only_when_idle(name) || LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(s, ..)| s == name) {
+        return;
+    }
+    let (outputs, inputs) = list(host);
+    remember(name, outputs, inputs, false);
+}
+
+/// The devices `kept` from a whole list, brought up to date with a list `now` that may have ended
+/// early: in the kept order, each as `now` describes it if it is there, then what only `now` has.
+/// A device that is in neither is not there.
+fn remembered(kept: &[DeviceInfo], now: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    let mut out: Vec<DeviceInfo> = kept.iter().map(|k| now.iter().find(|n| n.name == k.name).unwrap_or(k).clone()).collect();
+    out.extend(now.into_iter().filter(|n| !kept.iter().any(|k| k.name == n.name)));
+    out
 }
 
 /// True when a cpal error means the stream is dead and only a rebuild can restore audio. cpal 0.18
@@ -400,8 +462,43 @@ mod tests {
     }
 
     #[test]
+    fn a_system_that_lists_only_while_idle_keeps_its_devices_while_one_is_in_use() {
+        let dev = |name: &str, max_channels: u16| DeviceInfo {
+            name: name.into(),
+            is_default: name == "A",
+            max_channels,
+            sample_rates: vec![48_000],
+            buffer_min: Some(64),
+            buffer_max: Some(1024),
+        };
+        let names = |l: &[DeviceInfo]| l.iter().map(|d| (d.name.clone(), d.max_channels)).collect::<Vec<_>>();
+        let pairs = |l: &[(&str, u16)]| l.iter().map(|(n, c)| ((*n).to_string(), *c)).collect::<Vec<_>>();
+        // A name of its own: the memory is shared by the whole process.
+        let system = "test: lists only while idle";
+        // Listed while nothing is open: that is the list.
+        let (out, ins) = remember(system, vec![dev("A", 2), dev("B", 8), dev("C", 4)], vec![dev("B", 8)], false);
+        assert_eq!(names(&out), pairs(&[("A", 2), ("B", 8), ("C", 4)]));
+        assert_eq!(names(&ins), pairs(&[("B", 8)]));
+        // B is open: the system lists nothing past the first other driver, here nothing at all.
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true);
+        assert_eq!(names(&out), pairs(&[("A", 2), ("B", 8), ("C", 4)]), "every device is still offered");
+        assert_eq!(names(&ins), pairs(&[("B", 8)]));
+        assert_eq!(out.iter().filter(|d| d.is_default).count(), 1);
+        // What it does list is as it is now, in its place; a driver installed meanwhile is added.
+        let (out, _) = remember(system, vec![dev("A", 4), dev("D", 2)], Vec::new(), true);
+        assert_eq!(names(&out), pairs(&[("A", 4), ("B", 8), ("C", 4), ("D", 2)]));
+        // Listed again with nothing open: B was removed meanwhile, and is gone from then on.
+        let (out, _) = remember(system, vec![dev("A", 4), dev("C", 4)], Vec::new(), false);
+        assert_eq!(names(&out), pairs(&[("A", 4), ("C", 4)]));
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true);
+        assert_eq!(names(&out), pairs(&[("A", 4), ("C", 4)]));
+        // Only ASIO lists this way; the others list what is there whatever is open.
+        assert!(lists_only_when_idle("ASIO") && !lists_only_when_idle("WASAPI") && !lists_only_when_idle("CoreAudio"));
+    }
+
+    #[test]
     fn enumeration_does_not_fail() {
-        let systems = audio_systems();
+        let systems = audio_systems(None);
         // Every listed system has a name; on a machine without audio the lists are just empty.
         assert!(systems.iter().all(|s| !s.name.is_empty()));
         assert!(systems.iter().filter(|s| s.is_default).count() <= 1);

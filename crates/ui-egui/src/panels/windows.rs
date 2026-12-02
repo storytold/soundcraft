@@ -457,14 +457,21 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
 /// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+fn audio_systems(ctx: &egui::Context, app: &SoundApp, refresh: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
     if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
         return s;
     }
-    let s = Arc::new(soundcraft_playback::devices::audio_systems());
+    let s = Arc::new(soundcraft_playback::devices::audio_systems(system_in_use(app)));
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&s)));
     s
+}
+
+/// The audio system the open output or input runs on, when one is open on a system that was
+/// chosen (the default system needs no name: it is never one that lists only while idle).
+fn system_in_use(app: &SoundApp) -> Option<&str> {
+    let open = app.player.as_ref().is_some_and(|p| !p.silent) || app.recorder.is_some();
+    app.ui.audio.system.as_deref().filter(|_| open)
 }
 
 /// The system a config means (its own, else the default one) in an enumeration.
@@ -639,7 +646,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let systems = audio_systems(ctx, app, false);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -752,7 +759,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, app, true);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
         app.ui.status = e;
@@ -804,7 +811,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     });
     let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        out["systems"] = json!(soundcraft_playback::devices::audio_systems(system_in_use(app)));
     }
     Ok(out)
 }
