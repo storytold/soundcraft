@@ -247,24 +247,19 @@ impl SoundApp {
     /// Session samples the take's first sample precedes `start` by: from when the input captured
     /// it to when the output played the sample at `start`, both as the devices report them, less
     /// `record_offset`. Without both moments (no device), without both reported latencies, or
-    /// with an implausible difference of a second or more, only `record_offset` applies. In `looped`
-    /// playback the sample at `start` is heard once a round: the round the take began in counts,
-    /// as latched when the pass began. Only when nothing was latched (no output stamp yet) is it
-    /// the round nearest the capture, which is right while the take's offset is under half a round.
+    /// with an implausible difference of a second or more, only `record_offset` applies. When
+    /// `start` was heard is the moment latched as the record pass began, which neither a PlayFrom
+    /// while recording (a new pass from another position) nor a Locate moves. In `looped`
+    /// playback the sample at `start` is heard once a round: the round the take began in counts.
+    /// Only when nothing was latched (no output stamp yet) is it projected from the latest output,
+    /// in a loop to the round nearest the capture, which is right while the take's offset is
+    /// under half a round.
     fn placement_offset(&self, start: Samples, looped: Option<Range>, record_offset: Samples) -> Samples {
         let rate = self.engine.session().sample_rate.as_f64();
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
-        let heard = match looped.filter(|l| (l.start..=l.end).contains(&start)) {
-            Some(l) => player.and_then(|p| p.record_start_heard(start, rate, Some(l))).map(|(heard, _)| heard).or_else(|| {
-                // A round lasts longer at half speed: the session samples go by at the speed played.
-                player.and_then(|p| p.heard_at(start, rate)).map(|(heard, speed)| match captured {
-                    Some(captured) => soundcraft_playback::latency::nearest_round(heard, captured, l.len() as f64 / (rate * speed)),
-                    None => heard,
-                })
-            }),
-            None => player.and_then(|p| p.heard_at(start, rate)).map(|(heard, _)| heard),
-        };
+        let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
+        let heard = player.and_then(|p| p.take_start_heard(start, rate, looped, captured));
         let output = self.player.as_ref().and_then(|p| p.output_latency());
         let round_trip = output.zip(self.recorder.as_ref().and_then(|r| r.input_latency())).map(|(o, i)| o + i);
         // Without both latencies the capture moment lacks the input's share, and the punch-out
@@ -567,9 +562,10 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
-                        // A punch still in its tail is placed by when its start was heard, which
-                        // the jump would make the audio engine project from `at`: finish it first,
-                        // as a new pass does (`start_play`).
+                        // A punch still in its tail takes in what was played up to its punch-out
+                        // until the tail ends: after the jump the input would hear `at` instead
+                        // and put it into the end of the punch. Finish it first, as a new pass
+                        // does (`start_play`).
                         self.settle_take_tail();
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
@@ -809,9 +805,9 @@ mod tests {
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
     }
 
-    /// A punch out while playing leaves the transport running; a jump to another position during
-    /// its tail (PlayFrom, Locate) would make the take's heard moment be projected from the new
-    /// position. The take is finished first.
+    /// A punch out while playing leaves the transport running; after a jump to another position
+    /// during its tail (PlayFrom, Locate) the input would take in the new position's audio for the
+    /// end of the punch. The take is finished first.
     #[test]
     fn a_jump_while_playing_finishes_the_take_still_in_its_tail_first() {
         for jump in [TransportRequest::PlayFrom(24_000), TransportRequest::Locate(24_000)] {
