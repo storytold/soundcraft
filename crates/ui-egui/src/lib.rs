@@ -317,6 +317,9 @@ struct TakeTail {
     /// The MIDI pass the stop ended, and the loop the transport was playing round.
     midi_pass: Option<u64>,
     play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
 }
 
 pub struct SoundApp {
