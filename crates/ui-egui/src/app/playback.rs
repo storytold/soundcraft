@@ -576,6 +576,10 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        // A punch still in its tail is placed by when its start was heard, which
+                        // the jump would make the audio engine project from `at`: finish it first,
+                        // as a new pass does (`start_play`).
+                        self.settle_take_tail();
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             p.play(at, None, None);
@@ -614,6 +618,8 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
+                        // As for PlayFrom: a punch in its tail is finished before the jump.
+                        self.settle_take_tail();
                         if let Some(p) = &self.player {
                             p.locate(at);
                         }
@@ -810,6 +816,21 @@ mod tests {
         // Play waits out the rest of the tail and finishes the take before it starts.
         app.start_play(0, None, None);
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
+    }
+
+    /// A punch out while playing leaves the transport running; a jump to another position during
+    /// its tail (PlayFrom, Locate) would make the take's heard moment be projected from the new
+    /// position. The take is finished first.
+    #[test]
+    fn a_jump_while_playing_finishes_the_take_still_in_its_tail_first() {
+        for jump in [TransportRequest::PlayFrom(24_000), TransportRequest::Locate(24_000)] {
+            let mut app = app_punching(-480);
+            app.finish_recording();
+            assert!(app.take_tail.is_some() && app.is_playing(), "punched out, still playing");
+            app.engine.transport_requests.push(jump.clone());
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{jump:?}: the take was finished before the jump");
+        }
     }
 
     #[test]
