@@ -899,7 +899,11 @@ mod reset_tests {
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(1.0 / 60.0);
         assert!(app.reopen_pending.is_none(), "the devices were reopened before the record started");
-        assert!(!app.recorder_failed, "the input opened with the output, or opens for the record");
+        // The input opened (with the output, or right after it), or it could not and that is
+        // recorded (`ensure_input` said why): a machine whose output opens without an input. A
+        // silent output opens no input and tries none.
+        let silent = app.player.as_ref().is_none_or(|p| p.silent);
+        assert!(app.recorder.is_some() || app.recorder_failed || silent, "the input was opened or its failure recorded");
         close(&mut app);
     }
 
