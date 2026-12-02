@@ -196,6 +196,26 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// The output stream that runs is not the first one tried, or none runs: a build or start
+    /// failed first. On ASIO that failed build took the buffers of an input opened first (see
+    /// [`Player::with_input`]).
+    output_retried: bool,
+}
+
+/// Whether an input opened first under audio system `host` still captures once the output opened,
+/// `output_retried` saying whether an output build or start failed first. cpal 0.18's ASIO host
+/// runs both on one set of driver buffers: the output build takes the input's buffers to make
+/// them (`get_or_create_output_stream`), and when that build fails they are gone, so the input
+/// stream stays open but is never called again. Elsewhere each stream has its own.
+fn input_survives_output_open(host: &str, output_retried: bool) -> bool {
+    !(host == "ASIO" && output_retried)
+}
+
+#[test]
+fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
+    assert!(input_survives_output_open("ASIO", false));
+    assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
+    assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
 }
 
 impl Player {
@@ -216,7 +236,8 @@ impl Player {
     /// mixes the input of the same device cycle. Both devices are looked up before either opens,
     /// because cpal's ASIO host lists no other driver while one is loaded (see
     /// `devices::open_in_order`). Elsewhere, on two devices, or when the input does not open, the
-    /// player opens alone.
+    /// player opens alone. On ASIO an input whose buffers a failed output build took is closed
+    /// again (see `input_survives_output_open`); it opens on the next record or monitor.
     ///
     /// On ASIO the driver is brought to the rate about to open before the input opens first, and
     /// the devices are listed again: cpal's ASIO host keeps what a driver offered when it was
@@ -233,6 +254,13 @@ impl Player {
         };
         let (player, input) =
             devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+        let input = input.filter(|_| {
+            let kept = input_survives_output_open(host.id().name(), player.output_retried);
+            if !kept {
+                log::info!("audio input opened first lost its driver buffers to a failed output build; it opens again on the next record or monitor");
+            }
+            kept
+        });
         if let Some(r) = &input {
             player.set_input(Arc::clone(&r.monitor));
         }
@@ -305,6 +333,7 @@ impl Player {
                 if config.buffer_size != cpal::BufferSize::Default {
                     attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
                 }
+                let first = config;
                 let opened = first_started(
                     attempts,
                     |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -352,13 +381,16 @@ impl Player {
                             device_buffer_range: buffer_range,
                             device_buffer_running: running,
                             silent: false,
+                            output_retried: config != first,
                         }
                     }
                     None => {
                         log::warn!("no usable audio stream; using a silent clock");
                         let (tx, rx) = channel();
                         let (gtx, grx) = channel();
-                        Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
+                        let mut p = Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx);
+                        p.output_retried = true;
+                        p
                     }
                 }
             }
@@ -431,6 +463,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
@@ -456,6 +489,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
