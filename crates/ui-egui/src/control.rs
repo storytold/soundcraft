@@ -493,12 +493,26 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 let reset = p.get("reset").and_then(Value::as_bool) == Some(true);
                 let h = if reset { player.take_health() } else { player.health() };
                 // The monitor input's ring, in input frames: buffered at the start of the last
-                // output callback, its target depth, and what was dropped to keep it.
+                // output callback, its target depth, and what was dropped to keep it; and whether
+                // the input delivered a signal since it opened ("waiting", "heard", "silent"); its
+                // callbacks and frames since it opened (never reset); and, while recording, each
+                // recorded input with how long it has delivered only exact zeros.
                 let input = app.recorder.as_ref().map(|r| {
+                    let recorded: Vec<_> = r
+                        .input_silence()
+                        .into_iter()
+                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
                     json!({
                         "ring_frames": r.monitor.depth(),
                         "ring_target": r.monitor.target(),
                         "ring_trimmed": r.monitor.trimmed(reset),
+                        "signal": r.signal().name(),
+                        "callbacks": r.input_callbacks(),
+                        "frames": r.input_frames(),
+                        "channels": r.channels,
+                        "recorded": recorded,
+                        "silent_inputs": r.silent_inputs().iter().map(|c| format!("In {}", c + 1)).collect::<Vec<_>>(),
                     })
                 });
                 ok(json!({

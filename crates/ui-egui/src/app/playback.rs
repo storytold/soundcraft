@@ -235,6 +235,7 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
         };
         r.arm(plan, files)?;
+        self.signal.new_take();
         Ok(takes)
     }
 
@@ -368,8 +369,17 @@ impl SoundApp {
         self.autosaved_rev = 0;
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
+        // An input that delivered only exact zeros since it opened recorded a silent take.
+        let silent = self.silent_input();
+        let mut silent_inputs = Vec::new();
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
+            (Some(r), _) => {
+                let done = r.finish();
+                // An input that went dead (or never came) for the whole take, on a device that
+                // delivers elsewhere: the device-wide check above does not see it.
+                silent_inputs = r.silent_in_take().to_vec();
+                done
+            }
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -421,6 +431,11 @@ impl SoundApp {
         if let Some(p) = problem {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
+            self.say_silent_take(&name, rate);
+        } else if !silent_inputs.is_empty() && !ids.is_empty() {
+            self.say_silent_inputs(&silent_inputs);
         }
     }
 
@@ -718,6 +733,70 @@ fn punch_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Model 12 at 1 kHz, 100 frames a block, 12 channels: In 1 exact zeros (unused, as the
+    /// Model 12 delivers them), In 3 a noise floor, In 5 `in5`.
+    fn model12(r: &soundcraft_playback::record::Recorder, in5: f32, blocks: usize) {
+        let mut block = vec![0.0f32; 100 * 12];
+        for frame in block.as_chunks_mut::<12>().0 {
+            frame[2] = 3e-5;
+            frame[4] = in5;
+        }
+        for _ in 0..blocks {
+            r.listen_for_test(&block);
+        }
+    }
+
+    /// An armed input that goes dead mid-take while the device runs on (a cable pulled, the
+    /// interface unplugged under ASIO4ALL) is said within a second or so, not after the take; the
+    /// status goes when its signal returns; a take it recorded only exact zeros into is named when
+    /// the take ends; and In 1, exact zeros but recorded by no track, is never named.
+    #[test]
+    fn an_armed_input_that_goes_silent_is_said_while_recording_and_named_after_the_take() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        for input in ["In 5", "In 3"] {
+            let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let t = s.track_mut(id).unwrap();
+            t.mixer.input = Route::Hardware(input.into());
+            t.mixer.record_arm = true;
+        }
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", 1_000, 12));
+        app.start_recording();
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        let said = "Audio input “Model 12”: In 5 delivers only silence. Check the cable or the interface.";
+        model12(app.recorder.as_ref().unwrap(), 0.5, 5);
+        app.watch_signal();
+        assert_ne!(app.ui.status, said);
+        model12(app.recorder.as_ref().unwrap(), 0.0, 9);
+        app.watch_signal();
+        assert_ne!(app.ui.status, said, "900 ms is not yet a second");
+        model12(app.recorder.as_ref().unwrap(), 0.0, 1);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said);
+        model12(app.recorder.as_ref().unwrap(), 0.25, 1);
+        app.watch_signal();
+        assert_eq!(app.ui.status, "", "the signal returned");
+        model12(app.recorder.as_ref().unwrap(), 0.0, 10);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said, "not sticky: said again");
+        app.finish_recording();
+        assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("only silence"), "In 5 delivered into the take: {}", app.ui.status);
+        // A take In 5 delivered only exact zeros into, from its first frame to its last.
+        app.start_recording();
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        model12(app.recorder.as_ref().unwrap(), 0.0, 12);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said);
+        app.finish_recording();
+        assert_eq!(
+            app.ui.status,
+            "Recorded 2 clip(s), but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface."
+        );
+        assert!(!app.ui.status.contains("In 1"));
+    }
 
     #[test]
     fn a_punch_keeps_recording_for_the_reported_round_trip() {

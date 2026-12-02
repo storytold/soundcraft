@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::SignalWatch;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -48,6 +49,7 @@ impl SoundApp {
             reopen_pending: None,
             device_problem: None,
             input_problem: None,
+            signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -230,6 +232,12 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        self.watch_signal();
+        // An input not yet heard is looked at again soon, so its silence is said within a frame of
+        // the second that tells it, not at the idle repaint.
+        if self.recorder.as_ref().is_some_and(|r| r.signal() == soundcraft_playback::record::InputSignal::Waiting) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         // A device reset is reopened on the next frame (`watch_output`): ask for it now rather
         // than at the idle repaint up to a second later.
         if self.reopen_pending.is_some() {

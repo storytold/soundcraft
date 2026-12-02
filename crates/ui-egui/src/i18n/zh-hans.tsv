@@ -1429,6 +1429,14 @@ automation	trim	微调
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
 	SoundCraft reopens it when it is back.	设备恢复后，SoundCraft 会重新打开它。
+	“{name}” delivers only silence at {rate} (every input exactly zero)	“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）
+	The interface may be running at another rate: set it to {rate}, or choose {to} in Setup › Playback Engine.	音频接口可能以其他采样率运行：请将它设为 {rate}，或在“设置 › 播放引擎”中选择 {to}。
+	The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine.	音频接口可能以其他采样率或时钟运行：请检查它的采样率和时钟源，或在“设置 › 播放引擎”中选择其他采样率。
+	Recording: {what}. {then}	正在录音：{what}。{then}
+	{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.	{done}，但音频是静音：“{name}”在 {rate} Hz 下只传来恰好为零的采样。请检查音频接口的采样率和时钟。
+	Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
+	Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
+	{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface.	{done}，但 {inputs} 只录到了静音（每个采样都恰好为零）。请检查线缆或音频接口。
 	stopped providing audio at its configured rate	已无法按设定的采样率提供音频
 	asked to be reopened	请求重新打开
 	SoundCraft reopens it in a moment.	SoundCraft 即将重新打开它。
