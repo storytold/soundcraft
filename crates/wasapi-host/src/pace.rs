@@ -21,8 +21,11 @@ pub const WARMUP_PASSES: u32 = 3;
 /// How long the position is measured: 0.3 s.
 pub const WINDOW_HNS: u64 = 3_000_000;
 /// With no verdict this long after the first pass (events too rare to measure), the stream does
-/// not keep up.
+/// not keep up: at least 1 s, longer for a long period ([`give_up_hns`]).
 pub const GIVE_UP_HNS: u64 = 10_000_000;
+/// The longest [`give_up_hns`]: 8 s, inside the 10 s the caller waits for a stream to open. The
+/// longest buffer the Playback Engine takes, 8192 frames, needs 6.4 s at 8 kHz.
+pub const MAX_GIVE_UP_HNS: u64 = 80_000_000;
 /// The share of the rate the position must advance at.
 pub const MIN_RATIO: f64 = 0.9;
 
@@ -47,15 +50,28 @@ pub enum Pace {
 #[derive(Debug, Clone)]
 pub struct PaceCheck {
     rate: u32,
+    give_up: u64,
     first: Option<u64>,
     warm: u32,
     start: Option<(u64, u64)>,
     passes: u64,
 }
 
+/// How long [`PaceCheck`] waits for a verdict on a stream opened at `period_frames` at `rate`:
+/// [`GIVE_UP_HNS`], or, for a long period, the time a stream that keeps up needs for one: the
+/// first event up to a period after the first timed-out wait, [`WARMUP_PASSES`], the pass that
+/// starts the window, [`WINDOW_HNS`] rounded up to whole periods, and a period to spare. So an
+/// exclusive stream at, say, 16384 frames at 48 kHz (341 ms) is measured, not given up on after
+/// three passes; a device that sends no event still gets a verdict, within [`MAX_GIVE_UP_HNS`].
+pub fn give_up_hns(period_frames: u32, rate: u32) -> u64 {
+    let period = if rate == 0 { 0 } else { u64::from(period_frames) * 10_000_000 / u64::from(rate) };
+    GIVE_UP_HNS.max(period.saturating_mul(u64::from(WARMUP_PASSES) + 3).saturating_add(WINDOW_HNS)).min(MAX_GIVE_UP_HNS)
+}
+
 impl PaceCheck {
-    pub fn new(rate: u32) -> PaceCheck {
-        PaceCheck { rate, first: None, warm: 0, start: None, passes: 0 }
+    /// The check for a stream opened at `period_frames` (one period per event) at `rate`.
+    pub fn new(rate: u32, period_frames: u32) -> PaceCheck {
+        PaceCheck { rate, give_up: give_up_hns(period_frames, rate), first: None, warm: 0, start: None, passes: 0 }
     }
 
     /// An event at QPC `t_100ns`, with `position_frames` handed to the driver so far: the verdict
@@ -85,10 +101,10 @@ impl PaceCheck {
     }
 
     /// A pass with no event (the wait timed out) at `t_100ns`: [`Pace::Slow`] once
-    /// [`GIVE_UP_HNS`] has gone by without a verdict.
+    /// [`give_up_hns`] has gone by without a verdict.
     pub fn idle(&mut self, t_100ns: u64) -> Option<Pace> {
         let first = *self.first.get_or_insert(t_100ns);
-        if t_100ns.saturating_sub(first) < GIVE_UP_HNS {
+        if t_100ns.saturating_sub(first) < self.give_up {
             return None;
         }
         let interval = match self.start {
@@ -123,7 +139,7 @@ mod tests {
     /// A fake driver: an event every `interval_frames` of time, `per_event` frames of position
     /// each time. Returns the verdict and the time it came at (ms after the first event).
     fn run(interval_frames: u32, per_event: u64) -> (Pace, f64) {
-        let mut check = PaceCheck::new(RATE);
+        let mut check = PaceCheck::new(RATE, u32::try_from(per_event).unwrap_or(0));
         let step = 1e7 * f64::from(interval_frames) / f64::from(RATE);
         for i in 0..10_000u64 {
             let t = (i as f64 * step) as u64;
@@ -174,7 +190,7 @@ mod tests {
     /// No event at all: slow, interval unknown, after GIVE_UP_HNS of timeouts.
     #[test]
     fn no_events_give_up_after_a_second() {
-        let mut check = PaceCheck::new(RATE);
+        let mut check = PaceCheck::new(RATE, 144);
         let mut verdict = None;
         for k in 0..20u64 {
             if let Some(p) = check.idle(k * 2_000_000) {
@@ -183,6 +199,48 @@ mod tests {
             }
         }
         assert_eq!(verdict, Some((Pace::Slow { ratio: 0.0, event_interval_hns: 0, driver_frames: 0 }, 5)));
+    }
+
+    /// #1963 review: a long period that keeps up gets its verdict (before: at 16384 frames at
+    /// 48 kHz, 341 ms, the 1 s deadline ran out on the pass that starts the window, slow at ratio
+    /// 0). The first event comes a period after Start, after the 200 ms waits time out on the way.
+    #[test]
+    fn a_long_period_that_keeps_up_is_measured() {
+        for (rate, period) in [(48_000u32, 16_384u32), (8_000, 8_192), (32_000, 8_192), (44_100, 8_192)] {
+            let mut check = PaceCheck::new(rate, period);
+            let step = 10_000_000 * u64::from(period) / u64::from(rate);
+            let mut verdict = None;
+            // QPC in 100 ns: the waits time out every 200 ms until the first event.
+            'run: for k in 1..(step / 2_000_000 + 1) {
+                if let Some(p) = check.idle(k * 2_000_000) {
+                    verdict = Some(p);
+                    break 'run;
+                }
+            }
+            if verdict.is_none() {
+                for i in 0..20u64 {
+                    if let Some(p) = check.pass(step * (i + 1), i * u64::from(period)) {
+                        verdict = Some(p);
+                        break;
+                    }
+                }
+            }
+            assert!(matches!(verdict, Some(Pace::Keeps { ratio }) if (ratio - 1.0).abs() < 0.02), "{period} at {rate}: {verdict:?}");
+        }
+    }
+
+    /// No event at a long period still gives up, after that period's longer deadline.
+    #[test]
+    fn no_events_at_a_long_period_give_up_later() {
+        let deadline = give_up_hns(16_384, RATE);
+        assert_eq!(deadline, 6 * 3_413_333 + WINDOW_HNS);
+        assert_eq!(give_up_hns(144, RATE), GIVE_UP_HNS, "short periods: 1 s as before");
+        assert!(give_up_hns(8_192, 8_000) < MAX_GIVE_UP_HNS, "the Playback Engine's longest buffer at 8 kHz");
+        assert_eq!(give_up_hns(u32::MAX, 8_000), MAX_GIVE_UP_HNS, "never past the open's own wait");
+        let mut check = PaceCheck::new(RATE, 16_384);
+        assert_eq!(check.idle(0), None);
+        assert_eq!(check.idle(deadline - 1), None);
+        assert!(matches!(check.idle(deadline), Some(Pace::Slow { ratio, driver_frames: 0, .. }) if ratio == 0.0));
     }
 
     /// The UFX: 144 slow with events at 256 → 256; a driver at 300 → the next candidate up

@@ -826,7 +826,7 @@ fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Ev
 /// wintest/1963-diag probe), and unlike the position they don't depend on when a driver with a
 /// long internal latency starts to count.
 fn check_pace(o: &Opened, event: &Event, render: &IAudioRenderClient, stop: &AtomicBool) -> Result<Option<Pace>, OpenError> {
-    let mut check = PaceCheck::new(o.format.rate);
+    let mut check = PaceCheck::new(o.format.rate, o.frames);
     let mut written = 0u64;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: `event` is a live event handle.
