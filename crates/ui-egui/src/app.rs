@@ -139,13 +139,24 @@ impl SoundApp {
             #[cfg(test)]
             synthetic_applied_batches: 0,
         };
-        // The output opened at launch: say why it did not open, or that it runs at a larger
-        // buffer (#1963), as a later reopen does.
-        if let Some(player) = app.player.take() {
-            app.note_open_error(&player);
-            app.player = Some(player);
-        }
+        app.note_output();
         app
+    }
+
+    /// Take the saved preferences at launch (they replace the UI state, the status line included),
+    /// then say again what the output opened at launch needs said ([`SoundApp::note_output`]).
+    pub fn set_preferences(&mut self, prefs: UiState) {
+        self.ui = prefs;
+        self.note_output();
+    }
+
+    /// The output opened at launch: say why it did not open, or that it runs at a larger buffer
+    /// (#1963), as a later reopen does.
+    fn note_output(&mut self) {
+        if let Some(player) = self.player.take() {
+            self.note_open_error(&player);
+            self.player = Some(player);
+        }
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {

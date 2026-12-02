@@ -395,7 +395,8 @@ fn main() -> eframe::Result {
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
             app.extra.ui_scale = prefs.ui_scale;
-            app.ui = prefs;
+            // Keeps what the launch has to say about the output (#1963).
+            app.set_preferences(prefs);
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
                 let rx = control_server::start(port, cc.egui_ctx.clone());

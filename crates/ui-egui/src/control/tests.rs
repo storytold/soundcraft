@@ -949,6 +949,29 @@ fn audio_health_reports_the_buffer_the_output_runs_at() {
     assert_eq!(audio_health(&a, &json!({})).unwrap()["buffer_frames"], json!(128));
 }
 
+/// #1963 Windows run: with Exclusive saved, the output opened at launch had reopened at 256 for
+/// pace, but the status line was empty at 2 s and 5 s: the saved preferences replaced the UI state,
+/// status included, after `SoundApp::new` had said it. Setting the preferences says it again, and
+/// it stays through the first frames.
+#[test]
+fn the_pace_status_shows_at_launch_and_stays() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let mut player = soundcraft_playback::Player::new(std::sync::Arc::new(engine.session().clone()));
+    player.device_name = "喇叭 (RME Fireface UFX)".into();
+    (player.device_buffer, player.device_buffer_running) = (Some(64), Some(256));
+    player.exclusive_pace =
+        Some(soundcraft_playback::PaceNote { slow_frames: 144, event_interval_hns: 53_333, ratio: 0.5625, running: 256, keeps_up: true });
+    let mut a = SoundApp::new(engine, Some(player), Services::default());
+    // What the desktop app does at launch: the saved preferences replace the UI state.
+    a.set_preferences(crate::UiState::default());
+    let said = "“喇叭 (RME Fireface UFX)” plays only every 5.3 ms in Exclusive mode, so 144 samples could not keep up; it now runs at 256 samples.";
+    assert!(a.ui.status.starts_with(said), "{:?}", a.ui.status);
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    assert!(a.ui.status.starts_with(said), "after the first frames: {:?}", a.ui.status);
+}
+
 /// #1963: an exclusive output that did not keep up at 144 samples (the driver signalled every
 /// 5.33 ms) and was reopened at 256 says so in `audio.health`; one that kept up says null.
 #[test]
