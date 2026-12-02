@@ -317,7 +317,8 @@ impl SoundApp {
                 self.engine.session().sample_rate.as_f64(),
             )
         {
-            // Waiting here would hold the frame: up to 2 s with the record offset at its limit.
+            // Waiting here would hold the frame: the round trip, and with the record offset at its
+            // limit 96 000 samples more (2 s at 48 kHz).
             // The take is finished on a later frame instead (`poll_take_tail`), unchanged.
             let until = self.clock_now().checked_add(wait).unwrap_or_else(|| self.clock_now());
             self.take_tail = Some(TakeTail { until, midi_pass, play_loop: self.play_loop });
