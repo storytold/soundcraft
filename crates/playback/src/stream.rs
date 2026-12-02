@@ -105,11 +105,14 @@ where
             }
             begin(data.len() / frame);
             guard.output_latency.observe(crate::latency::output_report(info));
-            let cycle = Cycle {
-                at: std::time::Instant::now(),
-                playback_clock: crate::latency::playback_clock(info, device_latency, shared_clock),
-                chunk_offset: 0,
-            };
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            let at = Some(std::time::Instant::now());
+            #[cfg(target_arch = "wasm32")]
+            let at = None;
+            let cycle = Cycle { at, playback_clock: crate::latency::playback_clock(info, device_latency, shared_clock), chunk_offset: 0 };
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 let cycle = Cycle { chunk_offset: index * (chunk / frame), ..cycle };
                 let Some(s) = scratch.get_mut(..out.len()) else { return };

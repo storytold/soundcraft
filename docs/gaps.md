@@ -63,10 +63,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   record offset (Setup › Playback Engine, `record_offset`) for drivers that misreport. On ASIO,
   WASAPI and Core Audio both moments come from the stream clock, so a heavy mix delaying the input
   callback does not move the take (ALSA times each stream from its own start, so the callbacks
-  place takes there). On an RME UFX through its internal loopback, ASIO takes moved from 557
-  samples late to exactly the digital loopback's own 50-sample lead, also with a 3 ms render
-  load; WASAPI shared from 67–87 ms late to 14–18 ms (shared mode under-reports its input
-  latency). On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
+  place takes there). When a stamp or a latency is missing, the take is placed by the record
+  offset alone; this is logged, not shown in the status line. On an RME UFX through its internal
+  loopback, ASIO takes moved from 557 samples late to the digital loopback's own 50-sample lead,
+  also with a 3 ms render load (2026-11-24); re-measured on ASIO4ALL (2026-11-29), placement needs
+  #1737's input-first open; WASAPI shared from 67–87 ms late to 14–18 ms (shared mode
+  under-reports its input latency). On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
   sample early at 64, 256 and 1024 frames.
   cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
   there the stream clock is the callback's host time moved by the device latency alone.

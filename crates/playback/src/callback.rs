@@ -34,12 +34,12 @@ pub(crate) struct Fault {
     callbacks: std::sync::atomic::AtomicU64,
 }
 
-/// The device cycle an output callback fills: when the callback was called, when its first frame
-/// is heard on the stream clock (see [`AudioState::playback_clock`]), and the frame of its buffer
-/// the part being filled starts at.
+/// The device cycle an output callback fills: when the callback was called (`None` where it is
+/// not timed: WebAudio), when its first frame is heard on the stream clock (see
+/// [`AudioState::playback_clock`]), and the frame of its buffer the part being filled starts at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cycle {
-    pub(crate) at: std::time::Instant,
+    pub(crate) at: Option<std::time::Instant>,
     pub(crate) playback_clock: Option<f64>,
     pub(crate) chunk_offset: usize,
 }
@@ -184,13 +184,14 @@ pub(crate) struct AudioState {
     pub(crate) pending_len: usize,
     read: f64,
     pub(crate) device_rate: f64,
-    /// When the device callback that is filling now was called, and the frame of its buffer
-    /// this fill starts at (set by the output stream; `None` for the silent clock).
+    /// When the device callback that is filling now was called (set by the output stream; `None`
+    /// for the silent clock).
     pub(crate) callback_at: Option<std::time::Instant>,
     /// When that callback's first frame is heard, on the stream clock (see
     /// [`super::latency::clock_seconds`]); `None` where the output does not share its clock with
     /// the input (see [`super::latency::shares_stream_clock`]).
     pub(crate) playback_clock: Option<f64>,
+    /// The frame of that callback's buffer this fill starts at.
     pub(crate) chunk_offset: usize,
     /// A Play was read since the last fill: this fill starts the pass.
     pass_started: bool,
@@ -783,7 +784,7 @@ impl AudioState {
     /// Fill an interleaved device buffer.
     /// [`AudioState::fill`] for the device `cycle` an output callback fills.
     pub(crate) fn fill_cycle(&mut self, out: &mut [f32], channels: usize, cycle: Cycle) {
-        self.callback_at = Some(cycle.at);
+        self.callback_at = cycle.at;
         self.playback_clock = cycle.playback_clock;
         self.chunk_offset = cycle.chunk_offset;
         self.fill(out, channels);

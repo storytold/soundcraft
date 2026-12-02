@@ -232,7 +232,8 @@ fn place_take(
 /// span). The take's first sample belongs `shift` samples before `start` (after it when negative).
 /// Without `pass` the take is one span, cut to `punch`, or to `start` onwards when it began early.
 /// With `pass` (loop recording) pass `i` is the take from `shift + i × pass` on, each starting at
-/// `start`; at most 1000 passes, and a last pass shorter than an eighth of `pass` is dropped.
+/// `start` (the first one later by as much as capture began late); at most 1000 passes, and a last
+/// pass shorter than an eighth of `pass` is dropped.
 fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples>, punch: Option<Range>) -> Vec<(usize, Range, Samples)> {
     let mut kept = Vec::new();
     let Some(pass) = pass.filter(|p| *p > 0) else {

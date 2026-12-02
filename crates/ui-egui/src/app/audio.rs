@@ -268,7 +268,7 @@ impl SoundApp {
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
-        if let Some(trim) = r.monitor.take_trim() {
+        while let Some(trim) = r.monitor.take_trim() {
             log_monitor_trim(trim);
         }
         let Some(trouble) = r.trouble() else {
@@ -293,8 +293,8 @@ impl SoundApp {
                 if recording {
                     self.stop_play();
                 }
-                // The take still taking in its tail needs the input it records from.
-                self.settle_take_tail();
+                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
                 crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.").to_string()
