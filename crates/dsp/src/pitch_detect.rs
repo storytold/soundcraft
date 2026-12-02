@@ -49,18 +49,16 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
             while tau < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
                 tau += 1;
             }
-            // Parabolic interpolation.
-            let (a, b, c) =
-                (cmnd.get(tau - 1).copied().unwrap_or(1.0), cmnd.get(tau).copied().unwrap_or(1.0), cmnd.get(tau + 1).copied().unwrap_or(1.0));
-            let denom = a - 2.0 * b + c;
-            let shift = if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 };
+            // Parabolic interpolation needs a measured neighbor on each side.
+            let shift = if let Some([a, b, c]) = cmnd.get(tau - 1..=tau + 1) {
+                let denom = a - 2.0 * b + c;
+                if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 }
+            } else {
+                0.0
+            };
             let t = (tau as f32 + shift.clamp(-1.0, 1.0)).clamp(min_tau as f32, max_tau as f32);
             let frequency = sample_rate / t;
-            return if frequency >= min_hz && frequency <= max_hz {
-                Some(frequency)
-            } else {
-                None
-            };
+            return if frequency >= min_hz && frequency <= max_hz { Some(frequency) } else { None };
         }
         tau += 1;
     }
@@ -126,6 +124,15 @@ mod tests {
         let t = tone(440.0, 0.1, 48_000.0);
         let f = yin(&t[..2048], 48_000.0, 50.0, 1600.0, 0.15).unwrap();
         assert!((f - 440.0).abs() < 2.0, "{f}");
+    }
+
+    #[test]
+    fn yin_recognizes_a_sine_at_the_last_lag() {
+        let frame = tone(1_000.0, 64.0 / 8_000.0, 8_000.0);
+        for max_hz in [1_010.0, 2_000.0] {
+            let pitch = yin(&frame, 8_000.0, 1_000.0, max_hz, 0.15);
+            assert!(pitch.is_some_and(|hz| (hz - 1_000.0).abs() < 1.0), "max_hz={max_hz}, pitch={pitch:?}");
+        }
     }
 
     fn impulse_train(period: usize) -> Vec<f32> {
