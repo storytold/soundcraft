@@ -19,8 +19,10 @@
 //! PCM is offered as a `WAVEFORMATEXTENSIBLE` and then as a stand-alone `WAVEFORMATEX`, as
 //! Microsoft's "Device Formats" asks; `Initialize` gets the form the driver took. A `GetBuffer`
 //! with no packet (`AUDCLNT_E_BUFFER_ERROR`) skips that pass and is counted; any other failure
-//! stops the stream. A refused open ([`OpenError`]) says why
-//! and how to fix it; it never falls back to shared mode.
+//! stops the stream. An exclusive render stream first plays silence until [`pace::PaceCheck`]
+//! says whether it keeps up with the rate; one whose driver signals only at its
+//! own, larger buffer is reopened at a period that covers it ([`PaceNote`], #1963). A refused
+//! open ([`OpenError`]) says why and how to fix it; it never falls back to shared mode.
 //! Capture blocks carry `GetBuffer`'s QPC position (100 ns units, the clock cpal's
 //! `InputCallbackInfo` timestamps use) and its `SILENT` and `DATA_DISCONTINUITY` flags.
 //!
@@ -32,6 +34,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod format;
+pub mod pace;
 pub mod period;
 
 #[cfg(windows)]
@@ -209,6 +212,25 @@ pub enum GetBufferFailure {
 /// pass; every other failure, the invalidations among them, stops the stream.
 pub fn get_buffer_failure(hresult: u32) -> GetBufferFailure {
     if hresult == AUDCLNT_E_BUFFER_ERROR { GetBufferFailure::NextPass } else { GetBufferFailure::Stop }
+}
+
+/// An exclusive render stream that did not keep up at the period it first opened at, and what it
+/// runs at instead (#1963, [`pace`]): the driver signalled only every `event_interval_hns`, so the
+/// frames (and the device position) went out at `ratio` × the rate and the output did not play. The stream was
+/// reopened at the next period at or above the driver's own (`running`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceNote {
+    /// The buffer (frames) that did not keep up.
+    pub slow_frames: u32,
+    /// The mean time between the driver's events at that buffer, in 100 ns units (0: no event).
+    pub event_interval_hns: u64,
+    /// How fast the frames went out at that buffer, as a share of the rate.
+    pub ratio: f64,
+    /// The buffer (frames) the stream runs at now.
+    pub running: u32,
+    /// Whether it keeps up at `running`; false when no larger period was left to try (the
+    /// default period did not keep up either).
+    pub keeps_up: bool,
 }
 
 /// One captured packet, decoded.

@@ -284,6 +284,16 @@ mod run {
             s.stream_latency_hns(),
             s.stream_latency_hns() as f64 * f64::from(f.rate) / 1e7
         );
+        if let Some(n) = s.pace_note() {
+            println!(
+                "{label}: did not keep up at {} frames ({:.2} × the rate, an event every {:.2} ms); reopened at {} frames (keeps up: {})",
+                n.slow_frames,
+                n.ratio,
+                n.event_interval_hns as f64 / 1e4,
+                n.running,
+                n.keeps_up
+            );
+        }
     }
 
     fn open_capture_side(

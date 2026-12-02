@@ -1425,6 +1425,10 @@ automation	trim	微调
 	Shared	非独占
 	Exclusive	独占
 	unknown	未知
+	“{device}” did not play at {slow} samples in Exclusive mode; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel).	“{device}”在独占模式下以 {slow} 个采样没有播放；现在以 {running} 个采样运行。要使用更小的缓冲区，请降低该接口自身的缓冲区（在其控制面板中）。
+	“{device}” does not play in Exclusive mode, even at {running} samples. Lower the interface's own buffer (its control panel), or choose Shared mode.	“{device}”在独占模式下即使以 {running} 个采样也不播放。请降低该接口自身的缓冲区（在其控制面板中），或选择非独占模式。
+	“{device}” plays only every {ms} ms in Exclusive mode and does not keep up even at {running} samples: the output may not play. Lower the interface's own buffer (its control panel), or choose Shared mode.	“{device}”在独占模式下每 {ms} 毫秒才播放一次，即使以 {running} 个采样也跟不上：输出可能没有声音。请降低该接口自身的缓冲区（在其控制面板中），或选择非独占模式。
+	“{device}” plays only every {ms} ms in Exclusive mode, so {slow} samples could not keep up; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel).	“{device}”在独占模式下每 {ms} 毫秒才播放一次，{slow} 个采样跟不上；现在以 {running} 个采样运行。要使用更小的缓冲区，请降低该接口自身的缓冲区（在其控制面板中）。
 	No audio output: {e}	没有音频输出：{e}
 	Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in.	独占：只有 SoundCraft 使用该设备，采用设备自身的格式（全部通道，在设备支持时采用会话采样率）；这时其他应用无法使用该设备。延迟取决于驱动程序。非独占：其他应用仍可使用该设备，采用 Windows 混音所用的格式。
 	“{track}” records {inputs}, but “{device}” has {n} input channel(s) in Shared mode. Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings.	“{track}”录制 {inputs}，但“{device}”在非独占模式下只有 {n} 个输入通道。请在“设置 › 播放引擎”中选择独占模式，或在 Windows 声音设置中设置该设备的格式。

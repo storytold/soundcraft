@@ -31,7 +31,7 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
-        SoundApp {
+        let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
@@ -138,7 +138,14 @@ impl SoundApp {
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
             synthetic_applied_batches: 0,
+        };
+        // The output opened at launch: say why it did not open, or that it runs at a larger
+        // buffer (#1963), as a later reopen does.
+        if let Some(player) = app.player.take() {
+            app.note_open_error(&player);
+            app.player = Some(player);
         }
+        app
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {

@@ -829,7 +829,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// "default"; `wasapi_mode` is `shared`, the default, or `exclusive`) sets the choice and reopens
 /// the devices. Always returns the choice, the open device (with the driver's `buffer_range`, null
 /// when it reports none, `buffer_running`, the size the stream reports it runs at, its
-/// `wasapi_mode` on WASAPI, and `open_error` when the chosen device refused to open), the open
+/// `wasapi_mode` on WASAPI, `open_error` when the chosen device refused to open, and
+/// `exclusive_pace` when an exclusive output runs at a larger buffer because it did not keep up,
+/// see `audio.health`), the open
 /// input (null until the first record or monitor) and a `buffer_note` when the device does not run
 /// at the chosen buffer size.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -866,7 +868,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player.as_ref().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "wasapi_mode": pl.wasapi_mode, "open_error": pl.open_error})
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "wasapi_mode": pl.wasapi_mode, "open_error": pl.open_error, "exclusive_pace": crate::control::pace_json(pl.exclusive_pace.as_ref())})
     });
     let input = app.recorder.as_ref().map(crate::control::input_json);
     let mut out = json!({"config": app.ui.audio, "device": device, "input": input, "buffer_note": buffer_note(app).map(|n| n.english())});

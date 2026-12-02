@@ -40,10 +40,13 @@ impl SoundApp {
         Ok(())
     }
 
-    /// Say why the chosen output did not open (an exclusive open the device refused).
-    fn note_open_error(&mut self, player: &Player) {
+    /// Say why the chosen output did not open (an exclusive open the device refused), or that it
+    /// runs at a larger buffer because it did not keep up at the one it first opened at (#1963).
+    pub(super) fn note_open_error(&mut self, player: &Player) {
         if let Some(e) = &player.open_error {
             self.ui.status = crate::localized_format!("No audio output: {e}", e = e);
+        } else if let Some(note) = &player.exclusive_pace {
+            self.ui.status = pace_status(&player.device_name, note);
         }
     }
 
@@ -186,6 +189,39 @@ impl SoundApp {
         self.attach_midi(&player);
         self.note_open_error(&player);
         self.player = Some(player);
+    }
+}
+
+/// The status for a WASAPI Exclusive output that did not keep up at the buffer it first opened
+/// at (#1963): the driver signalled only at its own, larger buffer, so the output did not play.
+pub(crate) fn pace_status(device: &str, n: &soundcraft_playback::PaceNote) -> String {
+    let (slow, running) = (n.slow_frames, n.running);
+    let ms = format!("{:.1}", n.event_interval_ms());
+    match (n.keeps_up, n.event_interval_hns > 0) {
+        (true, true) => crate::localized_format!(
+            "“{device}” plays only every {ms} ms in Exclusive mode, so {slow} samples could not keep up; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel).",
+            device = device,
+            ms = ms,
+            slow = slow,
+            running = running
+        ),
+        (true, false) => crate::localized_format!(
+            "“{device}” did not play at {slow} samples in Exclusive mode; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel).",
+            device = device,
+            slow = slow,
+            running = running
+        ),
+        (false, true) => crate::localized_format!(
+            "“{device}” plays only every {ms} ms in Exclusive mode and does not keep up even at {running} samples: the output may not play. Lower the interface's own buffer (its control panel), or choose Shared mode.",
+            device = device,
+            ms = ms,
+            running = running
+        ),
+        (false, false) => crate::localized_format!(
+            "“{device}” does not play in Exclusive mode, even at {running} samples. Lower the interface's own buffer (its control panel), or choose Shared mode.",
+            device = device,
+            running = running
+        ),
     }
 }
 
@@ -597,5 +633,34 @@ mod meter_tests {
         assert!(period + 1.0 / 20.0 < METER_STALE_SECS);
         let (d, lowest) = run(3.0, [0.4; 2], |prev, now| (now / period).floor() > (prev / period).floor());
         assert!(lowest >= 0.4 && d.level[0] >= 0.4, "the meter dropped to {lowest} between callbacks");
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::pace_status;
+    use soundcraft_playback::PaceNote;
+
+    /// #1963, as measured on an RME Fireface UFX with its driver buffer at 256: the 144-sample
+    /// exclusive output was signalled every 5.33 ms and reopened at 256. The status says what
+    /// happened, with the numbers, and where the smaller buffer is set.
+    #[test]
+    fn the_status_says_the_output_runs_at_the_larger_buffer() {
+        let n = PaceNote { slow_frames: 144, event_interval_hns: 53_333, ratio: 0.5625, running: 256, keeps_up: true };
+        assert_eq!(
+            pace_status("喇叭 (RME Fireface UFX)", &n),
+            "“喇叭 (RME Fireface UFX)” plays only every 5.3 ms in Exclusive mode, so 144 samples could not keep up; it now runs at 256 samples. To use a smaller buffer, lower the interface's own buffer (its control panel)."
+        );
+        let none = PaceNote { event_interval_hns: 0, ..n };
+        assert!(pace_status("UFX", &none).starts_with("“UFX” did not play at 144 samples in Exclusive mode; it now runs at 256 samples."));
+    }
+
+    /// No larger period left: the status does not claim it plays.
+    #[test]
+    fn the_status_says_when_even_the_default_does_not_keep_up() {
+        let n = PaceNote { slow_frames: 144, event_interval_hns: 200_000, ratio: 0.4, running: 480, keeps_up: false };
+        let s = pace_status("UFX", &n);
+        assert!(s.contains("does not keep up even at 480 samples: the output may not play"), "{s}");
+        assert!(pace_status("UFX", &PaceNote { event_interval_hns: 0, ..n }).contains("does not play in Exclusive mode, even at 480 samples"));
     }
 }

@@ -195,6 +195,34 @@ pub struct Player {
     /// Why the chosen device did not open, when the reason should reach the user (an exclusive
     /// open the device refused); the player then runs the silent clock.
     pub open_error: Option<String>,
+    /// WASAPI Exclusive: the output did not keep up at the period it first opened at and runs at
+    /// a larger one (#1963); the status says so.
+    pub exclusive_pace: Option<PaceNote>,
+}
+
+/// A WASAPI Exclusive output that did not keep up at the buffer it first opened at, and what it
+/// runs at instead (#1963; `soundcraft_wasapi_host::PaceNote` on Windows): the driver signalled
+/// only every `event_interval_hns`, so its frames (and the device position) went out at `ratio` × the rate and the
+/// output did not play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceNote {
+    /// The buffer (frames) that did not keep up.
+    pub slow_frames: u32,
+    /// The mean time between the driver's events there, in 100 ns units (0: no event came).
+    pub event_interval_hns: u64,
+    /// How fast the frames went out there, as a share of the rate.
+    pub ratio: f64,
+    /// The buffer (frames) the output runs at now.
+    pub running: u32,
+    /// Whether it keeps up at `running` (false: no larger period was left to try).
+    pub keeps_up: bool,
+}
+
+impl PaceNote {
+    /// The time between the driver's events in milliseconds, to 0.1 ms.
+    pub fn event_interval_ms(&self) -> f64 {
+        (self.event_interval_hns as f64 / 1_000.0).round() / 10.0
+    }
 }
 
 /// The open output stream; dropping it closes the stream.
@@ -365,6 +393,7 @@ impl Player {
                             silent: false,
                             wasapi_mode,
                             open_error: None,
+                            exclusive_pace: None,
                         }
                     }
                     None => {
@@ -446,6 +475,7 @@ impl Player {
             silent: true,
             wasapi_mode: None,
             open_error: None,
+            exclusive_pace: None,
         }
     }
 
@@ -473,6 +503,7 @@ impl Player {
             silent: true,
             wasapi_mode: None,
             open_error: None,
+            exclusive_pace: None,
         }
     }
 

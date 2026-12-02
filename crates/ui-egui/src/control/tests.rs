@@ -948,3 +948,21 @@ fn audio_health_reports_the_buffer_the_output_runs_at() {
     }
     assert_eq!(audio_health(&a, &json!({})).unwrap()["buffer_frames"], json!(128));
 }
+
+/// #1963: an exclusive output that did not keep up at 144 samples (the driver signalled every
+/// 5.33 ms) and was reopened at 256 says so in `audio.health`; one that kept up says null.
+#[test]
+fn audio_health_reports_an_exclusive_output_reopened_for_pace() {
+    let mut a = app();
+    let mut player = soundcraft_playback::Player::new(a.engine.session_arc());
+    (player.device_buffer, player.device_buffer_running) = (Some(64), Some(256));
+    a.player = Some(player);
+    assert_eq!(audio_health(&a, &json!({})).unwrap()["exclusive_pace"], json!(null));
+    if let Some(p) = a.player.as_mut() {
+        p.exclusive_pace =
+            Some(soundcraft_playback::PaceNote { slow_frames: 144, event_interval_hns: 53_333, ratio: 0.5625, running: 256, keeps_up: true });
+    }
+    let h = audio_health(&a, &json!({})).unwrap();
+    assert_eq!(h["exclusive_pace"], json!({"slow_frames": 144, "event_interval_ms": 5.3, "ratio": 0.563, "running": 256, "keeps_up": true}), "{h}");
+    assert_eq!(h["buffer_frames"], json!(256));
+}

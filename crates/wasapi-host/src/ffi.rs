@@ -26,8 +26,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
 use crate::format::{WaveFormat, Width, frames_to_hns, hns_to_frames};
+use crate::pace::{Pace, PaceCheck, next_buffer};
 use crate::period::{DevicePeriod, refuses_period};
-use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, GetBufferFailure, Mode, OpenError, Request, StreamError, get_buffer_failure};
+use crate::{CaptureBlock, Endpoint, EndpointFormats, Flow, GetBufferFailure, Mode, OpenError, PaceNote, Request, StreamError, get_buffer_failure};
 
 // The pure classification in lib.rs names the same HRESULT as the windows crate.
 const _: () = assert!(AUDCLNT_E_BUFFER_ERROR.0 as u32 == crate::AUDCLNT_E_BUFFER_ERROR);
@@ -298,8 +299,12 @@ struct Opened {
     format: WaveFormat,
     frames: u32,
     periods: (u32, u32),
+    /// The device's periods as `GetDevicePeriod` gives them.
+    device: DevicePeriod,
     /// `GetStreamLatency` (100 ns), read in [`start`].
     latency_hns: i64,
+    /// The endpoint's friendly name.
+    name: String,
 }
 
 fn initialize_exclusive(client: &IAudioClient, format: &[u8], period: i64) -> windows::core::Result<()> {
@@ -380,7 +385,15 @@ fn open_exclusive(
                 Ok((client, period)) => {
                     // SAFETY: the client is initialised.
                     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-                    let opened = Opened { client, format: *f, frames, periods: periods.frames(f.rate), latency_hns: 0 };
+                    let opened = Opened {
+                        client,
+                        format: *f,
+                        frames,
+                        periods: periods.frames(f.rate),
+                        device: periods,
+                        latency_hns: 0,
+                        name: name.to_owned(),
+                    };
                     if bytes.len() == crate::format::PLAIN_LEN {
                         log::info!("WASAPI exclusive: “{name}” took {} only as a stand-alone WAVEFORMATEX", f.describe());
                     }
@@ -465,7 +478,7 @@ fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Resul
     .map_err(|e| failed("IAudioClient::Initialize(shared)", &e))?;
     // SAFETY: the client is initialised.
     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), latency_hns: 0 })
+    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), device: periods, latency_hns: 0, name: name.to_owned() })
 }
 
 /// Find, negotiate and initialise the endpoint, with its event set.
@@ -524,6 +537,7 @@ pub struct Stream {
     frames: u32,
     periods: (u32, u32),
     latency_hns: i64,
+    pace: Option<PaceNote>,
 }
 
 impl Stream {
@@ -555,6 +569,12 @@ impl Stream {
         self.buffer_errors.load(Ordering::Relaxed)
     }
 
+    /// When the exclusive render stream did not keep up at the period it first opened at and was
+    /// reopened at a larger one ([`PaceNote`], #1963); `None` when it kept up (and for capture).
+    pub fn pace_note(&self) -> Option<PaceNote> {
+        self.pace
+    }
+
     /// [`Stream::buffer_errors`] so far, counting afresh from here.
     pub fn take_buffer_errors(&self) -> u64 {
         self.buffer_errors.swap(0, Ordering::Relaxed)
@@ -570,10 +590,25 @@ impl Drop for Stream {
     }
 }
 
+/// What a stream thread reports once its stream runs.
+struct Started {
+    format: WaveFormat,
+    frames: u32,
+    periods: (u32, u32),
+    latency_hns: i64,
+    pace: Option<PaceNote>,
+}
+
+impl Started {
+    fn of(o: &Opened, pace: Option<PaceNote>) -> Started {
+        Started { format: o.format, frames: o.frames, periods: o.periods, latency_hns: o.latency_hns, pace }
+    }
+}
+
 /// Start `run` on a stream thread and wait until it has opened the stream (or failed to).
 fn spawn_stream(
     name: &str,
-    run: impl FnOnce(&AtomicBool, &AtomicU64, &dyn Fn(Result<(WaveFormat, u32, (u32, u32), i64), OpenError>)) + Send + 'static,
+    run: impl FnOnce(&AtomicBool, &AtomicU64, &dyn Fn(Result<Started, OpenError>)) + Send + 'static,
 ) -> Result<Stream, OpenError> {
     let (tx, rx) = sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
@@ -596,10 +631,11 @@ fn spawn_stream(
         frames: 0,
         periods: (0, 0),
         latency_hns: 0,
+        pace: None,
     };
     match rx.recv_timeout(OPEN_TIMEOUT) {
-        Ok(Ok((format, frames, periods, latency))) => {
-            (stream.format, stream.frames, stream.periods, stream.latency_hns) = (format, frames, periods, latency);
+        Ok(Ok(s)) => {
+            (stream.format, stream.frames, stream.periods, stream.latency_hns, stream.pace) = (s.format, s.frames, s.periods, s.latency_hns, s.pace);
             Ok(stream)
         }
         Ok(Err(e)) => Err(e),
@@ -637,7 +673,7 @@ where
         if let Err(e) = unsafe { o.client.Start() } {
             return opened(Err(failed("IAudioClient::Start", &e)));
         }
-        opened(Ok((o.format, o.frames, o.periods, o.latency_hns)));
+        opened(Ok(Started::of(&o, None)));
         let _task = ProAudio::join();
         let ch = usize::from(o.format.channels).max(1);
         // Packets never exceed the endpoint buffer; room for twice that.
@@ -713,13 +749,122 @@ fn drain_capture(
     }
 }
 
+/// A render client initialised and started on one buffer of silence.
+fn start_render_once(id: &str, req: Request) -> Result<(Opened, Event, IAudioRenderClient), OpenError> {
+    let (o, event) = start(id, req)?;
+    // SAFETY: the client is initialised; COM is initialised on this thread.
+    let render = unsafe { o.client.GetService::<IAudioRenderClient>() }.map_err(|e| failed("GetService(IAudioRenderClient)", &e))?;
+    // Start on a buffer of silence, as the exclusive event-driven model asks.
+    // SAFETY: the whole buffer is asked for and released at once, before Start.
+    let primed = unsafe { render.GetBuffer(o.frames).and_then(|_| render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };
+    // SAFETY: the client is initialised.
+    primed.and_then(|()| unsafe { o.client.Start() }).map_err(|e| failed("IAudioClient::Start", &e))?;
+    Ok((o, event, render))
+}
+
+/// At most this many reopens at a larger period after a stream that did not keep up.
+const MAX_PACE_REOPENS: usize = 4;
+
+/// Open and start the render endpoint. In exclusive mode, play silence until [`PaceCheck`] says
+/// whether it keeps up with the rate; a stream that does not is closed and
+/// reopened at the next period that covers the driver's own ([`next_buffer`]), up to the default
+/// period, and the [`PaceNote`] says so (#1963).
+fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Event, IAudioRenderClient, Option<PaceNote>), OpenError> {
+    let mut want = req.buffer_frames;
+    let mut note: Option<PaceNote> = None;
+    for reopen in 0..=MAX_PACE_REOPENS {
+        let (o, event, render) = start_render_once(id, Request { buffer_frames: want, ..req })?;
+        if req.mode != Mode::Exclusive {
+            return Ok((o, event, render, None));
+        }
+        let pace = check_pace(&o, &event, &render, stop)?;
+        let (name, rate) = (&o.name, o.format.rate);
+        match pace {
+            None | Some(Pace::Keeps { .. }) => {
+                if let (Some(n), Some(Pace::Keeps { ratio })) = (note.as_mut(), pace) {
+                    (n.running, n.keeps_up) = (o.frames, true);
+                    log::warn!("WASAPI exclusive: “{name}” keeps up at {} frames ({ratio:.2} × the rate)", o.frames);
+                }
+                return Ok((o, event, render, note));
+            }
+            Some(Pace::Slow { ratio, event_interval_hns, driver_frames }) => {
+                let n = note.get_or_insert(PaceNote { slow_frames: o.frames, event_interval_hns, ratio, running: o.frames, keeps_up: false });
+                n.running = o.frames;
+                let mut candidates: Vec<u32> = o.device.candidates(Some(o.frames), rate).iter().map(|&p| hns_to_frames(p, rate)).collect();
+                candidates.sort_unstable();
+                let next = next_buffer(o.frames, driver_frames, &candidates).filter(|_| reopen < MAX_PACE_REOPENS);
+                let ms = event_interval_hns as f64 / 10_000.0;
+                match next {
+                    Some(next) => {
+                        log::warn!(
+                            "WASAPI exclusive: “{name}” at {} frames plays only {ratio:.2} × the rate (the driver signals every {ms:.2} ms = {driver_frames} frames, its own buffer); reopening at {next} frames",
+                            o.frames
+                        );
+                        // SAFETY: the client is initialised and started.
+                        let _ = unsafe { o.client.Stop() };
+                        drop((render, o, event));
+                        want = Some(next);
+                    }
+                    None => {
+                        log::warn!(
+                            "WASAPI exclusive: “{name}” at {} frames plays only {ratio:.2} × the rate (the driver signals every {ms:.2} ms) and no larger period is left: the output may not play",
+                            o.frames
+                        );
+                        return Ok((o, event, render, note));
+                    }
+                }
+            }
+        }
+    }
+    Err(OpenError::Failed("the exclusive output did not keep up at any period".into()))
+}
+
+/// Play silence on a started exclusive stream until [`PaceCheck`] gives its verdict (about
+/// 0.3 s after a few warm-up passes; `None` when `stop` is set first). It measures the frames
+/// handed to the driver (one period per event) against QPC: where the driver signals only at its
+/// own, larger buffer, the device position follows exactly those frames (measured with the
+/// wintest/1963-diag probe), and unlike the position they don't depend on when a driver with a
+/// long internal latency starts to count.
+fn check_pace(o: &Opened, event: &Event, render: &IAudioRenderClient, stop: &AtomicBool) -> Result<Option<Pace>, OpenError> {
+    let mut check = PaceCheck::new(o.format.rate);
+    let mut written = 0u64;
+    while !stop.load(Ordering::Acquire) {
+        // SAFETY: `event` is a live event handle.
+        if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            if let Some(p) = check.idle(now_100ns()) {
+                return Ok(Some(p));
+            }
+            continue;
+        }
+        let t = now_100ns();
+        // SAFETY: the whole buffer is asked for and released at once, marked silent.
+        match unsafe { render.GetBuffer(o.frames) } {
+            Ok(_) => {
+                // SAFETY: releases exactly the packet GetBuffer handed out.
+                unsafe { render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) }
+                    .map_err(|e| failed("IAudioRenderClient::ReleaseBuffer", &e))?;
+                written += u64::from(o.frames);
+            }
+            Err(e) if get_buffer_failure(e.code().0 as u32) == GetBufferFailure::NextPass => {}
+            Err(e) => return Err(failed("IAudioRenderClient::GetBuffer", &e)),
+        }
+        if let Some(p) = check.pass(t, written) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
 /// Open the render endpoint `id` as `req` asks (exclusive mode: at the format
 /// [`WaveFormat::exclusive_candidates`] finds first, the session's rate first) and have the
 /// callback that `make` builds for the opened format render each period: interleaved f32, as many
-/// channels as the format has (the second argument), on the stream's own thread. `make` is called
-/// once there before the stream starts, so it may allocate. `on_error` hears once why the stream
-/// stopped, if it stops by itself. Exclusive mode renders the whole buffer each period; the shared
-/// modes (diagnostics) render what the engine has room for.
+/// channels as the format has (the second argument), on the stream's own thread. The stream
+/// starts on silence; in exclusive mode it plays silence until it is known to keep up with the
+/// rate, reopened at a larger period when it does not ([`start_render`], [`Stream::pace_note`]).
+/// `make` is called once there after that, before the first callback, so it may allocate.
+/// `on_error` hears once why the stream stopped, if it stops by itself. Exclusive mode renders
+/// the whole buffer each period; the shared modes (diagnostics) render what the engine has room
+/// for.
 pub fn open_render<M, F, E>(id: &str, req: Request, make: M, mut on_error: E) -> Result<Stream, OpenError>
 where
     M: FnOnce(&WaveFormat) -> F + Send + 'static,
@@ -728,25 +873,14 @@ where
 {
     let id = id.to_owned();
     spawn_stream("wasapi render", move |stop, skipped, opened| {
-        let (o, event) = match start(&id, req) {
+        // Before the pace check, so it measures the thread as it will run.
+        let _task = ProAudio::join();
+        let (o, event, render, pace) = match start_render(&id, req, stop) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
         };
-        // SAFETY: the client is initialised; COM is initialised on this thread.
-        let render = match unsafe { o.client.GetService::<IAudioRenderClient>() } {
-            Ok(r) => r,
-            Err(e) => return opened(Err(failed("GetService(IAudioRenderClient)", &e))),
-        };
         let mut fill = make(&o.format);
-        // Start on a buffer of silence, as the exclusive event-driven model asks.
-        // SAFETY: the whole buffer is asked for and released at once, before Start.
-        let primed = unsafe { render.GetBuffer(o.frames).and_then(|_| render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };
-        // SAFETY: the client is initialised.
-        if let Err(e) = primed.and_then(|()| unsafe { o.client.Start() }) {
-            return opened(Err(failed("IAudioClient::Start", &e)));
-        }
-        opened(Ok((o.format, o.frames, o.periods, o.latency_hns)));
-        let _task = ProAudio::join();
+        opened(Ok(Started::of(&o, pace)));
         let ch = usize::from(o.format.channels).max(1);
         let mut scratch = vec![0.0f32; o.frames as usize * ch];
         let exclusive = req.mode == Mode::Exclusive;

@@ -870,8 +870,9 @@ pub use craft_mime::transfer::base64;
 /// `audio.health`: the output's health since it opened (or the last `reset`), the device, and
 /// the buffer it runs at (`buffer_frames`: what the stream reports, which in WASAPI Exclusive mode
 /// can be the device's minimum period above the chosen size; the chosen size, or null for the
-/// device default, when the stream reports none), the chosen size (`buffer_chosen`), and the
-/// open input.
+/// device default, when the stream reports none), the chosen size (`buffer_chosen`),
+/// `exclusive_pace` when a WASAPI Exclusive output did not keep up at the buffer it first opened
+/// at and runs at a larger one ([`pace_json`], #1963), and the open input.
 pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let player = app.player.as_ref().ok_or("no audio output")?;
     let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
@@ -882,9 +883,27 @@ pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
         "buffer_frames": player.device_buffer_running.or(player.device_buffer),
         "buffer_chosen": player.device_buffer,
         "wasapi_mode": player.wasapi_mode,
+        "exclusive_pace": pace_json(player.exclusive_pace.as_ref()),
         "health": h,
         "input": app.recorder.as_ref().map(input_json),
     }))
+}
+
+/// A WASAPI Exclusive output's [`soundcraft_playback::PaceNote`] as `audio.health` and
+/// `ui.audio_device` report it: the buffer that did not keep up (`slow_frames`), the time between
+/// the driver's events there (`event_interval_ms`), how fast the frames went out
+/// (`ratio`, a share of the rate), the buffer it runs at now (`running`) and whether that keeps up
+/// (`keeps_up`). Null when the output kept up at the buffer it first opened at.
+pub(crate) fn pace_json(note: Option<&soundcraft_playback::PaceNote>) -> Value {
+    note.map_or(Value::Null, |n| {
+        json!({
+            "slow_frames": n.slow_frames,
+            "event_interval_ms": n.event_interval_ms(),
+            "ratio": (n.ratio * 1000.0).round() / 1000.0,
+            "running": n.running,
+            "keeps_up": n.keeps_up,
+        })
+    })
 }
 
 /// The open input as `audio.health` and `ui.audio_device` report it: the device, its rate and

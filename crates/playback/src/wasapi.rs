@@ -58,7 +58,7 @@ pub(crate) fn open_player(
     };
     match opened {
         Ok((stream, name)) => {
-            let (f, frames) = (stream.format(), stream.buffer_frames());
+            let (f, frames, pace) = (stream.format(), stream.buffer_frames(), stream.pace_note());
             let chosen = cfg.buffer_size.map_or("default".to_string(), |n| n.to_string());
             log::info!(
                 "audio device: {name} @ {} Hz, {} ch, {}, WASAPI exclusive, buffer {chosen} (runs at {frames})",
@@ -86,6 +86,14 @@ pub(crate) fn open_player(
                 silent: false,
                 wasapi_mode: Some(WasapiMode::Exclusive),
                 open_error: None,
+                // The output did not keep up at the period it first opened at (#1963).
+                exclusive_pace: pace.map(|n| crate::PaceNote {
+                    slow_frames: n.slow_frames,
+                    event_interval_hns: n.event_interval_hns,
+                    ratio: n.ratio,
+                    running: n.running,
+                    keeps_up: n.keeps_up,
+                }),
             }
         }
         Err(e) => {

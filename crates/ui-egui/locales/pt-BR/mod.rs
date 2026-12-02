@@ -2107,6 +2107,18 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{status}, but {inputs} received only digital silence: Windows' shared format ({mix}) differs from the device format of “{device}” ({format}). Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
             "{status}, mas {inputs} recebeu(ram) apenas silêncio digital: o formato compartilhado do Windows ({mix}) difere do formato do dispositivo “{device}” ({format}). Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."
         }
+        "“{device}” did not play at {slow} samples in Exclusive mode; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel)." => {
+            "“{device}” não tocou com {slow} amostras no modo Exclusivo; agora funciona com {running} amostras. Para usar um buffer menor, reduza o buffer da própria interface (no painel de controle dela)."
+        }
+        "“{device}” does not play in Exclusive mode, even at {running} samples. Lower the interface's own buffer (its control panel), or choose Shared mode." => {
+            "“{device}” não toca no modo Exclusivo, nem com {running} amostras. Reduza o buffer da própria interface (no painel de controle dela) ou escolha o modo Compartilhado."
+        }
+        "“{device}” plays only every {ms} ms in Exclusive mode and does not keep up even at {running} samples: the output may not play. Lower the interface's own buffer (its control panel), or choose Shared mode." => {
+            "“{device}” só toca a cada {ms} ms no modo Exclusivo e não acompanha nem com {running} amostras: a saída pode não tocar. Reduza o buffer da própria interface (no painel de controle dela) ou escolha o modo Compartilhado."
+        }
+        "“{device}” plays only every {ms} ms in Exclusive mode, so {slow} samples could not keep up; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel)." => {
+            "“{device}” só toca a cada {ms} ms no modo Exclusivo, então {slow} amostras não acompanharam; agora funciona com {running} amostras. Para usar um buffer menor, reduza o buffer da própria interface (no painel de controle dela)."
+        }
         "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode." => {
             "O formato compartilhado do Windows ({mix}) difere do formato do dispositivo ({format}): o modo Compartilhado pode gravar apenas silêncio digital. Escolha o modo Exclusivo."
         }
