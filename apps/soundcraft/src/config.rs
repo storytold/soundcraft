@@ -10,12 +10,6 @@ use soundcraft_ui_egui::docking;
 pub(crate) const PORTABLE_MARKER: &str = "portable.txt";
 pub(crate) const PORTABLE_DATA_DIR: &str = "SoundCraftData";
 
-/// The portable marker in `dir`, if it is a regular file (never a link or a directory).
-pub(crate) fn portable_marker(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let marker = dir.join(PORTABLE_MARKER);
-    std::fs::symlink_metadata(&marker).ok().filter(|m| m.file_type().is_file()).map(|_| marker)
-}
-
 #[derive(Clone, Copy)]
 enum Platform {
     Mac,
@@ -44,7 +38,7 @@ pub fn resolve_config_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<Path
 }
 
 fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>, nightly: Option<&Path>) -> Option<PathBuf> {
-    // The compiled Nightly flavor cannot run without a profile (`build_flavor::require_profile`),
+    // The compiled Nightly flavor always selects an isolated profile (`launch_profile::prepare`),
     // so this is the complete settings folder and never falls back to Stable data.
     if let Some(root) = nightly {
         return Some(root.to_path_buf());
