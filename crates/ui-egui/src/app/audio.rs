@@ -89,9 +89,10 @@ impl SoundApp {
     }
 
     /// Stop the transport, keeping a take in progress, when the audio output fails. An output that
-    /// asked for its stream to be rebuilt is reopened on the next frame unless it asked again too
-    /// soon (`reopen_after_reset`), and an idle ASIO output whose clock ran too slow is rebuilt
-    /// (`Player::recover_idle_asio`), with the status line saying what happened.
+    /// asked for its stream to be rebuilt is reopened on the next frame unless it kept asking after
+    /// the automatic reopens `reopen_after_reset` allows, and an idle ASIO output whose clock ran
+    /// too slow is rebuilt (`Player::recover_idle_asio`), with the status line saying what
+    /// happened.
     pub(super) fn watch_output(&mut self) {
         if self.reopen_if_pending() {
             return;
@@ -558,8 +559,8 @@ mod reset_tests {
         let now = Instant::now();
         let ms = Duration::from_millis;
         assert!(may_reopen(&[], now), "the first reset reopens the device");
-        // The reset our own reopen brings (1.1 s later on the Mac after a rate change, about 95 ms
-        // on ASIO4ALL) is reopened too: one automatic reopen just before does not stop it.
+        // The reset our own reopen brings (1.1 s later on Core Audio after a rate change, about
+        // 95 ms on ASIO4ALL) is reopened too: one automatic reopen just before does not stop it.
         assert!(may_reopen(&[now], now + ms(95)));
         assert!(may_reopen(&[now, now + ms(100)], now + ms(1_100)));
         // A driver that keeps resetting is left to the user after AUTO_REOPEN_LIMIT reopens
@@ -602,9 +603,10 @@ mod reset_tests {
         }
     }
 
-    /// The Mac's smoke check 11 and ASIO4ALL: the automatic reopen itself makes the device ask
-    /// again (1.1 s later after a rate change on Core Audio). That reset is reopened too, without
-    /// the user; the 10 s guard left it to Reconnect.
+    /// The automatic reopen itself makes the device ask again: on Core Audio 1.1 s after the
+    /// reopen that followed another app's change of the device's rate, on ASIO4ALL about 95 ms
+    /// after it. That reset is reopened too, without the user; a guard of one automatic reopen
+    /// per 10 s left it to Reconnect.
     #[test]
     fn a_reset_that_follows_our_own_reopen_is_reopened_too() {
         let mut app = app_after_an_automatic_reopen();
