@@ -39,6 +39,23 @@ pub struct Services {
     pub picked: Option<(String, Vec<PathBuf>)>,
     /// A dialog that could not be shown; the app moves it to the status line.
     pub error: Option<String>,
+    /// The app binary's last step as the app leaves, run once at the end of its `on_exit`. On
+    /// macOS every quit ends the process inside AppKit's terminate, after eframe's `on_exit`, so
+    /// code after `eframe::run_native` never runs there.
+    pub at_exit: Option<AtExitFn>,
+}
+
+/// Runs once when the app leaves ([`Services::at_exit`]).
+pub type AtExitFn = Box<dyn FnOnce()>;
+
+impl Services {
+    /// Run [`Services::at_exit`] at most once: a second exit, or a hook that already ran from the
+    /// app's own exit path, does nothing.
+    pub fn run_exit_hook(&mut self) {
+        if let Some(at_exit) = self.at_exit.take() {
+            at_exit();
+        }
+    }
 }
 
 impl Services {
