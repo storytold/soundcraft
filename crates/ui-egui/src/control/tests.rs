@@ -989,3 +989,16 @@ fn audio_health_reports_an_exclusive_output_reopened_for_pace() {
     assert_eq!(h["exclusive_pace"], json!({"slow_frames": 144, "event_interval_ms": 5.3, "ratio": 0.563, "running": 256, "keeps_up": true}), "{h}");
     assert_eq!(h["buffer_frames"], json!(256));
 }
+
+/// #1963 review: an input that refused to open (or was lost) leaves `input` null, as before any
+/// input opened; `input_error` tells the two apart with the reason.
+#[test]
+fn audio_health_reports_why_the_input_did_not_open() {
+    let mut a = app();
+    a.player = Some(soundcraft_playback::Player::new(a.engine.session_arc()));
+    let h = audio_health(&a, &json!({})).unwrap();
+    assert_eq!((h["input"].clone(), h["input_error"].clone()), (json!(null), json!(null)), "never opened: {h}");
+    a.input_error = Some("the device is in use by another app".into());
+    let h = audio_health(&a, &json!({})).unwrap();
+    assert_eq!((h["input"].clone(), h["input_error"].clone()), (json!(null), json!("the device is in use by another app")), "{h}");
+}

@@ -872,7 +872,9 @@ pub use craft_mime::transfer::base64;
 /// can be the device's minimum period above the chosen size; the chosen size, or null for the
 /// device default, when the stream reports none), the chosen size (`buffer_chosen`),
 /// `exclusive_pace` when a WASAPI Exclusive output did not keep up at the buffer it first opened
-/// at and runs at a larger one ([`pace_json`], #1963), and the open input.
+/// at and runs at a larger one ([`pace_json`], #1963), the open input, and why the input did not
+/// open or was lost (`input_error`, null otherwise), so a failed input is not read as one never
+/// opened.
 pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let player = app.player.as_ref().ok_or("no audio output")?;
     let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
@@ -886,6 +888,7 @@ pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
         "exclusive_pace": pace_json(player.exclusive_pace.as_ref()),
         "health": h,
         "input": app.recorder.as_ref().map(input_json),
+        "input_error": app.input_error,
     }))
 }
 
