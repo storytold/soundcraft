@@ -1,6 +1,6 @@
 use super::import::add_source;
 #[cfg(test)]
-use super::midi::{MAX_MIDI_METERS, import_midi_bytes};
+use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 
 /// Consolidate `r` on a track into one new clip backed by a rendered source. The clip covers the
@@ -178,12 +178,104 @@ mod name_tests {
     }
 
     #[test]
+    fn a_midi_file_with_stray_bytes_after_its_last_track_is_imported() {
+        // #1528: a complete format-0 file followed by two line feeds, too short to be a chunk.
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf { format: 0, tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
+        let mut bytes = soundcraft_midi::write_smf(&smf).unwrap();
+        bytes.extend_from_slice(b"\n\n");
+        let mut e = Engine::default();
+        let ids = import_midi_bytes(&mut e, &bytes, 0, true).unwrap();
+        assert_eq!(ids.len(), 1);
+        match &e.session().track(ids[0]).unwrap().clips()[0].content {
+            ClipContent::Midi { sequence } => assert_eq!(sequence.notes, vec![note]),
+            _ => panic!("expected a MIDI clip"),
+        }
+        // Something that is no MIDI file is still refused, and leaves the session as it was.
+        let mut e = Engine::default();
+        assert!(import_midi_bytes(&mut e, b"RIFF\0\0\0\0WAVE", 0, true).is_err());
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
+    fn a_midi_file_past_the_track_limit_is_refused_even_with_stray_bytes() {
+        // Read leniently, the tracks past the limit would be left out without a word: the note in
+        // the last one would be lost. The file stays refused, and the session as it was.
+        let tracks = soundcraft_midi::MAX_TRACKS + 1;
+        let mut bytes = b"MThd\0\0\0\x06\0\x01".to_vec();
+        bytes.extend_from_slice(&u16::try_from(tracks).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&960u16.to_be_bytes());
+        for _ in 1..tracks {
+            bytes.extend_from_slice(b"MTrk\0\0\0\x04\0\xFF\x2F\0");
+        }
+        // A note on, a quarter note later its note off, then End of Track.
+        bytes.extend_from_slice(b"MTrk\0\0\0\x0D\0\x90\x3C\x64\x87\x40\x80\x3C\x40\0\xFF\x2F\0");
+        bytes.extend_from_slice(b"\n\n");
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
+        assert!(err.to_string().contains("too many tracks"), "{err}");
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
+    fn a_midi_file_past_the_event_limit_is_refused_after_a_damaged_track() {
+        // The strict reader stops at track 1's damage, before track 2 reaches the event limit; read
+        // leniently, track 2's note after the limit (pitch 72) would be lost without a word.
+        let mut damaged = b"\0\x3C\x40".to_vec(); // a data byte with no status before it
+        damaged.extend_from_slice(b"\0\xFF\x2F\0");
+        let mut long = b"\0\x90\x3C\x64".to_vec();
+        for _ in 0..soundcraft_midi::MAX_EVENTS {
+            long.extend_from_slice(b"\0\x3C\0"); // running status: note off
+        }
+        long.extend_from_slice(b"\0\x90\x48\x64\x87\x40\x80\x48\x40\0\xFF\x2F\0");
+        let mut bytes = b"MThd\0\0\0\x06\0\x01\0\x02\x03\xC0".to_vec();
+        for body in [&damaged, &long] {
+            bytes.extend_from_slice(b"MTrk");
+            bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(body);
+        }
+        assert!(!matches!(soundcraft_midi::read_smf(&bytes), Err(soundcraft_midi::MidiError::TooManyEvents(_)) | Ok(_)));
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
+        assert!(err.to_string().contains("events"), "{err}");
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
     fn midi_longer_than_a_day_is_refused() {
         let held = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: (1 << 28) - 1 };
         let sequence = soundcraft_midi::Sequence { notes: vec![held], ..Default::default() };
         let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
         let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, false).unwrap_err();
         assert!(err.to_string().contains("longer than 24 hours"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_midi_file_leaves_the_session_untouched() {
+        // Track 1 fits; track 2 is longer than a day. Before the import is refused, nothing of
+        // track 1, nor the file's tempo and meter changes, may have reached the session.
+        let note = |length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length };
+        let short = soundcraft_midi::Sequence { notes: vec![note(960)], ..Default::default() };
+        let held = soundcraft_midi::Sequence { notes: vec![note((1 << 28) - 1)], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![
+                soundcraft_midi::SmfTrack { name: "fits".into(), sequence: short },
+                soundcraft_midi::SmfTrack { name: "too long".into(), sequence: held },
+            ],
+            tempos: vec![(0, 91.0)],
+            meters: vec![(0, 7, 8)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let before = e.session().clone();
+        let (revision, dirty) = (e.revision, e.is_dirty());
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
+        assert!(err.to_string().contains("MIDI track 2: longer than 24 hours"), "{err}");
+        assert_eq!(e.session().tracks.len(), before.tracks.len());
+        assert_eq!(e.session().tempo, before.tempo);
+        assert_eq!(*e.session(), before);
+        assert_eq!((e.revision, e.is_dirty()), (revision, dirty), "a refused file is not an edit");
     }
 
     #[test]
@@ -194,6 +286,77 @@ mod name_tests {
         let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], meters, ..Default::default() };
         let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
         assert!(err.to_string().contains("meter changes"), "{err}");
+    }
+
+    /// A MIDI file with more tempo changes than MAX_MIDI_TEMPOS is refused without mutating the session.
+    #[test]
+    fn midi_with_more_tempo_changes_than_performances_have_is_refused() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence: sequence.clone() }],
+            tempos: (0..n as i64).map(|beat| (beat * 960, 100.0 + (beat % 40) as f64)).collect(),
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS + 1)).unwrap(), 0, true).unwrap_err();
+        assert!(err.to_string().contains("tempo changes"), "{err}");
+        assert_eq!((e.session().tempo.tempos().len(), e.session().tracks.len()), (1, 0), "nothing is imported");
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS)).unwrap(), 0, true).unwrap();
+        assert_eq!(e.session().tempo.tempos().len(), MAX_MIDI_TEMPOS);
+    }
+
+    /// A MIDI file with more tracks than MAX_MIDI_TRACKS is refused without mutating the session.
+    #[test]
+    fn midi_with_more_tracks_than_supported_is_refused() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| soundcraft_midi::Smf {
+            tracks: (0..n).map(|i| soundcraft_midi::SmfTrack { name: format!("Tr {i}"), sequence: sequence.clone() }).collect(),
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS + 1)).unwrap(), 0, false).unwrap_err();
+        assert!(err.to_string().contains("tracks"), "{err}");
+        assert_eq!(e.session().tracks.len(), 0, "no tracks imported");
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS)).unwrap(), 0, false).unwrap();
+        assert_eq!(e.session().tracks.len(), MAX_MIDI_TRACKS);
+    }
+
+    /// Consecutive equal tempo events in a MIDI file are collapsed to actual tempo changes.
+    #[test]
+    fn midi_collapses_equal_consecutive_tempos() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+            tempos: vec![(0, 120.0), (960, 120.0), (1920, 140.0), (2880, 140.0), (3840, 100.0)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        let tempos = e.session().tempo.tempos();
+        assert_eq!(tempos.len(), 3);
+        assert!((tempos[0].bpm - 120.0).abs() < 1e-3);
+        assert!((tempos[1].bpm - 140.0).abs() < 1e-3);
+        assert!((tempos[2].bpm - 100.0).abs() < 1e-3);
+    }
+
+    /// A MIDI file replaces an existing session tempo event even if the MIDI file has consecutive equal tempos.
+    #[test]
+    fn midi_import_replaces_differing_existing_session_tempo() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+            tempos: vec![(0, 120.0), (960, 120.0)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_tempo(960, 80.0).unwrap();
+        assert_eq!(e.session().tempo.tempo_at_tick(960), 80.0);
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        assert_eq!(e.session().tempo.tempo_at_tick(960), 120.0);
     }
 
     #[test]
