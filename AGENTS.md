@@ -71,7 +71,7 @@ Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, efram
 | Layer | Crate | Role |
 |---|---|---|
 | L0 | `soundcraft-time`, `soundcraft-midi`, `soundcraft-video` | Timebases, tempo, grid; Standard MIDI Files; video demux and decoding |
-| L1 | `soundcraft-dsp`, `soundcraft-clap-host`, `soundcraft-vst3-host`, `soundcraft-au-host` | Plugins, offline processing, meters, FFT; CLAP, VST3 and Audio Unit hosts |
+| L1 | `soundcraft-dsp`, `soundcraft-clap-host`, `soundcraft-vst3-host`, `soundcraft-au-host`, `soundcraft-winmm-midi` | Plugins, offline processing, meters, FFT; CLAP, VST3 and Audio Unit hosts; MIDI input on Windows |
 | L2 | `soundcraft-model` | The session document |
 | L3 | `soundcraft-mix`, `soundcraft-interchange` | Mix engine for playback and offline bounce; interchange plans |
 | L4 | `soundcraft-engine`, `soundcraft-playback` | Command registry, undo, editing, import/export; audio device I/O (cpal) |
@@ -88,7 +88,7 @@ Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, efram
 For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask layers`, `cargo xtask wasm`, `cargo xtask parity`. `cargo xtask ci` runs them together.
 
 ### Paths and conventions
-- `unsafe` is allowed only in `crates/clap-host`, `crates/vst3-host` and `crates/au-host`.
+- `unsafe` is allowed only in `crates/clap-host`, `crates/vst3-host`, `crates/au-host` and `crates/winmm-midi` (the Windows MIDI input calls, in its `ffi` module).
 - Attribution file: [`ATTRIBUTION.md`](ATTRIBUTION.md) (path, author, source, license per asset); `cargo xtask assets` checks it. Icons are drawn in code (`crates/ui-egui/src/icons.rs`); demo audio is synthesised (`crates/engine/src/demo.rs`). The ArtCraft marks in `docs/brand/` are under `docs/brand/LICENSE-brand.txt`.
 - Run: `cargo run --release -p soundcraft -- --demo --control 0` (the control port is printed); drive it with JSON lines (`engine.execute`, `ui.screenshot`; methods in `crates/ui-egui/src/control.rs`). Offscreen render: `cargo run -p soundcraft-ui-egui --example ui_shot -- out.png [script.jsonl]`. Headless: `soundcraft-cli run --demo --cmd '...' --bounce out.wav`; MCP: `soundcraft-cli mcp [--connect PORT]`.
 - Interface language: `Setup > Appearance > Language` or the `ui.language` command (English by default); catalogs are checked for placeholder parity and unique keys.

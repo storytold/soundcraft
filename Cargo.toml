@@ -23,6 +23,7 @@ soundcraft-dsp = { path = "crates/dsp" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
 soundcraft-au-host = { path = "crates/au-host" }
+soundcraft-winmm-midi = { path = "crates/winmm-midi" }
 soundcraft-model = { path = "crates/model" }
 soundcraft-mix = { path = "crates/mix" }
 soundcraft-engine = { path = "crates/engine" }
@@ -53,11 +54,11 @@ cfb = "0.15"
 zip = { version = "9", default-features = false }
 cpal = "0.18"
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
-# Only soundcraft-playback depends on it, and only on Linux, macOS and Windows; there it builds
-# alsa (already used by cpal), coremidi + coremidi-sys, or the `windows` crate (already in the
-# tree). Its Android and web dependencies (jni, android-build, java-locator, dlopen2,
-# process_path, wasm-bindgen) are in Cargo.lock because the lock file covers every target, and
-# are never compiled for SoundCraft.
+# Only soundcraft-playback depends on it, and only on Linux and macOS; there it builds alsa
+# (already used by cpal) or coremidi + coremidi-sys. On Windows, MIDI input goes through
+# soundcraft-winmm-midi (#1890). Its Windows, Android and web dependencies (jni, android-build,
+# java-locator, dlopen2, process_path, wasm-bindgen) are in Cargo.lock because the lock file
+# covers every target, and are never compiled for SoundCraft.
 midir = "=0.11.1"
 
 # Which file paths stored in a session may be opened.

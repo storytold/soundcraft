@@ -1,4 +1,5 @@
-//! MIDI device input (midir: ALSA sequencer on Linux, CoreMIDI on macOS, WinMM on Windows).
+//! MIDI device input (midir: ALSA sequencer on Linux, CoreMIDI on macOS; WinMM on Windows through
+//! soundcraft-winmm-midi).
 //!
 //! [`MidiInputs`] (UI thread) keeps a connection to every enabled input port and follows devices
 //! being plugged in and removed ([`MidiInputs::rescan`]). Each connection's callback runs on a
@@ -736,7 +737,8 @@ fn tidy_port_name(raw: &str) -> String {
 /// Each connection is shut off and its port marked in one step ([`MidiFeed::close_port`]), then
 /// dropped. Nothing its device thread delivers after that step gets into the queue, so no
 /// note-on can follow the release, whether or not dropping the connection waits for that thread
-/// (ALSA joins it; CoreMIDI and WinMM do not promise to).
+/// (ALSA joins it, and on Windows closing waits for a message being passed on; CoreMIDI does not
+/// promise to).
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, String)], disabled: &[String], feed: &MidiFeed) {
     let (keep, gone): (Vec<_>, Vec<_>) =
@@ -803,27 +805,20 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
     use super::{Gate, MidiFeed, MidiPort, assign_names};
-    use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const CLIENT: &str = "SoundCraft";
-
     #[derive(Default)]
     pub(super) struct Backend {
         /// Lists the ports; kept, so a rescan does not make a new client each time.
-        scanner: Option<MidiInput>,
+        scanner: Option<sys::Scanner>,
         /// The name each port that is there goes by: `(identity, name)`, see `assign_names`.
         names: Vec<(String, String)>,
         /// The open connections: `(identity, name, gate, connection)`.
-        open: Vec<(String, String, Gate, MidiInputConnection<()>)>,
-    }
-
-    /// What tells a port apart from another with the same name: the system's id for it (an ALSA
-    /// address, a CoreMIDI unique id, a Windows device id), with its name.
-    fn identity(port: &MidiInputPort, raw: &str) -> String {
-        format!("{}\u{1f}{raw}", port.id())
+        open: Vec<(String, String, Gate, sys::Connection)>,
+        /// The identities of the ports already reported as unusable until a restart.
+        told: Vec<String>,
     }
 
     impl Backend {
@@ -848,33 +843,36 @@ mod backend {
         fn sync_inner(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
             let scanner = match self.scanner.take() {
                 Some(s) => s,
-                None => MidiInput::new(CLIENT).map_err(|e| format!("MIDI is not available: {e}"))?,
+                None => sys::Scanner::new()?,
             };
-            let found: Vec<MidiInputPort> = scanner.ports();
-            let listed: Vec<(String, String)> = found
-                .iter()
-                .map(|p| {
-                    let raw = scanner.port_name(p).unwrap_or_default();
-                    (identity(p, &raw), raw)
-                })
-                .collect();
+            let found = scanner.ports();
+            let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
             // A connection belongs to its port, not to a name: it stays while that port is there
             // and switched on, and no other port takes it over.
             // One that goes says so, before anything is opened: a device replugged between two
             // scans comes back under the same name, and its old connection's releases never
-            // come. What the new connection sends is stamped after this and is kept.
+            // come. What the new connection sends is stamped after this and is kept. Dropping
+            // the old connection closes it before the port is opened again (on Windows that
+            // matters: a new handle to a port hears nothing while an old one is open).
             super::retire(&mut self.open, &listed, disabled, feed);
+            self.told.retain(|t| listed.iter().any(|(id, _)| id == t));
             let mut out = Vec::with_capacity(names.len());
-            for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
+            for (name, port) in names.into_iter().zip(found.iter()) {
                 let enabled = !disabled.contains(&name);
-                let mut open = self.open.iter().any(|(i, ..)| i == id);
-                if enabled && !open {
+                let mut open = self.open.iter().any(|(i, ..)| *i == port.identity);
+                if enabled && !open && sys::is_stuck(port) {
+                    // Opening it again would look connected and deliver nothing.
+                    if !self.told.contains(&port.identity) {
+                        log::warn!("MIDI input {name}: restart SoundCraft to use it again (its previous connection could not be closed)");
+                        self.told.push(port.identity.clone());
+                    }
+                } else if enabled && !open {
                     match connect(&name, port, feed) {
                         Ok((gate, c)) => {
                             log::info!("MIDI input: {name}");
-                            self.open.push((id.clone(), name.clone(), gate, c));
+                            self.open.push((port.identity.clone(), name.clone(), gate, c));
                             open = true;
                         }
                         Err(e) => log::warn!("MIDI input {name}: {e}"),
@@ -886,17 +884,99 @@ mod backend {
         }
     }
 
-    fn connect(name: &str, port: &MidiInputPort, feed: &Arc<MidiFeed>) -> Result<(Gate, MidiInputConnection<()>), String> {
-        let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
-        // Clock, SysEx and active sensing are not used; do not wake up for them.
-        input.ignore(Ignore::All);
+    fn connect(name: &str, port: &sys::Port, feed: &Arc<MidiFeed>) -> Result<(Gate, sys::Connection), String> {
         let index = feed.ports().assign(name);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
-        let connection =
-            input.connect(port, "in", move |_, bytes, ()| feed.receive_while_open(&open, index, bytes), ()).map_err(|e| e.to_string())?;
+        let connection = sys::connect(port, move |bytes| feed.receive_while_open(&open, index, bytes))?;
         Ok((gate, connection))
+    }
+
+    /// The system's MIDI service through midir (ALSA sequencer, CoreMIDI).
+    #[cfg(not(target_os = "windows"))]
+    mod sys {
+        use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+
+        const CLIENT: &str = "SoundCraft";
+
+        pub(super) struct Scanner(MidiInput);
+        pub(super) type Connection = MidiInputConnection<()>;
+
+        /// A port the system lists, with what tells it apart from another with the same name:
+        /// the system's id for it (an ALSA address, a CoreMIDI unique id), with its name.
+        pub(super) struct Port {
+            pub(super) identity: String,
+            pub(super) raw: String,
+            port: MidiInputPort,
+        }
+
+        impl Scanner {
+            pub(super) fn new() -> Result<Scanner, String> {
+                MidiInput::new(CLIENT).map(Scanner).map_err(|e| format!("MIDI is not available: {e}"))
+            }
+
+            pub(super) fn ports(&self) -> Vec<Port> {
+                self.0
+                    .ports()
+                    .into_iter()
+                    .map(|port| {
+                        let raw = self.0.port_name(&port).unwrap_or_default();
+                        Port { identity: format!("{}\u{1f}{raw}", port.id()), raw, port }
+                    })
+                    .collect()
+            }
+        }
+
+        pub(super) fn is_stuck(_port: &Port) -> bool {
+            false
+        }
+
+        pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+            let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
+            // Clock, SysEx and active sensing are not used; do not wake up for them.
+            input.ignore(Ignore::All);
+            input.connect(&port.port, "in", move |_, bytes, ()| on_message(bytes), ()).map_err(|e| e.to_string())
+        }
+    }
+
+    /// WinMM through soundcraft-winmm-midi, which closes a connection for real or keeps what its
+    /// callback uses (midir 0.11 does neither when the device went away; #1890).
+    #[cfg(target_os = "windows")]
+    mod sys {
+        pub(super) struct Scanner;
+        pub(super) type Connection = soundcraft_winmm_midi::Input;
+
+        /// A port the system lists, with what tells it apart from another with the same name:
+        /// its device interface path, with its name.
+        pub(super) struct Port {
+            pub(super) identity: String,
+            pub(super) raw: String,
+            port: soundcraft_winmm_midi::Port,
+        }
+
+        impl Scanner {
+            pub(super) fn new() -> Result<Scanner, String> {
+                Ok(Scanner)
+            }
+
+            pub(super) fn ports(&self) -> Vec<Port> {
+                soundcraft_winmm_midi::ports()
+                    .into_iter()
+                    .map(|port| Port { identity: format!("{}\u{1f}{}", port.id, port.name), raw: port.name.clone(), port })
+                    .collect()
+            }
+        }
+
+        pub(super) fn is_stuck(port: &Port) -> bool {
+            port.port.is_stuck()
+        }
+
+        pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+            // SysEx is not used: no SysEx buffers, so closing never waits for the driver to give
+            // them back. Clock and active sensing arrive and are dropped by the feed.
+            soundcraft_winmm_midi::Input::open(&port.port, false, Box::new(on_message))
+        }
     }
 }
 
