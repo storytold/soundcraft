@@ -96,7 +96,7 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
-    fn start_recording(&mut self) {
+    pub(super) fn start_recording(&mut self) {
         // A device reset reported in this frame (ASIO4ALL asks about 95 ms after an Apply) closed
         // the input until the next frame reopens the devices: reopen them now, so the press records.
         self.reopen_if_pending();
@@ -136,6 +136,10 @@ impl SoundApp {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    // For want of an input: said until one opens (`input_back`).
+                    if self.recorder.is_none() {
+                        self.input_problem = Some(self.ui.status.clone());
+                    }
                     return;
                 }
             }

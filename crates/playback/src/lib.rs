@@ -256,14 +256,22 @@ impl Player {
     /// because cpal's ASIO host lists no other driver while one is loaded (see
     /// `devices::open_in_order`). Elsewhere, on two devices, or when the input does not open, the
     /// player opens alone.
+    ///
+    /// On ASIO the driver is brought to the rate about to open before the input opens first, and
+    /// the devices are listed again: cpal's ASIO host keeps what a driver offered when it was
+    /// listed, and a driver can offer other channels and buffer sizes at another rate (see
+    /// `devices::open_in_order` and `stream::set_driver_rate`).
     pub fn with_input(session: Arc<Session>, cfg: &AudioConfig) -> (Player, Option<record::Recorder>) {
         let host = devices::host(cfg);
         let find = |output| devices::device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output);
+        // The rates `stream::open_device` tries: the chosen one, then the session's.
+        let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
+        let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
         let open_input = |d: &cpal::Device| {
             record::Recorder::open_on(cfg, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
         let (player, input) =
-            devices::open_in_order(host.id().name(), find, devices::device_name, open_input, |d| Player::with_device(session, cfg, d));
+            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
         if let Some(r) = &input {
             player.set_input(Arc::clone(&r.monitor));
         }

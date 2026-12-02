@@ -214,6 +214,33 @@ pub(crate) fn open_device(
     Ok((device, config, format, name, range))
 }
 
+/// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
+/// another rate, and say whether it tried (the caller then lists the devices again). Used on ASIO
+/// only: cpal's ASIO host keeps the channel counts and buffer range a driver reported when it was
+/// listed, and sets a new rate only when a stream is built. An output of up to two channels at the
+/// driver's default buffer is built for that and dropped at once, never started; the driver keeps
+/// the rate. An RME Fireface UFX on its own driver on Windows 11, listed again at 96 kHz after a
+/// rate set this way, reports 22 inputs and outputs and 512..=512 frames, against 30 and 256..=256
+/// at 48 kHz.
+pub(crate) fn set_driver_rate(device: &cpal::Device, rates: &[u32]) -> bool {
+    use cpal::traits::DeviceTrait;
+    let Ok(listed) = device.default_output_config() else { return false };
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let Some(rate) = rates.iter().copied().find(|r| configs.iter().any(|c| c.contains_rate(*r))) else { return false };
+    if listed.sample_rate() == rate {
+        return false;
+    }
+    let config = cpal::StreamConfig { channels: listed.channels().min(2), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+    // Never started, so the callback never runs; dropped, it hands the driver back.
+    let built = device.build_output_stream_raw(config, listed.sample_format(), |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None);
+    match built {
+        Ok(_) => log::info!("audio driver set from {} Hz to {rate} Hz before the input opens", listed.sample_rate()),
+        // The rate is set before the buffers are made, so it may have taken even so.
+        Err(e) => log::info!("audio driver: setting {rate} Hz before the input opens: {e}"),
+    }
+    true
+}
+
 /// Pick the output configuration for the first requested rate the device offers (the configured
 /// rate first, then the session rate), preferring the best sample format and then the most
 /// channels from stereo up to `want_ch`. `None` when the device offers none of the requested

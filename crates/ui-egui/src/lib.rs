@@ -351,6 +351,9 @@ pub struct SoundApp {
     /// The device problem the status line shows, if it still does: it goes once the devices
     /// open again (see `SoundApp::device_back`).
     device_problem: Option<String>,
+    /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

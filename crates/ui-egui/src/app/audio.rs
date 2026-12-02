@@ -64,6 +64,7 @@ impl SoundApp {
                 player.set_input(std::sync::Arc::clone(&r.monitor));
                 self.recorder = Some(r);
                 self.device_back();
+                self.input_back();
             }
             Err(e) => {
                 if e.rebuild_output {
@@ -192,6 +193,16 @@ impl SoundApp {
     /// Anything shown since stays.
     fn device_back(&mut self) {
         if self.device_problem.take().is_some_and(|shown| shown == self.ui.status) {
+            self.ui.status.clear();
+        }
+    }
+
+    /// An input opened: a "Cannot record" for want of one that the status line still shows is no
+    /// longer true (Windows 11, RME native ASIO: back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line kept "Cannot record: no audio input
+    /// device"). Anything shown since stays.
+    fn input_back(&mut self) {
+        if self.input_problem.take().is_some_and(|shown| shown == self.ui.status) {
             self.ui.status.clear();
         }
     }
@@ -343,6 +354,7 @@ impl SoundApp {
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
+        let input_opened = input.is_some();
         self.recorder = input;
         self.opened_at = Some(std::time::Instant::now());
         self.reset_since_open = false;
@@ -350,6 +362,9 @@ impl SoundApp {
         self.player = Some(player);
         if started {
             self.device_back();
+        }
+        if input_opened {
+            self.input_back();
         }
     }
 }
@@ -766,6 +781,26 @@ mod reset_tests {
 mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Measured on Windows 11 (RME native ASIO): back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line still said "Cannot record: no audio input
+    /// device". An input that opens clears it; a newer status stays.
+    #[test]
+    fn an_input_that_opens_clears_the_cannot_record_it_caused() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.start_recording();
+        assert_eq!(app.ui.status, "Cannot record: no audio input device");
+        app.input_back();
+        assert_eq!(app.ui.status, "", "the input is there now");
+        app.input_back();
+        app.start_recording();
+        app.ui.status = "Saved".into();
+        app.input_back();
+        assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
