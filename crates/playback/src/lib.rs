@@ -251,7 +251,8 @@ impl Player {
     }
 
     /// What stopped the audio output, once: a bug in the engine, the device went away or asked
-    /// for a reset, stopped asking for audio while playing, or (ASIO) fell behind its clock.
+    /// for a reset, stopped asking for audio while playing, or (ASIO) fell behind its clock. A
+    /// reset is told once more after any other trouble, so it is still reopened automatically.
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let clock = {
