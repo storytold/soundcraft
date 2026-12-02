@@ -87,8 +87,8 @@ impl SoundApp {
         }
         if self.engine.transport.recording {
             // Nothing was played inside a pass stopped during its count-off: what the input and
-            // the keys took in meanwhile goes (Pro Tools Reference Guide p. 788: the transport
-            // never started).
+            // the keys took in meanwhile goes (Pro Tools Reference Guide p. 788 step 9: recording
+            // begins once the count-off is over, and here it never was).
             self.finish_pass(counted_pass.then(|| crate::localization::text("Stopped during the count-off: nothing was recorded.")));
         }
         self.end_countoff();
@@ -635,7 +635,7 @@ impl SoundApp {
             // QuickPunch. `finish_recording` places the take without touching playback. Punching
             // out during the count-off ends a pass that never rolled: like Stop then, nothing of
             // it is placed, but the count-off and playback go on (Pro Tools Reference Guide
-            // p. 818 step 7, p. 838 step 7: Record again punches out and playback continues).
+            // p. 823 step 7, p. 838 step 7: Record again punches out and playback continues).
             if self.is_playing() && self.countoff_left() > 0 {
                 self.finish_pass(Some(crate::localization::text("Punched out during the count-off: nothing was recorded.")));
             } else if self.is_playing() {
@@ -1160,7 +1160,7 @@ mod tests {
 
     /// Record pressed again during the count-off of an audio pass punches out of a pass that
     /// never rolled: like Stop, its take makes no clip and no undo step and its file goes, but
-    /// the transport plays on and is out of record (Pro Tools Reference Guide p. 818 step 7,
+    /// the transport plays on and is out of record (Pro Tools Reference Guide p. 823 step 7,
     /// p. 837, p. 838 step 7).
     #[test]
     fn record_again_during_an_audio_count_off_records_nothing_and_plays_on() {
