@@ -209,7 +209,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         let hangul = load(HANGUL, "sans-serif:lang=ko", Some("ko"), system_fonts);
         let han = load(HAN, "sans-serif:lang=zh-cn", Some("zh-cn"), system_fonts);
         if japanese_first(language) {
-            add_fallback(&mut fonts, "bundled-ja", FontData::from_static(BUNDLED_JA));
+            // A Japanese interface leads with the bundled Japanese face in the primary families,
+            // ahead of system-regular and system-bold: fontconfig's "sans-serif" match can be a
+            // Simplified Chinese face, which would otherwise claim the Japanese glyphs first and
+            // draw them in Chinese shapes. The remaining families only need it as a fallback.
+            fonts.font_data.insert("bundled-ja".into(), Arc::new(FontData::from_static(BUNDLED_JA)));
+            for (family, faces) in fonts.families.iter_mut() {
+                if *family == FontFamily::Proportional || *family == FontFamily::Name("bold".into()) {
+                    faces.insert(0, "bundled-ja".into());
+                } else {
+                    faces.push("bundled-ja".into());
+                }
+            }
         }
         let ordered = if han_before_hangul(language) {
             [("system-han", han), ("system-hangul", hangul)]
@@ -417,7 +428,9 @@ mod tests {
     }
 
     /// A Japanese interface puts the bundled Japanese face ahead of the system Han and Hangul faces
-    /// in every family, so Han glyphs take Japanese shapes; other interfaces keep it last.
+    /// in every family, so Han glyphs take Japanese shapes; other interfaces keep it last. The
+    /// primary faces count too: fontconfig's "sans-serif" match can itself be a Han face, so a
+    /// Japanese interface leads system-regular and system-bold as well, and only there.
     #[test]
     fn japanese_face_leads_only_a_japanese_interface() {
         assert!(japanese_first("ja"));
@@ -426,12 +439,21 @@ mod tests {
         assert!(!japanese_first("en"));
         {
             let _language = crate::localization::enter(crate::localization::Language::Japanese);
-            for (family, family_fonts) in &definitions(true).families {
+            let defs = definitions(true);
+            for (family, family_fonts) in &defs.families {
                 let ja = family_fonts.iter().position(|font| font == "bundled-ja");
                 let system = family_fonts.iter().position(|font| font == "system-han" || font == "system-hangul");
                 assert!(ja.is_some(), "{family:?} has no bundled Japanese face");
                 if let (Some(ja), Some(system)) = (ja, system) {
                     assert!(ja < system, "{family:?} puts a system CJK face before the Japanese one: {family_fonts:?}");
+                }
+            }
+            for family in [FontFamily::Proportional, FontFamily::Name("bold".into())] {
+                let Some(faces) = defs.families.get(&family) else { continue };
+                let ja = faces.iter().position(|font| font == "bundled-ja");
+                let primary = faces.iter().position(|font| font == "system-regular" || font == "system-bold");
+                if let (Some(ja), Some(primary)) = (ja, primary) {
+                    assert!(ja < primary, "{family:?} puts a primary face before the Japanese one: {faces:?}");
                 }
             }
         }
@@ -441,6 +463,10 @@ mod tests {
             let han = family_fonts.iter().position(|font| font == "system-han");
             if let (Some(ja), Some(han)) = (ja, han) {
                 assert!(han < ja, "{family:?} lets the Japanese face claim Han glyphs in a Chinese interface");
+            }
+            let primary = family_fonts.iter().position(|font| font == "system-regular" || font == "system-bold");
+            if let (Some(ja), Some(primary)) = (ja, primary) {
+                assert!(primary < ja, "{family:?} lets the Japanese face lead a primary face in a Chinese interface");
             }
         }
     }
