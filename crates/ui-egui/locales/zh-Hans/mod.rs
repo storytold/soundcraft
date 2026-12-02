@@ -952,7 +952,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send {which} for {name}" => "发送 {which}（{name}）",
         "Send {which} level for {name}" => "发送 {which} 电平（{name}）",
         "Send {which} level for {track}" => "{track} 的发送 {which} 电平",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => "发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · Shift 拖动微调 · Alt 点击归零 · 右键打开选项",
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => "发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · Shift 拖动微调 · Alt 点击归零 · {mute_key} 点击静音 · 右键打开选项",
         "Send {which} · Choose destination" => "发送 {which} · 选择目标",
         "Send {which} · {name}" => "发送 {which} · {name}",
         "Send {} for {}" => "{} 的发送 {}",

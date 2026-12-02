@@ -7,18 +7,28 @@ use super::{
 };
 
 /// Draw one send slot: the route area picks a destination, while the level area opens or edits the send level.
+/// Cmd-click (Mac) or Ctrl-click (Windows) anywhere on a used slot toggles that send's mute.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
+    let mac = ui.ctx().os().is_mac();
+    let mute_mod = ui.input(|i| i.modifiers.command);
+    let mute_click = |resp: &egui::Response| mute_mod && resp.clicked();
     // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
     // destination. A short track's square has no icon, so all of it is the level.
     let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    let muted = snd.as_ref().is_some_and(|s| s.mute);
     route_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            muted,
+            crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name),
+        )
     });
     let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
     match &snd {
@@ -31,16 +41,20 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
             level_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
+                egui::WidgetInfo::selected(
                     egui::Role::Button,
                     true,
+                    muted,
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name),
                 )
             });
             if shown {
                 ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
-            if level_resp.clicked() {
+            let level_mute = mute_click(&level_resp);
+            if level_mute {
+                let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
+            } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
                 } else {
@@ -57,20 +71,28 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let _ =
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
-            let fine_drag = if ui.ctx().os().is_mac() { "⌘-drag" } else { "Ctrl-drag" };
+            let fine_drag = if mac { "⌘-drag" } else { "Ctrl-drag" };
+            let mute_key = if mac { "Cmd" } else { "Ctrl" };
             let _ = level_resp.clone().on_hover_text(crate::localized_format!(
-                "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
+                "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options",
                 which = which,
                 name = name,
                 db = db_text(s.level_db),
-                fine_drag = fine_drag
+                fine_drag = fine_drag,
+                mute_key = mute_key
             ));
-            level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+            if !level_mute {
+                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+            }
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
     let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
-    send_route_menu(app, ui, &route_resp, id, slot, current);
+    if snd.is_some() && mute_click(&route_resp) {
+        let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
+    } else {
+        send_route_menu(app, ui, &route_resp, id, slot, current);
+    }
 }
 
 /// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
