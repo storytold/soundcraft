@@ -865,6 +865,8 @@ automation	trim	微调
 	bpm	BPM
 	no insert	无插入
 	new bus...	新建总线...
+	new mono bus	新建单声道总线
+	new stereo bus	新建立体声总线
 	OK	确定
 	Replace	替换
 	Revert “{name}” to its last saved version? Your changes will be lost.	将“{name}”恢复到上次保存的版本？你的更改将丢失。

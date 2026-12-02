@@ -1286,6 +1286,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "mute" => "静音",
         "new" => "个新",
         "new bus..." => "新建总线...",
+        "new mono bus" => "新建单声道总线",
+        "new stereo bus" => "新建立体声总线",
         "no audio engine" => "无音频引擎",
         "no audio input device" => "没有音频输入设备",
         "no audio track is record-enabled" => "没有已启用录音的音频轨道",
