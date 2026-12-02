@@ -2283,3 +2283,98 @@ fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it
     let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new()));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 480)]);
 }
+
+/// A pass started with Play over 1024-frame callbacks (21 333 µs at 48 kHz), with a burst of
+/// controller changes every 100 µs; the second callback that reads them runs `late` µs late.
+/// The recorded values, in the order the take places them (by position; same place: as written).
+fn a_burst_read_by_a_late_callback(late: i64) -> Vec<(Samples, u8)> {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let (mut value, mut t) = (0u8, 21_333);
+    for callback in 1..=3i64 {
+        let read_at = 21_333 * (callback + 1) + if callback == 2 { late } else { 0 };
+        while t < read_at {
+            feed.set_clock(t);
+            feed.receive(0, &[0xB0, 1, value]);
+            value = (value + 1) & 0x7F;
+            t += 100;
+        }
+        feed.set_clock(read_at);
+        st.fill(&mut out, 2);
+    }
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let mut placed: Vec<(Samples, u8)> = rec.iter().filter(|e| e.status == 0xB0).map(|e| (e.at, e.data2)).collect();
+    placed.sort_by_key(|e| e.0);
+    placed
+}
+
+#[test]
+fn a_callback_that_runs_late_does_not_place_what_it_reads_before_what_was_played_earlier() {
+    let on_time = a_burst_read_by_a_late_callback(0);
+    for late in [1_000, 3_000] {
+        let placed = a_burst_read_by_a_late_callback(late);
+        assert_eq!(placed.len(), on_time.len(), "every event is in the take");
+        let out_of_order: Vec<_> = placed.windows(2).filter(|w| w[1].1 != (w[0].1 + 1) & 0x7F).collect();
+        assert!(out_of_order.is_empty(), "{late} µs late: placed out of the order played: {out_of_order:?}");
+        // Nothing moves later than where it was played, nor earlier than its callback's lateness.
+        for (p, o) in placed.iter().zip(&on_time) {
+            assert!(p.0 <= o.0 && o.0 - p.0 <= late * 48 / 1000 + 1, "{late} µs late: {p:?} against {o:?}");
+        }
+    }
+}
+
+#[test]
+fn a_release_read_by_a_late_callback_does_not_come_before_its_key() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // The key goes down at the end of one callback, its release 0.5 ms later, at the start of
+    // the next one, which runs 3 ms late.
+    feed.set_clock(42_500);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(42_666);
+    st.fill(&mut out, 2);
+    feed.set_clock(43_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(42_666 + 21_333 + 3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at).unwrap();
+    assert!(at(0x80) >= at(0x90), "{rec:?}");
+}
+
+#[test]
+fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let pass = |st: &mut AudioState, from: Samples| {
+        let mut out = vec![0.0f32; 2048];
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.begin_pass();
+        tx.send(Cmd::Play { from, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        feed.receive(0, &[0x90, 60, 100]);
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Recording(false, feed.end_pass())).unwrap();
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        rec.iter().find(|e| e.status == 0x90).map(|e| e.at)
+    };
+    let first = pass(&mut st, 96_000).unwrap();
+    let second = pass(&mut st, 0).unwrap();
+    assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}

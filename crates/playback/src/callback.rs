@@ -171,6 +171,11 @@ pub(crate) struct AudioState {
     /// Times loop recording went back to the start of the loop since the take was last written
     /// to. A short loop goes round several times in one callback.
     midi_wraps: u8,
+    /// The last position written to the take in this pass since the transport started or moved
+    /// (`Samples::MIN`: none). A callback that runs late reads events that are older than it
+    /// thinks by its lateness: they are not written before what an earlier callback wrote
+    /// (`TakeWriter::at`).
+    midi_last: Samples,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
     midi_ended: Option<u64>,
@@ -255,6 +260,7 @@ impl AudioState {
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
             midi_wraps: 0,
+            midi_last: Samples::MIN,
             midi_ended: None,
             midi_stopped: None,
             midi_started: false,
@@ -298,6 +304,7 @@ impl AudioState {
                     // still settled by the capture that ends it (`fill`).
                     if r {
                         self.midi_wraps = 0;
+                        self.midi_last = Samples::MIN;
                     }
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
@@ -340,6 +347,7 @@ impl AudioState {
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
+                    self.midi_last = Samples::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
                     self.pending_len = 0;
@@ -510,6 +518,7 @@ impl AudioState {
         }
         let mut take = TakeWriter {
             feed,
+            last: pass.last,
             pos: pass.pos,
             lag,
             floor: pass.floor,
@@ -604,6 +613,7 @@ impl AudioState {
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
         }
         let heard = take.heard();
+        self.midi_last = take.last;
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
         // again (by its mark in the queue, or by a flag raised while the queue was read) is
         // not news.
@@ -751,6 +761,7 @@ impl AudioState {
             looped: self.looped,
             floor: self.heard_from,
             wraps: self.midi_wraps,
+            last: self.midi_last,
             rate: self.session.sample_rate.as_f64(),
         };
         #[cfg(test)]
@@ -758,7 +769,7 @@ impl AudioState {
             hook();
         }
         let _ = self.capture_midi(callback, age_speed, pass);
-        let owed = self.midi_wraps;
+        let (owed, last) = (self.midi_wraps, self.midi_last);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
             hook();
@@ -778,13 +789,14 @@ impl AudioState {
             // was running) is still that pass here, though it no longer waits to be started.
             // The rounds it still owes are those the first read of the queue left owed: a Play
             // or a new pass read with the end forgets them for what comes next, not for this.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, ..pass };
+            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, last, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
                 feed.capture_done(ended, heard);
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
+            self.midi_last = Samples::MIN;
             drop(quiet);
         }
         self.midi_started = false;
@@ -893,6 +905,10 @@ struct Pass {
     /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
     /// new pass read with the end starts the count anew for the next pass.
     wraps: u8,
+    /// The last position written to the take (`AudioState::midi_last`): for the capture that
+    /// ends the pass, where the first read of the queue left it. A Play or a new pass read with
+    /// the end starts anew for the next pass.
+    last: Samples,
     /// The session's sample rate the pass was rendered at, that ages and the output latency are
     /// counted in: a session at another rate read with the end of the pass is the next one's.
     rate: f64,
@@ -902,6 +918,9 @@ struct Pass {
 /// where loop recording went round.
 struct TakeWriter<'a> {
     feed: &'a midi::MidiFeed,
+    /// The last position written (`Samples::MIN`: none yet in this round of the pass): an entry
+    /// is never placed before it, so the take keeps the order things were played in.
+    last: Samples,
     /// The playhead at the start of this callback.
     pos: Samples,
     /// How far behind `pos` the heard playhead is (see [`AudioState::heard_lag`]).
@@ -968,25 +987,40 @@ impl TakeWriter<'_> {
     /// yet: an entry from then goes to where the transport started (`floor`), so a key played
     /// with the first beat of a pass from stop stays at its start. The take keeps only what is
     /// inside its range: before a punch-in (in the pre-roll) is still outside.
+    ///
+    /// An age is counted up to when the callback runs, and the playhead is where it was when it
+    /// should have run: a callback that runs late finds every event older by its lateness, and
+    /// would place them all that much early, before what the callback ahead of it placed last.
+    /// An entry is never placed before the one written ahead of it, in the same round of the
+    /// pass, so the take keeps the order things were played in.
     fn at(&mut self, age: i64) -> Samples {
         let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag);
         let Some(l) = self.looped else {
-            let at = at.max(self.floor);
+            let at = at.max(self.floor).max(self.last);
             // A pass that is being ended stops at the playhead, and its range ends there: what
             // was played just before the Stop is the last thing inside it, not the first thing
             // outside.
             let ending = self.stopped || self.feed.record_until() != i64::MAX;
-            return if ending { at.min(self.pos.saturating_sub(1)) } else { at };
+            let at = if ending { at.min(self.pos.saturating_sub(1)) } else { at };
+            self.last = at;
+            return at;
         };
         let len = l.len().max(1);
         let back = self.rounds_back(at, l);
+        if self.wraps > back {
+            // A new round starts in the take: its positions start again from the loop start.
+            self.last = Samples::MIN;
+        }
         self.wrapped(self.wraps - back);
         self.wraps = back;
         let at = if back > 0 { at.saturating_add(i64::from(back).saturating_mul(len)).max(l.start) } else { at.max(self.floor) };
         // The playhead stands at the end of the loop until the next block takes it round (and
         // stays there if the pass is stopped first): what is played now is the last thing of
         // this round, not the first of a round that may never start.
-        if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at }
+        let at = if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at };
+        let at = at.max(self.last).min(l.end.saturating_sub(1).max(l.start));
+        self.last = at;
+        at
     }
 
     /// Of the rounds not in the take yet, how many lie between the heard position `at` and now.
@@ -1024,6 +1058,9 @@ impl TakeWriter<'_> {
     /// heard it yet, and what arrives meanwhile still belongs to the round before.
     fn flush(&mut self) -> u8 {
         let owed = self.looped.map_or(0, |l| self.rounds_back(self.pos.saturating_sub(self.lag), l));
+        if self.wraps > owed {
+            self.last = Samples::MIN;
+        }
         self.wrapped(self.wraps - owed);
         self.wraps = owed;
         owed
