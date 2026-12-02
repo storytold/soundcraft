@@ -50,6 +50,12 @@ impl ReportedLatency {
         self.0.store(LOST, Relaxed);
     }
 
+    /// A new stream replaces the lost one on the same player (the idle ASIO recovery): its reports
+    /// count again, from nothing reported.
+    pub fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
+
     /// The last plausible report, or `None` before the stream reported one or after it was lost.
     pub fn get(&self) -> Option<Duration> {
         match self.0.load(Relaxed) {
@@ -700,6 +706,19 @@ mod tests {
         assert_eq!(latency.get(), None, "a dead stream's figures are not shown");
         latency.observe(Some(Duration::from_micros(6750)));
         assert_eq!(latency.get(), None, "a callback after the error does not bring them back");
+    }
+
+    /// The idle ASIO recovery reopens the stream on the same player: once cleared, the new
+    /// stream's reports count again.
+    #[test]
+    fn a_stream_that_replaces_a_lost_one_reports_again() {
+        let latency = ReportedLatency::default();
+        latency.observe(Some(Duration::from_micros(6750)));
+        latency.lose();
+        latency.clear();
+        assert_eq!(latency.get(), None, "nothing reported yet by the new stream");
+        latency.observe(Some(Duration::from_micros(5333)));
+        assert_eq!(latency.get(), Some(Duration::from_micros(5333)));
     }
 
     #[test]
