@@ -41,6 +41,8 @@ impl SoundApp {
             record_start: 0,
             punch: None,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -223,6 +225,11 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        // A device reset is reopened on the next frame (`watch_output`): ask for it now rather
+        // than at the idle repaint up to a second later.
+        if self.reopen_pending.is_some() {
+            ctx.request_repaint();
+        }
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {

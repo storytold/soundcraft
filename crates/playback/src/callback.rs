@@ -10,11 +10,19 @@ use soundcraft_model::TrackKind;
 #[derive(Default)]
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
-    /// The device went away or the stream was invalidated: only a reconnect can restore audio.
+    pub(crate) failed: AtomicBool,
+    /// The device went away or the stream was invalidated: a reconnect restores audio, and with
+    /// `reset` the UI reopens the device itself.
     pub(crate) gone: AtomicBool,
+    /// Set with `gone` when the stream was invalidated on a device that is still present (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request), so the UI
+    /// can reopen it without asking the user.
+    pub(crate) reset: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
+    /// Frames an ASIO output has asked for so far, to tell a clock that stopped keeping time.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) asio_frames: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
@@ -24,6 +32,16 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+}
+
+/// The device cycle an output callback fills: when the callback was called, when its first frame
+/// is heard on the stream clock (see [`AudioState::playback_clock`]), and the frame of its buffer
+/// the part being filled starts at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cycle {
+    pub(crate) at: std::time::Instant,
+    pub(crate) playback_clock: Option<f64>,
+    pub(crate) chunk_offset: usize,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -44,15 +62,14 @@ pub struct AudioHealth {
 
 impl Fault {
     /// What stopped the output, once.
-    pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+    /// `clock` is what the watch on the device's callbacks found, if anything.
+    pub(crate) fn trouble(&self, clock: Option<OutputTrouble>) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
-        } else if self.gone.load(Ordering::Relaxed) {
-            OutputTrouble::Gone
-        } else if stalled {
-            OutputTrouble::Stalled
+        } else if self.gone.load(Ordering::Acquire) {
+            if self.reset.load(Ordering::Relaxed) { OutputTrouble::Reset } else { OutputTrouble::Gone }
         } else {
-            return None;
+            clock?
         };
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
     }
@@ -75,7 +92,9 @@ impl Fault {
     /// as gone; a transient xrun is counted and the stream keeps playing.
     pub(crate) fn note_stream_error(&self, e: &cpal::Error) {
         if devices::stream_lost(e) {
-            self.gone.store(true, Ordering::Relaxed);
+            // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
+            self.reset.store(devices::stream_reset(e), Ordering::Relaxed);
+            self.gone.store(true, Ordering::Release);
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -100,6 +119,24 @@ impl Fault {
             worst_load: f64::from(self.worst_load.swap(0, Ordering::Relaxed)) / 1000.0,
         }
     }
+}
+
+/// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
+/// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn asio_clock_slow(seen: &mut Option<(u64, std::time::Instant)>, frames: u64, now: std::time::Instant, rate: u32, playing: bool) -> bool {
+    if !playing {
+        *seen = None;
+        return false;
+    }
+    let (previous, since) = *seen.get_or_insert((frames, now));
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed < STALL {
+        return false;
+    }
+    *seen = Some((frames, now));
+    // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
+    (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
 }
 
 /// How long a playing output may go without a block before it counts as stalled.
@@ -744,6 +781,14 @@ impl AudioState {
     }
 
     /// Fill an interleaved device buffer.
+    /// [`AudioState::fill`] for the device `cycle` an output callback fills.
+    pub(crate) fn fill_cycle(&mut self, out: &mut [f32], channels: usize, cycle: Cycle) {
+        self.callback_at = Some(cycle.at);
+        self.playback_clock = cycle.playback_clock;
+        self.chunk_offset = cycle.chunk_offset;
+        self.fill(out, channels);
+    }
+
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
