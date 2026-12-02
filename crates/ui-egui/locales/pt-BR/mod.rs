@@ -154,6 +154,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "new" => "novo",
         "New Bus" => "Novo bus",
         "new bus..." => "novo bus...",
+        "new mono bus" => "novo bus mono",
+        "new stereo bus" => "novo bus estéreo",
         "New Configuration…" => "Nova configuração…",
         "New Group…" => "Novo grupo…",
         "New..." => "Novo...",
