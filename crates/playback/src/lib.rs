@@ -517,7 +517,8 @@ impl Player {
         let _ = self.tx.send(Cmd::Play { from, end, looped });
     }
 
-    /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
+    /// Feed live input into the mix for software input monitoring, which Low Latency Monitoring
+    /// never hands to the interface. A `record::Recorder`'s input goes through `set_recorder_input`.
     pub fn set_input(&self, ring: Arc<record::InputRing>) {
         let _ = self.tx.send(Cmd::Input(ring, false));
     }

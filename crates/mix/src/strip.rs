@@ -467,8 +467,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let monitors_input = t.kind == TrackKind::Audio
         && !live.input.is_empty()
         && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording)));
-    // The device mixes its physical input with DAW playback. Suppress only the software copy
-    // of a live input, retaining clip playback when an armed track is in Auto Input playback.
+    // The interface's own monitor mix, where it has one, plays the physical input. Suppress only
+    // the software copy of a live input, retaining clip playback when an armed track is in Auto Input playback.
     let direct_monitor = monitors_input
         && live.direct_monitor_available
         && s.edit.flag("options.low_latency_monitoring")

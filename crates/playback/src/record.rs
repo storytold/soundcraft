@@ -428,7 +428,7 @@ impl Recorder {
         (takes, problem.or(slow))
     }
 
-    /// Whether capture runs on the open ASIO output device, so the interface can monitor it.
+    /// Whether capture runs on the open ASIO output device, so Low Latency Monitoring can leave it to the interface.
     pub fn shares_asio_output(&self) -> bool {
         self.shares_output
     }

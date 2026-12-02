@@ -139,7 +139,7 @@ pub struct MixEngine {
     aux_latency: usize,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
-    /// The current same-device ASIO input can be monitored through external hardware.
+    /// The live input is captured on the running ASIO output device, so Low Latency Monitoring can leave it to the interface.
     pub direct_monitor_available: bool,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
     /// input-monitored MIDI and instrument tracks play it. Keep its capacity; `render` only reads.
