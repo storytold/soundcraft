@@ -17,14 +17,20 @@ use std::time::{Duration, Instant};
 /// A report longer than this is treated as missing: it would come from a mismatched clock.
 const PLAUSIBLE: Duration = Duration::from_secs(1);
 
-/// Stored once the stream is lost: nothing is reported from then on.
-const LOST: u64 = u64::MAX;
+/// Stored once the stream is lost: nothing is reported from then on (the low half of the state).
+const LOST: u64 = u32::MAX as u64;
+
+/// The low half of the state: the report.
+const REPORT: u64 = u32::MAX as u64;
 
 /// The last plausible report of one stream, written by its audio callback and read by the UI.
 #[derive(Debug, Default)]
 pub struct ReportedLatency(
-    /// Nanoseconds + 1; 0 means nothing reported yet, so a zero-latency report stays visible;
-    /// [`LOST`] once the stream failed.
+    /// The stream generation << 32 | the report: nanoseconds + 1 (a report is at most
+    /// [`PLAUSIBLE`], so it fits); 0 means nothing reported yet, so a zero-latency report stays
+    /// visible; [`LOST`] once the stream failed. [`ReportedLatency::clear`] starts a new
+    /// generation, and a lost report from an earlier one is ignored (see
+    /// [`ReportedLatency::lose_from`]).
     AtomicU64,
 );
 
@@ -35,8 +41,8 @@ impl ReportedLatency {
         if let Some(latency) = report.filter(|d| *d <= PLAUSIBLE) {
             let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX).min(LOST - 2);
             let mut seen = self.0.load(Relaxed);
-            while seen != LOST {
-                match self.0.compare_exchange_weak(seen, nanos + 1, Relaxed, Relaxed) {
+            while seen & REPORT != LOST {
+                match self.0.compare_exchange_weak(seen, (seen & !REPORT) | (nanos + 1), Relaxed, Relaxed) {
                     Ok(_) => break,
                     Err(now) => seen = now,
                 }
@@ -47,18 +53,42 @@ impl ReportedLatency {
     /// The stream failed (its error callback said it is gone): its figures are no longer the
     /// device's, so nothing is reported until a new stream replaces it.
     pub fn lose(&self) {
-        self.0.store(LOST, Relaxed);
+        self.lose_from(self.generation());
+    }
+
+    /// The stream of `generation` (see [`ReportedLatency::generation`]) failed. A stream already
+    /// replaced (its error delivered late, after [`ReportedLatency::clear`]) changes nothing.
+    pub fn lose_from(&self, generation: u64) {
+        let mut seen = self.0.load(Relaxed);
+        while seen >> 32 == generation {
+            match self.0.compare_exchange_weak(seen, (seen & !REPORT) | LOST, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+    }
+
+    /// The generation of the stream that reports now: a stream takes it when it is built.
+    pub fn generation(&self) -> u64 {
+        self.0.load(Relaxed) >> 32
     }
 
     /// A new stream replaces the lost one on the same player (the idle ASIO recovery): its reports
-    /// count again, from nothing reported.
+    /// count again, from nothing reported, in a new generation.
     pub fn clear(&self) {
-        self.0.store(0, Relaxed);
+        let mut seen = self.0.load(Relaxed);
+        loop {
+            let next = ((seen >> 32).wrapping_add(1) & REPORT) << 32;
+            match self.0.compare_exchange_weak(seen, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
     }
 
     /// The last plausible report, or `None` before the stream reported one or after it was lost.
     pub fn get(&self) -> Option<Duration> {
-        match self.0.load(Relaxed) {
+        match self.0.load(Relaxed) & REPORT {
             0 | LOST => None,
             v => Some(Duration::from_nanos(v - 1)),
         }
@@ -719,6 +749,23 @@ mod tests {
         assert_eq!(latency.get(), None, "nothing reported yet by the new stream");
         latency.observe(Some(Duration::from_micros(5333)));
         assert_eq!(latency.get(), Some(Duration::from_micros(5333)));
+    }
+
+    /// cpal 0.18.2 does not join the ASIO event timer when a stream is dropped, and asio-sys 0.4.0
+    /// dispatches to a copy of the event callbacks: a retired stream's reset can still reach its
+    /// error callback after the idle recovery reopened. It does not mark the new stream's
+    /// latency lost.
+    #[test]
+    fn a_retired_stream_error_after_the_reopen_changes_nothing() {
+        let latency = ReportedLatency::default();
+        let retired = latency.generation();
+        latency.observe(Some(Duration::from_micros(6750)));
+        latency.clear();
+        latency.observe(Some(Duration::from_micros(5333)));
+        latency.lose_from(retired);
+        assert_eq!(latency.get(), Some(Duration::from_micros(5333)), "the late error is ignored");
+        latency.lose_from(latency.generation());
+        assert_eq!(latency.get(), None, "the new stream's own error still counts");
     }
 
     #[test]

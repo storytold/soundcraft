@@ -99,7 +99,9 @@ pub(crate) mod native {
             release_input();
             drop(self._stream.take());
             // The dropped stream's error callback may have marked the output latency lost; the
-            // reopened stream reports into the same player, so its reports must count again.
+            // reopened stream reports into the same player, so its reports must count again. The
+            // clear starts a new generation: an error of the dropped stream that cpal's event timer
+            // still delivers after the drop is ignored (`ReportedLatency::lose_from`).
             self.shared.output_latency.clear();
             recovery.slow.store(false, Ordering::Relaxed);
             recovery.retry_at = Some(now + Duration::from_secs(3));
