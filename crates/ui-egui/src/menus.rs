@@ -31,6 +31,14 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
+    // The MIDI Editor's view. Its zoom keys act on the editor while the pointer is over it (`shortcuts`).
+    ("ui.midi_view", "Set MIDI Editor View", "", None),
+    ("ui.midi_zoom", "Zoom MIDI Editor", "", None),
+    ("ui.midi_fit", "Fit Clip in MIDI Editor", "", Some("Alt+A")),
+    ("ui.midi_zoom_in", "MIDI Editor Zoom In", "", Some("Cmd+]")),
+    ("ui.midi_zoom_out", "MIDI Editor Zoom Out", "", Some("Cmd+[")),
+    ("ui.midi_zoom_in_vertical", "MIDI Editor Taller Rows", "", Some("Cmd+Alt+]")),
+    ("ui.midi_zoom_out_vertical", "MIDI Editor Shorter Rows", "", Some("Cmd+Alt+[")),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
@@ -636,6 +644,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
+    }
+    if let Some(r) = crate::midi_editor::command(app, id, p) {
+        return Some(r);
     }
     // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.

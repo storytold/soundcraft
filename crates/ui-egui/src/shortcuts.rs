@@ -57,7 +57,15 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. Decided by the command a chord
 /// resolves to, not by its keys.
-const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
+const REPEATING: [&str; 7] = [
+    "view.zoom_in",
+    "view.zoom_out",
+    "view.waveform_zoom",
+    "ui.midi_zoom_in",
+    "ui.midi_zoom_out",
+    "ui.midi_zoom_in_vertical",
+    "ui.midi_zoom_out_vertical",
+];
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
@@ -97,7 +105,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let midi = midi_zoom_target(app);
     for (key, physical, mods, repeat) in events {
+        // Over the MIDI Editor its zoom keys zoom the piano roll instead of the Edit window.
+        if let Some(id) = midi_zoom_key(key, mods, mac).filter(|_| midi) {
+            if !repeat || REPEATING.contains(&id) {
+                let _ = app.run(id, json!({}));
+            }
+            continue;
+        }
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
@@ -337,6 +353,30 @@ fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_js
         }
         _ => None,
     }
+}
+
+/// The MIDI Editor's zoom keys, which [`handle`] runs while the pointer is over the editor: the Edit
+/// window's zoom chords ([`zoom_key`], Zoom In / Out and Fill Window) zoom the piano roll there, and
+/// the waveform zoom's "Cmd+Alt+[ / ]" changes its row height.
+fn midi_zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<&'static str> {
+    let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
+    let into = key == Key::CloseBracket;
+    match key {
+        Key::T | Key::R if plain => Some(if key == Key::T { "ui.midi_zoom_in" } else { "ui.midi_zoom_out" }),
+        Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND, m, mac) => {
+            Some(if into { "ui.midi_zoom_in" } else { "ui.midi_zoom_out" })
+        }
+        Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
+            Some(if into { "ui.midi_zoom_in_vertical" } else { "ui.midi_zoom_out_vertical" })
+        }
+        Key::A if mods_match(Modifiers::ALT, m, mac) => Some("ui.midi_fit"),
+        _ => None,
+    }
+}
+
+/// Whether the zoom keys go to the MIDI Editor: it is in front with a clip, and the pointer is over it.
+fn midi_zoom_target(app: &SoundApp) -> bool {
+    midi_editor_drawn(app) && piano_roll_has_pointer(app) && crate::panels::midi_editor::target_clip(app).is_some()
 }
 
 /// F1–F4 (and Alt+1–4) choose Shuffle, Slip, Spot and Grid; F4 in Grid switches between Absolute and

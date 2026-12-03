@@ -117,6 +117,20 @@ The equivalent `{"action": ...}` form accepts a serialized shared docking action
 this is also the form emitted by the renderer. Protected-canvas and app-specific panel
 rules apply equally to both forms.
 
+### MIDI Editor view
+
+The MIDI Editor's zoom and scroll are UI state of the window, not of the session. These UI commands act on the clip the editor shows (the first selected MIDI clip, else a MIDI clip on a selected MIDI track) and fail when there is none. Each returns the view: `x_zoom` (1 shows the whole clip, 2 half of it), `max_x_zoom` (a quarter note 2048 points wide), `row_height` in points (4–40), `left_tick` (the first tick on screen, from the clip's start), `scroll` (points down from pitch 127's row) and `top_pitch`. Numbers must be finite, and factors and sizes positive; otherwise the command fails and the view is unchanged. Values out of range are clamped.
+
+| Command | Params |
+|---|---|
+| `ui.midi_view` | `{x_zoom?, row_height?, left_tick?, scroll?, top_pitch?}`; a new zoom keeps the middle of the view in place; with no params it only reports the view |
+| `ui.midi_zoom` | `{x?: factor, y?: factor, anchor_px?, anchor_y_px?}`; a factor above 1 zooms in (taller rows for `y`), around the point that many points from the roll's left and top edges (the middle by default) |
+| `ui.midi_fit` | `{}`: show the whole clip, with the rows centred on its notes |
+| `ui.midi_zoom_in`, `ui.midi_zoom_out` | `{}`: zoom time in or out by 2 |
+| `ui.midi_zoom_in_vertical`, `ui.midi_zoom_out_vertical` | `{}`: make the rows taller or shorter by a quarter |
+
+With the pointer over the MIDI Editor, the Edit window's zoom keys zoom it instead: Cmd+] / Cmd+[ and T / R zoom time, Cmd+Alt+] / Cmd+Alt+[ change the row height, and Alt+A fits the clip (Ctrl for Cmd off macOS). Over the roll, Cmd/Ctrl+wheel and pinch zoom time and Alt+wheel zooms pitch, both around the pointer; Shift+wheel or a sideways swipe moves along the clip. The editor also has a vertical zoom slider right of the roll, and a time scroll bar and horizontal zoom slider under the velocity lane.
+
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.

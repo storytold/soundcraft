@@ -1209,6 +1209,11 @@ automation	trim	微调
 	Type	类型
 	Unfreeze	解冻
 	Vel +10	力度 +10
+	Fit	适配
+	Show the whole clip	显示整个片段
+	Horizontal zoom	水平缩放
+	Vertical zoom	垂直缩放
+	Time scroll	时间轴滚动
 	Vel −10	力度 −10
 	Waveform zoom in (Cmd+Alt+])	波形放大 (Cmd+Alt+])
 	Zoom Toggle (E)	缩放切换 (E)
