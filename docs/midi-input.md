@@ -80,6 +80,11 @@ pressed before a punch range (during the pre-roll) and still held when it starts
 from the start of the range.
 One **Undo** removes the take.
 
+While the pass records, each of those tracks shows a record clip that grows with the playhead,
+with the notes played so far drawn in it as the take will hold them; a key still held reaches the
+playhead. In Loop Record the clip covers the loop once it has gone round, with the notes of every
+round. Nothing is in the session until the pass stops.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
 

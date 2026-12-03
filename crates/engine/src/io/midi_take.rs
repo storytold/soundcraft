@@ -219,6 +219,14 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
     seq
 }
 
+/// What the track with the MIDI input `route` gets of `events` when a pass over `range` that ran
+/// as `pass` says ends now: the clip's content as [`add_midi_recording_from`] makes it. For
+/// showing a pass while it records; nothing changes in the session. A key still down ends where
+/// [`MidiPass::Loop`] says the pass stopped, or at the end of `range`.
+pub fn midi_take_preview(s: &Session, route: &Route, range: Range, pass: MidiPass, events: &[MidiTakeEvent], devices: &[String]) -> Sequence {
+    midi_take_sequence(s, &MidiInput::of(route), range, pass, events, devices)
+}
+
 /// Follow the keys pressed and released before a record range starts, in `down` (as the take
 /// builder keeps them: start tick, velocity, round, the sample the key was pressed at, which for
 /// these keys alone is before `start`). A key still down when the range starts goes on from its

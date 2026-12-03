@@ -147,6 +147,27 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     }
 }
 
+/// The MIDI a record pass has recorded on `track` so far, while it records: the record clip it
+/// will make, from the start of its range to the playhead (the whole loop once loop recording
+/// went round), with the notes played into it; a key still down reaches the playhead. Drawn for
+/// every track that records MIDI in the pass, also before anything arrived. Nothing is in the
+/// session until the pass stops.
+pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
+    let live = &app.midi_preview;
+    let Some((_, sequence)) = live.tracks.iter().find(|(id, _)| *id == track.id) else { return };
+    if live.shown.is_empty() {
+        return;
+    }
+    let r = Rect::from_min_max(pos2(x_of(s, tl, live.shown.start), lane.min.y + 1.0), pos2(x_of(s, tl, live.shown.end), lane.max.y - 1.0));
+    let t = Tokens::current();
+    let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
+    painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
+    if track.view != "blocks" {
+        let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl };
+        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), sequence, wave, false);
+    }
+}
+
 /// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
 fn grid_veil(line: Color32, bg: Color32) -> Color32 {
     let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
@@ -274,33 +295,48 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         }
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
-            let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-            let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
-            let span = f32::from(hi.saturating_sub(lo).max(1));
-            let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
-            let p = painter.with_clip_rect(vis);
-            for n in &sequence.notes {
-                let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
-                let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(clip.end());
-                let nx0 = x_of(s, tl, a);
-                let nx1 = x_of(s, tl, b).max(nx0 + 2.0);
-                if nx1 < vis.min.x || nx0 > vis.max.x {
-                    continue;
-                }
-                let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / span) * (body_r.height() - 6.0);
-                let nh = ((body_r.height() - 6.0) / span).clamp(1.5, 6.0);
-                let vcol = if crate::theme::is_light() {
-                    Color32::from_rgb(20, 20 + n.velocity, 40)
-                } else {
-                    wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
-                };
-                p.rect_filled(
-                    Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
-                    1.0,
-                    if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
-                );
-            }
+            let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl };
+            draw_midi_notes(canvas, body_r, clip.range(), sequence, wave, selected);
         }
+    }
+}
+
+/// The notes of `sequence`, placed from `span.start` and cut off at its end, across `body_r` from
+/// the lowest pitch to the highest. Only those in the painter's clip rectangle are drawn.
+fn draw_midi_notes(
+    canvas: crate::waveform::Canvas<'_>,
+    body_r: Rect,
+    span: Range,
+    sequence: &soundcraft_midi::Sequence,
+    wave: Color32,
+    selected: bool,
+) {
+    let crate::waveform::Canvas { painter: p, s, tl } = canvas;
+    let vis = p.clip_rect();
+    let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+    let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
+    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
+    for n in &sequence.notes {
+        let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
+        let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(span.end);
+        let nx0 = x_of(s, tl, a);
+        let nx1 = x_of(s, tl, b).max(nx0 + 2.0);
+        if nx1 < vis.min.x || nx0 > vis.max.x {
+            continue;
+        }
+        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
+        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let vcol = if crate::theme::is_light() {
+            Color32::from_rgb(20, 20 + n.velocity, 40)
+        } else {
+            wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
+        };
+        p.rect_filled(
+            Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
+            1.0,
+            if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
+        );
     }
 }
 
