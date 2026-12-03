@@ -588,11 +588,12 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
-    bounce_stems_with(e, dir, r, opts, false)
+    bounce_stems_with(e, dir, r, opts, false, None)
 }
 
-/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Vec<String>> {
+/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. When `only`
+/// names tracks, the other tracks are left out.
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool, only: Option<&[TrackId]>) -> Result<Vec<String>> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
@@ -603,7 +604,12 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
+        .filter(|t| {
+            matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi)
+                && !t.inactive
+                && !t.mixer.mute
+                && only.is_none_or(|ids| ids.contains(&t.id))
+        })
         .map(|t| (t.id, t.name.clone()))
         .collect();
     for (id, name) in stems {
