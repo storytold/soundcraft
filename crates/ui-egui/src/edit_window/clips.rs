@@ -148,10 +148,10 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
 }
 
 /// The MIDI a record pass has recorded on `track` so far, while it records: the record clip it
-/// will make, from the start of its range to the playhead (the whole loop once loop recording
-/// went round), with the notes played into it; a key still down reaches the playhead. Drawn for
-/// every track that records MIDI in the pass, also before anything arrived. Nothing is in the
-/// session until the pass stops.
+/// will make, from where the pass started recording in its range (the record start, or the
+/// punch-in) to the playhead (the whole loop once the loop went round), with the notes played
+/// into it; a key still down reaches the playhead. Drawn for every track that records MIDI in the
+/// pass, also before anything arrived. Nothing is in the session until the pass stops.
 pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let live = &app.midi_preview;
     let Some((_, sequence)) = live.tracks.iter().find(|(id, _)| *id == track.id) else { return };

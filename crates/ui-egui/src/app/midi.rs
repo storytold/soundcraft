@@ -17,9 +17,10 @@ pub(crate) struct MidiPreview {
     pub(crate) start: Samples,
     /// The notes so far of each track that records MIDI in this pass.
     pub(crate) tracks: Vec<(TrackId, Sequence)>,
-    /// What `tracks` were worked out from: the number of entries, the take's range and the pass.
-    /// They are worked out again only when one of these changes.
-    made_from: Option<(usize, Range, MidiPass)>,
+    /// What `tracks` were worked out from: the number of entries, the take's range, the pass and
+    /// the session's revision (the MIDI Input Filter can change while the pass records). They are
+    /// worked out again only when one of these changes.
+    made_from: Option<(usize, Range, MidiPass, u64)>,
     /// The loop went round at least once (a loop pass then covers the whole loop).
     wrapped: bool,
 }
@@ -131,8 +132,8 @@ impl SoundApp {
     /// Work out what the record pass under way has recorded so far on each track that records
     /// MIDI, as the take will hold it if the pass stops now (Reference Guide p.825: "Newly
     /// recorded MIDI data appears as a clip in the record track"). Called every frame; the notes
-    /// are worked out again only when something new arrived (and, in a loop pass, as the
-    /// playhead moves: keys still down end there).
+    /// are worked out again only when something new arrived or the session changed (the MIDI
+    /// Input Filter), and, in a loop pass, as the playhead moves: keys still down end there.
     pub(crate) fn update_midi_preview(&mut self) {
         if !self.engine.transport.recording || self.midi_take_inputs.is_empty() {
             if self.midi_preview.made_from.is_some() || !self.midi_preview.tracks.is_empty() {
@@ -142,7 +143,7 @@ impl SoundApp {
         }
         let now = self.position();
         let (range, pass) = self.live_midi_span(now);
-        let made_from = (self.midi_take.len(), range, pass);
+        let made_from = (self.midi_take.len(), range, pass, self.engine.revision);
         if self.midi_preview.made_from != Some(made_from) {
             let events = take_events(&self.midi_take);
             let devices = self.midi_inputs.as_ref().map(|m| feed_devices(m.feed())).unwrap_or_default();
@@ -155,10 +156,15 @@ impl SoundApp {
             let wrapped = events.iter().any(|e| e.status == MidiTakeEvent::WRAP);
             self.midi_preview = MidiPreview { shown: Range::default(), start: range.start, tracks, made_from: Some(made_from), wrapped };
         }
-        // A loop pass covers the whole loop once it went round; otherwise the clip reaches the
-        // playhead.
-        let end = if self.midi_preview.wrapped { range.end } else { now.clamp(range.start, range.end) };
-        self.midi_preview.shown = Range::new(range.start, end);
+        // A loop pass covers the whole loop once it went round; until then the clip runs from
+        // where the pass started recording (a punch-in while a loop plays starts inside the
+        // loop) to the playhead.
+        self.midi_preview.shown = if self.midi_preview.wrapped {
+            range
+        } else {
+            let end = now.clamp(range.start, range.end);
+            Range::new(self.record_start.clamp(range.start, end), end)
+        };
     }
 
     /// The range the take of the pass under way is built over, and how the pass runs, as at Stop
@@ -405,6 +411,47 @@ mod tests {
         let seq = preview(&app, all);
         let playhead_tick = app.engine.session().tempo.samples_to_ticks(now, app.engine.session().sample_rate);
         assert_eq!(notes(&seq), [(60, 0, playhead_tick), (60, 960, 3840 - 960)]);
+    }
+
+    #[test]
+    fn a_pass_punched_in_while_a_loop_plays_shows_its_first_round_from_the_punch_in() {
+        let (mut app, _, _) = midi_recording_app();
+        // The loop 0..96 000 plays; Record at 72 000 (1.5 s in).
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        app.play_from_selection();
+        app.handle_transport(1.5);
+        assert_eq!(app.position(), 72_000);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.handle_transport(0.25);
+        app.update_midi_preview();
+        let now = app.position();
+        assert!(now > 72_000);
+        assert_eq!(app.midi_preview.shown, Range::new(72_000, now), "nothing before the punch-in was recorded");
+        assert_eq!(app.midi_preview.start, 0, "the notes are placed from the start of the loop");
+        // Once the loop went round the clip covers the loop.
+        app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
+        app.update_midi_preview();
+        assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
+    }
+
+    #[test]
+    fn the_preview_follows_a_change_of_the_midi_input_filter_while_the_pass_records() {
+        let (mut app, all, _) = midi_recording_app();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        app.handle_transport(0.5);
+        app.midi_take.extend([key(12_000, 0, 0x90, 60), key(18_000, 0, 0x80, 60)]);
+        app.update_midi_preview();
+        assert_eq!(notes(&preview(&app, all)).len(), 1);
+        // Notes are filtered out while the pass records, with nothing new played: the take would
+        // not hold the note, so neither does the preview.
+        app.run("setup.midi_input_filter", json!({"filter": ["notes"]})).unwrap();
+        assert!(app.engine.transport.recording);
+        app.update_midi_preview();
+        assert!(notes(&preview(&app, all)).is_empty());
     }
 
     #[test]
