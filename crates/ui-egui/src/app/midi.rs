@@ -18,8 +18,9 @@ pub(crate) struct MidiPreview {
     /// The notes so far of each track that records MIDI in this pass.
     pub(crate) tracks: Vec<(TrackId, Sequence)>,
     /// What `tracks` were worked out from: the number of entries, the take's range, the pass and
-    /// the session's revision (the MIDI Input Filter can change while the pass records). They are
-    /// worked out again only when one of these changes.
+    /// the engine's revision, which every session change bumps (the MIDI Input Filter, for one,
+    /// can change while the pass records). They are worked out again only when one of these
+    /// changes.
     made_from: Option<(usize, Range, MidiPass, u64)>,
     /// The loop went round at least once (a loop pass then covers the whole loop).
     wrapped: bool,
@@ -132,8 +133,8 @@ impl SoundApp {
     /// Work out what the record pass under way has recorded so far on each track that records
     /// MIDI, as the take will hold it if the pass stops now (Reference Guide p.825: "Newly
     /// recorded MIDI data appears as a clip in the record track"). Called every frame; the notes
-    /// are worked out again only when something new arrived or the session changed (the MIDI
-    /// Input Filter), and, in a loop pass, as the playhead moves: keys still down end there.
+    /// are worked out again only when something new arrived or the session changed (such as the
+    /// MIDI Input Filter), and, in a loop pass, as the playhead moves: keys still down end there.
     pub(crate) fn update_midi_preview(&mut self) {
         if !self.engine.transport.recording || self.midi_take_inputs.is_empty() {
             if self.midi_preview.made_from.is_some() || !self.midi_preview.tracks.is_empty() {
