@@ -13,6 +13,7 @@
     <Property Id="ARPURLINFOABOUT" Value="https://getartcraft.com/apps/soundcraft" />
     <Property Id="ARPURLUPDATEINFO" Value="https://getartcraft.com/apps/soundcraft" />
     <Property Id="ARPHELPLINK" Value="https://discord.gg/artcraft" />
+    <SetProperty Id="ARPINSTALLLOCATION" Action="CraftRegisterInstallLocation" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="CraftSuiteFolder" Name="ArtCraft">
