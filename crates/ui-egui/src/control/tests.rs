@@ -929,3 +929,38 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+/// A graphics restart fails input requests bound to the dead window instead of replaying their
+/// events into the replacement one.
+#[test]
+fn a_graphics_restart_cancels_window_bound_input() {
+    let mut a = app();
+    let (tx, rx) = channel();
+    queue_synthetic(
+        &mut a,
+        tx,
+        json!({"ok": true}),
+        [
+            egui::Event::PointerMoved(pos2(20.0, 20.0)),
+            egui::Event::PointerButton {
+                pos: pos2(20.0, 20.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(gesture_pending(&a));
+    a.fonts_ready = true;
+    a.fonts_installed = true;
+
+    let _ = a.prepare_graphics_restart();
+
+    assert!(!gesture_pending(&a));
+    assert!(a.synthetic.is_empty() && a.synthetic_batch.is_none() && a.gesture.is_none());
+    assert!(!a.fonts_ready && !a.fonts_installed, "the replacement context must install its fonts again");
+    let v = rx.try_recv().expect("the client is told its request did not run");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap_or_default().contains("graphics device loss"), "{v}");
+}

@@ -506,18 +506,32 @@ fn relaunch_arguments(arguments: &[OsString], autosave_dir: Option<&std::path::P
     out
 }
 
+/// The replacement process's full arguments. A Nightly profile header must stay first in the
+/// process command line; the internal recovery flags are application arguments after its `--`.
+fn recovery_process_arguments(
+    profile_root: Option<&std::path::Path>,
+    arguments: &[OsString],
+    autosave_dir: Option<&std::path::Path>,
+) -> Vec<OsString> {
+    let args = relaunch_arguments(arguments, autosave_dir);
+    match profile_root {
+        Some(root) => craft_nightly::launch_arguments(root, &args),
+        None => args,
+    }
+}
+
 /// Start the process fallback for a graphics device this process could not recreate.
 fn relaunch_after_gpu_loss(arguments: &[OsString], autosave_dir: Option<&std::path::Path>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("the current executable is unavailable: {error}"))?;
-    let args = relaunch_arguments(arguments, autosave_dir);
+    let args = recovery_process_arguments(launch_profile::current().root(), arguments, autosave_dir);
     std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|error| format!("the replacement process could not be started: {error}"))
 }
 
 fn main() -> eframe::Result {
-    // Keep the untouched process command line for the one graphics-recovery process fallback;
-    // `prepare_launch` below consumes its own copy.
-    let process_arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let Some(arguments) = prepare_launch() else { return Ok(()) };
+    // Keep the application arguments, without the Nightly launch-profile header, for the one
+    // graphics-recovery process fallback. That header is reconstructed around them when needed.
+    let recovery_arguments = arguments.clone();
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
     soundcraft_ui_egui::set_build_version(env!("SOUNDCRAFT_BUILT_VERSION").to_owned());
     // Windows: the update helper is a copy of this program started with `--finish-update`.
@@ -587,13 +601,10 @@ fn main() -> eframe::Result {
 
     let startup = Rc::new(RefCell::new(Some(Startup { engine, prefs, files, no_audio, control_port, recover_autosave: launch.gpu_recover })));
     let shared_app: SharedApp = Rc::new(RefCell::new(None));
-    // The first eframe run makes its context from eframe storage. Later runs pass that same context
-    // back in: the control server and the craft-ui runtime are bound to it, while the wgpu painter
-    // and device are recreated underneath it.
-    let shared_context: Rc<RefCell<Option<egui::Context>>> = Rc::new(RefCell::new(None));
-    // The runtime can be installed on the reused egui context only once; the recreated window keeps
-    // using that first installation.
-    let runtime_installed = Rc::new(Cell::new(false));
+    // Every window gets a fresh egui context: texture deltas already consumed by the dead painter
+    // cannot be replayed into the replacement one. The long-lived control server is instead pointed
+    // at each new context, and the craft-ui runtime is installed on it again.
+    let control_repaint = control_server::RepaintTarget::default();
     // A diagnostic loss is one shot: without it, every recreated window would immediately fail again
     // and a basic recovery check would exercise only the give-up path.
     let simulation_armed = Rc::new(Cell::new(true));
@@ -607,24 +618,19 @@ fn main() -> eframe::Result {
         let created_in_callback = creation_complete.clone();
         let startup_in_callback = startup.clone();
         let shared_in_callback = shared_app.clone();
-        let context_in_callback = shared_context.clone();
+        let control_repaint_in_callback = control_repaint.clone();
         let env_in_callback = env.clone();
         let watch_in_callback = watch.clone();
-        let runtime_installed_in_callback = runtime_installed.clone();
         let simulation_in_callback = simulation_armed.clone();
         #[cfg(target_os = "macos")]
         let nightly_in_callback = nightly_session.clone();
         let notice_in_callback = unclean_notice_shown.clone();
-        let egui_context = shared_context.borrow().clone();
-        let run = eframe::run_native_ext(
+        let run = eframe::run_native(
             os_window::name_for(os_window::identity()),
             options,
-            egui_context,
             Box::new(move |cc| {
-                if !runtime_installed_in_callback.get() {
-                    soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-                    runtime_installed_in_callback.set(true);
-                }
+                soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+                control_repaint_in_callback.replace(&cc.egui_ctx);
                 if let Some(render_state) = cc.wgpu_render_state.as_ref() {
                     watch_in_callback.install(&render_state.device, cc.egui_ctx.clone());
                 }
@@ -635,8 +641,6 @@ fn main() -> eframe::Result {
                         watch_in_callback.simulate_after(std::time::Duration::from_secs_f64(seconds), cc.egui_ctx.clone());
                     }
                 }
-                *context_in_callback.borrow_mut() = Some(cc.egui_ctx.clone());
-
                 if shared_in_callback.borrow().is_none() {
                     let Some(start) = startup_in_callback.borrow_mut().take() else {
                         return Err(Box::new(std::io::Error::other("the SoundCraft session startup state was already consumed")));
@@ -657,7 +661,7 @@ fn main() -> eframe::Result {
                     app.ui = start.prefs;
                     // The Nightly window has no control server: no inherited port, no stable token file.
                     if let Some(port) = start.control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                        let rx = control_server::start(port, cc.egui_ctx.clone());
+                        let rx = control_server::start(port, control_repaint_in_callback.clone());
                         app = app.with_control(rx);
                     }
                     if previous_nightly_unclean || session_health_warning {
@@ -681,8 +685,11 @@ fn main() -> eframe::Result {
                         dialogs::open_path(&mut app, f);
                     }
                     if let Some(dir) = &start.recover_autosave {
-                        if let Some(left) = app.leftovers.iter().find(|left| &left.dir == dir).cloned() {
-                            app.recover(&left);
+                        if let Some(index) = app.leftovers.iter().position(|left| &left.dir == dir) {
+                            let left = app.leftovers[index].clone();
+                            if app.recover(&left) {
+                                app.leftovers.retain(|other| other != &left);
+                            }
                         } else {
                             log::warn!("graphics-recovery autosave is not recoverable: {}", dir.display());
                         }
@@ -735,7 +742,7 @@ fn main() -> eframe::Result {
                         &shared_app,
                         &env,
                         logger,
-                        &process_arguments,
+                        &recovery_arguments,
                         watch.autosave_dir().as_deref(),
                         RECOVERY_RELAUNCH_FAILED,
                     );
@@ -753,7 +760,7 @@ fn main() -> eframe::Result {
                         &shared_app,
                         &env,
                         logger,
-                        &process_arguments,
+                        &recovery_arguments,
                         watch.autosave_dir().as_deref(),
                         RECOVERY_RELAUNCH_FAILED,
                     );
@@ -780,7 +787,7 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{relaunch_arguments, set_title};
+    use super::{recovery_process_arguments, relaunch_arguments, set_title};
     use std::ffi::OsString;
     use std::path::Path;
 
@@ -801,6 +808,22 @@ mod tests {
         let positional = text.iter().position(|arg| arg.as_ref() == "--");
         assert!(internal < positional, "internal flags must come before the positional separator: {text:?}");
         assert!(text.contains(&"--demo".into()) && text.contains(&"4444".into()));
+    }
+
+    #[test]
+    fn a_nightly_relaunch_keeps_its_profile_header_first() {
+        let args = ["--demo", "song.scraft"].into_iter().map(OsString::from).collect::<Vec<_>>();
+        let out = recovery_process_arguments(Some(Path::new("nightly profile")), &args, Some(Path::new("autosave dir")));
+        let text = out.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+        assert_eq!(
+            text[..5],
+            ["--launch-profile", "nightly-v1", "--profile-root", "nightly profile", "--"],
+            "the launcher protocol only parses its header at the front: {text:?}"
+        );
+        let internal = text.iter().position(|arg| arg.as_ref() == "--gpu-restarted");
+        let separator = text.iter().position(|arg| arg.as_ref() == "--");
+        assert!(matches!((separator, internal), (Some(separator), Some(internal)) if internal > separator), "{text:?}");
+        assert!(text.windows(2).any(|pair| pair == ["--gpu-recover", "autosave dir"]), "{text:?}");
     }
 
     #[test]
