@@ -32,7 +32,6 @@ mod switch;
 use env::Env;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
-use std::sync::Arc;
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
 
@@ -385,16 +384,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-            // Where the input is the output's device on ASIO or Core Audio, it opens before the
-            // output (see `SoundApp::open_audio_devices`); otherwise on the first record or monitor.
-            let (player, input) = if no_audio {
-                (None, None)
-            } else {
-                let (player, input) = SoundApp::open_audio_devices(Arc::new(engine.session().clone()), &prefs.audio);
-                (Some(player), input)
-            };
-            let mut app = SoundApp::new(engine, player, services());
-            app.set_audio_input(input);
+            let mut app = SoundApp::new(engine, None, services());
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
             app.set_system_fonts(env.system_fonts());
@@ -403,6 +393,12 @@ fn main() -> eframe::Result {
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
             app.extra.ui_scale = prefs.ui_scale;
             app.ui = prefs;
+            // The saved devices: where the input is the output's device on ASIO or Core Audio, it
+            // opens before the output, otherwise on the first record or monitor; a saved device that
+            // is not connected is waited for, not replaced (see `SoundApp::open_audio_at_launch`).
+            if !no_audio {
+                app.open_audio_at_launch();
+            }
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
                 let rx = control_server::start(port, cc.egui_ctx.clone());

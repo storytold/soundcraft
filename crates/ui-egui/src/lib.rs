@@ -358,6 +358,9 @@ pub struct SoundApp {
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
+    /// Whether the device reset waiting for its reopen stopped a recording or playback (recording,
+    /// playing): said again if the reopen finds the device gone (`SoundApp::wait_for_device`).
+    reset_stopped: Option<(bool, bool)>,
     /// The device problem the status line shows, if it still does, and the side it is about: it
     /// goes once that side opens again (see `SoundApp::device_back`).
     device_problem: Option<(String, DeviceSide)>,
@@ -366,6 +369,12 @@ pub struct SoundApp {
     input_problem: Option<String>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
+    /// The chosen device that went away, looked for until it is back (see
+    /// `SoundApp::wait_for_device`).
+    awaiting: Option<app::AwaitDevice>,
+    /// Which of the chosen audio system and devices is missing now
+    /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
+    find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

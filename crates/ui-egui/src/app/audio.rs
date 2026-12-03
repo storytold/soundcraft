@@ -27,7 +27,7 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play();
         }
-        self.reopen_audio();
+        self.reopen_audio(false);
         Ok(())
     }
 
@@ -42,6 +42,33 @@ impl SoundApp {
         audio: &soundcraft_playback::AudioConfig,
     ) -> (Player, Option<soundcraft_playback::record::Recorder>) {
         Player::with_input(session, audio)
+    }
+
+    /// Open the audio devices of `ui.audio` at launch, input first where it can (see
+    /// [`Self::open_audio_devices`]). A device or audio system the user chose that is not there is
+    /// not replaced: Pro Tools, when "the previously selected Playback Engine is unavailable",
+    /// prompts the user "to select a new Playback Engine the next time you launch" (Reference Guide
+    /// p. 107) rather than choosing one. SoundCraft keeps the choice, runs the silent clock, says on
+    /// the status line that the device is not connected and where to choose another, and opens it by
+    /// itself once it is connected (`watch_device_return`), with no step for the user. Without this, on
+    /// Windows with the UFX unplugged before launch, the launch opened ASIO4ALL in its place and stayed
+    /// there until a reset of ASIO4ALL happened to bring the reopen that waits for the UFX.
+    pub fn open_audio_at_launch(&mut self) {
+        if let Some(missing) = (self.find_missing)(&self.ui.audio) {
+            self.wait_for_device(missing.clone(), 0);
+            self.show_device_problem(
+                crate::localized_format!(
+                    "Audio device “{name}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine.",
+                    name = missing
+                ),
+                Side::Output,
+            );
+            return;
+        }
+        let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
+        self.opened_at = Some(self.clock_now());
+        self.player = Some(player);
+        self.recorder = input;
     }
 
     /// Adopt an input opened with the output at startup (see [`Self::open_audio_devices`]).
@@ -100,6 +127,7 @@ impl SoundApp {
         if self.reopen_if_pending() {
             return;
         }
+        self.watch_device_return();
         let takes_input = self.takes_input();
         if let Some(p) = &mut self.player {
             let outcome = p.recover_idle_asio(
@@ -139,23 +167,31 @@ impl SoundApp {
         }
         let Some(trouble) = p.trouble() else { return };
         let (name, rate) = (p.device_name.clone(), p.device_rate);
+        self.output_trouble(trouble, name, rate);
+    }
+
+    /// Act on the output's `trouble` on device `name` (at `rate`), reported once (see
+    /// `watch_output`), and say so on the status line. A device that stopped providing audio (its
+    /// callbacks stopped or ran far too slow, or it went away while the transport ran) is kept and
+    /// reopened when it runs again (`stop_and_watch`); a take in progress is kept up to there.
+    fn output_trouble(&mut self, trouble: OutputTrouble, name: String, rate: u32) {
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
-                crate::localization::text("Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft."),
+                "Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft.",
             ),
-            OutputTrouble::Gone => (
+            // Reported while stopped, a device that went away keeps the earlier path: on ASIO the
+            // idle recovery (`recover_idle_asio`) reopens it, and ASIO4ALL with the Model 12
+            // unplugged while stopped came back by itself that way (Windows).
+            OutputTrouble::Gone if !(self.engine.transport.recording || self.engine.transport.playing) => (
                 format!("“{}” {}", name, crate::localization::text("is unavailable")),
-                crate::localization::text("Check the audio device, then use Reconnect audio device in Setup › Playback Engine."),
+                "Check the audio device, then use Reconnect audio device in Setup › Playback Engine.",
             ),
-            OutputTrouble::Stalled => (
-                format!("“{}” {}", name, crate::localization::text("stopped asking for audio")),
-                crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
-            ),
-            OutputTrouble::ClockTooSlow => (
-                format!("“{}” {}", name, crate::localization::text("stopped providing audio at its configured rate")),
-                crate::localization::text("Check the audio device, then use Reconnect audio device in Setup › Playback Engine."),
-            ),
+            OutputTrouble::Gone => (format!("“{}” {}", name, crate::localization::text("is unavailable")), BACK_WHEN_BACK),
+            OutputTrouble::Stalled => (format!("“{}” {}", name, crate::localization::text("stopped asking for audio")), BACK_WHEN_BACK),
+            OutputTrouble::ClockTooSlow => {
+                (format!("“{}” {}", name, crate::localization::text("stopped providing audio at its configured rate")), BACK_WHEN_BACK)
+            }
             OutputTrouble::Reset => {
                 let cause = format!("“{}” {}", name, crate::localization::text("asked to be reopened"));
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
@@ -166,27 +202,24 @@ impl SoundApp {
             }
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        let watched = then == BACK_WHEN_BACK;
         // Reported once per event (`Player::trouble`), so this is no spam.
         log::warn!(
             "audio output trouble: {trouble:?} on “{name}” at {rate} Hz while {}: {cause}{}",
             doing(recording, playing),
-            if trouble == OutputTrouble::ClockTooSlow {
-                " (under half the device rate's frames in 2 s; the input closes until Reconnect)"
-            } else {
-                ""
-            }
+            if trouble == OutputTrouble::ClockTooSlow { " (under half the device rate's frames in 2 s)" } else { "" }
         );
         if recording || playing {
             self.stop_play();
         }
-        if trouble == OutputTrouble::ClockTooSlow {
-            // The input shares the failed driver: it reopens with Reconnect, not on its own, and
-            // a take in its tail gets nothing more from it.
-            self.end_take_tail();
-            self.recorder = None;
-            self.recorder_failed = true;
+        let status = output_status(recording, playing, &cause, crate::localization::text(then));
+        if watched {
+            // The input shares the failed device (ASIO: its driver): both close, the choice stays,
+            // and the device is tried again until it runs.
+            self.stop_and_watch(name, status);
+        } else {
+            self.show_device_problem(status, Side::Output);
         }
-        self.show_device_problem(output_status(recording, playing, &cause, then), Side::Output);
     }
 
     /// Whether a take still records from the input: while recording, and through a punch's tail
@@ -200,7 +233,11 @@ impl SoundApp {
     /// with the output (WASAPI, or input and output on two devices): it was open before the reset.
     pub(super) fn reopen_if_pending(&mut self) -> bool {
         let Some((cause, input)) = self.reopen_pending.take() else { return false };
-        self.reopen_devices();
+        self.reopen_devices(true);
+        // The chosen device is gone: the status line already says it is waited for.
+        if self.awaiting.is_some() {
+            return true;
+        }
         let silent = self.player.as_ref().is_none_or(|p| p.silent);
         if input && !silent && self.recorder.is_none() {
             self.ensure_input();
@@ -271,7 +308,10 @@ impl SoundApp {
         let now = self.clock_now();
         let after_own_open = follows_own_open(self.opened_at, self.reset_since_open, now);
         self.reset_since_open = true;
-        if self.is_playing() || self.engine.transport.recording {
+        let (recording, playing) = (self.engine.transport.recording, self.is_playing());
+        if recording || playing {
+            // Said again if the reopen finds the device gone (`wait_for_device`).
+            self.reset_stopped = Some((recording, playing));
             self.stop_play();
         }
         // The take still taking in its tail keeps what the input gave it before the reset. An
@@ -388,44 +428,63 @@ impl SoundApp {
         let cfg = self.ui.audio.clone();
         self.signal.user_open(&cfg);
         self.auto_reopens.clear();
-        self.reopen_devices();
+        self.reopen_devices(false);
     }
 
-    /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
-    /// after a device reset.
-    fn reopen_devices(&mut self) {
+    /// Reopen the audio devices, keeping a take in progress: Reconnect, and (`automatic`) the
+    /// reopen after a device reset, a rate fallback, or a chosen device's return.
+    fn reopen_devices(&mut self, automatic: bool) {
         // A reopen pending after a device reset is done now.
         self.reopen_pending = None;
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play();
         }
         self.settle_take_tail();
-        self.reopen_audio();
+        self.reopen_audio(automatic);
     }
 
     /// Close the open audio devices and open those of `ui.audio`, input first (see
     /// [`Self::open_audio_devices`]), keeping the transport position: Apply, Reconnect, and the
-    /// automatic reopen after a device reset all come here.
-    fn reopen_audio(&mut self) {
-        let at = self.position();
-        // Keep what open plugin editors changed: the plugins go with the old player.
-        self.capture_plugin_states();
-        // The device opened here replaces one a device reset would have reopened.
-        self.reopen_pending = None;
-        // Drop the old player and input, with all their streams, before the devices open again:
-        // the new input is then the first stream the driver calls back, and an ASIO driver is
-        // loaded once per process, so dropping an old stream after the new ones opened would stop
-        // them too (or reuse a disconnected driver instance). Its plugin editors go with it and are
-        // closed here, on the main thread, or they would stay on screen orphaned.
-        if let Some(p) = self.player.take() {
-            p.stop();
-            p.close_editors();
-            drop(p);
-        }
-        self.recorder = None;
-        self.recorder_failed = false;
+    /// automatic reopens all come here.
+    ///
+    /// An `automatic` reopen never puts another device in place of the one the user chose: when
+    /// that device (or its audio system) is missing, as when an interface is unplugged and its
+    /// driver asks for a reset, SoundCraft keeps the choice, runs the silent clock, says so, and
+    /// reopens the device when it is back (`watch_device_return`). Pro Tools keeps unavailable
+    /// hardware as inactive rather than replacing it (Reference Guide p. 58) and leaves the choice
+    /// of another Playback Engine to the user (p. 107). A user's open (Apply, Reconnect) still
+    /// falls back to the default device, and says which device opened.
+    fn reopen_audio(&mut self, automatic: bool) {
+        let at = self.close_audio();
         self.signal_measured_anew();
+        // A probe for a device that went away must be done before the devices open: on ASIO the
+        // driver it loads would keep the chosen one from loading.
+        let away = self.awaiting.take();
+        let mut stopped = None;
+        if let Some(mut away) = away {
+            if let Some(probe) = away.probe.take() {
+                let _ = probe.join();
+            }
+            stopped = away.stopped.take().filter(|_| automatic).map(|s| (away.name, s));
+        }
+        if automatic && let Some(missing) = (self.find_missing)(&self.ui.audio) {
+            self.wait_for_device(missing, at);
+            // A device that stopped providing audio and is now not even listed: still waited for
+            // as one that stopped, with its status.
+            if let Some((_, s)) = stopped {
+                self.show_device_problem(s.status.clone(), Side::Output);
+                let now = self.clock_now();
+                if let Some(away) = &mut self.awaiting {
+                    away.next = now + retry_delay(s.tries);
+                    away.stopped = Some(s);
+                }
+            }
+            return;
+        }
+        // The reset that stopped the transport is answered: the device opens again.
+        self.reset_stopped = None;
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
+        let other = self.ui.audio.output.clone().filter(|want| !player.silent && *want != player.device_name);
         self.attach_midi(&player);
         player.locate(at);
         let input_opened = input.is_some();
@@ -433,6 +492,8 @@ impl SoundApp {
         self.opened_at = Some(self.clock_now());
         self.reset_since_open = false;
         let started = !player.silent;
+        let opened = player.device_name.clone();
+        let callbacks = player.health().callbacks;
         self.player = Some(player);
         if started {
             self.device_back(Side::Output);
@@ -441,7 +502,231 @@ impl SoundApp {
             self.device_back(Side::Input);
             self.input_back();
         }
+        // A device that stopped providing audio is back only once its callbacks run: ASIO4ALL
+        // stays listed, and opens, while the interface behind it is unplugged.
+        if let Some((name, mut s)) = stopped {
+            if started && other.is_none() {
+                let now = self.clock_now();
+                s.check = Some((now, callbacks));
+                self.show_device_problem(s.status.clone(), Side::Output);
+                self.awaiting = Some(AwaitDevice { name, next: now, probe: None, stopped: Some(s) });
+            } else {
+                self.not_running_yet(name, s);
+            }
+            return;
+        }
+        // A user's open that could not have the chosen device says which one it opened instead.
+        if let Some(want) = other {
+            log::warn!("audio device “{want}” is not available; “{opened}” opened instead");
+            self.ui.status = crate::localized_format!(
+                "Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected.",
+                want = want,
+                opened = opened
+            );
+        }
     }
+
+    /// Close the open player and input with all their streams, keeping what open plugin editors
+    /// changed, and return the transport position. The old streams must be gone before devices
+    /// open again: the new input is then the first stream the driver calls back, and an ASIO driver
+    /// is loaded once per process, so dropping an old stream after the new ones opened would stop
+    /// them too (or reuse a disconnected driver instance). Its plugin editors go with it and are
+    /// closed here, on the main thread, or they would stay on screen orphaned.
+    fn close_audio(&mut self) -> super::Samples {
+        let at = self.position();
+        // Keep what open plugin editors changed: the plugins go with the old player.
+        self.capture_plugin_states();
+        // The device opened next replaces one a device reset would have reopened.
+        self.reopen_pending = None;
+        if let Some(p) = self.player.take() {
+            p.stop();
+            p.close_editors();
+            drop(p);
+        }
+        self.recorder = None;
+        self.recorder_failed = false;
+        at
+    }
+
+    /// The chosen device `missing` was not there at an automatic reopen: run the silent clock from
+    /// position `at`, keep the choice, open no other device's input either, say so, and look for
+    /// the device every [`DEVICE_POLL`] (see `watch_device_return`).
+    fn wait_for_device(&mut self, missing: String, at: super::Samples) {
+        log::warn!(
+            "audio device “{missing}” is disconnected: SoundCraft keeps it chosen, runs without audio, and looks for it every {DEVICE_POLL:?} to reopen it"
+        );
+        self.run_without_device(at);
+        self.awaiting = Some(AwaitDevice { name: missing.clone(), next: self.clock_now() + DEVICE_POLL, probe: None, stopped: None });
+        let stopped = self.reset_stopped.take();
+        self.show_device_problem(disconnected_status(&missing, stopped), Side::Output);
+    }
+
+    /// The silent clock from position `at` in place of a device that is away, with no input:
+    /// `ensure_input` would open the default device's input in its place.
+    fn run_without_device(&mut self, at: super::Samples) {
+        let player = Player::without_device(self.engine.session_arc());
+        self.attach_midi(&player);
+        player.locate(at);
+        self.player = Some(player);
+        self.recorder = None;
+        self.recorder_failed = true;
+    }
+
+    /// The output device `name` stopped providing audio (its callbacks stopped or ran far too
+    /// slow, or it went away), and the transport stopped, keeping a take in progress: close it and
+    /// its input, keep the choice, run the silent clock, say so (`status`), and reopen it once it
+    /// runs again (`watch_device_return`). Under ASIO4ALL an unplugged interface leaves the driver
+    /// listed and the driver stops calling back; the user had to press Reconnect after plugging it
+    /// back in. Like a chosen device that went away (`wait_for_device`), it is kept rather than
+    /// replaced (Pro Tools Reference Guide p. 58).
+    fn stop_and_watch(&mut self, name: String, status: String) {
+        // The take still taking in its tail keeps what the input gave it; the device gives it
+        // nothing more, so there is no wait.
+        self.end_take_tail();
+        let at = self.close_audio();
+        log::warn!(
+            "audio device “{name}” stopped providing audio: SoundCraft keeps it chosen, runs without audio, and tries to reopen it while the transport is stopped (first in {DEVICE_POLL:?})"
+        );
+        self.run_without_device(at);
+        self.awaiting = Some(AwaitDevice {
+            name,
+            next: self.clock_now() + DEVICE_POLL,
+            probe: None,
+            stopped: Some(StoppedDevice { status: status.clone(), tries: 0, check: None }),
+        });
+        self.show_device_problem(status, Side::Output);
+    }
+
+    /// A reopen of the device `name` that stopped providing audio did not run (`s`): close it
+    /// again, run the silent clock, and try again, each time a little later ([`retry_delay`]).
+    fn not_running_yet(&mut self, name: String, mut s: StoppedDevice) {
+        s.tries += 1;
+        s.check = None;
+        let delay = retry_delay(s.tries);
+        log::info!("audio device “{name}” does not run yet after reopen {}; trying again in {delay:?}", s.tries);
+        if self.is_playing() || self.engine.transport.recording {
+            self.stop_play();
+        }
+        self.settle_take_tail();
+        let at = self.close_audio();
+        self.run_without_device(at);
+        self.show_device_problem(s.status.clone(), Side::Output);
+        self.awaiting = Some(AwaitDevice { name, next: self.clock_now() + delay, probe: None, stopped: Some(s) });
+    }
+
+    /// While a chosen device is away (`wait_for_device`, `stop_and_watch`), look for it every
+    /// [`DEVICE_POLL`] on a thread of its own (a lookup lists the audio system's devices, and on
+    /// ASIO loads drivers), and reopen it once it is back and the transport is stopped. A device
+    /// that stopped providing audio is back once a reopen of it calls back
+    /// ([`callbacks_run`] within [`RUN_CHECK`]); until then it is closed again and tried again
+    /// later ([`retry_delay`]).
+    pub(super) fn watch_device_return(&mut self) {
+        let busy = self.engine.transport.recording || self.is_playing();
+        let now = self.clock_now();
+        let Some(away) = &mut self.awaiting else { return };
+        if let Some(s) = &mut away.stopped
+            && let Some((since, base)) = s.check
+        {
+            let elapsed = now.saturating_duration_since(since);
+            let open = self.player.as_ref().filter(|p| !p.silent);
+            if open.is_some() && elapsed < RUN_CHECK {
+                return;
+            }
+            let callbacks = open.map_or(0, |p| p.health().callbacks.saturating_sub(base));
+            let running = open.is_some_and(|p| callbacks_run(callbacks, p.device_buffer_running.or(p.device_buffer), p.device_rate, elapsed));
+            let name = away.name.clone();
+            let Some(s) = self.awaiting.take().and_then(|a| a.stopped) else { return };
+            if running {
+                log::info!("audio device “{name}” runs again after reopen {}: {callbacks} callbacks in {elapsed:?}", s.tries + 1);
+                self.device_problem = None;
+                self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
+            } else {
+                self.not_running_yet(name, s);
+            }
+            return;
+        }
+        if let Some(probe) = away.probe.take_if(|p| p.is_finished()) {
+            if probe.join().unwrap_or(false) && !busy {
+                let name = away.name.clone();
+                let stopped = away.stopped.is_some();
+                log::info!("audio device “{name}” is {}: reopening it", if stopped { "listed" } else { "back" });
+                self.reopen_devices(true);
+                if !stopped && self.awaiting.is_none() && self.player.as_ref().is_some_and(|p| !p.silent) {
+                    self.device_problem = None;
+                    self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
+                }
+                return;
+            }
+            away.next = now + away.stopped.as_ref().map_or(DEVICE_POLL, |s| retry_delay(s.tries));
+        }
+        if away.probe.is_none() && now >= away.next && !busy {
+            let (cfg, find) = (self.ui.audio.clone(), self.find_missing);
+            away.probe = std::thread::Builder::new().name("audio device probe".into()).spawn(move || find(&cfg).is_none()).ok();
+        }
+    }
+}
+
+/// The status line when the chosen device `name` is not there at an automatic reopen, by what
+/// the device reset before it stopped (`stopped`: recording, playing). Without it, on Windows
+/// the UFX unplugged while recording went straight to "is disconnected", never saying that the recording
+/// stopped and the take was kept up to there.
+fn disconnected_status(name: &str, stopped: Option<(bool, bool)>) -> String {
+    match stopped {
+        Some((recording, playing)) if recording || playing => output_status(
+            recording,
+            playing,
+            &format!("“{name}” {}", crate::localization::text("is disconnected")),
+            crate::localization::text("SoundCraft reopens it when it is back."),
+        ),
+        _ => crate::localized_format!("Audio device “{name}” is disconnected. SoundCraft reopens it when it is back.", name = name),
+    }
+}
+
+/// What the status line says next of a device problem when SoundCraft reopens the device by itself.
+const BACK_WHEN_BACK: &str = "SoundCraft reopens it when it is back.";
+
+/// How often a chosen device that went away is looked for (see `SoundApp::watch_device_return`).
+const DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a reopen of a device that stopped providing audio has to show that it calls back.
+const RUN_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The wait before the next reopen of a device that stopped providing audio, after `tries`
+/// reopens that did not run: [`DEVICE_POLL`], doubling to at most 8 s, so a device that stays
+/// away is not reopened (on the UI thread) every 2 s for good, and one plugged back in runs again
+/// within about 9 s.
+fn retry_delay(tries: u32) -> std::time::Duration {
+    DEVICE_POLL * 2u32.pow(tries.min(2))
+}
+
+/// Whether an output that called back `callbacks` times within `elapsed` of its open runs: at
+/// least half the frames its `rate` asks for in that time, with each callback taken as one
+/// `buffer` (when the stream reports none, 2 callbacks). Some ASIO drivers call back now and then
+/// after a USB removal (see `callback::asio_clock_slow`): a few callbacks are not a device that runs.
+fn callbacks_run(callbacks: u64, buffer: Option<u32>, rate: u32, elapsed: std::time::Duration) -> bool {
+    match buffer.filter(|b| *b > 0) {
+        Some(b) => callbacks as f64 * f64::from(b) >= f64::from(rate) * elapsed.as_secs_f64() * 0.5 && callbacks >= 2,
+        None => callbacks >= 2,
+    }
+}
+
+/// A chosen device that went away (see `SoundApp::wait_for_device`): its name, when to look for it
+/// next, the lookup running now, which says whether it is back, and, for one that stopped
+/// providing audio (`SoundApp::stop_and_watch`), how its reopens went.
+pub(crate) struct AwaitDevice {
+    name: String,
+    next: web_time::Instant,
+    probe: Option<std::thread::JoinHandle<bool>>,
+    stopped: Option<StoppedDevice>,
+}
+
+/// A device that stopped providing audio, waited for (`SoundApp::stop_and_watch`): the status that
+/// says so, the reopens that did not run, and the reopen being checked now (when it opened, and
+/// the output's callbacks then).
+pub(crate) struct StoppedDevice {
+    status: String,
+    tries: u32,
+    check: Option<(web_time::Instant, u64)>,
 }
 
 /// An input SoundCraft opened: its audio system, device and rate.
@@ -658,7 +943,7 @@ impl SoundApp {
             self.signal.left = Some(here);
             self.signal.insisted = false;
             self.ui.audio.sample_rate = Some(to);
-            self.reopen_devices();
+            self.reopen_devices(true);
             self.signal.note = Some((note.clone(), self.clock_now()));
             self.device_problem = None;
             self.ui.status = note;
@@ -1549,5 +1834,302 @@ mod signal_tests {
         assert_eq!(app.ui.audio.sample_rate, Some(44_100));
         assert!(app.player.is_none(), "nothing reopened");
         assert!(app.ui.status.contains("delivers only silence at 44.1 kHz"), "{}", app.ui.status);
+    }
+}
+
+#[cfg(test)]
+mod device_return_tests {
+    const UFX: &str = "ASIO Fireface USB";
+
+    fn app() -> super::SoundApp {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.output = Some(UFX.into());
+        app.ui.audio.input = Some(UFX.into());
+        app
+    }
+
+    /// Wait for the probe running now, then let the app see its answer.
+    fn settle_probe(app: &mut super::SoundApp) {
+        if let Some(away) = &mut app.awaiting {
+            away.next = std::time::Instant::now();
+        }
+        app.watch_device_return();
+        while app.awaiting.as_ref().and_then(|a| a.probe.as_ref()).is_some_and(|p| !p.is_finished()) {
+            std::thread::yield_now();
+        }
+        app.watch_device_return();
+    }
+
+    /// Windows: the RME UFX was unplugged under its own ASIO driver, which asked for a
+    /// reset; the automatic reopen found "ASIO Fireface USB" missing and opened ASIO4ALL (the
+    /// default) in its place, which streamed exact zeros, and stayed there after the UFX came
+    /// back. Now the choice is kept, the status says the device is disconnected and is waited for,
+    /// no other device opens (input included), and once it is back it is reopened by itself.
+    #[test]
+    fn a_chosen_device_missing_at_an_automatic_reopen_is_waited_for_and_reopened() {
+        let mut app = app();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), false);
+        app.watch_output();
+        let away = format!("Audio device “{UFX}” is disconnected. SoundCraft reopens it when it is back.");
+        assert_eq!(app.ui.status, away);
+        assert_eq!((app.ui.audio.output.as_deref(), app.ui.audio.input.as_deref()), (Some(UFX), Some(UFX)), "the choice is kept");
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "the silent clock, no other device");
+        assert!(app.awaiting.is_some());
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "no other device's input either");
+        // Still away at the next look: nothing changes.
+        settle_probe(&mut app);
+        assert!(app.awaiting.is_some());
+        assert_eq!(app.ui.status, away);
+        // Back: reopened by itself.
+        app.find_missing = |_| None;
+        settle_probe(&mut app);
+        assert!(app.awaiting.is_none(), "reopened");
+        assert_eq!(app.ui.audio.output.as_deref(), Some(UFX));
+        if app.player.as_ref().is_some_and(|p| !p.silent) {
+            assert_eq!(app.ui.status, format!("Audio device “{UFX}” is back. SoundCraft reopened it."));
+        }
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// Not while the transport runs: the device is looked for once it stops.
+    #[test]
+    fn a_device_back_while_playing_is_reopened_once_stopped() {
+        let mut app = app();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), false);
+        app.watch_output();
+        app.find_missing = |_| None;
+        app.engine.transport.recording = true;
+        settle_probe(&mut app);
+        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "no look while recording");
+        app.engine.transport.recording = false;
+        settle_probe(&mut app);
+        assert!(app.awaiting.is_none());
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A user's open (Apply) without the chosen device keeps today's fallback to the default
+    /// device, and says which device opened instead.
+    #[test]
+    fn a_users_open_without_the_chosen_device_says_which_one_opened() {
+        let mut app = app();
+        app.find_missing = |_| panic!("only an automatic reopen looks");
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert!(app.awaiting.is_none());
+        match app.player.as_ref() {
+            Some(p) if !p.silent => assert_eq!(
+                app.ui.status,
+                format!(
+                    "Audio device “{UFX}” is not available: SoundCraft opened “{}” instead. Choose the device again in Setup › Playback Engine once it is connected.",
+                    p.device_name
+                )
+            ),
+            _ => assert!(!app.ui.status.contains("instead"), "{}", app.ui.status),
+        }
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A user's Reconnect is the user's open: it ends the wait and opens what it can, as before.
+    #[test]
+    fn reconnect_ends_the_wait() {
+        let mut app = app();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), false);
+        app.watch_output();
+        assert!(app.awaiting.is_some());
+        app.reconnect_audio();
+        assert!(app.awaiting.is_none());
+        assert!(!app.recorder_failed, "the input may open again");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    const M12: &str = "ASIO4ALL v2";
+    const STOPPED: &str = "Recording stopped: “ASIO4ALL v2” stopped providing audio at its configured rate. The take is kept up to there. SoundCraft reopens it when it is back.";
+
+    /// Windows: the Model 12 unplugged while recording under ASIO4ALL. The driver
+    /// stopped calling back, the output's clock check stopped the take after 0.73 s and the status
+    /// said to use Reconnect; after the replug nothing came back until the user did. Now the take
+    /// is kept, the choice is kept, the status says SoundCraft reopens the device when it is back,
+    /// and it is reopened while the transport is stopped.
+    #[test]
+    fn a_device_that_stops_providing_audio_while_recording_is_kept_and_reopened() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app.ui.audio.output = Some(M12.into());
+        app.ui.audio.input = Some(M12.into());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.input = Route::Hardware("In 3".into());
+        t.mixer.record_arm = true;
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached(M12, 1_000, 12));
+        app.start_recording();
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        let block = vec![0.25f32; 100 * 12];
+        for _ in 0..5 {
+            app.recorder.as_ref().unwrap().listen_for_test(&block);
+        }
+        app.output_trouble(super::OutputTrouble::ClockTooSlow, M12.into(), 48_000);
+        assert!(!app.engine.transport.recording);
+        assert_eq!(app.ui.status, STOPPED);
+        assert!(app.engine.session().track(id).is_some_and(|t| t.playlists.iter().any(|p| !p.clips.is_empty())), "the take is kept");
+        assert_eq!((app.ui.audio.output.as_deref(), app.ui.audio.input.as_deref()), (Some(M12), Some(M12)), "the choice is kept");
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "its streams are closed: the silent clock runs");
+        assert!(app.recorder.is_none());
+        assert!(app.awaiting.as_ref().is_some_and(|a| a.stopped.is_some()));
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "no other device's input in its place");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// ASIO4ALL stays listed while the interface behind it is unplugged: a reopen that opens no
+    /// device, or another one, or whose callbacks do not run, is closed again; the status keeps
+    /// saying the device is waited for; the next reopen comes later. A Reconnect ends the wait.
+    #[test]
+    fn a_reopen_that_does_not_run_is_closed_and_tried_again_later() {
+        let mut app = app();
+        // Not on this machine: whatever opens in its place is not the device.
+        app.ui.audio.output = Some(M12.into());
+        app.ui.audio.input = Some(M12.into());
+        app.find_missing = |_| None;
+        app.output_trouble(super::OutputTrouble::ClockTooSlow, M12.into(), 48_000);
+        let status = STOPPED.replacen("Recording stopped", "Audio output", 1).replace(" The take is kept up to there.", "");
+        assert_eq!(app.ui.status, status);
+        settle_probe(&mut app);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        let s = away.stopped.as_ref().expect("as a device that stopped");
+        assert_eq!((s.tries, s.check.is_none()), (1, true), "one reopen did not run");
+        assert!(away.next > std::time::Instant::now() + super::DEVICE_POLL + std::time::Duration::from_millis(1_500), "the next is later");
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "closed again");
+        assert_eq!(app.ui.status, status);
+        app.reconnect_audio();
+        assert!(app.awaiting.is_none(), "Reconnect ends the wait");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The default output, where this machine has one: a reopen whose callbacks run is the
+    /// device back.
+    #[test]
+    fn a_reopen_whose_callbacks_run_is_the_device_back() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.find_missing = |_| None;
+        app.output_trouble(super::OutputTrouble::Stalled, "Speakers".into(), 48_000);
+        assert_eq!(app.ui.status, "Audio output: “Speakers” stopped asking for audio. SoundCraft reopens it when it is back.");
+        settle_probe(&mut app);
+        if app.awaiting.as_ref().is_some_and(|a| a.stopped.as_ref().is_some_and(|s| s.check.is_some())) {
+            std::thread::sleep(super::RUN_CHECK + std::time::Duration::from_millis(200));
+            app.watch_device_return();
+            if app.awaiting.is_none() {
+                assert!(app.ui.status.ends_with("is back. SoundCraft reopened it."), "{}", app.ui.status);
+            } else {
+                assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.tries), Some(1), "did not call back");
+            }
+        } else {
+            assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.tries), Some(1), "no output here");
+        }
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn reopens_back_off_and_a_few_callbacks_are_not_a_device_that_runs() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!([0, 1, 2, 3, 10].map(super::retry_delay), [s(2), s(4), s(8), s(8), s(8)]);
+        assert!(super::callbacks_run(94, Some(512), 48_000, s(1)), "512 frames at 48 kHz: 94 a second");
+        assert!(!super::callbacks_run(3, Some(512), 48_000, s(1)), "a driver calling back now and then");
+        assert!(!super::callbacks_run(0, None, 48_000, s(1)));
+        assert!(super::callbacks_run(5, None, 48_000, s(1)), "a stream that reports no buffer: any steady callbacks");
+    }
+
+    /// Windows (the UFX on RME native ASIO unplugged while recording): the take and
+    /// the device were kept and reopened, but the status went straight to "is disconnected" and
+    /// never said that the recording stopped and the take was kept. It says both now; stopped,
+    /// it says only that the device is disconnected.
+    #[test]
+    fn a_disconnect_that_stops_a_recording_says_so_and_that_the_take_is_kept() {
+        let mut app = app();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.engine.transport.recording = true;
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), true);
+        app.watch_output();
+        assert_eq!(
+            app.ui.status,
+            format!("Recording stopped: “{UFX}” is disconnected. The take is kept up to there. SoundCraft reopens it when it is back.")
+        );
+        assert_eq!(
+            super::disconnected_status(UFX, Some((false, true))),
+            format!("Playback stopped: “{UFX}” is disconnected. SoundCraft reopens it when it is back.")
+        );
+        assert_eq!(super::disconnected_status(UFX, None), format!("Audio device “{UFX}” is disconnected. SoundCraft reopens it when it is back."));
+        // The next wait, after a reset while stopped, does not say it again.
+        app.reconnect_audio();
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), false);
+        app.watch_output();
+        assert_eq!(app.ui.status, format!("Audio device “{UFX}” is disconnected. SoundCraft reopens it when it is back."));
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// Windows: "ASIO Fireface USB" saved, the UFX unplugged before launch. The launch
+    /// logged "is not available; using the default" and opened ASIO4ALL. Now nothing else opens:
+    /// the choice is kept, the status says the device is not connected and where to choose
+    /// another (Pro Tools p. 107), and it opens by itself once it is connected.
+    #[test]
+    fn a_saved_device_missing_at_launch_is_not_replaced_and_opens_when_connected() {
+        let mut app = app();
+        app.ui.audio.system = Some("ASIO".into());
+        app.find_missing = |_| Some(UFX.to_string());
+        app.open_audio_at_launch();
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "the silent clock, no other device");
+        assert_eq!(
+            app.ui.status,
+            format!(
+                "Audio device “{UFX}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine."
+            )
+        );
+        assert_eq!(app.ui.audio.output.as_deref(), Some(UFX), "the choice is kept");
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "no other device's input either");
+        settle_probe(&mut app);
+        assert!(app.awaiting.is_some(), "still not there");
+        app.find_missing = |_| None;
+        settle_probe(&mut app);
+        assert!(app.awaiting.is_none(), "opened once connected");
+        if app.player.as_ref().is_some_and(|p| !p.silent) {
+            assert_eq!(app.ui.status, format!("Audio device “{UFX}” is back. SoundCraft reopened it."));
+        }
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A saved device that is there opens at launch as before.
+    #[test]
+    fn a_saved_device_present_at_launch_opens() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.find_missing = |_| None;
+        app.open_audio_at_launch();
+        assert!(app.player.is_some() && app.awaiting.is_none() && app.opened_at.is_some());
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
     }
 }

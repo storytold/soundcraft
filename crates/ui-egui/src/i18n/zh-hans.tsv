@@ -1292,6 +1292,8 @@ automation	trim	微调
 	file	文件
 	front	前方
 	is unavailable	不可用
+	is disconnected	已断开连接
+	Audio device “{name}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine.	音频设备“{name}”未连接。设备恢复后，SoundCraft 会打开它；如需使用其他设备，请在“设置 › 播放引擎”中选择。
 	media offline	媒体离线
 	movie missing from session	会话中缺少影片
 	no audio input device	没有音频输入设备
@@ -1435,6 +1437,9 @@ automation	trim	微调
 	The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine.	音频接口可能以其他采样率或时钟运行：请检查它的采样率和时钟源，或在“设置 › 播放引擎”中选择其他采样率。
 	Recording: {what}. {then}	正在录音：{what}。{then}
 	{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.	{done}，但音频是静音：“{name}”在 {rate} Hz 下只传来恰好为零的采样。请检查音频接口的采样率和时钟。
+	Audio device “{name}” is disconnected. SoundCraft reopens it when it is back.	音频设备“{name}”已断开连接。设备恢复后，SoundCraft 会重新打开它。
+	Audio device “{name}” is back. SoundCraft reopened it.	音频设备“{name}”已恢复。SoundCraft 已重新打开它。
+	Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected.	音频设备“{want}”不可用：SoundCraft 改为打开了“{opened}”。连接该设备后，请在“设置 › 播放引擎”中重新选择它。
 	Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface.	{done}，但 {inputs} 只录到了静音（每个采样都恰好为零）。请检查线缆或音频接口。

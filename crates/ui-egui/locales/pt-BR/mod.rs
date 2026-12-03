@@ -1355,6 +1355,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Without a name, the clips keep their names." => "Sem nome, os clipes mantêm seus nomes.",
         "audio on" => "áudio ativado",
         "is unavailable" => "está indisponível",
+        "is disconnected" => "está desconectado",
+        "Audio device “{name}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine." => {
+            "O dispositivo de áudio “{name}” não está conectado. O SoundCraft o abre quando ele voltar; para usar outro dispositivo, escolha-o em Configurar › Mecanismo de reprodução."
+        }
         "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
         "asked to be reopened" => "pediu para ser reaberto",
         "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine." => {
@@ -1377,6 +1381,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
         "is available again" => "está disponível novamente",
         "SoundCraft reopens it when it is back." => "O SoundCraft o reabrirá quando ele voltar.",
+        "Audio device “{name}” is disconnected. SoundCraft reopens it when it is back." => {
+            "O dispositivo de áudio “{name}” está desconectado. O SoundCraft o reabrirá quando ele voltar."
+        }
+        "Audio device “{name}” is back. SoundCraft reopened it." => "O dispositivo de áudio “{name}” voltou. O SoundCraft o reabriu.",
+        "Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected." => {
+            "O dispositivo de áudio “{want}” não está disponível: o SoundCraft abriu “{opened}” no lugar dele. Escolha o dispositivo de novo em Configuração › Mecanismo de reprodução quando ele estiver conectado."
+        }
         "Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface." => {
             "Entrada de áudio “{name}”: {inputs} entrega apenas silêncio. Verifique o cabo ou a interface."
         }

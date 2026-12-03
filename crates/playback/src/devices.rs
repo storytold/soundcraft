@@ -240,6 +240,64 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
         })
 }
 
+/// The device the user chose in `cfg` that is not there now: its audio system, or its output or
+/// input device (by name). `None` when every choice is present, or nothing was chosen (the
+/// defaults are no choice). An automatic reopen (after a device reset) checks this before opening
+/// anything, so that a device unplugged under a running stream is waited for instead of replaced
+/// with the default (see `SoundApp::reopen_audio`): Pro Tools keeps unavailable hardware in the
+/// session as inactive (Reference Guide p. 58) and asks the user for another Playback Engine
+/// rather than choosing one (p. 107).
+///
+/// Looking a device up lists the audio system's devices. On ASIO cpal 0.18 loads each driver in
+/// the list (ASIOInit/ASIOExit) up to the one named, and lists nothing while another driver is
+/// loaded: call it with no ASIO stream open, as the reopen does after closing the old streams.
+pub fn missing_choice(cfg: &AudioConfig) -> Option<String> {
+    let system = cfg.system.as_deref();
+    let id = system.map(|want| cpal::available_hosts().into_iter().find(|id| id.name().eq_ignore_ascii_case(want)));
+    let host = match id {
+        Some(None) => None,
+        Some(Some(id)) => cpal::host_from_id(id).ok(),
+        None => Some(cpal::default_host()),
+    };
+    first_missing(cfg, host.is_some(), |name, output| {
+        host.as_ref().is_some_and(|host| {
+            if output { host.output_devices().ok() } else { host.input_devices().ok() }
+                .is_some_and(|mut ds| ds.any(|d| device_name(&d).as_deref() == Some(name)))
+        })
+    })
+}
+
+/// The first choice of `cfg` that is missing (see [`missing_choice`]): its audio system when
+/// `system_present` is false, else the output, then the input device `present` cannot find
+/// (`present(name, output)`).
+fn first_missing(cfg: &AudioConfig, system_present: bool, present: impl Fn(&str, bool) -> bool) -> Option<String> {
+    if let Some(system) = cfg.system.as_deref().filter(|_| !system_present) {
+        return Some(system.to_string());
+    }
+    if let Some(output) = cfg.output.as_deref().filter(|name| !present(name, true)) {
+        return Some(output.to_string());
+    }
+    cfg.input.as_deref().filter(|name| !present(name, false)).map(str::to_string)
+}
+
+#[test]
+fn a_missing_choice_is_the_first_chosen_thing_not_there() {
+    let cfg = |system: Option<&str>, output: Option<&str>, input: Option<&str>| AudioConfig {
+        system: system.map(Into::into),
+        output: output.map(Into::into),
+        input: input.map(Into::into),
+        ..AudioConfig::default()
+    };
+    let ufx_gone = |name: &str, _output: bool| name != "ASIO Fireface USB";
+    let ufx = cfg(Some("ASIO"), Some("ASIO Fireface USB"), Some("ASIO Fireface USB"));
+    assert_eq!(first_missing(&ufx, true, ufx_gone), Some("ASIO Fireface USB".into()));
+    assert_eq!(first_missing(&ufx, true, |_, _| true), None, "back");
+    assert_eq!(first_missing(&ufx, false, |_, _| true), Some("ASIO".into()), "the audio system first");
+    assert_eq!(first_missing(&cfg(Some("ASIO"), None, None), true, |_, _| false), None, "the defaults are no choice");
+    let split = cfg(None, Some("Speakers"), Some("ASIO Fireface USB"));
+    assert_eq!(first_missing(&split, true, ufx_gone), Some("ASIO Fireface USB".into()), "a chosen input counts too");
+}
+
 /// The named output (or input) device of `host`, else its default device.
 pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
     if let Some(want) = name {
