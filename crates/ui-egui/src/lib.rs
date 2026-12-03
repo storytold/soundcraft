@@ -302,6 +302,19 @@ pub enum Gesture {
     ZoomBox { start: f32 },
 }
 
+/// How preparing the session for a graphics-device restart went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsRestartSave {
+    /// The session had no unsaved changes, so no autosave was needed.
+    NoChanges,
+    /// Unsaved changes were written to the autosave folder.
+    Written,
+    /// Unsaved changes could not be written because no autosave folder is configured.
+    Unavailable,
+    /// Writing unsaved changes to the autosave folder failed.
+    Failed,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The session path as of the last frame, and whether the recent list changed since the host

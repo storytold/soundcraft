@@ -73,6 +73,25 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 
+    /// Prepare for the window and graphics device to be recreated: take plugin states out of any
+    /// open editors, close those native editor windows, and write unsaved changes now rather than
+    /// waiting for the next timed autosave. Playback, the engine and the session stay open.
+    pub fn prepare_graphics_restart(&mut self) -> crate::GraphicsRestartSave {
+        self.capture_plugin_states();
+        if let Some(player) = &self.player {
+            player.close_editors();
+        }
+        if !self.has_unsaved_changes() {
+            crate::GraphicsRestartSave::NoChanges
+        } else if self.autosave_dir.is_none() {
+            crate::GraphicsRestartSave::Unavailable
+        } else if self.write_autosave() {
+            crate::GraphicsRestartSave::Written
+        } else {
+            crate::GraphicsRestartSave::Failed
+        }
+    }
+
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
     pub(super) fn release_autosave(&mut self, keep: bool) {
         if let Some(w) = &self.autosaver {

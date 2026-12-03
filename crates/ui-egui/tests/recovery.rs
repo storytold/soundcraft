@@ -3,7 +3,7 @@ use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_engine::autosave::leftovers;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{GraphicsRestartSave, Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -156,6 +156,22 @@ fn quitting_while_recording_keeps_the_take_for_the_next_launch() {
     app.quit_requested = true;
     app.close_autosave();
     assert!(!app.engine.transport.recording);
+    assert_eq!(leftovers(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_graphics_restart_autosaves_unsaved_changes_without_closing_the_session() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-graphics");
+    let root = dir.join("Autosave");
+    let mut app = launch(&root);
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::NoChanges);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Written);
+    assert!(autosaved(&root).contains("Vocal"));
+    assert!(app.engine.session().track_by_name("Vocal").is_some() && app.engine.is_dirty());
+    app.close_autosave();
     assert_eq!(leftovers(&root).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
