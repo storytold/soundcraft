@@ -679,6 +679,13 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
+fn commit_volume_readout(app: &mut SoundApp, id: TrackId, db: f32) {
+    if !app.is_playing() {
+        app.stopped_volume_overrides.insert(id);
+    }
+    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+}
+
 /// Volume readout, kind label and name plate.
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, x0, inner_w, r, w, selected, .. } = *cx;
@@ -702,10 +709,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         },
     );
     if let Some(db) = entered {
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+        commit_volume_readout(app, id, db);
     }
     let kind = match track.kind {
         TrackKind::Audio => "audio",
@@ -819,15 +823,24 @@ mod tests {
         lane.set_point(480, 0.0);
         app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
 
-        app.run("mix.volume", json!({"track": id.0, "db": -3.0})).unwrap();
-        app.stopped_volume_overrides.insert(id);
         let track = app.engine.session().track(id).unwrap();
-        assert_eq!(mixer_display_volume_db(&app, track, id), -3.0, "the typed static value remains visible while stopped");
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
 
-        app.engine.transport.position = 240;
-        app.engine.transport.playing = true;
+        super::commit_volume_readout(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains(&id));
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -9.0, "the typed static value remains visible while stopped");
+        assert_eq!(track.mixer.volume_db, -9.0);
+
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(app.position(), 240);
+        assert!(app.stopped_volume_overrides.is_empty());
         let track = app.engine.session().track(id).unwrap();
         assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
+        assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
     }
 
     #[test]
