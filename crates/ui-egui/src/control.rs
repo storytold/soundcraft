@@ -490,13 +490,24 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         }
         "audio.health" => match &app.player {
             Some(player) => {
-                let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                let reset = p.get("reset").and_then(Value::as_bool) == Some(true);
+                let h = if reset { player.take_health() } else { player.health() };
+                // The monitor input's ring, in input frames: buffered at the start of the last
+                // output callback, its target depth, and what was dropped to keep it.
+                let input = app.recorder.as_ref().map(|r| {
+                    json!({
+                        "ring_frames": r.monitor.depth(),
+                        "ring_target": r.monitor.target(),
+                        "ring_trimmed": r.monitor.trimmed(reset),
+                    })
+                });
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
                     "sample_rate": player.device_rate,
                     "buffer_frames": player.device_buffer,
                     "health": h,
+                    "input": input,
                 }))
             }
             None => err("no audio output"),

@@ -10,13 +10,24 @@ use soundcraft_model::TrackKind;
 #[derive(Default)]
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
-    /// The device went away or the stream was invalidated: only a reconnect can restore audio.
+    pub(crate) failed: AtomicBool,
+    /// The device went away or the stream was invalidated: a reconnect restores audio, and with
+    /// `reset` the UI reopens the device itself.
     pub(crate) gone: AtomicBool,
+    /// Set with `gone` when the stream was invalidated on a device that is still present (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request), so the UI
+    /// can reopen it without asking the user.
+    pub(crate) reset: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
+    /// Frames an ASIO output has asked for so far, to tell a clock that stopped keeping time.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) asio_frames: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    /// The UI has been told of a reset. Apart from `reported`, so a reset that follows a stall or a
+    /// slow clock already reported is still told once: the UI reopens the device on a reset.
+    reset_reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -24,6 +35,16 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+}
+
+/// The device cycle an output callback fills: when the callback was called (`None` where it is
+/// not timed: WebAudio), when its first frame is heard on the stream clock (see
+/// [`AudioState::playback_clock`]), and the frame of its buffer the part being filled starts at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cycle {
+    pub(crate) at: Option<std::time::Instant>,
+    pub(crate) playback_clock: Option<f64>,
+    pub(crate) chunk_offset: usize,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -43,17 +64,20 @@ pub struct AudioHealth {
 }
 
 impl Fault {
-    /// What stopped the output, once.
-    pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+    /// What stopped the output, once; a reset once more after any other trouble.
+    /// `clock` is what the watch on the device's callbacks found, if anything.
+    pub(crate) fn trouble(&self, clock: Option<OutputTrouble>) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
-        } else if self.gone.load(Ordering::Relaxed) {
-            OutputTrouble::Gone
-        } else if stalled {
-            OutputTrouble::Stalled
+        } else if self.gone.load(Ordering::Acquire) {
+            if self.reset.load(Ordering::Relaxed) { OutputTrouble::Reset } else { OutputTrouble::Gone }
         } else {
-            return None;
+            clock?
         };
+        if trouble == OutputTrouble::Reset {
+            self.reported.store(true, Ordering::Relaxed);
+            return (!self.reset_reported.swap(true, Ordering::Relaxed)).then_some(trouble);
+        }
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
     }
 
@@ -75,7 +99,9 @@ impl Fault {
     /// as gone; a transient xrun is counted and the stream keeps playing.
     pub(crate) fn note_stream_error(&self, e: &cpal::Error) {
         if devices::stream_lost(e) {
-            self.gone.store(true, Ordering::Relaxed);
+            // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
+            self.reset.store(devices::stream_reset(e), Ordering::Relaxed);
+            self.gone.store(true, Ordering::Release);
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -100,6 +126,24 @@ impl Fault {
             worst_load: f64::from(self.worst_load.swap(0, Ordering::Relaxed)) / 1000.0,
         }
     }
+}
+
+/// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
+/// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn asio_clock_slow(seen: &mut Option<(u64, std::time::Instant)>, frames: u64, now: std::time::Instant, rate: u32, playing: bool) -> bool {
+    if !playing {
+        *seen = None;
+        return false;
+    }
+    let (previous, since) = *seen.get_or_insert((frames, now));
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed < STALL {
+        return false;
+    }
+    *seen = Some((frames, now));
+    // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
+    (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
 }
 
 /// How long a playing output may go without a block before it counts as stalled.
@@ -147,6 +191,24 @@ pub(crate) struct AudioState {
     pub(crate) pending_len: usize,
     read: f64,
     pub(crate) device_rate: f64,
+    /// When the device callback that is filling now was called (set by the output stream; `None`
+    /// for the silent clock).
+    pub(crate) callback_at: Option<std::time::Instant>,
+    /// When that callback's first frame is heard, on the stream clock (see
+    /// [`super::latency::clock_seconds`]); `None` where the output does not share its clock with
+    /// the input (see [`super::latency::shares_stream_clock`]).
+    pub(crate) playback_clock: Option<f64>,
+    /// The frame of that callback's buffer this fill starts at.
+    pub(crate) chunk_offset: usize,
+    /// A Play was read since the last fill: this fill starts the pass.
+    pass_started: bool,
+    /// The stamp of the pass's first sample, until the UI's lock lets it be published.
+    pending_pass: Option<super::latency::Heard>,
+    /// A record pass began (its number, see [`super::latency::HeardStamps::begin_record`]): the
+    /// next fill that plays latches the first sample it outputs as the pass's record stamp.
+    record_begun: Option<u64>,
+    /// That record stamp, until the UI's lock lets it be published.
+    pending_record: Option<(u64, super::latency::Heard)>,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
     midi: Option<Arc<midi::MidiFeed>>,
@@ -241,6 +303,13 @@ impl AudioState {
             pending_len: 0,
             read: 0.0,
             device_rate,
+            callback_at: None,
+            playback_clock: None,
+            chunk_offset: 0,
+            pass_started: false,
+            pending_pass: None,
+            record_begun: None,
+            pending_record: None,
             input: None,
             recording: false,
             midi: None,
@@ -289,6 +358,9 @@ impl AudioState {
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    // The heard moment of the record start is latched as the pass begins: once
+                    // the loop has gone round, the record start is heard again in later rounds.
+                    self.record_begun = r.then(|| self.shared.heard.latest_record());
                     self.midi_wraps = 0;
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
@@ -335,6 +407,7 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.pass_started = true;
                 }
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
@@ -382,7 +455,8 @@ impl AudioState {
 
     /// The transport speed now, as a factor.
     fn speed(&self) -> f64 {
-        (f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0).clamp(0.1, 4.0)
+        // Acquire: a speed the UI set after sending a command finds that command in the queue.
+        (f64::from(self.shared.speed.load(Ordering::Acquire)) / 1000.0).clamp(0.1, 4.0)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -687,7 +761,42 @@ impl AudioState {
         }
     }
 
+    /// Note when the first sample this fill outputs is heard: the device callback's time, plus the
+    /// output latency the stream reports, plus where in the device buffer this fill starts; and
+    /// the same on the stream clock where the output has one (see
+    /// [`super::latency::playback_clock`]).
+    fn stamp_heard(&mut self, speed: f64) {
+        let pass_started = std::mem::take(&mut self.pass_started);
+        let Some(called) = self.callback_at.filter(|_| self.playing) else { return };
+        let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
+        let lead = self.shared.output_latency.get().unwrap_or_default().as_secs_f64() + into;
+        let Some(at) = super::latency::shift(called, lead) else { return };
+        let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
+        // The next output frame: `read` frames into the pending block, which ends at `pos`. Once
+        // that block is used up at the loop end, the next one starts at the loop start
+        // (`render_next`), so that is where the frame is.
+        let unread = self.read - self.pending_len as f64;
+        let sample = match self.looped {
+            Some(l) if unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
+            _ => self.pos as f64 + unread,
+        };
+        let heard = super::latency::Heard { sample, when, speed };
+        self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
+        if let Some(n) = self.record_begun.take() {
+            self.pending_record = Some((n, heard));
+        }
+        self.shared.heard.record_begun(&mut self.pending_record);
+    }
+
     /// Fill an interleaved device buffer.
+    /// [`AudioState::fill`] for the device `cycle` an output callback fills.
+    pub(crate) fn fill_cycle(&mut self, out: &mut [f32], channels: usize, cycle: Cycle) {
+        self.callback_at = cycle.at;
+        self.playback_clock = cycle.playback_clock;
+        self.chunk_offset = cycle.chunk_offset;
+        self.fill(out, channels);
+    }
+
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
@@ -742,6 +851,7 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        self.stamp_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -751,6 +861,10 @@ impl AudioState {
         let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
             self.drop_midi();
+            // An input opened with the output sends while nothing listens: that is not kept.
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
@@ -760,6 +874,11 @@ impl AudioState {
             return;
         }
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
+        // The input this callback reads is kept at its target depth first: a backlog would delay
+        // the monitor for as long as it lasted (see `InputRing::settle`).
+        if let Some(ring) = &self.input {
+            ring.settle(callback_frames as f64 * step, self.session.sample_rate.hz());
+        }
         if !midi_live {
             self.drop_midi();
         }

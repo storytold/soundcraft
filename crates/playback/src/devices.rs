@@ -13,7 +13,8 @@ pub const STANDARD_BUFFERS: [u32; 9] = [32, 64, 128, 256, 512, 1024, 2048, 4096,
 
 /// Sample formats the streams convert to and from, best first (ASIO drivers usually run in
 /// 32-bit integers, WASAPI and Core Audio in float).
-pub(crate) const FORMATS: [cpal::SampleFormat; 3] = [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I16];
+pub(crate) const FORMATS: [cpal::SampleFormat; 4] =
+    [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I24, cpal::SampleFormat::I16];
 
 /// Preference of a sample format (lower is better); `None` when it is not supported.
 pub(crate) fn format_rank(f: cpal::SampleFormat) -> Option<usize> {
@@ -111,9 +112,10 @@ pub fn audio_systems() -> Vec<AudioSystem> {
 
 /// True when a cpal error means the stream is dead and only a rebuild can restore audio. cpal 0.18
 /// reports every operation through one [`cpal::Error`]: `DeviceNotAvailable` means the device went
-/// away, and `StreamInvalidated` explicitly requires the stream to be rebuilt. SoundCraft has no
-/// in-place rebuild, so both map to the existing actionable "reconnect audio device" trouble
-/// instead of leaving a dead stream silently logging. A rerouted default device
+/// away, and `StreamInvalidated` explicitly requires the stream to be rebuilt. Neither is left as a
+/// dead stream silently logging: a device that went away is reported for the user to reconnect,
+/// and an invalidated stream on a present device (see [`stream_reset`]) is reopened by SoundCraft
+/// itself, on every audio system. A rerouted default device
 /// (`DeviceChanged`) keeps playing, and an xrun is transient, so neither is a lost stream.
 /// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
 /// policies exist.
@@ -123,8 +125,17 @@ pub(crate) fn stream_lost(e: &cpal::Error) -> bool {
     kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::StreamInvalidated
 }
 
+/// True when a lost stream (see [`stream_lost`]) is still on a present device that asked for the
+/// stream to be rebuilt (`StreamInvalidated`). Any audio system can report it: cpal reports an
+/// ASIO driver's reset request this way (for example after the buffer size changed in the driver's
+/// own settings), and Core Audio a device whose sample rate another app changed. The device can be
+/// reopened at once; `DeviceNotAvailable` means it went away.
+pub(crate) fn stream_reset(e: &cpal::Error) -> bool {
+    e.kind() == cpal::ErrorKind::StreamInvalidated
+}
+
 /// The device's configuration at `sample_rate` in the best sample format these streams convert.
-/// cpal 0.18 ranks `I24` (and `F64`) above `I16` when it picks a default configuration, so a
+/// cpal 0.18 can pick a default configuration with `F64`, so a
 /// default alone can name a format the callbacks do not decode; this looks for the same rate in a
 /// format [`FORMATS`] holds. The exact channel count is preferred; when the device offers none in
 /// a usable format at that rate (for example only an 8-channel F32 stream), the closest available
@@ -146,6 +157,73 @@ pub(crate) fn supported_format_config(
         })
     });
     best.and_then(|(_, c)| c.try_with_sample_rate(sample_rate))
+}
+
+/// Whether the input opens before the output under audio system `host`, with `names` reading the
+/// output and input device names: where the audio system calls a device's input and output
+/// callbacks one after the other in each device cycle, in the order the streams opened (ASIO,
+/// Core Audio), and the input and output are that one device. The output callback then mixes the
+/// input of the same cycle. WASAPI and the others run the two on their own threads, and two
+/// devices run on their own clocks: the order gains nothing there, and the input waits for the
+/// first record or monitor instead (an input opened at launch lights the microphone indicator).
+///
+/// Reading the names lists the host's devices, on the UI thread at every open and reopen, so the
+/// audio system is checked first and `names` is called only on ASIO and Core Audio.
+fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
+    in_open_order(host) && {
+        let (output, input) = names();
+        output.is_some() && output == input
+    }
+}
+
+/// Open the input and the output under audio system `host`, the input first where
+/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` names one,
+/// and `open_output` gets the output device when it was found here, else `None` and looks it up
+/// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
+///
+/// Before the input opens first, `set_rate` gets the output device and brings its driver to the
+/// rate about to open; when it tried (`true`), both devices are looked up again. A device looked up
+/// is what its driver reported then: cpal's ASIO host keeps the channel counts and the buffer
+/// range it read while listing, at the rate the driver ran at. An RME Fireface UFX on its own ASIO
+/// driver offers 30 inputs and outputs and 256 frames at 48 kHz, but 22 and only 512 frames at
+/// 96 kHz (Windows 11, its buffer setting at 256). An input opened at 96 kHz on the device
+/// listed at 48 kHz asked for the 30 inputs and was refused ("input parameter invalid"), and the
+/// output then opened alone. Listed again at the new rate, both open with what the driver offers.
+///
+/// Both devices are found before either stream opens. On ASIO an open stream keeps its driver
+/// loaded, and while one driver is loaded cpal 0.18's ASIO host loads no other: its device list
+/// ends at the first other driver it comes to (`DriverAlreadyExists` in `host/asio/device.rs`),
+/// and the default devices come from that list. An output looked up after the input opened could
+/// be missing, and the player then fell back to the silent clock. A stream opened on a device
+/// found earlier loads its driver by name, which gives the driver already loaded.
+pub(crate) fn open_in_order<D, I, O>(
+    host: &str,
+    find: impl Fn(bool) -> Option<D>,
+    name: impl Fn(&D) -> Option<String>,
+    set_rate: impl FnOnce(&D) -> bool,
+    open_input: impl FnOnce(&D) -> Option<I>,
+    open_output: impl FnOnce(Option<&D>) -> O,
+) -> (O, Option<I>) {
+    let mut found = None;
+    let first = opens_first(host, || {
+        let (output, input) = (find(true), find(false));
+        let names = (output.as_ref().and_then(&name), input.as_ref().and_then(&name));
+        found = output.zip(input);
+        names
+    });
+    let mut found = found.filter(|_| first);
+    if let Some((output, _)) = &found
+        && set_rate(output)
+    {
+        found = find(true).zip(find(false));
+    }
+    let (output, input) = found.unzip();
+    let input = input.as_ref().and_then(open_input);
+    (open_output(output.as_ref()), input)
+}
+
+fn in_open_order(host: &str) -> bool {
+    matches!(host, "ASIO" | "CoreAudio")
 }
 
 /// The chosen audio system, else the default one.
@@ -296,6 +374,189 @@ mod tests {
     }
 
     #[test]
+    fn the_input_opens_first_only_on_the_output_device() {
+        // (audio system, output, input, opens first?)
+        let cases = [
+            ("CoreAudio", Some("Fireface UFX (23693403)"), Some("Fireface UFX (23693403)"), true),
+            ("ASIO", Some("RME Fireface UFX"), Some("RME Fireface UFX"), true),
+            // A fresh macOS setup: built-in speakers out, an interface in. Two devices gain nothing
+            // from the order, and an input opened at launch lights the microphone indicator.
+            ("CoreAudio", Some("Mac mini Speakers"), Some("Fireface UFX (23693403)"), false),
+            ("CoreAudio", Some("Fireface UFX (23693403)"), None, false),
+            ("CoreAudio", None, Some("Fireface UFX (23693403)"), false),
+            ("WASAPI", Some("Same Name"), Some("Same Name"), false),
+        ];
+        for (host, output, input, first) in cases {
+            let names = || (output.map(str::to_owned), input.map(str::to_owned));
+            assert_eq!(opens_first(host, names), first, "{host}: {output:?} / {input:?}");
+        }
+    }
+
+    #[test]
+    fn the_devices_are_not_listed_where_the_order_does_not_apply() {
+        // Naming the devices lists them (on the UI thread, at every open). Where callbacks do not
+        // run in open order the answer is false whatever the devices are, so they are not listed.
+        for host in ["WASAPI", "ALSA", "JACK"] {
+            let listed = std::cell::Cell::new(false);
+            let names = || {
+                listed.set(true);
+                (Some("Same Name".to_owned()), Some("Same Name".to_owned()))
+            };
+            assert!(!opens_first(host, names), "{host}");
+            assert!(!listed.get(), "{host}: the devices were listed");
+        }
+        let listed = std::cell::Cell::new(false);
+        let names = || {
+            listed.set(true);
+            (Some("RME Fireface UFX".to_owned()), Some("RME Fireface UFX".to_owned()))
+        };
+        assert!(opens_first("ASIO", names));
+        assert!(listed.get(), "ASIO compares the devices");
+    }
+
+    #[test]
+    fn the_output_opens_on_the_device_found_before_the_input_opened() {
+        // An open stream keeps its ASIO driver loaded, and cpal's ASIO host stops listing devices
+        // at the first other driver while one is loaded: here, as on the Windows machine that
+        // showed it, nothing is found once the input is open.
+        let held = std::cell::Cell::new(false);
+        let found_while_held = std::cell::Cell::new(false);
+        let find = |_output: bool| {
+            found_while_held.set(found_while_held.get() || held.get());
+            (!held.get()).then_some("ASIO4ALL v2")
+        };
+        let name = |d: &&str| Some((*d).to_owned());
+        let open_input = |d: &&'static str| {
+            held.set(true);
+            Some(*d)
+        };
+        let open_output = |d: Option<&&'static str>| d.copied();
+        let (output, input) = open_in_order("ASIO", find, name, |_| false, open_input, open_output);
+        assert_eq!(input, Some("ASIO4ALL v2"), "the input opens first on the output's device");
+        assert_eq!(output, input, "the output opens on the same device, not the default or none");
+        assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
+    }
+
+    /// A fake ASIO driver like the RME Fireface UFX on its own driver (Windows 11, its buffer
+    /// setting at 256): 30 inputs and outputs and only 256 frames at single speed (44.1 and
+    /// 48 kHz), 22 and only 512 frames at double speed (96 kHz). A device listed from it keeps what
+    /// the driver offered then, as cpal's ASIO host does; a stream sets the driver's rate first and
+    /// is then refused channels or a fixed buffer the driver no longer offers.
+    struct RateBoundDriver {
+        rate: std::cell::Cell<u32>,
+    }
+
+    /// What a listing read from [`RateBoundDriver`]: its rate, inputs, outputs and the one buffer
+    /// size it allowed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Listed {
+        rate: u32,
+        ins: u16,
+        outs: u16,
+        buffer: u32,
+    }
+
+    impl RateBoundDriver {
+        fn offers(rate: u32) -> (u16, u16, u32) {
+            if rate > 48_000 { (22, 22, 512) } else { (30, 30, 256) }
+        }
+
+        fn list(&self) -> Listed {
+            let rate = self.rate.get();
+            let (ins, outs, buffer) = Self::offers(rate);
+            Listed { rate, ins, outs, buffer }
+        }
+
+        /// Open a stream at `rate` with `channels` and the 256 frames chosen when the listed
+        /// range holds them, else the driver's default: the channels and the size it runs at.
+        fn open(&self, listed: &Listed, rate: u32, channels: u16, input: bool) -> Result<(u16, u32), String> {
+            let want = devices_buffer(Some(256), listed);
+            self.rate.set(rate);
+            let (ins, outs, buffer) = Self::offers(rate);
+            if channels > if input { ins } else { outs } {
+                return Err("input parameter invalid".into());
+            }
+            match want {
+                cpal::BufferSize::Fixed(n) if n != buffer => Err(format!("Buffer size {n} is not in the supported range {buffer}..={buffer}")),
+                _ => Ok((channels, buffer)),
+            }
+        }
+    }
+
+    fn devices_buffer(want: Option<u32>, listed: &Listed) -> cpal::BufferSize {
+        buffer_size(want, &cpal::SupportedBufferSize::Range { min: listed.buffer, max: listed.buffer })
+    }
+
+    /// One open at `rate` on the driver: the input asks for every input the listing found (as
+    /// `record::pick_input_config` does), the output for stereo.
+    fn open_at(driver: &RateBoundDriver, rate: u32, set_rate: bool) -> (Result<(u16, u32), String>, Option<(u16, u32)>) {
+        let find = |_output: bool| Some(driver.list());
+        let name = |_: &Listed| Some("ASIO Fireface USB".to_owned());
+        let settle = |d: &Listed| {
+            let differs = set_rate && d.rate != rate;
+            if differs {
+                driver.rate.set(rate);
+            }
+            differs
+        };
+        let open_input = |d: &Listed| driver.open(d, rate, d.ins, true).ok();
+        let open_output = |d: Option<&Listed>| driver.open(d.expect("found before the input opened"), rate, 2, false);
+        open_in_order("ASIO", find, name, settle, open_input, open_output)
+    }
+
+    /// Measured on Windows 11 (RME native ASIO): Apply at 96 kHz from 48 kHz opened the input
+    /// first on the device listed at 48 kHz, asking for its 30 inputs: "audio input not opened with
+    /// the output: input parameter invalid", and the output ran alone. The driver is brought to the
+    /// new rate and the device listed again first, so both open, at every step of a rate cycle,
+    /// with the channels and the buffer the driver offers at that rate.
+    #[test]
+    fn after_a_rate_change_both_streams_open_with_what_the_driver_offers_at_the_new_rate() {
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        for rate in [48_000, 96_000, 44_100, 48_000] {
+            let (output, input) = open_at(&driver, rate, true);
+            let (ins, _, buffer) = RateBoundDriver::offers(rate);
+            assert_eq!(input, Some((ins, buffer)), "{rate} Hz: the input opens first with the inputs offered at this rate");
+            assert_eq!(output, Ok((2, buffer)), "{rate} Hz: the output takes its first configuration, at the input's buffer");
+            assert_eq!(driver.rate.get(), rate);
+        }
+        // Without bringing the driver to the rate first, the 96 kHz step fails as measured.
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+        let (output, input) = open_at(&driver, 96_000, false);
+        assert_eq!(input, None, "30 inputs asked of a driver that offers 22");
+        assert_eq!(output, Err("Buffer size 256 is not in the supported range 512..=512".into()));
+    }
+
+    /// A device listed at the rate about to open is not looked up again.
+    #[test]
+    fn the_devices_are_listed_again_only_after_the_rate_was_set() {
+        let driver = RateBoundDriver { rate: std::cell::Cell::new(96_000) };
+        let finds = std::cell::Cell::new(0);
+        let find = |_output: bool| {
+            finds.set(finds.get() + 1);
+            Some(driver.list())
+        };
+        let name = |_: &Listed| Some("ASIO Fireface USB".to_owned());
+        let (_, input) = open_in_order("ASIO", find, name, |d: &Listed| d.rate != 96_000, |d: &Listed| Some(d.ins), |_| ());
+        assert_eq!((input, finds.get()), (Some(22), 2), "output and input, once each");
+        let (_, input) = open_in_order("ASIO", find, name, |_: &Listed| true, |d: &Listed| Some(d.ins), |_| ());
+        assert_eq!((input, finds.get()), (Some(22), 6), "listed again after the rate was set");
+        // Where the order does not apply, the rate is not set here (the output sets it as before).
+        let set = std::cell::Cell::new(false);
+        let _ = open_in_order(
+            "WASAPI",
+            find,
+            name,
+            |_: &Listed| {
+                set.set(true);
+                true
+            },
+            |d: &Listed| Some(d.ins),
+            |_| (),
+        );
+        assert!(!set.get());
+    }
+
+    #[test]
     fn config_round_trips_and_tolerates_missing_fields() {
         let c = AudioConfig {
             system: Some("WASAPI".into()),
@@ -320,7 +581,7 @@ mod tests {
     #[test]
     fn a_default_format_the_streams_cannot_convert_uses_a_supported_one_at_the_same_rate() {
         let configs = [
-            range(2, 44_100, 48_000, cpal::SampleFormat::I24),
+            range(2, 44_100, 48_000, cpal::SampleFormat::F64),
             range(2, 44_100, 48_000, cpal::SampleFormat::I16),
             range(2, 44_100, 48_000, cpal::SampleFormat::F32),
             range(2, 96_000, 96_000, cpal::SampleFormat::F32),
@@ -333,17 +594,17 @@ mod tests {
             Some((2, cpal::SampleFormat::F32)),
             "with no mono stream, the nearest usable channel count keeps the device open"
         );
-        let i24_only = [range(2, 44_100, 48_000, cpal::SampleFormat::I24)];
-        assert!(supported_format_config(&i24_only, 48_000, 2).is_none(), "no supported format at this rate");
+        let f64_only = [range(2, 44_100, 48_000, cpal::SampleFormat::F64)];
+        assert!(supported_format_config(&f64_only, 48_000, 2).is_none(), "no supported format at this rate");
     }
 
-    /// cpal 0.18 may name an I24 stereo default while the only format the callbacks decode is a
+    /// cpal 0.18 may name an F64 stereo default while the only format the callbacks decode is a
     /// wider F32 stream at another supported rate. The default-rate search finds nothing usable,
     /// so the output fallback retries at the session rate over any usable channel count; the mix
     /// already folds or copies channels and resamples.
     #[test]
     fn a_default_format_with_no_usable_same_rate_stream_falls_back_to_the_session_rate() {
-        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::I24), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
+        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::F64), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
         assert!(supported_format_config(&configs, 44_100, 2).is_none(), "the default rate has no usable format");
         let c = supported_format_config(&configs, 48_000, 2).expect("the wider F32 stream at the session rate");
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32));
@@ -364,6 +625,24 @@ mod tests {
             cpal::ErrorKind::BackendError,
         ] {
             assert!(!stream_lost(&error(kind)), "{kind:?} must not stop the stream");
+        }
+    }
+
+    /// Only an invalidated stream counts as a reset that can be reopened at once; a device that
+    /// went away, and errors that do not stop the stream, do not.
+    #[test]
+    fn only_an_invalidated_stream_is_a_reset() {
+        let error = |kind| cpal::Error::with_message(kind, "test");
+        assert!(stream_reset(&error(cpal::ErrorKind::StreamInvalidated)));
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::BackendError,
+        ] {
+            assert!(!stream_reset(&error(kind)), "{kind:?} is not a reset");
         }
     }
 
