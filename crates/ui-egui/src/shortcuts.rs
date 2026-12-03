@@ -705,6 +705,8 @@ mod tests {
     fn a_key_equivalent_runs_its_shortcut_once_per_press() {
         use super::{KeyEquivalentInput, key_equivalent_input};
         let ctx = egui::Context::default();
+        // The framework runtime a test window has (the Mix window's dock reads its commands from it).
+        crate::framework::install_headless(&ctx);
         let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let mut frame = |events: Vec<egui::Event>| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));

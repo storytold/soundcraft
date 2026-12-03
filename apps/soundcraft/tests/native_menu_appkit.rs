@@ -45,6 +45,9 @@ fn main() {
     nsapp.finishLaunching();
 
     let ctx = egui::Context::default();
+    // The framework runtime a window without a native one of its own has; the app's frames read
+    // their commands from it.
+    soundcraft_ui_egui::framework::install_headless(&ctx);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
     let mut menu = NativeMenu::new(&app, &ctx).expect("the menu bar installed");
     let bar = nsapp.mainMenu().expect("a main menu");
