@@ -645,6 +645,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             let Some(language) = crate::localization::Language::parse(tag) else {
                 return Some(Err(format!("unknown language `{tag}` (en or pt-BR)")));
             };
+            if app.ui.language != language {
+                // The font chain is ordered for the interface language (Japanese and Korean shapes
+                // for Han glyphs), so a change rebuilds it on the next frame, as at startup.
+                app.fonts_ready = false;
+                app.fonts_installed = false;
+            }
             app.ui.language = language;
             json!({"language": language.id()})
         }

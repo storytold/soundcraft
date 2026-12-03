@@ -1514,6 +1514,33 @@ fn a_font_gated_pass_does_not_ack_the_pending_synthetic_batch() {
     assert_eq!(app.synthetic_applied_batches, 1);
 }
 
+/// The font chain is ordered for the interface language, so switching the language rebuilds it on
+/// the next frame (as at startup); setting the language it already has keeps the installed fonts.
+#[test]
+fn a_language_change_reinstalls_the_fonts() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let pass = |app: &mut SoundApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    pass(&mut app);
+    pass(&mut app);
+    assert!(app.fonts_installed && app.fonts_ready, "startup installs the fonts once");
+    assert_eq!(app.run("ui.language", json!({"language": "en"})), Ok(json!({"language": "en"})));
+    assert!(app.fonts_installed && app.fonts_ready, "the same language keeps the installed fonts");
+    assert_eq!(app.run("ui.language", json!({"language": "ja"})), Ok(json!({"language": "ja"})));
+    assert!(!app.fonts_installed && !app.fonts_ready, "a new language invalidates the font chain");
+    pass(&mut app);
+    assert!(app.fonts_installed, "the next frame installs the Japanese font chain");
+    pass(&mut app);
+    assert!(app.fonts_ready);
+}
+
 /// A settled pass that never received the injected events (for example a forced second pass
 /// after a font-gated first pass) must not consume the pending batch.
 #[test]
