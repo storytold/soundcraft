@@ -150,10 +150,65 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
 pub(super) fn default_dir() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+        if !in_flatpak() {
+            return home;
+        }
+        let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+        let user_dirs = std::fs::read_to_string(std::path::Path::new(&config).join("user-dirs.dirs")).ok();
+        default_dir_from(&home, user_dirs.as_deref(), true)
     }
     #[cfg(target_arch = "wasm32")]
     {
         String::new()
+    }
+}
+
+fn in_flatpak() -> bool {
+    cfg!(target_os = "linux") && (std::env::var_os("FLATPAK_ID").is_some() || std::path::Path::new("/.flatpak-info").exists())
+}
+
+fn default_dir_from(home: &str, user_dirs: Option<&str>, flatpak: bool) -> String {
+    if !flatpak {
+        return home.to_string();
+    }
+    user_dirs.and_then(|text| xdg_user_dir(text, "XDG_MUSIC_DIR", home)).unwrap_or_else(|| format!("{home}/Music"))
+}
+
+fn xdg_user_dir(text: &str, key: &str, home: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let line = text.lines().map(str::trim).find(|line| line.starts_with(&prefix))?;
+    let value = line.strip_prefix(key)?.strip_prefix('=')?.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut unescaped = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.clone().next().is_some_and(|next| matches!(next, '"' | '\\' | '$')) {
+            unescaped.push(chars.next()?);
+        } else {
+            unescaped.push(c);
+        }
+    }
+    if unescaped == "$HOME" {
+        Some(home.to_string())
+    } else if let Some(rest) = unescaped.strip_prefix("$HOME/") {
+        Some(format!("{home}/{rest}"))
+    } else if unescaped.starts_with('/') {
+        Some(unescaped)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_dir_from;
+
+    #[test]
+    fn the_flatpak_default_is_the_configured_music_folder_not_home() {
+        let dirs = "XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\nXDG_MUSIC_DIR=\"$HOME/Musik\"\n";
+        assert_eq!(default_dir_from("/home/me", Some(dirs), true), "/home/me/Musik");
+        assert_eq!(default_dir_from("/home/me", Some("XDG_MUSIC_DIR=\"/mnt/audio/Music\""), true), "/mnt/audio/Music");
+        assert_eq!(default_dir_from("/home/me", None, true), "/home/me/Music");
+        assert_eq!(default_dir_from("/home/me", Some(dirs), false), "/home/me");
     }
 }

@@ -154,6 +154,16 @@ fn save_prefs(env: &Env, ui: &UiState) {
     }
 }
 
+fn in_flatpak() -> bool {
+    cfg!(target_os = "linux") && (std::env::var_os("FLATPAK_ID").is_some() || std::path::Path::new("/.flatpak-info").exists())
+}
+
+fn session_save_in_folder(folder: &std::path::Path, current: &std::path::Path) -> std::path::PathBuf {
+    let Some(file) = current.file_name() else { return folder.to_path_buf() };
+    let Some(project) = current.parent().and_then(std::path::Path::file_name).filter(|name| !name.is_empty()) else { return folder.join(file) };
+    folder.join(project).join(file)
+}
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
@@ -170,6 +180,13 @@ fn services() -> Services {
             rfd::FileDialog::new().add_filter("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default()
         })),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
+            if matches!(purpose, "session.save_as" | "session.save_copy") && in_flatpak() {
+                let mut d = rfd::FileDialog::new();
+                if let Some(dir) = path.ancestors().skip(1).find(|dir| dir.is_dir()) {
+                    d = d.set_directory(dir);
+                }
+                return d.pick_folder().map(|folder| session_save_in_folder(&folder, path));
+            }
             let mut d = match purpose {
                 "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
                 _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
@@ -460,6 +477,21 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+}
+
+#[cfg(test)]
+mod session_save_path_tests {
+    use super::session_save_in_folder;
+    use std::path::Path;
+
+    #[test]
+    fn a_portal_folder_pick_keeps_the_session_in_its_own_folder() {
+        let picked = Path::new("/run/user/1000/doc/1234/Music");
+        let current = Path::new("/home/me/Music/Untitled/Untitled.scraft");
+        assert_eq!(session_save_in_folder(picked, current), picked.join("Untitled").join("Untitled.scraft"));
+        let renamed = Path::new("/home/me/Music/My Song/My Take.scraft");
+        assert_eq!(session_save_in_folder(picked, renamed), picked.join("My Song").join("My Take.scraft"));
     }
 }
 
