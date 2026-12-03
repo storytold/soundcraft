@@ -26,6 +26,9 @@
 #[cfg(any(windows, test))]
 mod close;
 
+#[cfg(any(windows, test))]
+mod list;
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;

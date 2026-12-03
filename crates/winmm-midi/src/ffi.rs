@@ -61,7 +61,7 @@ impl Port {
 
     /// The device number the port has now (it shifts when another port goes away).
     fn number(&self) -> Option<u32> {
-        (0..device_count()).find(|&n| port_at(n).is_some_and(|p| p.name == self.name && p.wide_id == self.wide_id))
+        crate::list::number_of((0..device_count()).map(|n| port_at(n).map(|p| (p.name, p.wide_id))), &self.name, &self.wide_id)
     }
 }
 
