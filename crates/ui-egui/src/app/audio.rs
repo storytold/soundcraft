@@ -16,6 +16,8 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
+        // The take still taking in its tail needs the input it records from.
+        self.settle_take_tail();
         self.ui.audio = cfg;
         let at = self.position();
         if let Some(p) = &self.player {
@@ -24,14 +26,57 @@ impl SoundApp {
             // closed here, on the main thread, or they would stay on screen orphaned.
             p.close_editors();
         }
-        // The input reopens on the next record or monitor with the new choice.
+        self.reopen_audio();
+        if let Some(p) = &self.player {
+            p.locate(at);
+        }
+        Ok(())
+    }
+
+    /// Open the audio devices of `audio` for `session`. Where the audio system calls a device's
+    /// callbacks in the order its streams opened (ASIO, Core Audio) and the input is the output's
+    /// device, the input opens first, as Pro Tools' Playback Engine opens both: the output callback
+    /// then mixes the input of the same device cycle, and input monitoring adds no device buffer of
+    /// its own. Elsewhere, on two devices, or without an input, the player opens alone and the
+    /// input opens on the next record or monitor. See [`Player::with_input`].
+    pub fn open_audio_devices(
+        session: std::sync::Arc<soundcraft_model::Session>,
+        audio: &soundcraft_playback::AudioConfig,
+    ) -> (Player, Option<soundcraft_playback::record::Recorder>) {
+        Player::with_input(session, audio)
+    }
+
+    /// Close the open audio devices and open those of `ui.audio`, input first (see
+    /// [`Self::open_audio_devices`]).
+    fn reopen_audio(&mut self) {
+        // The old streams close before the new ones open, so the new input is the first stream
+        // the driver calls back.
+        self.player = None;
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
-        player.locate(at);
+        let opened = input.is_some();
+        self.recorder = input;
         self.player = Some(player);
-        Ok(())
+        if opened {
+            self.input_back();
+        }
+    }
+
+    /// An input opened: a "Cannot record" for want of one that the status line still shows is no
+    /// longer true (Windows 11, RME native ASIO: back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line kept "Cannot record: no audio input
+    /// device"). Anything shown since stays.
+    fn input_back(&mut self) {
+        if self.input_problem.take().is_some_and(|shown| shown == self.ui.status) {
+            self.ui.status.clear();
+        }
+    }
+
+    /// Adopt an input opened with the output at startup (see [`Self::open_audio_devices`]).
+    pub fn set_audio_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
+        self.recorder = input;
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
@@ -45,6 +90,7 @@ impl SoundApp {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
                 self.recorder = Some(r);
+                self.input_back();
             }
             Err(e) => {
                 self.recorder_failed = true;
@@ -90,6 +136,9 @@ impl SoundApp {
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
+        while let Some(trim) = r.monitor.take_trim() {
+            log_monitor_trim(trim);
+        }
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
             if recording && lost > self.lost_shown {
@@ -103,6 +152,8 @@ impl SoundApp {
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
+                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
@@ -121,15 +172,29 @@ impl SoundApp {
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play();
         }
+        self.settle_take_tail();
         if let Some(p) = &self.player {
             // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
             p.close_editors();
         }
-        self.recorder = None;
-        self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
-        self.attach_midi(&player);
-        self.player = Some(player);
+        self.reopen_audio();
+    }
+}
+
+/// Log a trim of the monitor input (see `InputRing::settle`). The one when the output starts
+/// reading is expected where the input opens first (it runs while the output opens), so it is
+/// information; one while monitoring ran means the input got ahead of the output.
+fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
+    let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
+    let (n, t) = (trim.frames, trim.target);
+    if trim.running {
+        log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
+    } else {
+        log::info!(
+            "monitor input was {n} frames behind when the output started ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)",
+            ms(n),
+            ms(t)
+        );
     }
 }
 
@@ -149,28 +214,6 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     } else if now - *last_block >= METER_STALE_SECS {
         snap.clear_levels();
     }
-}
-
-/// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
-/// stores it, which closes the old one if it is still there.
-///
-/// On ASIO the old device closes first: in cpal 0.18.2 a process holds one ASIO driver, and while
-/// the old stream keeps it loaded the device list stops at the first other driver, so the new device
-/// (even the same driver again) is often not found and the player falls back to the silent clock
-/// (#1864). Elsewhere (Core Audio, WASAPI, ALSA, JACK) a device opens whatever else is open, and the
-/// old one stays open until the new one is there, as before: closing first there would only make the
-/// new device start cold, which on Core Audio holds Apply on the UI thread for about half a second.
-fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
-    if one_driver_per_process(cfg) {
-        drop(slot.take());
-    }
-    open()
-}
-
-/// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2), so the device in
-/// use must close before another (or the same one again) can be found.
-fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
-    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], gr: f32, dt: f32) {
@@ -210,87 +253,29 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 }
 
 #[cfg(test)]
-mod reopen_tests {
-    use super::reopen;
-    use soundcraft_playback::AudioConfig;
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    /// A fake audio system. `one_driver` models ASIO in cpal 0.18.2: while a stream holds the
-    /// driver, looking a device up by name finds nothing. Without it, any device opens.
-    #[derive(Default)]
-    struct FakeHost {
-        one_driver: bool,
-        open_streams: Rc<Cell<u32>>,
-        opened_while_another_was_open: Cell<u32>,
-    }
-
-    /// An open stream; dropping it closes it (and releases an ASIO driver).
-    struct Stream(Rc<Cell<u32>>);
-
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            self.0.set(self.0.get() - 1);
-        }
-    }
-
-    /// A player: its stream when the device was found, else the silent clock (no stream).
-    struct FakePlayer {
-        stream: Option<Stream>,
-    }
-
-    impl FakeHost {
-        fn open(&self) -> FakePlayer {
-            if self.open_streams.get() > 0 {
-                self.opened_while_another_was_open.set(self.opened_while_another_was_open.get() + 1);
-                if self.one_driver {
-                    return FakePlayer { stream: None };
-                }
-            }
-            self.open_streams.set(self.open_streams.get() + 1);
-            FakePlayer { stream: Some(Stream(Rc::clone(&self.open_streams))) }
-        }
-    }
-
-    fn config(system: &str) -> AudioConfig {
-        AudioConfig { system: Some(system.into()), output: Some("ASIO4ALL v2".into()), ..AudioConfig::default() }
-    }
-
-    /// Apply, Apply, Reconnect: each step opens the device of `cfg` in place of the open one, as
-    /// `apply_audio_config` and `reconnect_audio` do. Returns whether each step found the device.
-    fn apply_apply_reconnect(host: &FakeHost, cfg: &AudioConfig) -> Vec<bool> {
-        let mut player = Some(host.open());
-        assert!(player.as_ref().is_some_and(|p| p.stream.is_some()), "the first open finds the device");
-        let mut found = Vec::new();
-        for _ in ["first Apply", "second Apply", "Reconnect"] {
-            let new = reopen(&mut player, cfg, || host.open());
-            found.push(new.stream.is_some());
-            player = Some(new);
-        }
-        found
-    }
-
-    #[test]
-    fn on_asio_every_apply_and_reconnect_finds_the_device() {
-        let host = FakeHost { one_driver: true, ..FakeHost::default() };
-        assert_eq!(apply_apply_reconnect(&host, &config("ASIO")), [true, true, true], "no step falls back to the silent clock");
-        assert_eq!(host.opened_while_another_was_open.get(), 0, "the old stream released the driver before each lookup");
-    }
-
-    #[test]
-    fn elsewhere_the_old_device_stays_open_until_the_new_one_is_there() {
-        for system in ["CoreAudio", "WASAPI"] {
-            let host = FakeHost::default();
-            assert_eq!(apply_apply_reconnect(&host, &config(system)), [true, true, true]);
-            assert_eq!(host.opened_while_another_was_open.get(), 3, "{system}: each new device opened before the old one closed, as before");
-        }
-    }
-}
-
-#[cfg(test)]
 mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Measured on Windows 11 (RME native ASIO): back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line still said "Cannot record: no audio input
+    /// device". An input that opens clears it; a newer status stays.
+    #[test]
+    fn an_input_that_opens_clears_the_cannot_record_it_caused() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.start_recording();
+        assert_eq!(app.ui.status, "Cannot record: no audio input device");
+        app.input_back();
+        assert_eq!(app.ui.status, "", "the input is there now");
+        app.input_back();
+        app.start_recording();
+        app.ui.status = "Saved".into();
+        app.input_back();
+        assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
