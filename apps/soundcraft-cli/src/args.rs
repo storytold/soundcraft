@@ -240,9 +240,14 @@ pub(crate) struct McpArgs {
 }
 
 /// `launch`, `headless` or `error`, for `mcp --when-closed`.
-fn when_closed(s: &str) -> Result<WhenAppClosed, String> {
-    WhenAppClosed::parse(s.trim()).ok_or_else(|| "expected launch, headless or error".to_owned())
+fn when_closed(s: &str) -> Result<WhenAppClosed, NotAWhenClosed> {
+    WhenAppClosed::parse(s.trim()).ok_or(NotAWhenClosed)
 }
+
+/// A `mcp --when-closed` value that is none of the three.
+#[derive(Debug, thiserror::Error)]
+#[error("expected launch, headless or error")]
+pub(crate) struct NotAWhenClosed;
 
 /// Print the parity report (markdown)
 #[derive(Args)]

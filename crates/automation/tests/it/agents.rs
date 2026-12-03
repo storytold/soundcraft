@@ -17,6 +17,16 @@ use soundcraft_automation::{Backend, Headless, Remote};
 use soundcraft_engine::Engine;
 
 /// A fresh, empty folder for one test.
+/// Writes `token` to `path` readable by its owner only, as the window writes it: a token others
+/// can read is refused.
+fn write_token(path: &Path, token: &str) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).unwrap().write_all(token.as_bytes()).unwrap();
+}
+
 fn folder(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-automation-agents-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -118,7 +128,7 @@ fn tool(server: &mut Server<agents::Live>, name: &str, arguments: Value) -> (boo
 fn plain_mcp_works_in_the_window_the_connection_file_names() {
     let dir = folder("window");
     let token = security::generate_token().unwrap();
-    std::fs::write(dir.join(TOKEN_FILE), &token).unwrap();
+    write_token(&dir.join(TOKEN_FILE), &token);
     let (port, seen) = fake_window(token, json!({"read_folder": "R", "write_folder": "W"}));
     write_connection(&dir, &Connection::new(port, dir.join(TOKEN_FILE), "SoundCraft test")).unwrap();
     let mut server = live(&dir, yes, None);

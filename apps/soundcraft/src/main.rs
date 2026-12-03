@@ -221,7 +221,7 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
 fn agent_scope(
     folders: &craft_control::agents::AgentFolders,
     settings: Option<&std::path::Path>,
-) -> Result<soundcraft_ui_egui::control::AgentScope, String> {
+) -> Result<soundcraft_ui_egui::control::AgentScope, soundcraft_engine::file_access::RootError> {
     let roots = soundcraft_automation::agents::roots_for(folders, settings)?;
     Ok(soundcraft_ui_egui::control::AgentScope { folders: soundcraft_automation::agents::folders_answer(Some(&roots)), roots })
 }

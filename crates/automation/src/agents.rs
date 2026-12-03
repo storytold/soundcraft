@@ -91,10 +91,10 @@ pub fn allowed_now() -> bool {
 /// which may be read too. No folder at all grants nothing ([`AutomationRoots::none`]), never
 /// everything. Nothing may be written in the settings folder `settings` (the agent settings
 /// there choose these folders), even when a write folder holds it.
-pub fn roots_for(folders: &AgentFolders, settings: Option<&Path>) -> Result<Arc<AutomationRoots>, String> {
+pub fn roots_for(folders: &AgentFolders, settings: Option<&Path>) -> Result<Arc<AutomationRoots>, file_access::RootError> {
     let read: Vec<&Path> = folders.read.iter().chain(folders.write.iter()).map(PathBuf::as_path).collect();
     let write: Vec<&Path> = folders.write.iter().map(PathBuf::as_path).collect();
-    let roots = AutomationRoots::new(&read, &write).map_err(|e| e.to_string())?.unwrap_or_else(AutomationRoots::none);
+    let roots = AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none);
     Ok(guarded(roots, settings))
 }
 

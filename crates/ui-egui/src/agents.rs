@@ -16,6 +16,7 @@ use craft_automation::control::ControlChannel;
 use craft_control::agents::AgentFolders;
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
+use soundcraft_engine::file_access::RootError;
 
 use crate::control::{AgentScope, ControlRequest};
 
@@ -25,7 +26,7 @@ pub const SETTINGS_COMMAND: &str = "ui.agent_settings";
 /// Saves the agent settings where `soundcraft-cli mcp` reads them; `Err` says why it couldn't.
 pub type SaveFn = Box<dyn Fn(&AgentSettings) -> Result<(), String>>;
 /// The scope agent requests run in for these folders; `Err` when they can't be used.
-pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, String>>;
+pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, RootError>>;
 
 /// The agents link of the open window.
 pub struct Agents {
@@ -184,7 +185,7 @@ mod tests {
         ctx
     }
 
-    fn no_folders(_: &AgentFolders) -> Result<AgentScope, String> {
+    fn no_folders(_: &AgentFolders) -> Result<AgentScope, RootError> {
         Ok(AgentScope { roots: AutomationRoots::none(), folders: json!({}) })
     }
 
@@ -262,7 +263,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let scope_for: ScopeFn = Box::new(|folders: &AgentFolders| {
             let write: Vec<&Path> = folders.write.iter().map(PathBuf::as_path).collect();
-            let roots = AutomationRoots::new(&write, &write).map_err(|e| e.to_string())?.unwrap_or_else(AutomationRoots::none);
+            let roots = AutomationRoots::new(&write, &write)?.unwrap_or_else(AutomationRoots::none);
             Ok(AgentScope { roots, folders: json!({"write_folder": folders.write}) })
         });
         let mut app = app().with_agents(agents(&dir, AgentSwitch::fixed(true, true), scope_for));
