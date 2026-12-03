@@ -325,6 +325,30 @@ fn cadence_ignores_isolated_gaps_and_slow_devices_with_large_buffers() {
     }
 }
 
+/// Windows, ASIO4ALL with a TASCAM Model 12 unplugged while the transport was stopped: the
+/// output stopped calling back and nothing noticed, since only a playing output was watched. The
+/// looks at its callbacks tell it whatever the transport does; looks far apart start afresh.
+#[test]
+fn an_output_that_stops_calling_back_is_told_whatever_the_transport_does() {
+    use callback::{IDLE_STALL, LOOK_GAP, no_callbacks_for};
+    let start = std::time::Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let mut look = None;
+    assert_eq!(no_callbacks_for(&mut look, 10, at(0)), std::time::Duration::ZERO);
+    assert_eq!(no_callbacks_for(&mut look, 20, at(1_000)), std::time::Duration::ZERO, "it called back");
+    // Looked at about every second, as the app's idle frames do, while nothing calls back.
+    for ms in [2_000, 3_000, 4_000] {
+        assert_eq!(no_callbacks_for(&mut look, 20, at(ms)), at(ms) - at(1_000));
+    }
+    assert!(no_callbacks_for(&mut look, 20, at(4_000)) >= IDLE_STALL);
+    // The app ran no frames for a while (a machine that slept): no telling, the count starts again.
+    let later = 4_000 + LOOK_GAP.as_millis() as u64 + 1;
+    assert_eq!(no_callbacks_for(&mut look, 20, at(later)), std::time::Duration::ZERO);
+    assert_eq!(no_callbacks_for(&mut look, 20, at(later + 1_000)), std::time::Duration::from_millis(1_000));
+    let silent = Player::without_device(Arc::new(Session::default()));
+    assert_eq!(silent.no_callbacks_for(std::time::Instant::now()), None, "the silent clock is no device");
+}
+
 #[test]
 fn a_lost_or_stalled_device_is_reported_once() {
     let ago = |seen: &mut Option<(u64, std::time::Instant)>| {

@@ -126,6 +126,10 @@ impl SoundApp {
             .into();
             return;
         }
+        // A device that has not shown it runs is reopened first, and the pass starts once it does.
+        if audio_tracks && self.reopen_before_record() {
+            return;
+        }
         if audio_tracks {
             self.ensure_input();
         }

@@ -1,29 +1,48 @@
-//! Audio endpoint arrivals, while SoundCraft waits for a device that went away.
+//! The system's audio endpoints, watched for the interfaces behind an ASIO driver that wraps
+//! others.
 //!
 //! Some drivers stay listed, and open, while the interface behind them is unplugged: ASIO4ALL
-//! keeps calling back with exact zeros, and plugging the interface back in reaches neither its
-//! stream nor SoundCraft (Windows, TASCAM Model 12). What does change is the system's list of
-//! audio endpoints: the interface's own endpoints leave it on unplug and come back on replug. An
-//! [`EndpointWatch`] notices an endpoint that was not there before, so the wait can look for the
-//! device again at once instead of at its next retry.
+//! keeps calling back with exact zeros, or stops calling back, and plugging the interface back in
+//! reaches neither its stream nor SoundCraft (Windows, TASCAM Model 12). What does change is the
+//! system's list of audio endpoints: the interface's own endpoints leave it on unplug and come back
+//! on replug. An [`EndpointWatch`] reads that list, says which endpoints left or arrived, and
+//! [`interface_name`] names the interface an endpoint belongs to, so SoundCraft can tell that the
+//! interface behind the driver went away or is back.
 //!
 //! On Windows the list is the WASAPI endpoint list, read through cpal on a thread of its own
 //! every [`POLL`]: listing endpoints loads no ASIO driver and opens no stream. The workspace
 //! forbids `unsafe` code, which a registered device notification (`CM_Register_Notification` or
-//! `IMMNotificationClient`) would need here. Elsewhere there is no watch, and the wait's own
-//! retries find the device.
+//! `IMMNotificationClient`) would need here. Elsewhere there is no watch.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How often the endpoint list is read while a watch runs.
 pub const POLL: Duration = Duration::from_secs(1);
 
-/// Counts audio endpoint arrivals on a thread of its own until dropped.
+/// The most changes a watch keeps until they are taken: a list that is never looked at does not
+/// grow without end.
+const KEPT: usize = 64;
+
+/// An endpoint that came into the list or left it (by name; see [`interface_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointChange {
+    Arrived(String),
+    Left(String),
+}
+
+/// What a watch's thread found: the list last read (`None` until one could be read) and the
+/// changes not taken yet.
+#[derive(Default)]
+struct Watched {
+    list: Option<Vec<String>>,
+    changes: Vec<EndpointChange>,
+}
+
+/// Reads the system's audio endpoints on a thread of its own until dropped.
 pub struct EndpointWatch {
-    arrivals: Arc<AtomicU64>,
-    seen: u64,
+    watched: Arc<Mutex<Watched>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -36,40 +55,43 @@ impl EndpointWatch {
         None
     }
 
-    /// Watch the names `list` returns (`None` when it could not list), read every `every`: an
-    /// arrival is a name listed more times than in the last list read.
+    /// Watch the names `list` returns (`None` when it could not list), read now and then every
+    /// `every`.
     pub fn with_lister(mut list: impl FnMut() -> Option<Vec<String>> + Send + 'static, every: Duration) -> EndpointWatch {
-        let arrivals = Arc::new(AtomicU64::new(0));
+        let watched = Arc::new(Mutex::new(Watched { list: list(), changes: Vec::new() }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (count, done) = (Arc::clone(&arrivals), Arc::clone(&stop));
+        let (shared, done) = (Arc::clone(&watched), Arc::clone(&stop));
         let spawned = std::thread::Builder::new().name("audio endpoint watch".into()).spawn(move || {
-            let mut before = list();
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(every);
                 if done.load(Ordering::Relaxed) {
                     break;
                 }
-                let now = list();
-                if arrived(before.as_deref(), now.as_deref()) {
-                    count.fetch_add(1, Ordering::Relaxed);
+                let Some(now) = list() else { continue };
+                let mut w = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(before) = &w.list {
+                    let found = changes(before, &now);
+                    w.changes.extend(found);
+                    let over = w.changes.len().saturating_sub(KEPT);
+                    w.changes.drain(..over);
                 }
-                if now.is_some() {
-                    before = now;
-                }
+                w.list = Some(now);
             }
         });
         if let Err(e) = spawned {
             log::warn!("audio endpoint watch did not start: {e}");
         }
-        EndpointWatch { arrivals, seen: 0, stop }
+        EndpointWatch { watched, stop }
     }
 
-    /// Whether an endpoint arrived since the last call (or the start).
-    pub fn arrived(&mut self) -> bool {
-        let now = self.arrivals.load(Ordering::Relaxed);
-        let new = now != self.seen;
-        self.seen = now;
-        new
+    /// The endpoints that arrived or left since the last call (or the start), oldest first.
+    pub fn changes(&mut self) -> Vec<EndpointChange> {
+        std::mem::take(&mut self.watched.lock().unwrap_or_else(PoisonError::into_inner).changes)
+    }
+
+    /// The endpoints listed at the last read, or `None` when none could be read yet.
+    pub fn list(&self) -> Option<Vec<String>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner).list.clone()
     }
 }
 
@@ -80,11 +102,54 @@ impl Drop for EndpointWatch {
     }
 }
 
-/// Whether the list `now` holds a name more times than `before` did. A list that could not be
-/// read is no arrival.
-fn arrived(before: Option<&[String]>, now: Option<&[String]>) -> bool {
-    let (Some(before), Some(now)) = (before, now) else { return false };
-    now.iter().any(|name| now.iter().filter(|n| *n == name).count() > before.iter().filter(|n| *n == name).count())
+/// What changed from the list `before` to the list `now`: a name listed more times now arrived
+/// (once for each more), one listed fewer times left.
+fn changes(before: &[String], now: &[String]) -> Vec<EndpointChange> {
+    let count = |list: &[String], name: &String| list.iter().filter(|n| *n == name).count();
+    let mut found = Vec::new();
+    let mut seen: Vec<&String> = Vec::new();
+    for name in now.iter().chain(before) {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let (was, is) = (count(before, name), count(now, name));
+        found.extend((was..is).map(|_| EndpointChange::Arrived(name.clone())));
+        found.extend((is..was).map(|_| EndpointChange::Left(name.clone())));
+    }
+    found
+}
+
+/// The interface an endpoint belongs to, from its name: Windows names an endpoint "Speakers
+/// (Model 12)", "Line (2- Model 12)" or "Speakers (Realtek(R) Audio)", the interface in the
+/// parentheses after the endpoint's own name, with a "2- " Windows puts before a second one of
+/// the same kind. A name without them is its own interface.
+pub fn interface_name(endpoint: &str) -> String {
+    let inner = last_parenthesized(endpoint).unwrap_or(endpoint);
+    let numbered = inner.split_once("- ").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    numbered.map_or(inner, |(_, rest)| rest).trim().to_string()
+}
+
+/// What the parentheses that end `name` hold, with any parentheses inside them: "Realtek(R)
+/// Audio" of "Speakers (Realtek(R) Audio)". `None` when it does not end in a closed pair after
+/// something else.
+fn last_parenthesized(name: &str) -> Option<&str> {
+    let body = name.strip_suffix(')')?;
+    let mut depth = 1;
+    for (at, c) in body.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = &body[at + 1..];
+                    return (at > 0 && !inner.trim().is_empty()).then_some(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The names of the WASAPI endpoints, input and output (the active ones: an unplugged
@@ -98,7 +163,7 @@ fn wasapi_endpoints() -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EndpointWatch, arrived};
+    use super::{EndpointChange, EndpointWatch, changes, interface_name};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -107,31 +172,46 @@ mod tests {
     }
 
     #[test]
-    fn an_arrival_is_an_endpoint_that_was_not_listed() {
+    fn an_arrival_is_an_endpoint_that_was_not_listed_and_a_departure_one_that_was() {
         let speakers = names(&["Speakers (Realtek)"]);
         let model12 = names(&["Speakers (Realtek)", "Line (Model 12)", "Line (Model 12)"]);
-        assert!(arrived(Some(&speakers), Some(&model12)), "the Model 12 plugged in");
-        assert!(!arrived(Some(&model12), Some(&speakers)), "unplugged: a removal is no arrival");
-        assert!(!arrived(Some(&model12), Some(&model12)));
-        assert!(arrived(Some(&model12[..2]), Some(&model12)), "a second endpoint of the same name");
-        assert!(!arrived(None, Some(&model12)), "no list before: nothing to compare");
-        assert!(!arrived(Some(&speakers), None), "a list that could not be read");
+        let line = || "Line (Model 12)".to_string();
+        assert_eq!(changes(&speakers, &model12), [EndpointChange::Arrived(line()), EndpointChange::Arrived(line())], "the Model 12 plugged in");
+        assert_eq!(changes(&model12, &speakers), [EndpointChange::Left(line()), EndpointChange::Left(line())], "unplugged");
+        assert_eq!(changes(&model12, &model12), []);
+        assert_eq!(changes(&model12[..2], &model12), [EndpointChange::Arrived(line())], "a second endpoint of the same name");
     }
 
     #[test]
-    fn a_watch_counts_arrivals_once() {
+    fn an_endpoint_is_named_by_its_interface() {
+        assert_eq!(interface_name("Line (Model 12)"), "Model 12");
+        assert_eq!(interface_name("Speakers (2- Model 12)"), "Model 12", "a second one of the same kind");
+        assert_eq!(interface_name("Speakers (Realtek(R) Audio)"), "Realtek(R) Audio");
+        assert_eq!(interface_name("Analog (1+2) (RME Fireface UFX)"), "RME Fireface UFX");
+        assert_eq!(interface_name("(Model 12)"), "(Model 12)", "nothing before the parentheses");
+        assert_eq!(interface_name("Model 12"), "Model 12", "no parentheses: its own interface");
+        assert_eq!(interface_name("12- Mixer (3- Model 12)"), "Model 12");
+    }
+
+    #[test]
+    fn a_watch_tells_each_change_once_and_keeps_the_list() {
         let list = Arc::new(Mutex::new(names(&["Speakers"])));
         let shared = Arc::clone(&list);
         let mut watch = EndpointWatch::with_lister(move || Some(shared.lock().unwrap().clone()), Duration::from_millis(5));
+        assert_eq!(watch.list(), Some(names(&["Speakers"])), "read at the start");
         std::thread::sleep(Duration::from_millis(30));
-        assert!(!watch.arrived());
+        assert!(watch.changes().is_empty());
         list.lock().unwrap().push("Line (Model 12)".into());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !watch.arrived() {
+        let mut seen = Vec::new();
+        while seen.is_empty() {
             assert!(std::time::Instant::now() < deadline, "the arrival was not seen");
             std::thread::sleep(Duration::from_millis(5));
+            seen = watch.changes();
         }
+        assert_eq!(seen, [EndpointChange::Arrived("Line (Model 12)".into())]);
         std::thread::sleep(Duration::from_millis(30));
-        assert!(!watch.arrived(), "told once");
+        assert!(watch.changes().is_empty(), "told once");
+        assert_eq!(watch.list(), Some(names(&["Speakers", "Line (Model 12)"])));
     }
 }

@@ -156,6 +156,10 @@ pub struct UiState {
     pub sends_default: preferences::SendsDefault,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// The interface learned to be behind an ASIO driver that wraps others (ASIO4ALL), per
+    /// machine: its endpoints left the system's list when the driver stopped providing audio, or
+    /// came back when it ran again (see `SoundApp::learn_interface`).
+    pub audio_interface: Option<AudioInterface>,
     /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
@@ -238,6 +242,7 @@ impl Default for UiState {
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            audio_interface: None,
             record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
@@ -310,6 +315,16 @@ pub enum Gesture {
     ZoomBox { start: f32 },
 }
 
+/// The interface behind an ASIO driver that wraps others: the driver, and the interfaces (named
+/// as `soundcraft_playback::endpoints::interface_name` names an endpoint's, "Model 12") whose
+/// audio endpoints leave and come back with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AudioInterface {
+    pub device: String,
+    pub interfaces: Vec<String>,
+}
+
 /// The side of the audio devices a device problem is about (see `SoundApp::device_back`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceSide {
@@ -375,10 +390,13 @@ pub struct SoundApp {
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
-    /// The audio endpoint watch while a chosen device is away (see `SoundApp::watch_device_return`).
+    /// The audio endpoint watch, on ASIO and while a chosen device is away (see
+    /// `SoundApp::watch_interface`).
     endpoints: Option<soundcraft_playback::endpoints::EndpointWatch>,
     /// Starts the endpoint watch (`EndpointWatch::start`; tests put in their own).
     watch_endpoints: fn() -> Option<soundcraft_playback::endpoints::EndpointWatch>,
+    /// What the endpoint watch saw lately (see `SoundApp::watch_interface`).
+    iface: app::InterfaceWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

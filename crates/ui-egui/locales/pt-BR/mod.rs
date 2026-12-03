@@ -1387,6 +1387,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Audio device “{name}” is disconnected. SoundCraft reopens it when it is back." => {
             "O dispositivo de áudio “{name}” está desconectado. O SoundCraft o reabrirá quando ele voltar."
         }
+        "SoundCraft reopens it, then starts recording." => "O SoundCraft o reabrirá e então começará a gravar.",
+        "went silent" => "ficou em silêncio",
+        "lost the interface behind it" => "perdeu a interface por trás dele",
+        "the interface “{interface}” behind “{name}” is not connected" => "a interface “{interface}” por trás de “{name}” não está conectada",
+        "Audio device “{name}”: its interface “{interface}” is not connected. SoundCraft reopens it when it is back." => {
+            "Dispositivo de áudio “{name}”: a interface “{interface}” dele não está conectada. O SoundCraft o reabrirá quando ela voltar."
+        }
         "Audio device “{name}” is back. SoundCraft reopened it." => "O dispositivo de áudio “{name}” voltou. O SoundCraft o reabriu.",
         "Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected." => {
             "O dispositivo de áudio “{want}” não está disponível: o SoundCraft abriu “{opened}” no lugar dele. Escolha o dispositivo de novo em Configurar › Mecanismo de reprodução quando ele estiver conectado."

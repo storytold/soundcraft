@@ -150,6 +150,45 @@ pub(crate) fn asio_clock_slow(seen: &mut Option<(u64, std::time::Instant)>, fram
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const STALL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long an output may go without a callback while the transport is stopped before it counts
+/// as stalled: longer than [`STALL`], since nothing is lost while stopped, and longer than the
+/// longest device buffer by far. ASIO4ALL with a TASCAM Model 12 unplugged while stopped stopped
+/// calling back and nothing noticed it (Windows): the next Record recorded exact zeros.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const IDLE_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Looks at an output's callbacks further apart than this start the count afresh: the app was
+/// not running its frames (a hidden window, a machine that slept), so a callback count that stood
+/// still meanwhile says nothing about the device.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+/// The last look at an output's callback count (see [`no_callbacks_for`]): the count, since when
+/// it stood at it, and when it was looked at.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Look {
+    beats: u64,
+    changed: std::time::Instant,
+    looked: std::time::Instant,
+}
+
+/// How long the callback count `beats` has stood still, as the looks at it (`look`, the last one)
+/// saw it, looking `now`. A look more than [`LOOK_GAP`] after the last one starts afresh.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn no_callbacks_for(look: &mut Option<Look>, beats: u64, now: std::time::Instant) -> std::time::Duration {
+    match look {
+        Some(l) if l.beats == beats && now.saturating_duration_since(l.looked) <= LOOK_GAP => {
+            l.looked = l.looked.max(now);
+            now.saturating_duration_since(l.changed)
+        }
+        _ => {
+            *look = Some(Look { beats, changed: now, looked: now });
+            std::time::Duration::ZERO
+        }
+    }
+}
+
 /// True once the block count `beats` has stood still for `STALL` while playing; `seen` is the
 /// count last seen and since when.
 #[cfg(not(target_arch = "wasm32"))]

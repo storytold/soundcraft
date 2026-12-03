@@ -113,6 +113,7 @@ pub(crate) mod native {
                     // Shared capture opens again on the reopened device.
                     self.asio_device = Some(device);
                     *self.watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *self.heartbeat.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     *self.asio_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     log::info!("Reopened idle ASIO stream on {} after sustained slow callbacks", self.device_name);
                     IdleRecovery::Reopened

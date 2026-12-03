@@ -164,6 +164,9 @@ struct Shared {
     /// frames delivered before one did (see [`Recorder::signal`]).
     heard: AtomicBool,
     silent_frames: AtomicU64,
+    /// `frames` at the end of the last block that held a sample that is not exactly zero, on any
+    /// channel (see [`Recorder::quiet_for`]).
+    last_any: AtomicU64,
     /// Input frames delivered since the stream opened (see [`Recorder::input_frames`]).
     frames: AtomicU64,
     /// Per device channel: whether a take records it now (see [`Recorder::silent_inputs`]). Only
@@ -191,6 +194,7 @@ impl Shared {
             first_capture_timed: AtomicBool::new(false),
             heard: AtomicBool::new(false),
             silent_frames: AtomicU64::new(0),
+            last_any: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             watched: (0..channels.max(1)).map(|_| AtomicBool::new(false)).collect(),
             last_heard: (0..channels.max(1)).map(|_| AtomicU64::new(0)).collect(),
@@ -203,8 +207,10 @@ impl Shared {
     /// only, no allocation, no lock. Each watched channel is scanned until its first sample that is
     /// not exactly zero, so a channel with a signal or a noise floor costs a sample or two; only a
     /// watched channel of exact zeros is scanned whole (12 such channels of 256 frames measured
-    /// at under 1 µs a callback). The scan over every channel until the first
-    /// signal stops for good once one came.
+    /// at under 1 µs a callback). Every block is also scanned over all channels until its first
+    /// sample that is not exactly zero, so an input that goes on delivering a signal costs a sample
+    /// or two, and one that went to exact zeros (an interface unplugged under ASIO4ALL) is told
+    /// apart ([`Recorder::quiet_for`]) at the cost the scan had before the first signal.
     fn listen(&self, block: &[f32], frame: usize) {
         let frame = frame.max(1);
         let n = (block.len() / frame) as u64;
@@ -214,14 +220,17 @@ impl Shared {
                 heard.store(end, Ordering::Relaxed);
             }
         }
-        if self.heard.load(Ordering::Relaxed) {
-            return;
-        }
         if block.iter().any(|x| not_zero(*x)) {
+            self.last_any.store(end, Ordering::Relaxed);
             self.heard.store(true, Ordering::Relaxed);
-        } else {
+        } else if !self.heard.load(Ordering::Relaxed) {
             self.silent_frames.fetch_add(n, Ordering::Relaxed);
         }
+    }
+
+    /// See [`Recorder::quiet_for`]: frames since the last block with a signal, if one came.
+    fn quiet_frames(&self) -> Option<u64> {
+        self.heard.load(Ordering::Relaxed).then(|| self.frames.load(Ordering::Relaxed).saturating_sub(self.last_any.load(Ordering::Relaxed)))
     }
 
     /// Watch the device `channels` (and no others) from now on: each one's silence counts from
@@ -637,6 +646,16 @@ impl Recorder {
     /// Whether this input delivered a signal since its stream opened (see [`InputSignal`]).
     pub fn signal(&self) -> InputSignal {
         self.shared.signal(self.sample_rate)
+    }
+
+    /// How long the input has delivered only exact zeros on every channel since the last sample
+    /// that was not exactly zero, by the frames it delivered: `None` while it has delivered no
+    /// signal since the stream opened (see [`Recorder::signal`]). Not sticky, and over every
+    /// channel: an input that delivered a signal and then only exact zeros, as one behind
+    /// ASIO4ALL whose interface was unplugged, which goes on calling back.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        let rate = u64::from(self.sample_rate.max(1));
+        self.shared.quiet_frames().map(|frames| Duration::from_micros(frames.saturating_mul(1_000_000) / rate))
     }
 
     /// The device channels the take recording now records (0-based; "In 5" is 4), each with how
@@ -1071,6 +1090,26 @@ mod tests {
         assert_eq!(noisy.signal(1_000), InputSignal::Heard, "a denormal is a signal");
         let r = recorder(&Arc::new(noisy));
         assert_eq!(r.signal(), InputSignal::Heard);
+    }
+
+    /// Windows, ASIO4ALL with a TASCAM Model 12 unplugged while nothing records: the driver went
+    /// on calling back with exact zeros, and the sticky signal said nothing of it. How long every
+    /// channel has delivered exact zeros since the last signal tells it, armed or not.
+    #[test]
+    fn an_input_that_goes_to_exact_zeros_after_a_signal_is_told_how_long() {
+        let r = Recorder::detached("ASIO4ALL v2", 1_000, 2);
+        let zeros = [0.0f32; 200];
+        r.listen_for_test(&zeros);
+        assert_eq!(r.quiet_for(), None, "no signal yet: nothing to go quiet");
+        r.listen_for_test(&[0.0, 1e-5].repeat(100));
+        assert_eq!(r.quiet_for(), Some(Duration::ZERO));
+        for _ in 0..12 {
+            r.listen_for_test(&zeros);
+        }
+        assert_eq!(r.quiet_for(), Some(Duration::from_millis(1_200)), "1200 frames at 1 kHz");
+        assert_eq!(r.signal(), InputSignal::Heard, "the sticky signal stays");
+        r.listen_for_test(&[1e-5, 0.0].repeat(100));
+        assert_eq!(r.quiet_for(), Some(Duration::ZERO), "a signal again");
     }
 
     /// 12 channels at 1 kHz, 100 frames a block: In 1 (channel 0) exact zeros as a Model 12's unused

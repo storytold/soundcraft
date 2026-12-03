@@ -61,10 +61,10 @@ mod callback;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
+#[cfg(not(target_arch = "wasm32"))]
+use callback::{IDLE_STALL, Look, guarded_block, no_callbacks_for, stalled};
 #[cfg(test)]
 use callback::{STALL, copy_meter_snapshot};
-#[cfg(not(target_arch = "wasm32"))]
-use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::pick_output_config;
 use stream::{Opened, first_started, open_device, running_buffer, start_stream};
@@ -199,6 +199,10 @@ pub struct Player {
     /// The block count last seen while playing, and since when.
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
+    /// The last look at the output's callbacks whatever the transport does (see
+    /// [`Player::no_callbacks_for`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    heartbeat: Mutex<Option<Look>>,
     tx: Sender<Cmd>,
     side: Mutex<Side>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -348,11 +352,28 @@ impl Player {
                 );
             #[cfg(not(all(windows, feature = "asio")))]
             let slow = false;
-            if stopped { Some(OutputTrouble::Stalled) } else { slow.then_some(OutputTrouble::ClockTooSlow) }
+            // While stopped too: an output that stopped calling back is a device that stopped,
+            // whatever the transport does.
+            let idle = !playing && self.no_callbacks_for(std::time::Instant::now()).is_some_and(|quiet| quiet >= IDLE_STALL);
+            if stopped || idle { Some(OutputTrouble::Stalled) } else { slow.then_some(OutputTrouble::ClockTooSlow) }
         };
         #[cfg(target_arch = "wasm32")]
         let clock = None;
         self.fault.trouble(clock)
+    }
+
+    /// How long the open output has gone without a callback, as the looks at it saw (the app
+    /// looks every frame through [`Player::trouble`]; this is one more look, `now`): `None` for the
+    /// silent clock, or for an ASIO output being rebuilt. Looks further apart than
+    /// 2.5 s (`LOOK_GAP`) start the count afresh, so a machine that slept or a window that ran
+    /// no frames is not taken for a device that stopped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn no_callbacks_for(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if self.silent || self.awaiting_asio_output() {
+            return None;
+        }
+        let beats = self.fault.beats.load(Ordering::Relaxed);
+        Some(no_callbacks_for(&mut self.heartbeat.lock().unwrap_or_else(PoisonError::into_inner), beats, now))
     }
 
     /// Rebuild an abnormally slow ASIO endpoint only after transport and capture are idle.
@@ -388,6 +409,7 @@ impl Player {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn callbacks_for_test(&self, n: u64) {
         for _ in 0..n {
+            self.fault.beats.fetch_add(1, Ordering::Relaxed);
             self.fault.note_callback(std::time::Duration::ZERO, 0, 0.0);
         }
     }
@@ -498,6 +520,8 @@ impl Player {
                             fault,
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
+                            #[cfg(not(target_arch = "wasm32"))]
+                            heartbeat: Mutex::new(None),
                             tx,
                             side: new_side(grx),
                             _stream: Some(stream),
@@ -611,6 +635,7 @@ impl Player {
             shared,
             fault,
             watch: Mutex::new(None),
+            heartbeat: Mutex::new(None),
             tx,
             side,
             _stream: None,
