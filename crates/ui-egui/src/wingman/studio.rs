@@ -1,6 +1,6 @@
 //! Agent signatures intentionally require concrete targets where the menu falls back to a selection.
 use super::{PAGE, SoundApp, Tool, Value, id, integer, json, offset, schema, short, title};
-use soundcraft_model::{ClipContent, ClipId, TrackId};
+use soundcraft_model::{ChannelFormat, ClipContent, ClipId, TrackId};
 use soundcraft_time::{MAX_POSITION, TICKS_PER_QUARTER};
 
 const COMMANDS: &str = "audiosuite.process clips:cs process:s ?params:params
@@ -73,7 +73,7 @@ mix.insert_remove track:t slot:slot
 mix.instrument track:t plugin:s ?params:params
 mix.instrument_param track:t param:s value:f
 mix.mute tracks:ts value:b
-mix.new_bus name:s ?format:s
+mix.new_bus name:s ?format:channel_format
 mix.pan tracks:ts pan:f ?index:u
 mix.phase_invert tracks:ts value:b
 mix.send track:t slot:slot bus:s ?level_db:f ?pre_fader:b
@@ -86,7 +86,7 @@ mix.surround_pan tracks:ts ?x:f ?y:f ?z:f ?divergence:f ?center:f ?lfe_db:f ?cle
 mix.trim tracks:ts db:f
 mix.volume tracks:ts db:f
 track.bypass_inserts tracks:ts bypass:b
-track.change_width tracks:ts format:s
+track.change_width tracks:ts format:channel_format
 track.coalesce_trim tracks:ts
 track.color tracks:ts color:rgb
 track.comments track:t comments:s
@@ -104,7 +104,7 @@ track.move track:t to:u
 track.move_to_folder tracks:ts folder:t
 track.move_to_new_folder tracks:ts name:s
 track.mute_sends tracks:ts mute:b
-track.new name:s kind:s ?format:s ?instrument:s ?count:pos ?timebase:s
+track.new name:s kind:s ?format:channel_format ?instrument:s ?count:pos ?timebase:s
 track.object tracks:ts object:b
 track.output tracks:ts output:s
 track.playlist_duplicate track:t name:s
@@ -147,12 +147,18 @@ fn find(p: &Value) -> Result<Value, String> {
     let mut total = 0;
     for s in soundcraft_engine::command_specs() {
         let Some(signature) = entry(s.id) else { continue };
-        let text = format!("{} {} {}", s.id, s.label, s.menu.join(" ")).to_lowercase();
+        let channel_format = signature.contains(":channel_format");
+        let text = format!("{} {} {} {}", s.id, s.label, s.menu.join(" "), if channel_format { "channel format mono stereo surround" } else { "" })
+            .to_lowercase();
         if !q.split_whitespace().all(|w| text.contains(w)) {
             continue;
         }
         if total >= skip && rows.len() < 24 {
-            rows.push(json!({"id":s.id,"label":s.label,"menu":s.menu,"fields":signature,"native_help":s.params}));
+            let mut row = json!({"id":s.id,"label":s.label,"menu":s.menu,"fields":signature,"native_help":s.params});
+            if channel_format {
+                row["channel_formats"] = json!(ChannelFormat::ALL.map(ChannelFormat::label).as_slice());
+            }
+            rows.push(row);
         }
         total += 1;
     }
@@ -209,6 +215,7 @@ fn validate(app: &SoundApp, command: &str, args: &Value) -> Result<(), String> {
             "f" => v.as_f64().is_some_and(f64::is_finite),
             "b" => v.is_boolean(),
             "s" => v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 1024),
+            "channel_format" => v.as_str().and_then(ChannelFormat::from_id).is_some(),
             "rgb" => v.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= 255))),
             "params" => v.as_object().is_some_and(|o| o.len() <= 128 && o.values().all(|n| n.as_f64().is_some_and(f64::is_finite))),
             _ => false,
@@ -227,6 +234,12 @@ fn validate(app: &SoundApp, command: &str, args: &Value) -> Result<(), String> {
         if info.is_instrument != matches!(command, "track.new" | "mix.instrument") {
             return Err("Wrong plug-in kind for this slot".into());
         }
+    }
+    if command == "mix.new_bus"
+        && let Some(name) = args["name"].as_str()
+        && (s.bus_by_name(name).is_some() || s.track_by_name(name).is_some())
+    {
+        return Err("Choose a bus name not already used by a bus or track".into());
     }
     if matches!(command, "track.input" | "track.output") {
         let route = args[if command == "track.input" { "input" } else { "output" }].as_str().unwrap_or("");
@@ -494,6 +507,20 @@ mod tests {
         assert!(validate(&app, "track.input", &json!({"tracks":[id],"input":"In 1"})).is_err());
         assert!(validate(&app, "edit.mute_clips", &json!({"tracks":[id],"start":0,"end":1})).is_err());
         assert!(validate(&app, "mix.insert", &json!({"track":id,"slot":0,"plugin":"clap:unknown"})).is_err());
+    }
+
+    #[test]
+    fn a_new_send_bus_has_an_unambiguous_name_and_format() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let name = "Wingman test bus";
+        for format in ChannelFormat::ALL {
+            assert!(validate(&app, "mix.new_bus", &json!({"name":name,"format":format.label()})).is_ok());
+        }
+        assert!(validate(&app, "mix.new_bus", &json!({"name":name})).is_ok());
+        assert!(validate(&app, "mix.new_bus", &json!({"name":name,"format":"sereo"})).is_err());
+        assert!(validate(&app, "mix.new_bus", &json!({"name":app.engine.session().tracks[0].name})).is_err());
+        assert!(app.run("mix.new_bus", json!({"name":name,"format":"mono"})).is_ok());
+        assert!(validate(&app, "mix.new_bus", &json!({"name":name.to_ascii_uppercase()})).is_err());
     }
 }
 

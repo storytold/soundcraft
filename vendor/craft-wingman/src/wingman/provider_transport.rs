@@ -422,7 +422,7 @@ fn merge_alias_limits(protocol: Protocol, models: ModelList) -> ModelList {
             *old = (*old).into_iter().chain(cap).min();
         } else {
             seen.insert(key.to_owned(), combined.len());
-            combined.push((id, cap));
+            combined.push((key.to_owned(), cap));
         }
     }
     combined
@@ -611,6 +611,21 @@ mod vision_tests {
         let (fresh, _, _) = offer(configured(local), Ok(vec![("toolsmith".into(), Some(8192))]), &cache);
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].output_limit(), Some(4096));
+    }
+
+    #[test]
+    fn discovery_keeps_ollama_identity_when_the_server_changes_alias_order() {
+        let bare = ("registry:5000/team/toolsmith".to_owned(), Some(8192));
+        let tagged = (format!("{}:latest", bare.0), Some(4096));
+        for listed in [vec![tagged.clone(), bare.clone()], vec![bare.clone(), tagged.clone()], vec![tagged.clone()]] {
+            let mut catalog = settings::fixture_catalog(json!({"language_models":{"ollama":{"api_url":"http://localhost:11434"}}}));
+            reconcile_listing(&catalog.hosts[0], Ok(listed), &ListingCache::new(), &mut ListingCache::new(), &mut catalog.declared, &mut vec![]);
+            let [agent] = catalog.declared.as_slice() else { panic!("expected one discovered model") };
+            assert_eq!(agent.name, bare.0);
+            assert_eq!(agent.model, bare.0);
+            assert_eq!(agent.reported_context, Some(4096));
+        }
+        assert_eq!(merge_alias_limits(Protocol::Completions, vec![tagged.clone(), bare.clone()]), vec![tagged, bare]);
     }
 
     #[test]

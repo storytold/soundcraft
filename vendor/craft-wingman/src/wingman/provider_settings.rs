@@ -198,7 +198,9 @@ pub(super) enum Protocol {
 impl Protocol {
     pub(super) fn model_key(self, id: &str) -> &str {
         if self == Self::Ollama {
-            id.strip_suffix(":latest").filter(|base| !base.rsplit('/').next().unwrap_or_default().contains(':')).unwrap_or(id)
+            id.strip_suffix(":latest")
+                .filter(|base| base.rsplit('/').next().is_some_and(|name| !name.is_empty() && !name.contains(':')))
+                .unwrap_or(id)
         } else {
             id
         }

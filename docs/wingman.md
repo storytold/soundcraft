@@ -50,8 +50,8 @@ Type `@` for this editor’s context choices or `/help` for references. Use the 
 
 ## Updating the bundled crates
 
-`vendor/craft-wingman/src` matches `crates/wingman/src` at
-`CommanderTurtle/craft-libs@10b49ec56`. Refresh it from the shared crate;
+`vendor/craft-wingman/src` matches `crates/wingman/src` at the revision in
+[the bundled NOTICE](../vendor/craft-wingman/NOTICE). Refresh it from the shared crate;
 the SoundCraft-specific tools belong in `crates/ui-egui/src/wingman`, not in
 the vendor copy. `vendor/craft-scraft-format` starts from
 `storytold/craft-libs@8fa4db64a` (`crates/scraft-format`). When updating it,

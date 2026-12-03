@@ -26,7 +26,7 @@ Most timeline operations use session samples. MIDI region positions use musical 
 | `set_track_volume` | Set the track fader in dB; active native mix groups follow normally. |
 | `rename_clip` | Rename one playlist clip without renaming its source file. |
 | `set_clip_gain` | Set one playlist clip's gain in dB without changing the mixer fader. |
-| `find_sound_command` | Search native timeline, track, MIDI, mixer, effect, routing, conductor, playlist and automation tools. Includes exact parameter contract; use an ID as query for its details. |
+| `find_sound_command` | Search native editing tools by name or ID. Commands that accept a channel format list the native choices, from mono and stereo to surround and Ambisonics. |
 | `edit_sound_command` | Apply one discovered native edit. Supply named targets and the documented typed fields; undo follows the project. |
 | `read_sound_studio` | Page through sources, buses, groups, tempo or meter; for a track read mixer, playlists, automation or points (lane index). No source audio is sent. |
 | `list_sound_plugins` | List built-in effects and instruments, or give an exact ID for parameter names, ranges and defaults. Use offset for additional entries. |
