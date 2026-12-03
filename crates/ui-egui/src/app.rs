@@ -44,6 +44,7 @@ impl SoundApp {
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
+            midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_take_inputs: Vec::new(),
             play_loop: None,

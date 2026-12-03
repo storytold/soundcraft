@@ -544,6 +544,10 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
+            // A SysEx message is recorded, not played.
+            if e.status == midi::RecordedMidi::SYSEX {
+                continue;
+            }
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;

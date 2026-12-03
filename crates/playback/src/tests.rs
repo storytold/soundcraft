@@ -814,6 +814,41 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
 }
 
 #[test]
+fn sysex_played_while_recording_is_in_the_take_at_its_position_and_is_not_played() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let xg_on = [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    // Callbacks of 128 frames, each rendering at most one block: what the engine is handed,
+    // block by block, are the notes and not the SysEx placeholder.
+    let mut out = vec![0.0f32; 256];
+    let mut handed: Vec<u8> = Vec::new();
+    let mut run = |st: &mut AudioState, callbacks: usize| {
+        for _ in 0..callbacks {
+            st.fill(&mut out, 2);
+            handed.extend(st.mix.midi.iter().map(|e| e.status));
+        }
+    };
+    run(&mut st, 8);
+    feed.receive(0, &xg_on);
+    feed.receive(0, &[0x90, 64, 90]);
+    run(&mut st, 8);
+    feed.receive(0, &[0x80, 64, 0]);
+    run(&mut st, 8);
+    let (mut rec, mut sysex) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut sysex);
+    // At the position it was played at, the note's.
+    let at = 48_000 + 8 * 128;
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1, e.at)).collect::<Vec<_>>(), [(0xF0, 0, at), (0x90, 64, at), (0x80, 64, at + 8 * 128)]);
+    assert_eq!(sysex.messages, [xg_on.to_vec()]);
+    handed.dedup();
+    assert_eq!(handed, [0x90, 0x80], "only the notes reach the instrument");
+    assert_eq!((feed.take_recorded_lost(), feed.take_sysex_dropped()), (0, 0));
+}
+
+#[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own
     // (256 a callback). The releases are among what is dropped.
