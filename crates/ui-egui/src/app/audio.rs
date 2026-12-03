@@ -20,6 +20,7 @@ impl SoundApp {
         }
         // The take still taking in its tail needs the input it records from.
         self.settle_take_tail();
+        self.signal.user_open(&cfg);
         self.ui.audio = cfg;
         self.auto_reopens.clear();
         // The new player starts stopped: so does the transport, as with Reconnect.
@@ -159,6 +160,7 @@ impl SoundApp {
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
                 let then = self.reopen_after_reset(&cause, false);
                 self.show_device_problem(output_status(recording, playing, &cause, &then), Side::Output);
+                self.keep_fallback_news();
                 return;
             }
         };
@@ -197,7 +199,14 @@ impl SoundApp {
             }
         }
         let input_open = self.recorder.is_some();
-        let status = reset_reopen_status(&cause, input, silent, input_open);
+        let mut status = reset_reopen_status(&cause, input, silent, input_open);
+        // The reset that answers the reopen of a rate fallback is part of it: its news stays.
+        if !silent
+            && !(input && !input_open)
+            && let Some(note) = self.signal.recent_note(self.clock_now())
+        {
+            status = note;
+        }
         if silent {
             self.show_device_problem(status, Side::Output);
         } else if input && !input_open {
@@ -338,14 +347,32 @@ impl SoundApp {
                 return;
             }
         };
+        let reset = matches!(trouble, Trouble::Reset(_));
         let (Trouble::Reset(what) | Trouble::Device(what) | Trouble::Disk(what)) = trouble;
         self.show_device_problem(input_status(recording, &what, &then), Side::Input);
+        if reset {
+            self.keep_fallback_news();
+        }
+    }
+
+    /// A reset that the reopen of a rate fallback brings, reopened on the next frame, is part of
+    /// that fallback: the status line keeps saying why the rate changed rather than flashing the
+    /// reset for a frame (see `SignalWatch::recent_note`).
+    fn keep_fallback_news(&mut self) {
+        if self.reopen_pending.is_some()
+            && let Some(note) = self.signal.recent_note(self.clock_now())
+        {
+            self.device_problem = None;
+            self.ui.status = note;
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress (Setup › Playback Engine › Reconnect
     /// audio device). A user's reopen ends the guard against a device that keeps resetting
     /// (`reopen_after_reset`).
     pub fn reconnect_audio(&mut self) {
+        let cfg = self.ui.audio.clone();
+        self.signal.user_open(&cfg);
         self.auto_reopens.clear();
         self.reopen_devices();
     }
@@ -420,6 +447,13 @@ pub(crate) struct SignalWatch {
     said: Option<bool>,
     /// The silence status shown, to go once the signal comes back or the devices open again.
     shown: Option<String>,
+    /// The input SoundCraft left for the rate it last delivered a signal at, because it delivered
+    /// only silence.
+    left: Option<OpenInput>,
+    /// The user chose the left rate again: its silence is only said from then on.
+    insisted: bool,
+    /// The status of the last rate fallback and when it was, kept over a reset its reopen brings.
+    note: Option<(String, web_time::Instant)>,
     /// The status that said the last take is silent, to go once the devices open again.
     take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
@@ -442,6 +476,24 @@ impl SignalWatch {
         self.quiet.clear();
         self.quiet_shown = None;
     }
+
+    /// The user opens the devices with `cfg` (Apply, Reconnect): choosing again the rate
+    /// SoundCraft left is the user's to make, so from then on its silence is only said.
+    fn user_open(&mut self, cfg: &soundcraft_playback::AudioConfig) {
+        self.note = None;
+        if let Some(left) = &self.left
+            && cfg.sample_rate == Some(left.rate)
+            && cfg.system == left.system
+        {
+            log::info!("audio input silent: {} Hz chosen again after SoundCraft left it; its silence is only reported", left.rate);
+            self.insisted = true;
+        }
+    }
+
+    /// The status of a rate fallback made within the last [`AUTO_REOPEN_GAP`].
+    fn recent_note(&self, now: web_time::Instant) -> Option<String> {
+        self.note.as_ref().filter(|(_, at)| now.saturating_duration_since(*at) < AUTO_REOPEN_GAP).map(|(note, _)| note.clone())
+    }
 }
 
 impl SoundApp {
@@ -459,9 +511,10 @@ impl SoundApp {
     /// after the stream opened mean the device sends no audio at this configuration (ASIO4ALL on
     /// a TASCAM Model 12 opened at 44.1 kHz while the interface runs at 48 kHz streams them with
     /// no error). Pro Tools runs the interface at the session's rate (Reference Guide p. 117);
-    /// here the device rate is the user's choice, so the status line says what was measured and
-    /// what to try (a rate the same input delivered a signal at, else the session's), until the
-    /// signal comes or the devices open again.
+    /// here the device rate is the user's choice. So when the same input delivered a signal at
+    /// another rate, SoundCraft goes back to that rate once, while the transport is stopped, and
+    /// says why: a user who chooses the silent rate again is told only. Otherwise the status line
+    /// says what was measured and what to try, until the signal comes or the devices open again.
     /// A recording is never stopped or refused for it: digital silence can be real (Pro Tools'
     /// digital transfer arms Record before the source plays, p. 807), so the take is kept and said
     /// to be silent.
@@ -474,6 +527,10 @@ impl SoundApp {
             InputSignal::Heard => {
                 if self.signal.heard.as_ref() != Some(&here) {
                     log::info!("audio input signal: “{}” delivers a signal at {} Hz", here.device, here.rate);
+                    if self.signal.left.as_ref() == Some(&here) {
+                        self.signal.left = None;
+                        self.signal.insisted = false;
+                    }
                     self.signal.heard = Some(here);
                 }
                 if let Some(shown) = self.signal.shown.take()
@@ -565,7 +622,9 @@ impl SoundApp {
     /// The open input `here` delivered only exact zeros on its `channels` (see `watch_signal`).
     fn input_silent(&mut self, here: OpenInput, channels: usize) {
         let recording = self.engine.transport.recording;
+        let busy = recording || self.is_playing();
         let back = self.signal.heard.as_ref().filter(|h| h.system == here.system && h.device == here.device && h.rate != here.rate).map(|h| h.rate);
+        let insisted = self.signal.insisted && self.signal.left.as_ref() == Some(&here);
         if self.signal.said.is_none() {
             log::warn!(
                 "audio input silent: “{}” delivered only exact zeros on all {channels} channel(s) for {:?} after it opened at {} Hz",
@@ -573,6 +632,23 @@ impl SoundApp {
                 soundcraft_playback::record::SILENT_AFTER,
                 here.rate
             );
+        }
+        if let Some(to) = back.filter(|_| !insisted && !busy) {
+            log::info!("audio input silent: going back to {to} Hz, where “{}” last delivered a signal", here.device);
+            let note = crate::localized_format!(
+                "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine.",
+                name = here.device,
+                rate = khz(here.rate),
+                to = khz(to)
+            );
+            self.signal.left = Some(here);
+            self.signal.insisted = false;
+            self.ui.audio.sample_rate = Some(to);
+            self.reopen_devices();
+            self.signal.note = Some((note.clone(), self.clock_now()));
+            self.device_problem = None;
+            self.ui.status = note;
+            return;
         }
         // Said once per open, and once more when a recording starts on it.
         if self.signal.said == Some(true) || (self.signal.said == Some(false) && !recording) {
@@ -1359,6 +1435,52 @@ mod signal_tests {
         assert_eq!(app.ui.status, "");
     }
 
+    /// The same input delivered a signal at 48 kHz, then only zeros once the user chose 44.1 kHz:
+    /// SoundCraft goes back to 48 kHz on its own and says why, the reset that reopen brings keeps
+    /// that news, and a user who chooses 44.1 kHz again is told, not overruled.
+    #[test]
+    fn an_input_silent_at_a_new_rate_goes_back_to_the_rate_it_delivered_at_once() {
+        let mut app = app();
+        let system = app.ui.audio.system.clone();
+        app.signal.heard = Some(OpenInput { system: system.clone(), device: DEV.into(), rate: 48_000 });
+        app.ui.audio.sample_rate = Some(44_100);
+        // While recording or playing, nothing is reopened: it is said.
+        app.recorder = Some(zeros(44_100, 1.0));
+        app.engine.transport.recording = true;
+        app.watch_signal();
+        assert_eq!(app.ui.audio.sample_rate, Some(44_100));
+        assert!(app.ui.status.ends_with("set it to 44.1 kHz, or choose 48 kHz in Setup › Playback Engine."), "{}", app.ui.status);
+        app.engine.transport.recording = false;
+        app.watch_signal();
+        let note = format!(
+            "Audio input: “{DEV}” delivered only silence at 44.1 kHz (every input exactly zero), so SoundCraft went back to 48 kHz, where it delivered audio. To record at 44.1 kHz, set the interface to 44.1 kHz first, then choose 44.1 kHz again in Setup › Playback Engine."
+        );
+        assert_eq!(app.ui.audio.sample_rate, Some(48_000), "back to the rate the input delivered at");
+        assert_eq!(app.ui.status, note);
+        assert!(app.player.is_some(), "the devices were reopened");
+        // ASIO4ALL answers the reopen with a reset: its reopen keeps the fallback's news.
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), false);
+        assert!(app.reopen_pending.is_some());
+        assert_eq!(app.ui.status, note, "the frame before the reopen keeps the news too");
+        app.watch_output();
+        if !app.player.as_ref().is_none_or(|p| p.silent) {
+            assert_eq!(app.ui.status, note);
+        }
+        // The user chooses 44.1 kHz again (Apply): its silence is said, not overruled.
+        let mut again = app.ui.audio.clone();
+        again.sample_rate = Some(44_100);
+        app.signal.user_open(&again);
+        app.ui.audio = again;
+        app.signal.opened();
+        app.recorder = Some(zeros(44_100, 1.0));
+        app.watch_signal();
+        assert_eq!(app.ui.audio.sample_rate, Some(44_100), "the user's second choice stands");
+        assert_eq!(app.ui.status, silence_status(44_100, 48_000), "48 kHz, where it delivered, is the rate to try");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
     /// "…but the audio is silent…" tells about the take just recorded from a silent input: once
     /// the devices open again (Apply, Reconnect, an automatic reopen) it is old news and goes, as
     /// a device problem does. A status that is not about silence stays.
@@ -1388,5 +1510,19 @@ mod signal_tests {
         if let Some(p) = app.player.take() {
             p.stop();
         }
+    }
+
+    /// A rate the input never delivered at is not gone back to, and another device's rate does not
+    /// count.
+    #[test]
+    fn only_a_rate_the_same_input_delivered_at_is_gone_back_to() {
+        let mut app = app();
+        app.signal.heard = Some(OpenInput { system: app.ui.audio.system.clone(), device: "Other".into(), rate: 96_000 });
+        app.ui.audio.sample_rate = Some(44_100);
+        app.recorder = Some(zeros(44_100, 1.0));
+        app.watch_signal();
+        assert_eq!(app.ui.audio.sample_rate, Some(44_100));
+        assert!(app.player.is_none(), "nothing reopened");
+        assert!(app.ui.status.contains("delivers only silence at 44.1 kHz"), "{}", app.ui.status);
     }
 }

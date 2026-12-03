@@ -1429,6 +1429,7 @@ automation	trim	微调
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
 	SoundCraft reopens it when it is back.	设备恢复后，SoundCraft 会重新打开它。
+	Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine.	音频输入：“{name}”在 {rate} 下只传来静音（所有输入都恰好为零），因此 SoundCraft 已改回它曾传来音频的 {to}。要以 {rate} 录音，请先将音频接口设为 {rate}，再在“设置 › 播放引擎”中重新选择 {rate}。
 	“{name}” delivers only silence at {rate} (every input exactly zero)	“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）
 	The interface may be running at another rate: set it to {rate}, or choose {to} in Setup › Playback Engine.	音频接口可能以其他采样率运行：请将它设为 {rate}，或在“设置 › 播放引擎”中选择 {to}。
 	The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine.	音频接口可能以其他采样率或时钟运行：请检查它的采样率和时钟源，或在“设置 › 播放引擎”中选择其他采样率。
