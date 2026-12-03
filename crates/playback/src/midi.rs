@@ -752,8 +752,8 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
 
 /// Before a scan opens a port that the scan before did not list (plugged in, or back after it
 /// went away), on a system where such a port is heard only once the process has no input
-/// connection left open (`reopen_all`): close every connection, so that the ones that stay are
-/// opened again with it. On Windows (WinMM under Windows MIDI Services) a port that was removed
+/// connection left open (`sys::REOPEN_ALL_FOR_NEW`): close every connection, so that the ones
+/// that stay are opened again with it. On Windows (WinMM under Windows MIDI Services) a port that was removed
 /// and created again delivers nothing to a new connection while another port's connection,
 /// opened before, stays open; closing them all and opening them again makes it heard (#1890).
 /// A port that was listed before and failed to open is not new: nothing is closed for it, so a
