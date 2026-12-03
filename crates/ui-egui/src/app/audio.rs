@@ -129,6 +129,7 @@ impl SoundApp {
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if p.awaiting_asio_output() && (recording || playing) {
             let cause = format!("“{}” {}", p.device_name, crate::localization::text("is unavailable"));
+            log::warn!("audio output trouble: “{}” is unavailable while {}; stopping the transport", p.device_name, doing(recording, playing));
             self.stop_play();
             self.show_device_problem(
                 output_status(recording, playing, &cause, crate::localization::text("SoundCraft reopens it when it is back.")),
@@ -137,7 +138,7 @@ impl SoundApp {
             return;
         }
         let Some(trouble) = p.trouble() else { return };
-        let name = p.device_name.clone();
+        let (name, rate) = (p.device_name.clone(), p.device_rate);
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -165,6 +166,16 @@ impl SoundApp {
             }
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        // Reported once per event (`Player::trouble`), so this is no spam.
+        log::warn!(
+            "audio output trouble: {trouble:?} on “{name}” at {rate} Hz while {}: {cause}{}",
+            doing(recording, playing),
+            if trouble == OutputTrouble::ClockTooSlow {
+                " (under half the device rate's frames in 2 s; the input closes until Reconnect)"
+            } else {
+                ""
+            }
+        );
         if recording || playing {
             self.stop_play();
         }
@@ -329,7 +340,9 @@ impl SoundApp {
         // Stop first in every case: stopping finishes the take with the recorder still open.
         let then = match &trouble {
             Trouble::Reset(what) => self.reopen_after_reset(what, true),
-            Trouble::Device(_) => {
+            Trouble::Device(what) => {
+                // Reported once: the input closes here until Reconnect.
+                log::warn!("audio input trouble: {what} while {}; the input closes until Reconnect", doing(recording, false));
                 if recording {
                     self.stop_play();
                 }
@@ -340,6 +353,7 @@ impl SoundApp {
                 crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.").to_string()
             }
             Trouble::Disk(what) => {
+                log::warn!("audio input trouble: writing the take failed while {}: {what}", doing(recording, false));
                 if recording {
                     self.stop_play();
                 }
@@ -706,6 +720,17 @@ impl SoundApp {
 /// Device channels as the user names the inputs: "In 5", "In 3, In 5".
 fn input_names(channels: &[usize]) -> String {
     channels.iter().map(|c| format!("In {}", c + 1)).collect::<Vec<_>>().join(", ")
+}
+
+/// What the transport was doing, for a log line.
+fn doing(recording: bool, playing: bool) -> &'static str {
+    if recording {
+        "recording"
+    } else if playing {
+        "playing"
+    } else {
+        "stopped"
+    }
 }
 
 /// `rate` in kHz as a user reads it: "48 kHz", "44.1 kHz", "22.05 kHz".
