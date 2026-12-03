@@ -18,20 +18,20 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let target = crate::io::session_file(path);
     let dir = target.parent().unwrap_or(Path::new(""));
     let existing = read_file(&target).is_ok();
-    // A new session, or one saved to a new path, starts in `Session File Backups/`; a session
-    // opened before those folders keep its own choice, so a neighbour cannot move its backups.
-    let backup = if !existing || !e.path.as_deref().is_some_and(|old| Path::new(old) == target) {
-        if existing { crate::io::backup_folder_for(dir) } else { dir.join("Session File Backups") }
-    } else {
-        e.backup_folder.clone().unwrap_or_else(|| crate::io::backup_folder_for(dir))
-    };
+    // A new session starts in `Session File Backups/`. A save over an existing session file keeps
+    // the folder recorded for the session it belongs to — the open session's own choice when the
+    // target sits in the same folder — else the target folder's own state, never a neighbour's.
+    let recorded = e.backup_folder.clone().filter(|folder| folder.parent() == Some(dir));
+    let backup = if existing { recorded.unwrap_or_else(|| crate::io::backup_folder_for(dir)) } else { dir.join("Session File Backups") };
     let session_file_backups = backup == dir.join("Session File Backups");
     let (fresh, written, p) = write_session(e.session(), path, false, Some(&backup))?;
     crate::io::create_default_session_folders(&p, session_file_backups);
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     e.path = Some(p.to_string_lossy().into_owned());
-    e.backup_folder = Some(crate::io::backup_folder_for(p.parent().unwrap_or(Path::new(""))));
+    // The folder the save actually used: recomputing from the directory would lose a legacy
+    // session's choice once a neighbour creates `Session File Backups/`.
+    e.backup_folder = Some(backup);
     e.mark_clean();
     Ok(written)
 }
@@ -363,9 +363,15 @@ mod save_tests {
         save_session(&mut old, &legacy.to_string_lossy()).unwrap();
         fresh.execute("track.new", &json!({"name": "New change"})).unwrap();
         save_session(&mut fresh, &new.to_string_lossy()).unwrap();
+        // The recorded choice survives the neighbour's `Session File Backups/`: a second legacy save
+        // still backs up there, so its ten versions never split across two folders.
+        old.execute("track.new", &json!({"name": "Old change again"})).unwrap();
+        save_session(&mut old, &legacy.to_string_lossy()).unwrap();
 
         assert!(dir.0.join("Backups/Legacy backup 1.scraft").is_file(), "the legacy session keeps Backups/");
+        assert!(dir.0.join("Backups/Legacy backup 2.scraft").is_file(), "and keeps it on the next save");
         assert!(dir.0.join("Session File Backups/New backup 1.scraft").is_file(), "the new session uses Session File Backups/");
+        assert!(!dir.0.join("Session File Backups/Legacy backup 1.scraft").exists(), "the legacy session never moves");
         assert!(!dir.0.join("Backups/New backup 1.scraft").exists(), "the new session does not share the legacy folder");
     }
 

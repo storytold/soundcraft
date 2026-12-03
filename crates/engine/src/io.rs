@@ -894,7 +894,11 @@ pub(crate) fn create_default_session_folders(file: &Path, session_file_backups: 
 /// cannot change it.
 pub(crate) fn backup_folder_for(dir: &Path) -> PathBuf {
     let preferred = dir.join("Session File Backups");
-    if preferred.is_dir() || !dir.join("Backups").is_dir() { preferred } else { dir.join("Backups") }
+    let legacy = dir.join("Backups");
+    // `Backups` present at all, even as a file where the folder should be, marks a session from
+    // before the new layout: keep routing there so the save reports the backup it cannot make,
+    // instead of silently moving the session to a new folder.
+    if preferred.is_dir() || std::fs::symlink_metadata(&legacy).is_err() { preferred } else { legacy }
 }
 
 /// Copy the session file about to be replaced to `Session File Backups/<name> backup <n>.<ext>`
