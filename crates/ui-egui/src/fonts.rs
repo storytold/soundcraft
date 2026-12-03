@@ -168,6 +168,34 @@ fn japanese_first(language: &str) -> bool {
     language.split(['-', '_']).next() == Some("ja")
 }
 
+/// Characters that tell whether a face draws Japanese: a common Han ideograph and a kana.
+#[cfg(not(target_arch = "wasm32"))]
+const JAPANESE_PROBE: &str = "日あ";
+
+/// Does `font` itself draw Han or kana? Such a face, placed first, would claim the Japanese glyphs
+/// before the bundled Japanese face and draw them in its own (possibly Chinese) shapes.
+#[cfg(not(target_arch = "wasm32"))]
+fn draws_japanese(font: &Arc<FontData>) -> bool {
+    let mut probe = FontDefinitions::empty();
+    probe.font_data.insert("probe".into(), Arc::clone(font));
+    probe.families.insert(FontFamily::Proportional, vec!["probe".into()]);
+    let mut fonts = egui::epaint::text::Fonts::new(Default::default(), probe);
+    let font_id = egui::FontId::proportional(13.0);
+    JAPANESE_PROBE.chars().any(|c| fonts.has_glyph(&font_id, c))
+}
+
+/// Puts `bundled-ja` into a primary family (proportional or bold) of a Japanese interface: after a
+/// leading face that draws no Japanese, so Latin text keeps that face (and its weight), or first
+/// when the leading face would claim the Japanese glyphs or the family has no system face.
+#[cfg(not(target_arch = "wasm32"))]
+fn lead_with_japanese(faces: &mut Vec<String>, claims_japanese: impl Fn(&str) -> bool) {
+    let index = match faces.first() {
+        Some(first) if (first == "system-regular" || first == "system-bold") && !claims_japanese(first) => 1,
+        _ => 0,
+    };
+    faces.insert(index, "bundled-ja".into());
+}
+
 /// Should a Chinese-shaped Han face claim the Han glyphs before the Korean face? The first face
 /// with a glyph wins, so a Chinese interface must come first (on Linux fontconfig often resolves
 /// Noto Sans CJK's Korean face, whose Han glyphs are Korean-styled). Every interface language
@@ -209,14 +237,21 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         let hangul = load(HANGUL, "sans-serif:lang=ko", Some("ko"), system_fonts);
         let han = load(HAN, "sans-serif:lang=zh-cn", Some("zh-cn"), system_fonts);
         if japanese_first(language) {
-            // A Japanese interface leads with the bundled Japanese face in the primary families,
-            // ahead of system-regular and system-bold: fontconfig's "sans-serif" match can be a
-            // Simplified Chinese face, which would otherwise claim the Japanese glyphs first and
-            // draw them in Chinese shapes. The remaining families only need it as a fallback.
+            // A Japanese interface puts the bundled Japanese face in the primary families ahead of
+            // any system-regular or system-bold face that draws Japanese itself: fontconfig's
+            // "sans-serif" match can be a Simplified Chinese face, which would otherwise claim the
+            // Japanese glyphs first and draw them in Chinese shapes. A primary face without them
+            // (the usual Latin UI face) stays first, so Latin text keeps its face and, in the bold
+            // families, its bold weight. The remaining families only need it as a fallback.
+            let claims_japanese: Vec<String> = ["system-regular", "system-bold"]
+                .into_iter()
+                .filter(|name| fonts.font_data.get(*name).is_some_and(draws_japanese))
+                .map(String::from)
+                .collect();
             fonts.font_data.insert("bundled-ja".into(), Arc::new(FontData::from_static(BUNDLED_JA)));
             for (family, faces) in fonts.families.iter_mut() {
                 if *family == FontFamily::Proportional || *family == FontFamily::Name("bold".into()) {
-                    faces.insert(0, "bundled-ja".into());
+                    lead_with_japanese(faces, |face| claims_japanese.iter().any(|name| name == face));
                 } else {
                     faces.push("bundled-ja".into());
                 }
@@ -430,7 +465,8 @@ mod tests {
     /// A Japanese interface puts the bundled Japanese face ahead of the system Han and Hangul faces
     /// in every family, so Han glyphs take Japanese shapes; other interfaces keep it last. The
     /// primary faces count too: fontconfig's "sans-serif" match can itself be a Han face, so a
-    /// Japanese interface leads system-regular and system-bold as well, and only there.
+    /// Japanese interface leads a system-regular or system-bold face that draws Japanese, and only
+    /// there; one that does not stays first, so Latin text keeps its face and bold weight.
     #[test]
     fn japanese_face_leads_only_a_japanese_interface() {
         assert!(japanese_first("ja"));
@@ -453,7 +489,11 @@ mod tests {
                 let ja = faces.iter().position(|font| font == "bundled-ja");
                 let primary = faces.iter().position(|font| font == "system-regular" || font == "system-bold");
                 if let (Some(ja), Some(primary)) = (ja, primary) {
-                    assert!(ja < primary, "{family:?} puts a primary face before the Japanese one: {faces:?}");
+                    if draws_japanese(&defs.font_data[&faces[primary]]) {
+                        assert!(ja < primary, "{family:?} puts a Japanese-capable primary face before the Japanese one: {faces:?}");
+                    } else {
+                        assert_eq!((primary, ja), (0, 1), "{family:?} does not keep its Latin primary face first: {faces:?}");
+                    }
                 }
             }
         }
@@ -469,6 +509,39 @@ mod tests {
                 assert!(primary < ja, "{family:?} lets the Japanese face lead a primary face in a Chinese interface");
             }
         }
+    }
+
+    /// The probe tells a face that draws Japanese (the bundled Japanese face, a Chinese face) from a
+    /// Latin UI face (egui's bundled default).
+    #[test]
+    fn draws_japanese_tells_cjk_faces_from_latin_ones() {
+        assert!(draws_japanese(&Arc::new(FontData::from_static(BUNDLED_JA))));
+        assert!(draws_japanese(&Arc::new(FontData::from_static(BUNDLED_HAN))));
+        let defaults = FontDefinitions::default();
+        let latin = defaults.families[&FontFamily::Proportional].first().cloned().unwrap_or_default();
+        assert!(!draws_japanese(&defaults.font_data[&latin]), "{latin} unexpectedly draws Japanese");
+    }
+
+    /// In a Japanese interface a Latin primary face stays first (bold Latin text keeps its bold
+    /// face), a primary face that draws Japanese yields to the bundled face, and a family without a
+    /// system face leads with the bundled face.
+    #[test]
+    fn japanese_face_follows_a_latin_primary_face_and_leads_a_cjk_one() {
+        let names = |faces: &[&str]| faces.iter().map(|face| face.to_string()).collect::<Vec<_>>();
+        let latin = |_: &str| false;
+        let cjk = |face: &str| face == "system-bold";
+        let mut bold = names(&["system-bold", "Ubuntu-Light"]);
+        lead_with_japanese(&mut bold, latin);
+        assert_eq!(bold, names(&["system-bold", "bundled-ja", "Ubuntu-Light"]));
+        let mut bold = names(&["system-bold", "Ubuntu-Light"]);
+        lead_with_japanese(&mut bold, cjk);
+        assert_eq!(bold, names(&["bundled-ja", "system-bold", "Ubuntu-Light"]));
+        let mut regular = names(&["system-regular", "Ubuntu-Light"]);
+        lead_with_japanese(&mut regular, cjk);
+        assert_eq!(regular, names(&["system-regular", "bundled-ja", "Ubuntu-Light"]));
+        let mut bare = names(&["Ubuntu-Light"]);
+        lead_with_japanese(&mut bare, latin);
+        assert_eq!(bare, names(&["bundled-ja", "Ubuntu-Light"]));
     }
 
     /// The bundled face alone draws every Japanese character of the catalog in every family, with no
