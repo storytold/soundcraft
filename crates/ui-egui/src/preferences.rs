@@ -842,7 +842,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // layout or making the window resizable.
         let body_top = ui.cursor().top();
         if page == PreferencesPage::Agents {
-            agents_page(app, ui);
+            // The shared page has no scroller of its own: keep the footer reachable on short screens.
+            egui::ScrollArea::vertical()
+                .id_salt("preferences_agents_body")
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| agents_page(app, ui));
         } else if window_height < PREFERENCES_WINDOW_HEIGHT {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")

@@ -215,9 +215,9 @@ pub(crate) struct AppArgs {
 /// window, files stay inside the agent folders set on that page.
 ///
 /// The automation roots confine every file the agent's commands read (open, import, presets) and
-/// write (save, bounce, export) in the in-process engine to those folders, links followed. Each root
-/// flag may be given more than once, a path inside any of its folders being allowed, and a kind
-/// left out grants none of its access. The roots, like --demo, --headless and --when-closed,
+/// write (save, bounce, export) in the in-process engine to those folders, links followed, and
+/// imply --headless. Each root flag may be given more than once, a path inside any of its folders
+/// being allowed, and a kind left out grants none of its access. The roots, like --demo, --headless and --when-closed,
 /// conflict with --connect.
 #[derive(Args)]
 pub(crate) struct McpArgs {

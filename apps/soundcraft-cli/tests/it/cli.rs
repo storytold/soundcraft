@@ -269,6 +269,16 @@ fn plain_mcp_follows_the_launchers_switch() {
     assert_eq!(replies[1]["result"]["isError"], true, "saved outside the agent folder: {}", replies[1]);
     assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
     assert!(std::fs::read_dir(&agents).unwrap().next().is_some() && std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+    // Explicit roots keep every call inside them: the server is headless and never asks for the
+    // window (closed and set to `error`, a window lookup would say SoundCraft isn't running).
+    std::fs::write(settings.join("agents.json"), serde_json::json!({"whenAppClosed": "error"}).to_string()).unwrap();
+    let elsewhere_s = elsewhere.to_str().unwrap();
+    let rooted = ["--automation-read-root", elsewhere_s, "--automation-write-root", elsewhere_s];
+    let (success, stderr, replies) = mcp_session_with(None, &env("AI-MCP"), &rooted, &calls[..1]);
+    assert!(success, "{stderr}");
+    let folders: Value = serde_json::from_str(text(&replies[0])).unwrap();
+    assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("elsewhere")), "rooted: {folders}");
     let _ = std::fs::remove_dir_all(base);
 }
 

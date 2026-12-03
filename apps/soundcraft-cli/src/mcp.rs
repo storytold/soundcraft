@@ -13,8 +13,8 @@ struct Setup {
     demo: bool,
     roots: Option<std::sync::Arc<AutomationRoots>>,
     /// The app's settings folder plain `mcp` finds the open window through; `None` with
-    /// --headless (or --demo, which implies it), without the suite's `AI-MCP` flag, or when there
-    /// is no settings folder.
+    /// --headless (or --demo or automation roots, which imply it), without the suite's `AI-MCP`
+    /// flag, or when there is no settings folder.
     live: Option<PathBuf>,
 }
 
@@ -25,8 +25,9 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
     let write: Vec<&std::path::Path> = args.automation.automation_write_root.iter().map(PathBuf::as_path).collect();
     let roots = AutomationRoots::new(&read, &write)?;
     // Without the suite's `AI-MCP` flag there is no launcher switch to follow: headless, as `mcp`
-    // always was.
-    let headless = args.headless || args.demo || args.connect.is_some() || !agents::mcp_flag();
+    // always was. Explicit automation roots keep every call inside them, so they imply headless
+    // too: the open window keeps agents to its own agent folders, not to the command's roots.
+    let headless = args.headless || args.demo || args.connect.is_some() || roots.is_some() || !agents::mcp_flag();
     let live = if headless { None } else { soundcraft_automation::profile::config_dir() };
     Ok(Setup { connect: args.connect.clone(), demo: args.demo, roots, live })
 }
@@ -46,12 +47,9 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         s.serve(stdin.lock(), stdout.lock())
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
-        // per call (the command's roots, or the agent folders), never the whole process.
+        // per call (to the agent folders while agents are let in), never the whole process.
         let mut cfg = LiveConfig::new(config_dir, Box::new(|| Ok(Headless::new(Engine::default()))));
         cfg.when_closed = args.when_closed;
-        cfg.read_roots = args.automation.automation_read_root.clone();
-        cfg.write_root = args.automation.automation_write_root.first().cloned();
-        cfg.command_roots = roots;
         cfg.launch = agents::launcher();
         let mut s = Server::new(agents::live(cfg));
         s.serve(stdin.lock(), stdout.lock())

@@ -117,7 +117,17 @@ pub fn folders_answer(roots: Option<&AutomationRoots>) -> Value {
             // person's read folder.
             folders.read = r.read_folders().next().map(Path::to_path_buf);
             folders.write = r.write_folders().next().map(Path::to_path_buf);
-            shared::folders_answer(&folders)
+            let mut answer = shared::folders_answer(&folders);
+            // Several roots of a kind (repeated `--automation-*-root` flags): list them all, beside
+            // the shared single fields.
+            for (key, list) in [("read_folders", r.read_folders().collect::<Vec<_>>()), ("write_folders", r.write_folders().collect())] {
+                if list.len() > 1
+                    && let Some(o) = answer.as_object_mut()
+                {
+                    o.insert(key.into(), json!(list));
+                }
+            }
+            answer
         }
         None => json!({
             "read_folder": null,
@@ -203,7 +213,8 @@ pub fn live(cfg: LiveConfig) -> Live {
     let (command_read, command_write) = (read_roots.clone(), write_root.clone());
     let make_headless = move |folders: &HeadlessFolders| -> Result<Shared, String> {
         let session = headless()?;
-        let read: Vec<&Path> = folders.read.iter().map(PathBuf::as_path).collect();
+        // The write folder is read too, as in the window (`roots_for`): the agent reopens what it saved.
+        let read: Vec<&Path> = folders.read.iter().chain(folders.write.iter()).map(PathBuf::as_path).collect();
         let write: Vec<&Path> = folders.write.iter().map(PathBuf::as_path).collect();
         let commands_own = folders.read == command_read && folders.write == command_write;
         let opened = match command_roots.as_ref().filter(|_| commands_own) {

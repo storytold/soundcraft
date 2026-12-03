@@ -39,7 +39,8 @@ no port and no token:
   SoundCraft isn't running. `--when-closed launch|headless|error` overrides it for one server.
   A session that went headless stays headless.
 - **Switch off (or no `AI-MCP` flag):** headless, as `mcp` always was.
-- `--headless` always serves the in-process engine. `--demo` implies it.
+- `--headless` always serves the in-process engine. `--demo` and the automation root flags imply
+  it: the window keeps agents to its own agent folders, so a server given roots never uses it.
 
 In the window an agent's files stay inside the **agent folders**: the read and write folders set on
 *Preferences › AI Agents*, or `Documents/ArtCraft/Agents/SoundCraft` when they are empty. Every file a
@@ -111,7 +112,7 @@ works across the suite) keep the agent to the folders you give it:
   one folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more, and a
   misspelled `--automation-...` flag is an error rather than an unconfined server.
 
-The flags confine the in-process server (with plain `mcp`, each headless session it uses), so
+The flags confine the in-process server (and make plain `mcp` headless), so
 `--connect` together with them is an error: the server would otherwise talk to an app that isn't
 confined. The open window keeps agents to the agent folders instead (see above); a running app
 started with `soundcraft --control` is not confined. `--demo` is the operator's own choice and is

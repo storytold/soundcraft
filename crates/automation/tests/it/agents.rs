@@ -183,6 +183,42 @@ fn no_agent_folder_reaches_the_agent_settings() {
 }
 
 #[test]
+fn a_headless_agent_reopens_what_it_saved_in_its_write_folder() {
+    // Separate read and write folders: the write folder is read too, as in the window.
+    let dir = folder("reopen");
+    let (config, read, write) = (dir.join("settings"), dir.join("in"), dir.join("out"));
+    for d in [&read, &write] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut settings = AgentSettings::default();
+    settings.when_app_closed = WhenAppClosed::Headless;
+    settings.read_root = read.to_string_lossy().into_owned();
+    settings.write_root = write.to_string_lossy().into_owned();
+    agents::write_settings(&config, &settings).unwrap();
+    let mut server = live(&config, yes, None);
+    let saved = write.join("a.scraft");
+    let (failed, text) = tool(&mut server, "save_session", json!({"path": saved}));
+    assert!(!failed, "{text}");
+    let (failed, text) = tool(&mut server, "open_session", json!({"path": saved}));
+    assert!(!failed, "the agent can't reopen what it saved: {text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn agent_folders_lists_every_root_of_a_kind() {
+    let dir = folder("roots");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    for d in [&a, &b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[], &[a.as_path(), b.as_path()]).unwrap().unwrap();
+    let answer = agents::folders_answer(Some(&roots));
+    assert_eq!(answer["write_folders"].as_array().map(Vec::len), Some(2), "{answer}");
+    assert!(answer["write_folder"].is_string(), "{answer}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_closed_app_set_to_error_says_so() {
     let dir = folder("error");
     let mut settings = AgentSettings::default();
