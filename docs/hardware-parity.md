@@ -1,6 +1,6 @@
 # Hardware parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-04 · **Change:** trivial (MIDI input on Windows goes through `soundcraft-winmm-midi`, so a port that is removed and added again is heard, #1890; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-04 · **Change:** trivial (MIDI input on Windows goes through `soundcraft-winmm-midi`, so a port that is removed and added again is heard once a scan has seen it gone, #1890; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 A DAW is judged by how it drives audio interfaces, MIDI gear, control surfaces and sync. This is
 SoundCraft's weakest dimension. Ours is measured from `crates/playback` (cpal) and the absence of
@@ -72,7 +72,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-04 | trivial | MIDI input on Windows goes through `soundcraft-winmm-midi` instead of `midir`: a port that is removed and added again is heard, and closing a connection whose device went away no longer frees what its callback uses (#1890, #2068) |
+| 2026-12-04 | trivial | MIDI input on Windows goes through `soundcraft-winmm-midi` instead of `midir`: a port that is removed and added again is heard once a scan (every two seconds) has seen it gone; one plugged back in faster than that is heard after it is unplugged again for longer, and one whose earlier connection could not be closed after a restart, which the log asks for. Closing a connection whose device went away no longer frees what its callback uses (#1890, #2068) |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |
 | 2026-11-18 | minor | MIDI input devices (`midir`): live play-through to record-enabled MIDI and instrument tracks (notes, pedal, controllers, pitch bend, aftertouch), MIDI recording into clips, per-track device and channel, device switches in Playback Engine; guide in `midi-input.md` |
 | 2026-10-30 | minor | Record to disk: takes are written to disk as they record (#84) and long takes continue in a new file (#888) |
