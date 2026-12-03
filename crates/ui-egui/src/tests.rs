@@ -1539,6 +1539,14 @@ fn a_language_change_reinstalls_the_fonts() {
     assert!(app.fonts_installed, "the next frame installs the Japanese font chain");
     pass(&mut app);
     assert!(app.fonts_ready);
+    // Replacing the whole UI state can change the language too.
+    assert!(app.run("ui.set", json!({"language": "ja"})).is_ok());
+    assert!(app.fonts_installed && app.fonts_ready, "ui.set with the same language keeps the installed fonts");
+    assert!(app.run("ui.set", json!({"language": "zh-Hans"})).is_ok());
+    assert!(!app.fonts_installed && !app.fonts_ready, "ui.set with a new language invalidates the font chain");
+    pass(&mut app);
+    pass(&mut app);
+    assert!(app.fonts_ready);
 }
 
 /// A settled pass that never received the injected events (for example a forced second pass

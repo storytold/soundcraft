@@ -883,8 +883,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             return Some(Err(error));
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
+                        let previous_language = app.ui.language;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;
+                        if app.ui.language != previous_language {
+                            // As in `ui.language`: the font chain is ordered for the language.
+                            app.fonts_ready = false;
+                            app.fonts_installed = false;
+                        }
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
