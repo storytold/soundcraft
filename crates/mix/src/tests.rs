@@ -1226,6 +1226,7 @@ fn a_track_with_no_input_monitors_nothing() {
 #[test]
 fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     s.track_mut(t).unwrap().mixer.record_arm = true;
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
