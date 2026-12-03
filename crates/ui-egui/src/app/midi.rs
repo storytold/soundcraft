@@ -126,7 +126,8 @@ impl SoundApp {
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
-    /// are plugged in or removed. Collects what is played while recording.
+    /// are plugged in or removed (the status line says when one in use goes away or comes back).
+    /// Collects what is played while recording.
     pub(crate) fn service_midi(&mut self, now: f64) {
         let Some(p) = &self.player else {
             self.say_midi_news();
