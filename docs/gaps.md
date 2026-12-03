@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-28 · **Change:** minor (G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-28 · **Change:** minor (G-01: the Playback Engine warns when input and output run on different clocks; previously minor: G-01: Core Audio's input and output callbacks share one IO cycle (measured), so the duplex item now covers WASAPI and separate devices; previously minor: G-01: Core Audio places takes by the host time and the device latency; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -52,6 +52,51 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   not rounded onto the window's power-of-two list. Headless (CLI, no app) still stores the request
   and returns `applied: false`, with `buffer_size` null when unset; playback does not read those
   session values.
+- **Done (2026-11-24):** latency reporting: the Playback Engine, `ui.audio_device` and
+  `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
+  the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms
+  round trip); Core Audio reports the buffer plus the device latency and safety offset each way (an RME
+  UFX through a cable: 622 samples measured, 623 reported at 256 frames). A zero report (a Windows
+  virtual input) reads "not reported", and a stream that failed stops showing its figures.
+- **Done (2026-11-24):** record-offset compensation: a take is placed from when its first sample
+  was captured and when the record start was heard, as the devices report them, plus a per-machine
+  record offset (Setup › Playback Engine, `record_offset`) for drivers that misreport. On ASIO,
+  WASAPI and Core Audio both moments come from the stream clock, so a heavy mix delaying the input
+  callback does not move the take (ALSA times each stream from its own start, so the callbacks
+  place takes there). On an RME UFX through its internal loopback, ASIO takes moved from 557
+  samples late to exactly the digital loopback's own 50-sample lead, also with a 3 ms render
+  load; WASAPI shared from 67–87 ms late to 14–18 ms (shared mode under-reports its input
+  latency). On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
+  sample early at 64, 256 and 1024 frames.
+  cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
+  there the stream clock is the callback's host time moved by the device latency alone.
+- **Done (2026-11-24):** input monitoring adds no device buffer of its own where the audio system
+  calls a device's callbacks in the order its streams opened: when input and output are one
+  device, the input opens before the output (at startup, on Apply and on reconnect), so the output
+  mixes the input of the same cycle. Two devices keep the input closed until the first record or
+  monitor. On an RME UFX under ASIO the monitor round trip fell from the device's plus 257 samples
+  to plus 1.
+  Core Audio is opened the same way: on the same UFX through a cable the monitor round trip equals
+  the reported one at 64, 256 and 1024 frames (it was a buffer more). WASAPI is unchanged.
+  On Core Audio the two cpal streams already share the device cycle: a standalone probe on the same
+  UFX (cpal 0.18.2, input opened first) saw both callbacks on one thread in every IO cycle, input
+  first and 7–9 µs apart; over 3 minutes at 64 and 256 frames the handoff held exactly one buffer
+  and no callback ran late after startup. A single AUHAL with input and output enabled
+  (coreaudio-rs 0.14.2) calls the render callback before the input callback, so its monitor loop
+  is a buffer longer (303 against 239 samples at 64 frames, 879 against 623 at 256).
+- **Done (2026-11-25):** the Playback Engine warns when the input and output are known to run
+  on different clocks: two Core Audio devices, or two ASIO drivers. Long takes then drift and
+  monitoring may click. The warning wraps at the window's width, says how to fix it (one device
+  for both, or an Aggregate Device on macOS; one interface under ASIO), and also shows on the
+  status line on record-enable and on Record, once per pair of devices. On WASAPI, ALSA and the
+  other systems the device names do not say whether input and output share a clock (WASAPI
+  names one interface's two endpoints differently), so the relation is unknown: no warning and
+  nothing on the status line, only a one-line note in the Playback Engine. `ui.audio_device` and
+  `setup.playback_engine` report `same_clock` (null until an output and an input device are
+  known, and where the audio system does not tell). As in Pro Tools, two devices on macOS are
+  combined as an Aggregate Device, which is one device; SoundCraft does not correct drift between
+  clocks. Checked on macOS with an RME UFX: no warning with the UFX both ways, a warning with the
+  UFX out and another input device.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -66,8 +111,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
-- **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
-  output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
+- **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock where the
+  input and output callbacks do not share a device cycle (WASAPI; input and output on different
+  devices), ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. The mix still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42
@@ -272,7 +318,13 @@ missing. Out of scope unless the owner decides otherwise.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
+| 2026-11-25 | minor | G-01: the Playback Engine warns when input and output run on different clocks, where the audio system tells (Core Audio, ASIO; unknown elsewhere) (`same_clock` in `ui.audio_device` and `setup.playback_engine`); estimates unchanged |
+| 2026-11-25 | minor | G-01: Core Audio runs the input and output callbacks in one IO cycle (probe on an RME UFX at 64 and 256 frames); the duplex item narrowed to WASAPI and separate devices; estimates unchanged |
+| 2026-11-25 | minor | G-01: input opens before the output on ASIO and Core Audio when both are one device, so monitoring adds no device buffer (verified on both with an RME UFX); estimates unchanged |
+| 2026-11-25 | minor | G-01: Core Audio places takes by the host time and the device latency (cpal 0.18 counts the buffer and safety offset twice); 1 sample early on an RME UFX at 64–1024 frames; estimates unchanged |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
+| 2026-11-24 | minor | G-01: record-offset compensation from device timing, with a per-machine record offset; estimates unchanged |
+| 2026-11-24 | minor | G-01: latency reporting (Playback Engine, `ui.audio_device`, `setup.playback_engine`); record-offset compensation remains; estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
 | 2026-11-14 | minor | G-03: strict external-WAV AAF import with bounded property caching; AAF/OMF export, OMF import and `.ptx` remain; estimates unchanged |
 | 2026-11-13 | trivial | G-09: the pt-BR catalog now covers tooltips localized inside buttons and toggles, the Edit-window status bar, the remove-session question, the send help text and engine errors shown in the status line; estimates unchanged |

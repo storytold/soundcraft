@@ -148,25 +148,133 @@ pub(crate) fn supported_format_config(
     best.and_then(|(_, c)| c.try_with_sample_rate(sample_rate))
 }
 
+/// Whether the input opens before the output under audio system `host`, with `names` reading the
+/// output and input device names: where the audio system calls a device's input and output
+/// callbacks one after the other in each device cycle, in the order the streams opened (ASIO,
+/// Core Audio), and the input and output are that one device. The output callback then mixes the
+/// input of the same cycle. WASAPI and the others run the two on their own threads, and two
+/// devices run on their own clocks: the order gains nothing there, and the input waits for the
+/// first record or monitor instead (an input opened at launch lights the microphone indicator).
+///
+/// Reading the names lists the host's devices, on the UI thread at every open and reopen, so the
+/// audio system is checked first and `names` is called only on ASIO and Core Audio.
+fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
+    in_open_order(host) && {
+        let (output, input) = names();
+        output.is_some() && output == input
+    }
+}
+
+/// Open the input and the output under audio system `host`, the input first where
+/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` names one,
+/// and `open_output` gets the output device when it was found here, else `None` and looks it up
+/// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
+///
+/// Both devices are found before either stream opens. On ASIO an open stream keeps its driver
+/// loaded, and while one driver is loaded cpal 0.18's ASIO host loads no other: its device list
+/// ends at the first other driver it comes to (`DriverAlreadyExists` in `host/asio/device.rs`),
+/// and the default devices come from that list. An output looked up after the input opened could
+/// be missing, and the player then fell back to the silent clock. A stream opened on a device
+/// found earlier loads its driver by name, which gives the driver already loaded.
+pub(crate) fn open_in_order<D, I, O>(
+    host: &str,
+    find: impl Fn(bool) -> Option<D>,
+    name: impl Fn(&D) -> Option<String>,
+    open_input: impl FnOnce(&D) -> Option<I>,
+    open_output: impl FnOnce(Option<&D>) -> O,
+) -> (O, Option<I>) {
+    let mut found = None;
+    let first = opens_first(host, || {
+        let (output, input) = (find(true), find(false));
+        let names = (output.as_ref().and_then(&name), input.as_ref().and_then(&name));
+        found = output.zip(input);
+        names
+    });
+    let (output, input) = found.filter(|_| first).unzip();
+    let input = input.as_ref().and_then(open_input);
+    (open_output(output.as_ref()), input)
+}
+
+fn in_open_order(host: &str) -> bool {
+    matches!(host, "ASIO" | "CoreAudio")
+}
+
+/// Whether `input` and `output` run on one clock under audio system `host`, where SoundCraft can
+/// tell ([`knows_clock`]): one Core Audio device does (an Aggregate Device counts as one; Core
+/// Audio keeps its members in step), and so does one ASIO driver, which runs both directions; two
+/// devices do not (measured on macOS: an RME UFX in and the built-in output out drift apart by
+/// about 9.5 ppm). Two clocks drift apart over a long take, and the monitor buffer between them
+/// runs short or piles up.
+///
+/// `None` (unknown) on every other audio system, where the names do not say: WASAPI names one
+/// interface's input and output endpoints differently ("Speakers (Model 12)", "Microphone (Model
+/// 12)"), and an ALSA name such as "default" or "pipewire" can be a different card each way.
+pub fn same_clock(host: &str, output: &str, input: &str) -> Option<bool> {
+    knows_clock(host).then(|| output == input)
+}
+
+/// Whether [`same_clock`] can tell under audio system `host`: Core Audio and ASIO.
+pub fn knows_clock(host: &str) -> bool {
+    matches!(host, "CoreAudio" | "ASIO")
+}
+
+/// The name of `cfg`'s audio system as cpal reports it (the default one when none is chosen) and,
+/// where it tells clocks apart ([`knows_clock`]), the name of the input device `cfg` opens (the
+/// chosen one when present, else the default; see [`clock_input`]). `open` says whether a stream
+/// of this app is open (an output on a device, or an input). The check opens nothing, so it logs
+/// nothing either: a device it does not find is not reported as unavailable.
+pub fn clock_lookup(cfg: &AudioConfig, open: bool) -> (String, Option<String>) {
+    let host = find_host(cfg).unwrap_or_else(cpal::default_host);
+    let system = host.id().name();
+    let input = clock_input(system, open, cfg.input.as_deref(), || {
+        let chosen = cfg.input.as_deref().and_then(|name| find_device(&host, name, false));
+        chosen.or_else(|| host.default_input_device()).and_then(|d| device_name(&d))
+    });
+    (system.to_string(), input)
+}
+
+/// The input device name the clocks are compared with: `read` lists the devices for it, and is
+/// called only under an audio system where [`same_clock`] can tell (Core Audio and ASIO);
+/// elsewhere (WASAPI, ALSA and the others) the answer would be unknown anyway, so this is `None`.
+/// On ASIO with a stream `open`, nothing is listed: the stream keeps its driver loaded, and cpal
+/// 0.18 then lists no other driver (see [`open_in_order`]), so a lookup by name would miss the
+/// chosen device. The chosen input's name is compared instead, as the input would open by it;
+/// with no input chosen the default would come from that list, so it is `None` (not judged).
+fn clock_input(system: &str, open: bool, chosen: Option<&str>, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    match system {
+        "ASIO" if open => chosen.map(str::to_owned),
+        _ if knows_clock(system) => read(),
+        _ => None,
+    }
+}
+
 /// The chosen audio system, else the default one.
 pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
-    cfg.system
-        .as_deref()
-        .and_then(|want| cpal::available_hosts().into_iter().find(|id| id.name().eq_ignore_ascii_case(want)))
-        .and_then(|id| cpal::host_from_id(id).ok())
-        .unwrap_or_else(|| {
-            if let Some(s) = &cfg.system {
-                log::warn!("audio system `{s}` is not available; using the default");
-            }
-            cpal::default_host()
-        })
+    find_host(cfg).unwrap_or_else(|| {
+        if let Some(s) = &cfg.system {
+            log::warn!("audio system `{s}` is not available; using the default");
+        }
+        cpal::default_host()
+    })
+}
+
+/// The chosen audio system, if one is chosen and available.
+fn find_host(cfg: &AudioConfig) -> Option<cpal::Host> {
+    let want = cfg.system.as_deref()?;
+    let id = cpal::available_hosts().into_iter().find(|id| id.name().eq_ignore_ascii_case(want))?;
+    cpal::host_from_id(id).ok()
+}
+
+/// The output (or input) device of `host` named `want`, if it is listed.
+fn find_device(host: &cpal::Host, want: &str, output: bool) -> Option<cpal::Device> {
+    if output { host.output_devices().ok() } else { host.input_devices().ok() }
+        .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)))
 }
 
 /// The named output (or input) device of `host`, else its default device.
 pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
     if let Some(want) = name {
-        let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
-            .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
+        let found = find_device(host, want, output);
         if found.is_some() {
             return found;
         }
@@ -293,6 +401,139 @@ mod tests {
         assert_eq!(note, BufferNote::OutsideRange { min: 480, max: 480, running: Some(480) });
         assert_eq!(note.english(), "The device runs only at 480 samples.");
         assert_eq!(buffer_note(Some(256), None, Some((480, 480)), None).unwrap().english(), "The device runs only at 480 samples.");
+    }
+
+    #[test]
+    fn the_clock_relation_is_known_only_on_core_audio_and_asio() {
+        // (audio system, output, input, one clock? `None`: SoundCraft cannot tell)
+        let cases = [
+            ("ASIO", "RME Fireface UFX", "RME Fireface UFX", Some(true)),
+            ("ASIO", "RME Fireface UFX", "Focusrite USB ASIO", Some(false)),
+            ("CoreAudio", "Fireface UFX (23693403)", "Fireface UFX (23693403)", Some(true)),
+            // An Aggregate Device is one device: Core Audio keeps its members on one clock.
+            ("CoreAudio", "Aggregate Device", "Aggregate Device", Some(true)),
+            ("CoreAudio", "Fireface UFX (23693403)", "MacBook Pro Microphone", Some(false)),
+            // WASAPI names an interface's two endpoints differently, so the names do not say
+            // whether they share its clock.
+            ("WASAPI", "Speakers (Model 12)", "Microphone (Model 12)", None),
+            ("WASAPI", "Speakers (RME Fireface UFX)", "Analog (1+2) (RME Fireface UFX)", None),
+            ("WASAPI", "Same Name", "Same Name", None),
+            // ALSA's "default" or "pipewire" can be different cards each way.
+            ("ALSA", "default", "default", None),
+            ("ALSA", "hw:UFX", "hw:PCH", None),
+            ("JACK", "system", "system", None),
+        ];
+        for (host, output, input, one) in cases {
+            assert_eq!(same_clock(host, output, input), one, "{host}: {output} / {input}");
+        }
+    }
+
+    #[test]
+    fn the_input_is_not_listed_where_the_clock_relation_is_unknown() {
+        // Naming the input lists the input devices (Playback Engine, record-enable, Record). Where
+        // the audio system does not tell whether the clocks match, the name is not read at all.
+        let lookup = |system: &str| {
+            let listed = std::cell::Cell::new(false);
+            let input = clock_input(system, false, None, || {
+                listed.set(true);
+                Some("Microphone (Model 12)".to_owned())
+            });
+            (input.is_some(), listed.get())
+        };
+        for system in ["WASAPI", "ALSA", "JACK"] {
+            assert_eq!(lookup(system), (false, false), "{system}");
+        }
+        for system in ["CoreAudio", "ASIO"] {
+            assert_eq!(lookup(system), (true, true), "{system}");
+        }
+    }
+
+    #[test]
+    fn the_clock_check_lists_no_device_while_an_asio_stream_is_open() {
+        // While a stream holds an ASIO driver, cpal 0.18 lists no other driver (see
+        // `open_in_order`): a lookup by name then misses the chosen device and logs that it "is not
+        // available" (seen on Windows with ASIO4ALL after every open). With a stream open, ASIO
+        // compares the chosen input's name, and nothing is listed.
+        let lookup = |system: &str, open: bool, chosen: Option<&str>| {
+            let listed = std::cell::Cell::new(false);
+            let input = clock_input(system, open, chosen, || {
+                listed.set(true);
+                Some("listed input".to_owned())
+            });
+            (input, listed.get())
+        };
+        assert_eq!(lookup("ASIO", true, Some("ASIO4ALL v2")), (Some("ASIO4ALL v2".to_owned()), false));
+        // No input chosen: the default would come from the device list, which shows nothing
+        // reliable while a driver is loaded, so the relation is not judged.
+        assert_eq!(lookup("ASIO", true, None), (None, false));
+        // Nothing open holds a driver: the list is whole.
+        assert_eq!(lookup("ASIO", false, Some("ASIO4ALL v2")), (Some("listed input".to_owned()), true));
+        // Core Audio lists every device while streams run: read as before.
+        assert_eq!(lookup("CoreAudio", true, Some("Fireface UFX (23693403)")), (Some("listed input".to_owned()), true));
+    }
+
+    #[test]
+    fn the_input_opens_first_only_on_the_output_device() {
+        // (audio system, output, input, opens first?)
+        let cases = [
+            ("CoreAudio", Some("Fireface UFX (23693403)"), Some("Fireface UFX (23693403)"), true),
+            ("ASIO", Some("RME Fireface UFX"), Some("RME Fireface UFX"), true),
+            // A fresh macOS setup: built-in speakers out, an interface in. Two devices gain nothing
+            // from the order, and an input opened at launch lights the microphone indicator.
+            ("CoreAudio", Some("Mac mini Speakers"), Some("Fireface UFX (23693403)"), false),
+            ("CoreAudio", Some("Fireface UFX (23693403)"), None, false),
+            ("CoreAudio", None, Some("Fireface UFX (23693403)"), false),
+            ("WASAPI", Some("Same Name"), Some("Same Name"), false),
+        ];
+        for (host, output, input, first) in cases {
+            let names = || (output.map(str::to_owned), input.map(str::to_owned));
+            assert_eq!(opens_first(host, names), first, "{host}: {output:?} / {input:?}");
+        }
+    }
+
+    #[test]
+    fn the_devices_are_not_listed_where_the_order_does_not_apply() {
+        // Naming the devices lists them (on the UI thread, at every open). Where callbacks do not
+        // run in open order the answer is false whatever the devices are, so they are not listed.
+        for host in ["WASAPI", "ALSA", "JACK"] {
+            let listed = std::cell::Cell::new(false);
+            let names = || {
+                listed.set(true);
+                (Some("Same Name".to_owned()), Some("Same Name".to_owned()))
+            };
+            assert!(!opens_first(host, names), "{host}");
+            assert!(!listed.get(), "{host}: the devices were listed");
+        }
+        let listed = std::cell::Cell::new(false);
+        let names = || {
+            listed.set(true);
+            (Some("RME Fireface UFX".to_owned()), Some("RME Fireface UFX".to_owned()))
+        };
+        assert!(opens_first("ASIO", names));
+        assert!(listed.get(), "ASIO compares the devices");
+    }
+
+    #[test]
+    fn the_output_opens_on_the_device_found_before_the_input_opened() {
+        // An open stream keeps its ASIO driver loaded, and cpal's ASIO host stops listing devices
+        // at the first other driver while one is loaded: here, as on the Windows machine that
+        // showed it, nothing is found once the input is open.
+        let held = std::cell::Cell::new(false);
+        let found_while_held = std::cell::Cell::new(false);
+        let find = |_output: bool| {
+            found_while_held.set(found_while_held.get() || held.get());
+            (!held.get()).then_some("ASIO4ALL v2")
+        };
+        let name = |d: &&str| Some((*d).to_owned());
+        let open_input = |d: &&'static str| {
+            held.set(true);
+            Some(*d)
+        };
+        let open_output = |d: Option<&&'static str>| d.copied();
+        let (output, input) = open_in_order("ASIO", find, name, open_input, open_output);
+        assert_eq!(input, Some("ASIO4ALL v2"), "the input opens first on the output's device");
+        assert_eq!(output, input, "the output opens on the same device, not the default or none");
+        assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
     }
 
     #[test]

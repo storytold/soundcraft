@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
-use crate::SoundApp;
 use crate::theme::{Tokens, mono, rgb};
+use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -447,6 +447,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The record offset calibrates this machine's interface, not a window layout.
+    st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
@@ -726,6 +728,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            ui.label(crate::localization::text("Latency"));
+            ui.label(latency_line(app));
+            ui.end_row();
+            ui.label(crate::localization::text("Record offset"));
+            ui.horizontal(|ui| {
+                let mut offset = app.ui.record_offset;
+                let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
+                let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
+                if field.accessible_name(crate::localization::text("Record offset")).changed() {
+                    app.ui.record_offset = offset;
+                }
+                ui.label(crate::localization::text("samples"));
+            });
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -736,6 +752,21 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
             ui.end_row();
         });
+        // Read when the window opens, the device choice changes or a stream opens or closes, not
+        // on every frame.
+        let lookup_id = clock_lookup_id();
+        let lookup = cached_lookup(ui.data(|d| d.get_temp::<ClockLookup>(lookup_id)), &app.ui.audio, streams_open(app), ClockLookup::read);
+        ui.data_mut(|d| d.insert_temp(lookup_id, lookup.clone()));
+        let output = app.player.as_ref().filter(|p| !p.silent).map(|p| p.device_name.as_str());
+        match clock_note(&lookup.system, output, clock_input(app, &lookup).as_deref()) {
+            Some(ClockNote::Differ) => {
+                let _ = clock_warning(ui, &lookup.system);
+            }
+            Some(ClockNote::Unknown) => {
+                ui.add(egui::Label::new(egui::RichText::new(crate::localization::text(CLOCK_UNKNOWN)).small().color(t.text_dim)).wrap());
+            }
+            None => {}
+        }
         ui.label(
             egui::RichText::new(crate::localization::text("The mix runs in 512-sample blocks; the buffer size sets the device's own latency."))
                 .small()
@@ -747,6 +778,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
             app.reconnect_audio();
+            // The default input may be another device now.
+            ui.data_mut(|d| d.remove::<ClockLookup>(clock_lookup_id()));
         }
         ui.separator();
         midi_inputs(app, ui);
@@ -766,6 +799,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove::<ClockLookup>(clock_lookup_id());
         });
     }
     app.ui.show_playback_engine = open;
@@ -773,11 +807,25 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// record offset without reopening them. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
+/// the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
+/// nothing was reported, the report was zero, or the stream was lost), the `record_offset`, and
+/// `same_clock` (whether input and output share a clock; null until an output is open and an input
+/// is known, and null where the audio system does not tell: every system other than Core Audio and
+/// ASIO).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    let record_offset = match p.get("record_offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT).contains(n))
+                .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
+        ),
+    };
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -802,11 +850,211 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
+    if let Some(offset) = record_offset {
+        app.ui.record_offset = offset;
+    }
+    let mut out = json!({
+        "config": app.ui.audio,
+        "device": device,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
+        "same_clock": same_clock(app),
+    });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
     Ok(out)
+}
+
+/// The warning, in the Playback Engine and on the status line, when the input and output run on
+/// different clocks, with how to put them on one clock under audio system `system` (as cpal names
+/// it). Pro Tools warns the same way and leaves the choice to the user: one device for both, or
+/// one made of both.
+fn different_clocks(system: &str) -> &'static str {
+    match system {
+        "CoreAudio" => {
+            "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, choose one device for both input and output, or combine them as an Aggregate Device in Audio MIDI Setup."
+        }
+        "ASIO" => {
+            "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, use one interface for both input and output."
+        }
+        _ => {
+            "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, choose one device for both input and output."
+        }
+    }
+}
+
+/// The different-clocks warning under the Playback Engine's device state, wrapped at the window's
+/// width. As a cell of the state grid it was one line as wide as its text, which widened the
+/// window to about 1,200 points (pt-BR: 1,325).
+fn clock_warning(ui: &mut egui::Ui, system: &str) -> egui::Response {
+    let text = egui::RichText::new(crate::localization::text(different_clocks(system))).color(ui.visuals().warn_fg_color);
+    ui.add(egui::Label::new(text).wrap())
+}
+
+/// The latency the backend reports for the open output and input, each as (frames at that
+/// device's rate, milliseconds). `None` where nothing is open, nothing was reported yet, the
+/// report was zero (the backend did not know) or the stream was lost.
+fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
+    let measure = |latency: Option<std::time::Duration>, rate: u32| {
+        soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
+    };
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.output_latency(), p.device_rate));
+    let input = app.recorder.as_ref().and_then(|r| measure(r.input_latency(), r.sample_rate));
+    (output, input)
+}
+
+/// The Playback Engine's latency row: output and input as the audio backend reports them.
+fn latency_line(app: &SoundApp) -> String {
+    let show = |m: Option<(u64, f64)>| {
+        m.map_or(crate::localization::text("not reported").to_string(), |(frames, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, frames))
+    };
+    let (output, input) = reported_latency(app);
+    crate::localized_format!("output {} · input {}", show(output), show(input))
+}
+
+/// What the clock check reads from the audio system: its name and, where it tells clocks apart,
+/// the input device recording would open (see [`soundcraft_playback::devices::clock_lookup`]),
+/// for the device choice `cfg`, read while a stream was `open` or not (on ASIO an open stream
+/// changes what can be read).
+#[derive(Clone, Debug, PartialEq)]
+struct ClockLookup {
+    cfg: soundcraft_playback::AudioConfig,
+    open: bool,
+    system: String,
+    default_input: Option<String>,
+}
+
+/// Where the Playback Engine keeps its [`ClockLookup`] while it is open.
+fn clock_lookup_id() -> egui::Id {
+    egui::Id::unique("pe-clock-lookup")
+}
+
+impl ClockLookup {
+    fn read(cfg: &soundcraft_playback::AudioConfig, open: bool) -> Self {
+        let (system, default_input) = soundcraft_playback::devices::clock_lookup(cfg, open);
+        ClockLookup { cfg: cfg.clone(), open, system, default_input }
+    }
+
+    /// [`Self::read`] for the app's device choice and open streams.
+    fn of(app: &SoundApp) -> Self {
+        Self::read(&app.ui.audio, streams_open(app))
+    }
+}
+
+/// Whether a stream of the app is open: an output on a device, or an input.
+fn streams_open(app: &SoundApp) -> bool {
+    app.player.as_ref().is_some_and(|p| !p.silent) || app.recorder.is_some()
+}
+
+/// `cache` when it was read for `cfg` with streams `open` as now, else `read(cfg, open)`. On Core
+/// Audio, and on ASIO with no stream open, naming the input lists the input devices, so the
+/// Playback Engine keeps the lookup while it is open instead of reading it on every frame.
+fn cached_lookup(
+    cache: Option<ClockLookup>,
+    cfg: &soundcraft_playback::AudioConfig,
+    open: bool,
+    read: impl FnOnce(&soundcraft_playback::AudioConfig, bool) -> ClockLookup,
+) -> ClockLookup {
+    match cache {
+        Some(lookup) if lookup.cfg == *cfg && lookup.open == open => lookup,
+        _ => read(cfg, open),
+    }
+}
+
+/// Whether the open output and the input (open, else the one recording would open) share one
+/// clock under `lookup`'s audio system, see [`soundcraft_playback::devices::same_clock`]. `None`
+/// without an open output device or without any input device, and where the audio system does
+/// not tell (every system other than Core Audio and ASIO).
+fn clock_relation(app: &SoundApp, lookup: &ClockLookup) -> Option<bool> {
+    let (system, output, input) = clock_devices(app, lookup)?;
+    soundcraft_playback::devices::same_clock(&system, &output, &input)
+}
+
+/// [`clock_relation`] read now, for the commands.
+fn same_clock(app: &SoundApp) -> Option<bool> {
+    clock_relation(app, &ClockLookup::of(app))
+}
+
+/// The audio system, the open output and the input (open, else the one recording would open).
+fn clock_devices(app: &SoundApp, lookup: &ClockLookup) -> Option<(String, String, String)> {
+    let output = app.player.as_ref().filter(|p| !p.silent)?.device_name.clone();
+    Some((lookup.system.clone(), output, clock_input(app, lookup)?))
+}
+
+/// The input the clocks are compared with: the open one, else the one recording would open.
+fn clock_input(app: &SoundApp, lookup: &ClockLookup) -> Option<String> {
+    match app.recorder.as_ref() {
+        Some(r) => Some(r.device_name.clone()),
+        None => lookup.default_input.clone(),
+    }
+}
+
+/// What SoundCraft says about the clocks of an open output and an input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClockNote {
+    /// They are known to run on different clocks: the warning ([`different_clocks`]), in the
+    /// Playback Engine and on the status line.
+    Differ,
+    /// The audio system does not tell: the Playback Engine's neutral line ([`CLOCK_UNKNOWN`]),
+    /// never on the status line.
+    Unknown,
+}
+
+/// The Playback Engine's one line where the audio system does not tell whether input and output
+/// share a clock: neutral, with no advice.
+const CLOCK_UNKNOWN: &str = "Whether input and output share a clock is not known on this audio system.";
+
+/// What to say about the clocks of the open `output` (`None` when no output is open) and `input`
+/// under audio system `system`. Only Core Audio and ASIO tell whether the two share a clock
+/// ([`soundcraft_playback::devices::same_clock`]); everywhere else (WASAPI, ALSA and the others)
+/// this is `Unknown` whatever the names, so a WASAPI interface's two endpoints ("Speakers (Model
+/// 12)", "Microphone (Model 12)") are never called two clocks (reported from the Windows test of
+/// the Playback Engine). Nothing without an open output, or without an input where it is known.
+fn clock_note(system: &str, output: Option<&str>, input: Option<&str>) -> Option<ClockNote> {
+    let output = output?;
+    if !soundcraft_playback::devices::knows_clock(system) {
+        return Some(ClockNote::Unknown);
+    }
+    (soundcraft_playback::devices::same_clock(system, output, input?) == Some(false)).then_some(ClockNote::Differ)
+}
+
+/// On record-enable and on Record, say on the status line when input and output are known to run
+/// on different clocks, so it is seen without opening the Playback Engine. Once per pair of
+/// devices: a note, not a dialog (Pro Tools does not stop you either). Where the audio system does
+/// not tell (every system other than Core Audio and ASIO), nothing is said.
+pub(crate) fn note_different_clocks(app: &mut SoundApp) {
+    let devices = clock_devices(app, &ClockLookup::of(app));
+    note_clocks(app, devices);
+}
+
+fn note_clocks(app: &mut SoundApp, devices: Option<(String, String, String)>) {
+    let Some((system, output, input)) = devices else { return };
+    if clock_note(&system, Some(&output), Some(&input)) != Some(ClockNote::Differ) {
+        return;
+    }
+    let pair = (output, input);
+    if app.clock_noted.as_ref() == Some(&pair) {
+        return;
+    }
+    app.clock_noted = Some(pair);
+    app.ui.status = crate::localization::text(different_clocks(&system)).to_string();
+}
+
+/// Whether a track became record-enabled since the last frame (none was before).
+pub(crate) fn arm_started(app: &mut SoundApp) -> bool {
+    let armed = app.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
+    let started = armed && !app.armed_seen;
+    app.armed_seen = armed;
+    started
+}
+
+/// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
+fn latency_json(app: &SoundApp) -> serde_json::Value {
+    let (output, input) = reported_latency(app);
+    let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
+    json!({"output": part(output), "input": part(input)})
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
@@ -841,13 +1089,14 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     }
 }
 
-/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
-/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
-/// both go through [`audio_device_command`]. Delay compensation still goes through the engine
-/// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`, null for the device default), a
-/// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
-/// `applied` is true only when an audio device is open.
+/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
+/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
+/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
+/// after the device change has been accepted. The result is the open device: its name, the buffer
+/// actually in use (`buffer_size`, null for the device default), a `buffer_note` when that is not
+/// the chosen size, its sample rate, the reported output and input `latency`, the `record_offset`,
+/// `same_clock`, and delay compensation. `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -859,6 +1108,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     }
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
+    }
+    if let Some(offset) = p.get("record_offset") {
+        audio.insert("record_offset".to_string(), offset.clone());
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -886,6 +1138,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
+        "same_clock": same_clock(app),
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -1064,5 +1319,190 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod clock_warning_tests {
+    use super::*;
+
+    #[test]
+    fn the_different_clocks_warning_says_how_to_fix_it_on_each_system() {
+        let mac = different_clocks("CoreAudio");
+        assert!(mac.contains("one device") && mac.contains("Aggregate Device"), "{mac}");
+        // ASIO is the one Windows system that tells (WASAPI's relation is unknown, so it gets no
+        // warning). Release builds open no ASIO driver, so the advice does not send anyone to one.
+        let asio = different_clocks("ASIO");
+        assert!(asio.contains("one interface") && !asio.contains("ASIO") && !asio.contains("Aggregate"), "{asio}");
+        for other in ["ALSA", "JACK", "PulseAudio", "PipeWire", ""] {
+            let text = different_clocks(other);
+            assert!(text.contains("one device") && !text.contains("Aggregate") && !text.contains("ASIO"), "{other}: {text}");
+        }
+        // Every variant is in the pt-BR catalog.
+        let _language = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+        for system in ["CoreAudio", "ASIO", "ALSA"] {
+            assert_ne!(crate::localization::text(different_clocks(system)), different_clocks(system), "{system}");
+        }
+    }
+
+    /// The Playback Engine at its default width with the warning in pt-BR, its longest form.
+    fn window_width(draw: impl Fn(&mut egui::Ui)) -> f32 {
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2400.0, 1200.0))), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| {
+                let mut open = true;
+                win(ui.ctx(), &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| draw(ui));
+            });
+            full.textures_delta.clear();
+            width = ctx.memory(|m| m.area_rect(egui::Id::unique("Playback Engine"))).map_or(0.0, |r| r.width());
+        }
+        width
+    }
+
+    #[test]
+    fn the_different_clocks_warning_wraps_within_the_window() {
+        let _language = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+        // As in the Playback Engine: the warning follows the device state grid.
+        let warning = std::cell::Cell::new(egui::Rect::NOTHING);
+        let next_row = std::cell::Cell::new(egui::Rect::NOTHING);
+        let state = |warn: bool| {
+            let (warning, next_row) = (&warning, &next_row);
+            move |ui: &mut egui::Ui| {
+                egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
+                    ui.label(crate::localization::text("Latency"));
+                    ui.label("output 6.7 ms (321 samples) · input 6.3 ms (302 samples)");
+                    ui.end_row();
+                    ui.label(crate::localization::text("Record offset"));
+                    ui.label("0");
+                    ui.end_row();
+                });
+                if warn {
+                    warning.set(clock_warning(ui, "CoreAudio").rect);
+                }
+                next_row.set(ui.label(crate::localization::text("Delay compensation")).rect);
+            }
+        };
+        let without = window_width(state(false));
+        let with = window_width(state(true));
+        assert!(without > 0.0);
+        assert!(with <= without + 1.0, "the warning widened the window from {without} to {with}");
+        assert!(warning.get().height() > 30.0, "wrapped onto more than one line: {:?}", warning.get());
+        assert!(next_row.get().top() >= warning.get().bottom(), "the next row {:?} overlaps the warning {:?}", next_row.get(), warning.get());
+    }
+}
+
+#[cfg(test)]
+mod clock_note_tests {
+    use super::*;
+
+    fn devices(output: &str, input: &str) -> Option<(String, String, String)> {
+        Some(("CoreAudio".into(), output.into(), input.into()))
+    }
+
+    #[test]
+    fn arming_on_two_clocks_says_so_on_the_status_line_once_per_pair_of_devices() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        note_clocks(&mut app, devices("Mac mini Speakers", "Fireface UFX (23693403)"));
+        assert_eq!(app.ui.status, different_clocks("CoreAudio"), "two devices: the status line says so");
+        // Once: arming again with the same devices leaves the status line alone.
+        app.ui.status = "Recorded 1 clip(s)".into();
+        note_clocks(&mut app, devices("Mac mini Speakers", "Fireface UFX (23693403)"));
+        assert_eq!(app.ui.status, "Recorded 1 clip(s)");
+        // Another pair of devices on two clocks is said again.
+        note_clocks(&mut app, devices("Fireface UFX (23693403)", "Microsoft Teams Audio"));
+        assert_eq!(app.ui.status, different_clocks("CoreAudio"));
+        // One device: nothing to say.
+        app.ui.status.clear();
+        note_clocks(&mut app, devices("Fireface UFX (23693403)", "Fireface UFX (23693403)"));
+        note_clocks(&mut app, None);
+        assert_eq!(app.ui.status, "");
+    }
+
+    /// Where the audio system does not tell whether input and output share a clock (WASAPI:
+    /// one interface's endpoints have different names), nothing is said on the status line.
+    #[test]
+    fn an_unknown_clock_relation_says_nothing_on_the_status_line() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for (system, output, input) in [
+            ("WASAPI", "Speakers (Model 12)", "Microphone (Model 12)"),
+            ("WASAPI", "Speakers (Realtek(R) Audio)", "Microphone (Model 12)"),
+            ("ALSA", "default", "hw:PCH"),
+        ] {
+            note_clocks(&mut app, Some((system.into(), output.into(), input.into())));
+            assert_eq!(app.ui.status, "", "{system}: {output} / {input}");
+        }
+    }
+
+    /// The Playback Engine reads the audio system and the input device once per device choice
+    /// (and when it opens, or a stream opens or closes), not on every frame.
+    #[test]
+    fn the_playback_engine_reads_the_clock_devices_once_per_device_choice() {
+        let reads = std::cell::Cell::new(0);
+        let read = |cfg: &soundcraft_playback::AudioConfig, open: bool| {
+            reads.set(reads.get() + 1);
+            ClockLookup { cfg: cfg.clone(), open, system: "CoreAudio".into(), default_input: Some("Fireface UFX (23693403)".into()) }
+        };
+        let a = soundcraft_playback::AudioConfig::default();
+        let b = soundcraft_playback::AudioConfig { input: Some("MacBook Pro Microphone".into()), ..a.clone() };
+        let mut cache = None;
+        for _ in 0..3 {
+            cache = Some(cached_lookup(cache, &a, true, read));
+        }
+        assert_eq!(reads.get(), 1, "read once, then kept");
+        cache = Some(cached_lookup(cache, &b, true, read));
+        assert_eq!(reads.get(), 2, "a new device choice is read again");
+        cache = Some(cached_lookup(cache, &b, true, read));
+        assert_eq!(reads.get(), 2, "and kept");
+        // On ASIO what can be read depends on whether a stream holds the driver.
+        let _ = cached_lookup(cache, &b, false, read);
+        assert_eq!(reads.get(), 3, "read again once the streams closed");
+        let _ = cached_lookup(None, &b, true, read);
+        assert_eq!(reads.get(), 4, "a window that opens again reads again");
+    }
+
+    /// The Playback Engine and the status line decide through [`clock_note`], with the audio system
+    /// passed as a value, so every system's case runs wherever the tests run.
+    #[test]
+    fn the_clocks_are_called_different_only_where_the_audio_system_tells() {
+        let ufx = Some("Fireface UFX (23693403)");
+        // Core Audio and ASIO tell: two devices differ, one device does not.
+        assert_eq!(clock_note("CoreAudio", Some("Mac mini Speakers"), ufx), Some(ClockNote::Differ));
+        assert_eq!(clock_note("CoreAudio", ufx, ufx), None);
+        assert_eq!(clock_note("ASIO", Some("RME Fireface UFX"), Some("Focusrite USB ASIO")), Some(ClockNote::Differ));
+        assert_eq!(clock_note("ASIO", Some("RME Fireface UFX"), Some("RME Fireface UFX")), None);
+        // Elsewhere the relation is unknown whatever the names, with an input or without one.
+        for (system, output, input) in [
+            ("WASAPI", "Speakers (Model 12)", Some("Microphone (Model 12)")),
+            ("WASAPI", "Speakers (Realtek(R) Audio)", Some("Microphone (Model 12)")),
+            ("WASAPI", "Same Name", Some("Same Name")),
+            ("ALSA", "default", Some("hw:PCH")),
+            ("WASAPI", "Speakers (Model 12)", None),
+        ] {
+            assert_eq!(clock_note(system, Some(output), input), Some(ClockNote::Unknown), "{system}: {output} / {input:?}");
+        }
+        // No output open: nothing to say on any system; no input where it is known: nothing either.
+        for system in ["CoreAudio", "ASIO", "WASAPI", "ALSA"] {
+            assert_eq!(clock_note(system, None, ufx), None, "{system}");
+        }
+        assert_eq!(clock_note("CoreAudio", ufx, None), None);
+        let _language = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+        assert_ne!(crate::localization::text(CLOCK_UNKNOWN), CLOCK_UNKNOWN, "in the pt-BR catalog");
+    }
+
+    #[test]
+    fn record_enabling_a_track_checks_the_clocks() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        assert!(!arm_started(&mut app), "nothing armed");
+        app.engine.session_mut().tracks[0].mixer.record_arm = true;
+        assert!(arm_started(&mut app), "the first arm is checked");
+        assert!(!arm_started(&mut app), "staying armed is not");
+        app.engine.session_mut().tracks[0].mixer.record_arm = false;
+        assert!(!arm_started(&mut app));
+        app.engine.session_mut().tracks[0].mixer.record_arm = true;
+        assert!(arm_started(&mut app), "arming again is");
     }
 }

@@ -125,6 +125,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Inclui tomadas alternativas e clipes silenciados. Atualize após editar."
         }
         "Input" => "Entrada",
+        "Latency" => "Latência",
+        "Record offset" => "Deslocamento de gravação",
+        "Moves recorded takes by this many samples: positive places them later, negative earlier." => {
+            "Desloca as tomadas gravadas por este número de amostras: positivo as coloca mais tarde, negativo mais cedo."
+        }
         "Input device" => "Dispositivo de entrada",
         "Instrument" => "Instrumento",
         "Interface scale" => "Escala da interface",
@@ -977,6 +982,19 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "No sample" => "Nenhuma amostra",
         "{}: missing" => "{}: ausente",
         "none" => "nenhum",
+        "not reported" => "não informada",
+        "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, choose one device for both input and output, or combine them as an Aggregate Device in Audio MIDI Setup." => {
+            "Entrada e saída usam relógios diferentes: tomadas longas se desalinham e o monitoramento pode estalar. Para corrigir, escolha um só dispositivo para entrada e saída ou combine-os em um Dispositivo Agregado na Configuração de Áudio e MIDI."
+        }
+        "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, use one interface for both input and output." => {
+            "Entrada e saída usam relógios diferentes: tomadas longas se desalinham e o monitoramento pode estalar. Para corrigir, use uma só interface para entrada e saída."
+        }
+        "Whether input and output share a clock is not known on this audio system." => {
+            "Não se sabe se entrada e saída compartilham um relógio neste sistema de áudio."
+        }
+        "Input and output run on different clocks: long takes drift and monitoring may click. To fix it, choose one device for both input and output." => {
+            "Entrada e saída usam relógios diferentes: tomadas longas se desalinham e o monitoramento pode estalar. Para corrigir, escolha um só dispositivo para entrada e saída."
+        }
         // Formatted messages. Placeholders mirror the English source so the same arguments fill
         // them; `localized_format!` selects the template at run time.
         "Active audio ends at {seconds:.2} seconds" => "O áudio ativo termina em {seconds:.2} segundos",
@@ -1021,6 +1039,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} for {}" => "{} para {}",
         "{} @ {} Hz" => "{} a {} Hz",
         "{} samples" => "{} amostras",
+        "{:.1} ms ({} samples)" => "{:.1} ms ({} amostras)",
+        "output {} · input {}" => "saída {} · entrada {}",
         "{} · {} Hz · {} ch · {}" => "{} · {} Hz · {} canais · {}",
         "{} · {} Hz · {} ch" => "{} · {} Hz · {} canais",
         "{} audio clips checked · {} issues" => "{} clipes de áudio verificados · {} problemas",
