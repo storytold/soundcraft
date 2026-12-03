@@ -1364,6 +1364,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine." => {
             "Entrada de áudio: “{name}” forneceu apenas silêncio em {rate} (todas as entradas exatamente zero), então o SoundCraft voltou para {to}, onde ela fornecia áudio. Para gravar em {rate}, ajuste a interface para {rate} primeiro e depois escolha {rate} de novo em Configurar › Mecanismo de reprodução."
         }
+        "“{lost}” went away or stopped providing audio before: check that the interface is connected and switched on, then use Reconnect audio device in Setup › Playback Engine." => {
+            "“{lost}” foi desconectado ou parou de fornecer áudio antes: verifique se a interface está conectada e ligada e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
         "“{name}” delivers only silence at {rate} (every input exactly zero)" => {
             "“{name}” fornece apenas silêncio em {rate} (todas as entradas exatamente zero)"
         }
@@ -1386,7 +1389,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Audio device “{name}” is back. SoundCraft reopened it." => "O dispositivo de áudio “{name}” voltou. O SoundCraft o reabriu.",
         "Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected." => {
-            "O dispositivo de áudio “{want}” não está disponível: o SoundCraft abriu “{opened}” no lugar dele. Escolha o dispositivo de novo em Configuração › Mecanismo de reprodução quando ele estiver conectado."
+            "O dispositivo de áudio “{want}” não está disponível: o SoundCraft abriu “{opened}” no lugar dele. Escolha o dispositivo de novo em Configurar › Mecanismo de reprodução quando ele estiver conectado."
         }
         "Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface." => {
             "Entrada de áudio “{name}”: {inputs} entrega apenas silêncio. Verifique o cabo ou a interface."

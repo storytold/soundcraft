@@ -1424,6 +1424,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "·" => "·",
         "“{name}” already exists. Do you want to replace it?" => "“{name}” 已存在。要替换它吗？",
         "“{name}” delivers only silence at {rate} (every input exactly zero)" => "“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）",
+        "“{lost}” went away or stopped providing audio before: check that the interface is connected and switched on, then use Reconnect audio device in Setup › Playback Engine." => "“{lost}”之前已断开或停止提供音频：请检查音频接口是否已连接并开启，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。",
         "“{name}” has {what} from an earlier run, autosaved {age}." => "“{name}” 有上次运行留下的{what}，{age}自动保存。",
         "“{name}” stopped asking for audio" => "“{name}”不再请求音频",
         "“{name}” was disconnected" => "“{name}”已断开连接",

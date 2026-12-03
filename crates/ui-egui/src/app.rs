@@ -53,6 +53,8 @@ impl SoundApp {
             signal: Default::default(),
             awaiting: None,
             find_missing: soundcraft_playback::devices::missing_choice,
+            endpoints: None,
+            watch_endpoints: soundcraft_playback::endpoints::EndpointWatch::start,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

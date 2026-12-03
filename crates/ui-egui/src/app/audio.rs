@@ -21,6 +21,8 @@ impl SoundApp {
         // The take still taking in its tail needs the input it records from.
         self.settle_take_tail();
         self.signal.user_open(&cfg);
+        // A device the user chooses now: a silence from here on is not the lost one's.
+        self.signal.lost = None;
         self.ui.audio = cfg;
         self.auto_reopens.clear();
         // The new player starts stopped: so does the transport, as with Reconnect.
@@ -465,7 +467,13 @@ impl SoundApp {
             if let Some(probe) = away.probe.take() {
                 let _ = probe.join();
             }
-            stopped = away.stopped.take().filter(|_| automatic).map(|s| (away.name, s));
+            // Whether it went away or stopped providing audio, a device waited for is back only
+            // once its reopen proves it (`watch_device_return`).
+            if automatic {
+                let status = self.device_problem.as_ref().map_or_else(|| disconnected_status(&away.name, None), |(shown, _)| shown.clone());
+                let s = away.stopped.take().unwrap_or(StoppedDevice { status, tries: 0, check: None });
+                stopped = Some((away.name, s));
+            }
         }
         if automatic && let Some(missing) = (self.find_missing)(&self.ui.audio) {
             self.wait_for_device(missing, at);
@@ -502,8 +510,9 @@ impl SoundApp {
             self.device_back(Side::Input);
             self.input_back();
         }
-        // A device that stopped providing audio is back only once its callbacks run: ASIO4ALL
-        // stays listed, and opens, while the interface behind it is unplugged.
+        // A device waited for is back only once its reopen runs, and its input, when it delivered
+        // a signal before, delivers one again: ASIO4ALL stays listed, opens, and calls back with
+        // exact zeros while the interface behind it is unplugged.
         if let Some((name, mut s)) = stopped {
             if started && other.is_none() {
                 let now = self.clock_now();
@@ -556,6 +565,7 @@ impl SoundApp {
             "audio device “{missing}” is disconnected: SoundCraft keeps it chosen, runs without audio, and looks for it every {DEVICE_POLL:?} to reopen it"
         );
         self.run_without_device(at);
+        self.signal.lost = Some(missing.clone());
         self.awaiting = Some(AwaitDevice { name: missing.clone(), next: self.clock_now() + DEVICE_POLL, probe: None, stopped: None });
         let stopped = self.reset_stopped.take();
         self.show_device_problem(disconnected_status(&missing, stopped), Side::Output);
@@ -588,6 +598,7 @@ impl SoundApp {
             "audio device “{name}” stopped providing audio: SoundCraft keeps it chosen, runs without audio, and tries to reopen it while the transport is stopped (first in {DEVICE_POLL:?})"
         );
         self.run_without_device(at);
+        self.signal.lost = Some(name.clone());
         self.awaiting = Some(AwaitDevice {
             name,
             next: self.clock_now() + DEVICE_POLL,
@@ -597,8 +608,9 @@ impl SoundApp {
         self.show_device_problem(status, Side::Output);
     }
 
-    /// A reopen of the device `name` that stopped providing audio did not run (`s`): close it
-    /// again, run the silent clock, and try again, each time a little later ([`retry_delay`]).
+    /// A reopen of the device `name` waited for did not prove it back (`s`: its output did not
+    /// run, or its input delivered no signal; see [`reopened`]): close it again, run the silent
+    /// clock, and try again, each time a little later ([`retry_delay`]).
     fn not_running_yet(&mut self, name: String, mut s: StoppedDevice) {
         s.tries += 1;
         s.check = None;
@@ -616,45 +628,78 @@ impl SoundApp {
 
     /// While a chosen device is away (`wait_for_device`, `stop_and_watch`), look for it every
     /// [`DEVICE_POLL`] on a thread of its own (a lookup lists the audio system's devices, and on
-    /// ASIO loads drivers), and reopen it once it is back and the transport is stopped. A device
-    /// that stopped providing audio is back once a reopen of it calls back
-    /// ([`callbacks_run`] within [`RUN_CHECK`]); until then it is closed again and tried again
-    /// later ([`retry_delay`]).
+    /// ASIO loads drivers), and reopen it once it is listed and the transport is stopped. An audio
+    /// endpoint that arrives meanwhile ([`EndpointWatch`]) has it looked for at once.
+    ///
+    /// A reopen is the device back only once it proves it ([`reopened`]): its input delivers a
+    /// signal, or its output calls back ([`callbacks_run`] within [`RUN_CHECK`]) and its input,
+    /// if it delivered a signal before the device went away, delivers one again. Otherwise it is
+    /// closed again and tried again later ([`retry_delay`]), and the status line keeps naming the
+    /// device that went away. Windows, ASIO4ALL with a TASCAM Model 12 unplugged while recording:
+    /// the driver stayed listed, its reopen called back with exact zeros, and the status said "is
+    /// back"; plugging the Model 12 back in then reached nothing. Pro Tools keeps unavailable
+    /// hardware as inactive (Reference Guide p. 58) and shows unavailable hardware inputs and
+    /// outputs as such (p. 97): a device whose interface is away is not shown as back.
+    ///
+    /// [`EndpointWatch`]: soundcraft_playback::endpoints::EndpointWatch
     pub(super) fn watch_device_return(&mut self) {
         let busy = self.engine.transport.recording || self.is_playing();
         let now = self.clock_now();
+        if self.awaiting.is_none() {
+            self.endpoints = None;
+            return;
+        }
+        if self.endpoints.is_none() {
+            self.endpoints = (self.watch_endpoints)();
+        }
+        let arrival = self.endpoints.as_mut().is_some_and(|w| w.arrived());
+        let check = self.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).and_then(|s| s.check);
         let Some(away) = &mut self.awaiting else { return };
-        if let Some(s) = &mut away.stopped
-            && let Some((since, base)) = s.check
-        {
+        if arrival {
+            log::info!("audio endpoint arrived while “{}” is away: looking for it now", away.name);
+            if let Some(s) = &mut away.stopped {
+                s.tries = 0;
+            }
+            away.next = away.next.min(now + ARRIVAL_SETTLE);
+        }
+        if let Some((since, base)) = check {
             let elapsed = now.saturating_duration_since(since);
             let open = self.player.as_ref().filter(|p| !p.silent);
-            if open.is_some() && elapsed < RUN_CHECK {
+            let callbacks = open.map_or(0, |p| p.health().callbacks.saturating_sub(base));
+            let runs = open.is_some_and(|p| callbacks_run(callbacks, p.device_buffer_running.or(p.device_buffer), p.device_rate, elapsed));
+            let input = self.recorder.as_ref().map(|r| r.signal());
+            let system = self.ui.audio.system.clone();
+            let expected =
+                self.recorder.as_ref().is_some_and(|r| self.signal.heard.as_ref().is_some_and(|h| h.system == system && h.device == r.device_name));
+            let verdict = reopened(elapsed, runs, input, expected);
+            if verdict == Reopened::Checking {
                 return;
             }
-            let callbacks = open.map_or(0, |p| p.health().callbacks.saturating_sub(base));
-            let running = open.is_some_and(|p| callbacks_run(callbacks, p.device_buffer_running.or(p.device_buffer), p.device_rate, elapsed));
             let name = away.name.clone();
             let Some(s) = self.awaiting.take().and_then(|a| a.stopped) else { return };
-            if running {
-                log::info!("audio device “{name}” runs again after reopen {}: {callbacks} callbacks in {elapsed:?}", s.tries + 1);
-                self.device_problem = None;
-                self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
-            } else {
-                self.not_running_yet(name, s);
+            match verdict {
+                Reopened::Back => {
+                    log::info!(
+                        "audio device “{name}” runs again after reopen {}: {callbacks} callbacks in {elapsed:?}, input {input:?}",
+                        s.tries + 1
+                    );
+                    self.device_problem = None;
+                    self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
+                }
+                Reopened::SilentInput => {
+                    log::warn!(
+                        "audio device “{name}” opens again, but its input delivers no signal ({input:?} after {elapsed:?}; it delivered one before the device went away): the interface behind the driver is still away"
+                    );
+                    self.not_running_yet(name, s);
+                }
+                Reopened::NotRunning | Reopened::Checking => self.not_running_yet(name, s),
             }
             return;
         }
         if let Some(probe) = away.probe.take_if(|p| p.is_finished()) {
             if probe.join().unwrap_or(false) && !busy {
-                let name = away.name.clone();
-                let stopped = away.stopped.is_some();
-                log::info!("audio device “{name}” is {}: reopening it", if stopped { "listed" } else { "back" });
+                log::info!("audio device “{}” is listed: reopening it", away.name);
                 self.reopen_devices(true);
-                if !stopped && self.awaiting.is_none() && self.player.as_ref().is_some_and(|p| !p.silent) {
-                    self.device_problem = None;
-                    self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
-                }
                 return;
             }
             away.next = now + away.stopped.as_ref().map_or(DEVICE_POLL, |s| retry_delay(s.tries));
@@ -663,6 +708,45 @@ impl SoundApp {
             let (cfg, find) = (self.ui.audio.clone(), self.find_missing);
             away.probe = std::thread::Builder::new().name("audio device probe".into()).spawn(move || find(&cfg).is_none()).ok();
         }
+    }
+}
+
+/// How a reopen of a device that went away shows so far (see `SoundApp::watch_device_return`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reopened {
+    /// Not told yet.
+    Checking,
+    Back,
+    /// The output does not call back.
+    NotRunning,
+    /// The output calls back, but the input, which delivered a signal before the device went
+    /// away, delivers none.
+    SilentInput,
+}
+
+/// How a reopen shows `elapsed` after it: whether its output `runs` ([`callbacks_run`]), the
+/// signal of its input if one opened, and whether that input delivered a signal before the
+/// device went away (`expected`). A signal is the device back at once. Exact zeros from an input
+/// that delivered a signal before are a driver that opens with its interface away (ASIO4ALL),
+/// and so is such an input that calls back nothing for [`SIGNAL_CHECK`]. An input that never
+/// delivered a signal tells nothing either way: the output decides.
+fn reopened(elapsed: std::time::Duration, runs: bool, input: Option<soundcraft_playback::record::InputSignal>, expected: bool) -> Reopened {
+    use soundcraft_playback::record::InputSignal;
+    match input {
+        Some(InputSignal::Heard) => return Reopened::Back,
+        Some(InputSignal::Silent) if expected => return Reopened::SilentInput,
+        _ => {}
+    }
+    if elapsed < RUN_CHECK {
+        return Reopened::Checking;
+    }
+    if !runs {
+        return Reopened::NotRunning;
+    }
+    match input {
+        Some(InputSignal::Waiting) if expected && elapsed < SIGNAL_CHECK => Reopened::Checking,
+        Some(InputSignal::Waiting) if expected => Reopened::SilentInput,
+        _ => Reopened::Back,
     }
 }
 
@@ -688,13 +772,22 @@ const BACK_WHEN_BACK: &str = "SoundCraft reopens it when it is back.";
 /// How often a chosen device that went away is looked for (see `SoundApp::watch_device_return`).
 const DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long a reopen of a device that stopped providing audio has to show that it calls back.
+/// How long a reopen of a device that went away has to show that it calls back.
 const RUN_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The wait before the next reopen of a device that stopped providing audio, after `tries`
-/// reopens that did not run: [`DEVICE_POLL`], doubling to at most 8 s, so a device that stays
-/// away is not reopened (on the UI thread) every 2 s for good, and one plugged back in runs again
-/// within about 9 s.
+/// How long the input of such a reopen has to call back at all, when it delivered a signal before
+/// the device went away: a second of exact zeros is told by the input itself
+/// ([`soundcraft_playback::record::SILENT_AFTER`]); this is for an input that does not call back.
+const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How soon after an audio endpoint arrives the device waited for is looked for: the driver of an
+/// interface just plugged in may need a moment before it opens.
+const ARRIVAL_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The wait before the next reopen of a device waited for, after `tries` reopens that did not
+/// prove it back: [`DEVICE_POLL`], doubling to at most 8 s, so a device that stays away is not
+/// reopened (on the UI thread) every 2 s for good, and one plugged back in runs again within about
+/// 9 s (sooner when an audio endpoint arrives).
 fn retry_delay(tries: u32) -> std::time::Duration {
     DEVICE_POLL * 2u32.pow(tries.min(2))
 }
@@ -710,9 +803,10 @@ fn callbacks_run(callbacks: u64, buffer: Option<u32>, rate: u32, elapsed: std::t
     }
 }
 
-/// A chosen device that went away (see `SoundApp::wait_for_device`): its name, when to look for it
-/// next, the lookup running now, which says whether it is back, and, for one that stopped
-/// providing audio (`SoundApp::stop_and_watch`), how its reopens went.
+/// A chosen device that went away (see `SoundApp::wait_for_device`) or stopped providing audio
+/// (`SoundApp::stop_and_watch`): its name, when to look for it next, the lookup running now, which
+/// says whether it is listed, and, once a reopen of it was tried or for one that stopped, how its
+/// reopens went.
 pub(crate) struct AwaitDevice {
     name: String,
     next: web_time::Instant,
@@ -720,9 +814,10 @@ pub(crate) struct AwaitDevice {
     stopped: Option<StoppedDevice>,
 }
 
-/// A device that stopped providing audio, waited for (`SoundApp::stop_and_watch`): the status that
-/// says so, the reopens that did not run, and the reopen being checked now (when it opened, and
-/// the output's callbacks then).
+/// A device waited for once a reopen of it is tried: one that stopped providing audio
+/// (`SoundApp::stop_and_watch`), or one that went away and is listed again. The status that says
+/// so, the reopens that did not prove the device back, and the reopen being checked now (when it
+/// opened, and the output's callbacks then).
 pub(crate) struct StoppedDevice {
     status: String,
     tries: u32,
@@ -753,6 +848,10 @@ pub(crate) struct SignalWatch {
     insisted: bool,
     /// The status of the last rate fallback and when it was, kept over a reset its reopen brings.
     note: Option<(String, web_time::Instant)>,
+    /// The device that last went away or stopped providing audio (`SoundApp::wait_for_device`,
+    /// `SoundApp::stop_and_watch`), until an input delivers a signal again: a silence that follows
+    /// it is that device's, not a rate's or a clock's.
+    lost: Option<String>,
     /// The status that said the last take is silent, to go once the devices open again.
     take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
@@ -824,6 +923,7 @@ impl SoundApp {
         match r.signal() {
             InputSignal::Waiting => {}
             InputSignal::Heard => {
+                self.signal.lost = None;
                 if self.signal.heard.as_ref() != Some(&here) {
                     log::info!("audio input signal: “{}” delivers a signal at {} Hz", here.device, here.rate);
                     if self.signal.left.as_ref() == Some(&here) {
@@ -838,6 +938,9 @@ impl SoundApp {
                     self.ui.status.clear();
                 }
             }
+            // A device being reopened after it went away: its check says how it is
+            // (`watch_device_return`).
+            InputSignal::Silent if self.awaiting.is_some() => {}
             InputSignal::Silent => {
                 let channels = r.channels;
                 self.input_silent(here, channels);
@@ -932,7 +1035,8 @@ impl SoundApp {
                 here.rate
             );
         }
-        if let Some(to) = back.filter(|_| !insisted && !busy) {
+        // After a device went away, the silence is that device's: no rate to go back to.
+        if let Some(to) = back.filter(|_| !insisted && !busy && self.signal.lost.is_none()) {
             log::info!("audio input silent: going back to {to} Hz, where “{}” last delivered a signal", here.device);
             let note = crate::localized_format!(
                 "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine.",
@@ -961,13 +1065,17 @@ impl SoundApp {
             name = here.device,
             rate = khz(here.rate)
         );
-        let then = match suggest {
-            Some(to) => crate::localized_format!(
+        let then = match (&self.signal.lost, suggest) {
+            (Some(lost), _) => crate::localized_format!(
+                "“{lost}” went away or stopped providing audio before: check that the interface is connected and switched on, then use Reconnect audio device in Setup › Playback Engine.",
+                lost = lost
+            ),
+            (None, Some(to)) => crate::localized_format!(
                 "The interface may be running at another rate: set it to {rate}, or choose {to} in Setup › Playback Engine.",
                 rate = khz(here.rate),
                 to = khz(to)
             ),
-            None => crate::localization::text(
+            (None, None) => crate::localization::text(
                 "The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine.",
             )
             .to_string(),
@@ -1848,6 +1956,12 @@ mod device_return_tests {
         app
     }
 
+    /// Whether a reopen of the device waited for was tried: it is being checked, or it did not
+    /// prove the device back and is to be tried again.
+    fn reopen_tried(app: &super::SoundApp) -> bool {
+        app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.check.is_some() || s.tries == 1)
+    }
+
     /// Wait for the probe running now, then let the app see its answer.
     fn settle_probe(app: &mut super::SoundApp) {
         if let Some(away) = &mut app.awaiting {
@@ -1882,14 +1996,13 @@ mod device_return_tests {
         settle_probe(&mut app);
         assert!(app.awaiting.is_some());
         assert_eq!(app.ui.status, away);
-        // Back: reopened by itself.
+        // Listed again: reopened by itself, and back once the reopen proves it. There is no UFX
+        // here: whatever opens in its place is not it, so it is closed again and still waited for.
         app.find_missing = |_| None;
         settle_probe(&mut app);
-        assert!(app.awaiting.is_none(), "reopened");
+        assert!(reopen_tried(&app), "reopened");
         assert_eq!(app.ui.audio.output.as_deref(), Some(UFX));
-        if app.player.as_ref().is_some_and(|p| !p.silent) {
-            assert_eq!(app.ui.status, format!("Audio device “{UFX}” is back. SoundCraft reopened it."));
-        }
+        assert_eq!(app.ui.status, away, "not said to be back");
         if let Some(p) = app.player.take() {
             p.stop();
         }
@@ -1908,7 +2021,7 @@ mod device_return_tests {
         assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "no look while recording");
         app.engine.transport.recording = false;
         settle_probe(&mut app);
-        assert!(app.awaiting.is_none());
+        assert!(reopen_tried(&app));
         if let Some(p) = app.player.take() {
             p.stop();
         }
@@ -2112,10 +2225,8 @@ mod device_return_tests {
         assert!(app.awaiting.is_some(), "still not there");
         app.find_missing = |_| None;
         settle_probe(&mut app);
-        assert!(app.awaiting.is_none(), "opened once connected");
-        if app.player.as_ref().is_some_and(|p| !p.silent) {
-            assert_eq!(app.ui.status, format!("Audio device “{UFX}” is back. SoundCraft reopened it."));
-        }
+        assert!(reopen_tried(&app), "opened once connected");
+        assert!(!app.ui.status.contains("SoundCraft reopened it"), "no UFX here: {}", app.ui.status);
         if let Some(p) = app.player.take() {
             p.stop();
         }
@@ -2131,5 +2242,186 @@ mod device_return_tests {
         if let Some(p) = app.player.take() {
             p.stop();
         }
+    }
+    /// ASIO4ALL with a TASCAM Model 12: the driver, chosen for input and output.
+    fn asio4all() -> super::SoundApp {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app.ui.audio.output = Some(M12.into());
+        app.ui.audio.input = Some(M12.into());
+        app.find_missing = |_| None;
+        app.watch_endpoints = || None;
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app
+    }
+
+    /// Feed `r` (12 channels at 1 kHz) `blocks` blocks of 100 frames, of a signal on In 3 or of
+    /// exact zeros.
+    fn feed(r: &soundcraft_playback::record::Recorder, signal: bool, blocks: usize) {
+        let mut block = vec![0.0f32; 100 * 12];
+        if signal {
+            for frame in block.as_chunks_mut::<12>().0 {
+                frame[2] = 0.25;
+            }
+        }
+        for _ in 0..blocks {
+            r.listen_for_test(&block);
+        }
+    }
+
+    /// The Model 12 delivered a signal, then went away under ASIO4ALL: its output stopped
+    /// providing audio, and the devices closed to wait for it.
+    fn model12_unplugged(app: &mut super::SoundApp, heard_before: bool) {
+        let r = soundcraft_playback::record::Recorder::detached(M12, 1_000, 12);
+        feed(&r, heard_before, 5);
+        app.recorder = Some(r);
+        app.watch_signal();
+        app.output_trouble(super::OutputTrouble::ClockTooSlow, M12.into(), 1_000);
+        assert!(app.awaiting.is_some());
+    }
+
+    /// The reopen the wait does, as ASIO4ALL does it: the driver opens, its output calls back
+    /// `callbacks` times (100 frames each at 1 kHz), and its input opens.
+    fn reopen_as_asio4all(app: &mut super::SoundApp, callbacks: u64) {
+        let mut p = soundcraft_playback::Player::without_device(app.engine.session_arc());
+        p.silent = false;
+        p.device_name = M12.into();
+        p.device_rate = 1_000;
+        p.device_buffer_running = Some(100);
+        app.player = Some(p);
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached(M12, 1_000, 12));
+        app.signal.opened();
+        let now = app.clock_now();
+        let s = app.awaiting.as_mut().and_then(|a| a.stopped.as_mut()).expect("waited for as a device that stopped");
+        s.check = Some((now, 0));
+        app.player.as_ref().unwrap().callbacks_for_test(callbacks);
+    }
+
+    fn stopped_status() -> String {
+        "Audio output: “ASIO4ALL v2” stopped providing audio at its configured rate. SoundCraft reopens it when it is back.".into()
+    }
+
+    /// Windows, ASIO4ALL with the Model 12 unplugged while recording: the driver stayed listed,
+    /// its reopen 2 s later called back with exact zeros on every input, and the status said "is
+    /// back", then blamed the rate or the clock for the silence. An input that delivered a signal
+    /// before and delivers only exact zeros after the reopen is the interface still away: the
+    /// reopen is closed and tried again, and the status keeps naming the device that stopped.
+    #[test]
+    fn a_reopen_whose_input_stays_silent_is_not_the_device_back() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        assert_eq!(app.ui.status, stopped_status());
+        reopen_as_asio4all(&mut app, 15);
+        feed(app.recorder.as_ref().unwrap(), false, 11);
+        app.advance_test_clock(std::time::Duration::from_millis(1_200));
+        app.watch_signal();
+        assert_eq!(app.ui.status, stopped_status(), "no rate or clock advice while the device is waited for");
+        app.watch_device_return();
+        assert!(!app.ui.status.contains("SoundCraft reopened it"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, stopped_status());
+        let s = app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).expect("still waited for");
+        assert_eq!((s.tries, s.check.is_none()), (1, true), "closed, to be tried again");
+        assert!(app.player.as_ref().is_some_and(|p| p.silent) && app.recorder.is_none(), "closed again");
+    }
+
+    /// An input that delivers a signal after the reopen is the device back at once, before the
+    /// output's second of callbacks.
+    #[test]
+    fn a_reopen_whose_input_delivers_a_signal_is_the_device_back() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        reopen_as_asio4all(&mut app, 0);
+        feed(app.recorder.as_ref().unwrap(), true, 1);
+        app.watch_device_return();
+        assert!(app.awaiting.is_none());
+        assert_eq!(app.ui.status, format!("Audio device “{M12}” is back. SoundCraft reopened it."));
+        app.watch_signal();
+        assert_eq!(app.signal.lost, None, "a signal again: the loss is over");
+    }
+
+    /// An input that never delivered a signal tells nothing: the output's callbacks decide. When
+    /// its silence is then said, it names the device that went away, not a rate or a clock.
+    #[test]
+    fn silence_after_a_device_went_away_names_that_device() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, false);
+        reopen_as_asio4all(&mut app, 15);
+        feed(app.recorder.as_ref().unwrap(), false, 5);
+        app.advance_test_clock(std::time::Duration::from_millis(1_200));
+        app.watch_device_return();
+        assert_eq!(app.ui.status, format!("Audio device “{M12}” is back. SoundCraft reopened it."));
+        feed(app.recorder.as_ref().unwrap(), false, 6);
+        app.watch_signal();
+        assert_eq!(
+            app.ui.status,
+            format!(
+                "Audio input: “{M12}” delivers only silence at 1 kHz (every input exactly zero). “{M12}” went away or stopped providing audio before: check that the interface is connected and switched on, then use Reconnect audio device in Setup › Playback Engine."
+            )
+        );
+        // A device the user chooses again: its silence is a rate's or a clock's to tell again.
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert_eq!(app.signal.lost, None);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    static ENDPOINTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Plugging the Model 12 back in reached neither ASIO4ALL's stream nor SoundCraft: the wait
+    /// only tried again at its next retry, up to 8 s later. An audio endpoint that arrives has the
+    /// device looked for at once (after a settling second), with the retries counted afresh.
+    #[test]
+    fn an_endpoint_arrival_has_the_device_looked_for_at_once() {
+        let mut app = asio4all();
+        app.watch_endpoints = || {
+            Some(soundcraft_playback::endpoints::EndpointWatch::with_lister(
+                || Some(ENDPOINTS.lock().unwrap().clone()),
+                std::time::Duration::from_millis(5),
+            ))
+        };
+        model12_unplugged(&mut app, true);
+        let now = app.clock_now();
+        let away = app.awaiting.as_mut().unwrap();
+        away.stopped.as_mut().unwrap().tries = 2;
+        away.next = now + super::retry_delay(2);
+        app.watch_device_return();
+        assert!(app.endpoints.is_some(), "the watch runs while the device is away");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        ENDPOINTS.lock().unwrap().push("Line (Model 12)".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.awaiting.as_ref().is_some_and(|a| a.next > now + super::ARRIVAL_SETTLE) {
+            assert!(std::time::Instant::now() < deadline, "the arrival was not acted on");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.watch_device_return();
+        }
+        assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.tries), Some(0), "retries counted afresh");
+        app.advance_test_clock(super::ARRIVAL_SETTLE);
+        app.watch_device_return();
+        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for now, not at the next retry");
+        // Back (by Reconnect here): the watch stops.
+        app.reconnect_audio();
+        app.watch_device_return();
+        assert!(app.endpoints.is_none());
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn a_reopen_is_told_by_its_input_then_its_output() {
+        use super::{RUN_CHECK, Reopened, SIGNAL_CHECK, reopened};
+        use soundcraft_playback::record::InputSignal::{Heard, Silent, Waiting};
+        let soon = std::time::Duration::from_millis(200);
+        let later = RUN_CHECK + soon;
+        assert_eq!(reopened(soon, false, Some(Heard), true), Reopened::Back, "a signal at once");
+        assert_eq!(reopened(soon, false, Some(Silent), true), Reopened::SilentInput);
+        assert_eq!(reopened(soon, true, Some(Silent), false), Reopened::Checking, "never heard: the output decides");
+        assert_eq!(reopened(later, false, Some(Silent), false), Reopened::NotRunning);
+        assert_eq!(reopened(later, true, Some(Silent), false), Reopened::Back);
+        assert_eq!(reopened(later, true, None, true), Reopened::Back, "no input open: the output decides");
+        assert_eq!(reopened(later, true, Some(Waiting), true), Reopened::Checking);
+        assert_eq!(reopened(SIGNAL_CHECK, true, Some(Waiting), true), Reopened::SilentInput, "an input that does not call back");
+        assert_eq!(reopened(later, false, Some(Waiting), true), Reopened::NotRunning);
     }
 }

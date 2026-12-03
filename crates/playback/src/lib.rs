@@ -29,6 +29,7 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod endpoints;
 pub mod latency;
 pub mod midi;
 pub mod record;
@@ -379,6 +380,16 @@ impl Player {
     /// worst callback load.
     pub fn health(&self) -> AudioHealth {
         self.fault.health()
+    }
+
+    /// Count `n` output callbacks as a device stream's callback does, for tests of the code that
+    /// watches them (other crates' tests cannot open a device; the silent clock counts none).
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn callbacks_for_test(&self, n: u64) {
+        for _ in 0..n {
+            self.fault.note_callback(std::time::Duration::ZERO, 0, 0.0);
+        }
     }
 
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No

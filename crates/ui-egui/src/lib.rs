@@ -375,6 +375,10 @@ pub struct SoundApp {
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
+    /// The audio endpoint watch while a chosen device is away (see `SoundApp::watch_device_return`).
+    endpoints: Option<soundcraft_playback::endpoints::EndpointWatch>,
+    /// Starts the endpoint watch (`EndpointWatch::start`; tests put in their own).
+    watch_endpoints: fn() -> Option<soundcraft_playback::endpoints::EndpointWatch>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
