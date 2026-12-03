@@ -1739,3 +1739,24 @@ fn the_browser_title_names_the_opened_file_not_the_save_target() {
     assert!(app.engine.path.as_deref().is_some_and(|path| path.ends_with(".scraftz")), "browser save target");
     assert_eq!(app.window_title(), "Concert.scraft — SoundCraft", "the opened file, not Concert.scraftz");
 }
+
+#[test]
+fn a_new_session_forgets_the_browser_opened_name() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let bytes = soundcraft_engine::Engine::default().session().to_json().unwrap().into_bytes();
+    crate::dialogs::open_session_bytes(&mut app, "Concert.scraft".into(), bytes);
+    assert_eq!(app.window_title(), "Concert.scraft — SoundCraft");
+    app.run("session.new", json!({})).unwrap();
+    let title = app.window_title();
+    assert!(!title.contains("Concert.scraft"), "the opened name belongs to the replaced document: {title}");
+}
+
+#[test]
+fn save_as_retitles_the_browser_opened_session() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let bytes = soundcraft_engine::Engine::default().session().to_json().unwrap().into_bytes();
+    crate::dialogs::open_session_bytes(&mut app, "Concert.scraft".into(), bytes);
+    // Save As moves the session path: the browser's opened name must not outrank the new one.
+    app.engine.path = Some(std::env::temp_dir().join("Rehearsal.scraft").to_string_lossy().into_owned());
+    assert_eq!(app.window_title(), "Rehearsal.scraft — SoundCraft");
+}
