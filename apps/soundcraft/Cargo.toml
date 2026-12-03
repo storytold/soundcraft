@@ -17,6 +17,7 @@ asio = ["soundcraft-playback/asio"]
 [dependencies]
 soundcraft-engine.workspace = true
 craft-audio.workspace = true
+craft-nightly.workspace = true
 soundcraft-ui-egui.workspace = true
 soundcraft-playback.workspace = true
 soundcraft-automation.workspace = true
@@ -49,6 +50,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
+# The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
+winsafe = { version = "0.0.29", features = ["user", "shell"] }
 
 # tests/native_menu_appkit.rs: reads AppKit's menu bar back and sends it real key events.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
