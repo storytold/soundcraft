@@ -133,8 +133,9 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 xattr -cr "$APP"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# The bundled CLI is nested executable code; sign it before sealing the app bundle.
-sign --options runtime --identifier ai.storyteller.soundcraft-cli "$APP/Contents/MacOS/soundcraft-cli"
+# The bundled CLI is nested executable code; sign it before sealing the app bundle, with the same
+# entitlements as the standalone CLI (it hosts plugins too).
+sign --options runtime --entitlements "$HERE/entitlements.plist" --identifier ai.storyteller.soundcraft-cli "$APP/Contents/MacOS/soundcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/SoundCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
