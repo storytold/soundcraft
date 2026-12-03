@@ -1,7 +1,7 @@
 use super::{
-    Arc, AtomicBool, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, OLD_SESSIONS, Ordering, OutputTrouble, Plugin,
-    PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, SyncSender, TrackId,
-    itu_stereo_fold, main_channels, midi, record, sync_channel,
+    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, OLD_SESSIONS, Ordering,
+    OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
+    SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
@@ -17,6 +17,29 @@ pub(crate) struct Fault {
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    /// Underruns the device reported, callbacks that overran their buffer period, and the worst
+    /// callback's share of its buffer time (‰), since the stream opened or the last
+    /// [`Player::take_health`], and the device callbacks in that time.
+    xruns: std::sync::atomic::AtomicU64,
+    late_callbacks: std::sync::atomic::AtomicU64,
+    worst_load: AtomicU32,
+    callbacks: std::sync::atomic::AtomicU64,
+}
+
+/// How the realtime audio path keeps up, for the UI and for stress tests: since the output
+/// opened, or since the last [`Player::take_health`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct AudioHealth {
+    /// Device callbacks (none for the silent clock).
+    pub callbacks: u64,
+    /// Underruns (dropouts) the device reported.
+    pub xruns: u64,
+    /// Callbacks that overran their buffer period. Not every one is an audible gap, and the
+    /// device may report the same overrun as an xrun too (CoreAudio does).
+    pub late_callbacks: u64,
+    /// The slowest callback's render time as a share of its buffer period, to 0.001 (1.0 = it
+    /// overran).
+    pub worst_load: f64,
 }
 
 impl Fault {
@@ -32,6 +55,50 @@ impl Fault {
             return None;
         };
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
+    }
+
+    /// A device callback rendered `frames` at `rate` in `took`. Lock-free and allocation-free.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_callback(&self, took: std::time::Duration, frames: usize, rate: f64) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        if frames == 0 || rate <= 0.0 {
+            return;
+        }
+        let load = took.as_secs_f64() * rate / frames as f64;
+        if load > 1.0 {
+            self.late_callbacks.fetch_add(1, Ordering::Relaxed);
+        }
+        self.worst_load.fetch_max((load * 1000.0).min(f64::from(u32::MAX)) as u32, Ordering::Relaxed);
+    }
+
+    /// The stream reported an error (on the audio thread or another). A lost stream is recorded
+    /// as gone; a transient xrun is counted and the stream keeps playing.
+    pub(crate) fn note_stream_error(&self, e: &cpal::Error) {
+        if devices::stream_lost(e) {
+            self.gone.store(true, Ordering::Relaxed);
+        } else if e.kind() == cpal::ErrorKind::Xrun {
+            self.xruns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn health(&self) -> AudioHealth {
+        AudioHealth {
+            callbacks: self.callbacks.load(Ordering::Relaxed),
+            xruns: self.xruns.load(Ordering::Relaxed),
+            late_callbacks: self.late_callbacks.load(Ordering::Relaxed),
+            worst_load: f64::from(self.worst_load.load(Ordering::Relaxed)) / 1000.0,
+        }
+    }
+
+    /// The health so far, counting afresh from here: each counter is swapped for zero, so an
+    /// event the callback records meanwhile lands in this reading or the next, never in neither.
+    pub(crate) fn take_health(&self) -> AudioHealth {
+        AudioHealth {
+            callbacks: self.callbacks.swap(0, Ordering::Relaxed),
+            xruns: self.xruns.swap(0, Ordering::Relaxed),
+            late_callbacks: self.late_callbacks.swap(0, Ordering::Relaxed),
+            worst_load: f64::from(self.worst_load.swap(0, Ordering::Relaxed)) / 1000.0,
+        }
     }
 }
 
@@ -981,14 +1048,16 @@ impl Side {
     }
 }
 
-pub(crate) fn take_meter_snapshot(source: &mut MeterSnapshot, out: &mut MeterSnapshot) {
+/// `false` when no block was rendered since the last take (`out` keeps its readings).
+pub(crate) fn take_meter_snapshot(source: &mut MeterSnapshot, out: &mut MeterSnapshot) -> bool {
     if !source.fresh {
         // No block since the last take: keep the readings, but not those of deleted tracks.
         out.tracks.retain(|id, _| source.tracks.contains_key(id));
-        return;
+        return false;
     }
     copy_meter_snapshot(source, out);
     source.reset_levels();
+    true
 }
 
 pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapshot) {
