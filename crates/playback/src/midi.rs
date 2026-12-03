@@ -997,7 +997,8 @@ mod backend {
         pub(super) const REOPEN_ALL_FOR_NEW: bool = true;
 
         /// A port the system lists, with what tells it apart from another with the same name:
-        /// its device interface path, with its name.
+        /// its device interface path (or, for a driver that gives none, its place among the ports
+        /// of its name without one), with its name.
         pub(super) struct Port {
             pub(super) identity: String,
             pub(super) raw: String,

@@ -42,10 +42,15 @@ pub struct Port {
     /// The name the device gives (`szPname`, at most 31 characters).
     pub name: String,
     /// The device interface path: the same for the same device while it is there, and what
-    /// tells two ports with one name apart.
+    /// tells two ports with one name apart. A port whose driver gives no interface path (an
+    /// older, non-Plug and Play driver) has `#1`, `#2`, … instead: its place among the ports of
+    /// its name that have none, in the system's order.
     pub id: String,
-    /// `id` as WinMM gives it, without its terminating zero.
+    /// The interface path as WinMM gives it, without its terminating zero; empty when there is
+    /// none.
     wide_id: Vec<u16>,
+    /// The port's place (from 0) among the listed ports with its name and `wide_id`.
+    place: usize,
 }
 
 impl Port {
@@ -61,13 +66,22 @@ impl Port {
 
     /// The device number the port has now (it shifts when another port goes away).
     fn number(&self) -> Option<u32> {
-        crate::list::number_of((0..device_count()).map(|n| port_at(n).map(|p| (p.name, p.wide_id))), &self.name, &self.wide_id)
+        crate::list::number_of((0..device_count()).map(port_at), &self.name, &self.wide_id, self.place)
     }
 }
 
 /// The MIDI input ports there are now.
 pub fn ports() -> Vec<Port> {
-    (0..device_count()).filter_map(port_at).collect()
+    let listed: Vec<(String, Vec<u16>)> = (0..device_count()).filter_map(port_at).collect();
+    let places = crate::list::places(&listed);
+    listed
+        .into_iter()
+        .zip(places)
+        .map(|((name, wide_id), place)| {
+            let id = if wide_id.is_empty() { format!("#{}", place + 1) } else { String::from_utf16_lossy(&wide_id) };
+            Port { name, id, wide_id, place }
+        })
+        .collect()
 }
 
 fn device_count() -> u32 {
@@ -75,8 +89,9 @@ fn device_count() -> u32 {
     unsafe { midiInGetNumDevs() }
 }
 
-/// Port `number`, or `None` when it is gone or does not say what it is.
-fn port_at(number: u32) -> Option<Port> {
+/// The name and interface path (empty when it has none) of port `number`, or `None` when it is
+/// gone or does not say what it is.
+fn port_at(number: u32) -> Option<(String, Vec<u16>)> {
     // SAFETY: MIDIINCAPSW is plain data (integers and an array of u16), so all zeros is a value.
     let mut caps: MIDIINCAPSW = unsafe { std::mem::zeroed() };
     // SAFETY: `caps` is a writable MIDIINCAPSW and the size passed is its size.
@@ -86,11 +101,13 @@ fn port_at(number: u32) -> Option<Port> {
     // The struct is packed: copy the array out rather than borrow it.
     let pname = caps.szPname;
     let name = String::from_utf16_lossy(&pname[..pname.iter().position(|&c| c == 0).unwrap_or(pname.len())]);
-    let wide_id = interface_path(number)?;
-    Some(Port { name, id: String::from_utf16_lossy(&wide_id), wide_id })
+    // A port that answered the query above is there: one whose driver gives no interface path
+    // (the size query fails, or succeeds with size 0) is listed without one.
+    Some((name, interface_path(number).unwrap_or_default()))
 }
 
-/// The device interface path of port `number` (`DRV_QUERYDEVICEINTERFACE`).
+/// The device interface path of port `number` (`DRV_QUERYDEVICEINTERFACE`); `None` when the
+/// driver gives none.
 fn interface_path(number: u32) -> Option<Vec<u16>> {
     // A device number stands in for the handle in these two queries.
     let device = ptr::without_provenance_mut::<core::ffi::c_void>(number as usize);
