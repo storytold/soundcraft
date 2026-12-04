@@ -499,12 +499,15 @@ fn footer(app: &mut SoundApp, ui: &mut Ui, foot: Rect, roll: Rect, cid: ClipId) 
     let t = Tokens::current();
     ui.painter().rect_filled(foot, 0.0, t.panel_bg2);
     let name = crate::localization::text("Horizontal zoom");
-    let slider = Rect::from_min_max(pos2((foot.max.x - 230.0).max(roll.min.x), foot.min.y), pos2(foot.max.x - 4.0, foot.max.y));
+    // Like the vertical slider, it has no visible label: its tooltip and accessible name say which axis.
+    let slider =
+        Rect::from_min_max(pos2((foot.max.x - 4.0 - ZOOM_W - 140.0).max(roll.min.x), foot.min.y), pos2(foot.max.x - 4.0 - ZOOM_W, foot.max.y));
     let v = app.midi.view;
     let mut z = v.x_zoom;
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(slider).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    c.spacing_mut().slider_width = 110.0;
-    let r = c.add(egui::Slider::new(&mut z, 1.0..=v.max_x_zoom()).logarithmic(true).show_value(false).text(name));
+    c.spacing_mut().slider_width = slider.width();
+    let r = c.add(egui::Slider::new(&mut z, 1.0..=v.max_x_zoom()).logarithmic(true).show_value(false)).on_hover_text(name);
+    r.widget_info(|| egui::WidgetInfo::slider(true, f64::from(z), name));
     if r.changed() {
         let _ = app.run("ui.midi_view", json!({"x_zoom": z}));
     }
