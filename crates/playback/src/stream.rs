@@ -62,16 +62,28 @@ where
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
+    let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
+    let shared_clock = crate::latency::device_shares_stream_clock(device);
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
+            guard.output_latency.observe(crate::latency::output_report(info));
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
+            state.playback_clock = crate::latency::playback_clock(info, device_latency, shared_clock);
+            for (index, out) in data.chunks_mut(chunk).enumerate() {
+                state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
@@ -90,6 +102,9 @@ where
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
             gone.note_stream_error(&e);
+            if devices::stream_lost(&e) {
+                lost.output_latency.lose();
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
