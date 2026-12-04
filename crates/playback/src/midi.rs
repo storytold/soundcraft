@@ -40,8 +40,9 @@
 //! channel message: the audio thread gives it its timeline position and writes it into the take,
 //! without playing it and without touching the bytes. The UI thread gets the bytes back with
 //! [`MidiFeed::take_recorded_sysex`]. A message that does not fit the store
-//! ([`MAX_SYSEX_BYTES`]), is broken, or is left unfinished when the pass ends is dropped and
-//! counted ([`MidiFeed::take_sysex_dropped`]). Outside a pass SysEx is not kept.
+//! ([`MAX_SYSEX_BYTES`] for the messages kept and the ones still coming in together, at most
+//! [`MAX_SYSEX_MESSAGES`] in a pass), is broken, or is left unfinished when the pass ends is
+//! dropped and counted ([`MidiFeed::take_sysex_dropped`]). Outside a pass SysEx is not kept.
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
@@ -61,6 +62,10 @@ const RECORDED: usize = 16_384;
 /// Most bytes of SysEx kept for one record pass, waiting in the feed or collected by the UI (the
 /// budget the Standard MIDI File reader allows a file).
 pub const MAX_SYSEX_BYTES: usize = 16 << 20;
+/// Most SysEx messages kept for one record pass. A placeholder names its message by 16 bits, so
+/// no two messages of a pass may share them: one whose placeholder was dropped stays in the store
+/// until a later one is collected, and must not be taken for it.
+pub const MAX_SYSEX_MESSAGES: u32 = 1 << 16;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
@@ -199,10 +204,12 @@ struct SysexStore {
     wanted: bool,
     /// Whole messages whose placeholders are in the queues, oldest first, by number.
     whole: VecDeque<(u64, Vec<u8>)>,
-    /// Their bytes together.
+    /// The bytes of `whole` and of `open` together.
     bytes: usize,
     /// The number the next message gets.
     next: u64,
+    /// Messages stored in `whole` since the pass began.
+    kept: u32,
     /// Messages a port has begun and not ended yet (the system hands a long one over in pieces).
     open: Vec<(u8, Vec<u8>)>,
     /// Messages dropped since the pass began.
@@ -212,7 +219,8 @@ struct SysexStore {
 impl SysexStore {
     /// The bytes of the message the placeholder `id` names. The placeholders come out of the
     /// queues in the order the messages were stored, so the ones before it were not recorded
-    /// (from before the pass, or their placeholder was dropped): they go.
+    /// (from before the pass, or their placeholder was dropped): they go. A pass keeps at most
+    /// [`MAX_SYSEX_MESSAGES`], so none of those left behind has the same `id` as a later one.
     fn take(&mut self, id: u16) -> Option<Vec<u8>> {
         while let Some((n, msg)) = self.whole.pop_front() {
             self.bytes = self.bytes.saturating_sub(msg.len());
@@ -410,7 +418,8 @@ impl MidiFeed {
     fn end_open_sysex(&self, port: u8) {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = st.open.iter().position(|(p, _)| *p == port) {
-            st.open.swap_remove(i);
+            let (_, msg) = st.open.swap_remove(i);
+            st.bytes = st.bytes.saturating_sub(msg.len());
             st.dropped = st.dropped.saturating_add(1);
         }
         self.sysex_open.store(open_ports(&st.open), Ordering::Release);
@@ -419,6 +428,10 @@ impl MidiFeed {
     /// [`Self::receive_sysex`] with the store held.
     fn sysex_piece(&self, st: &mut SysexStore, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
         let begun = st.open.iter().position(|(p, _)| *p == port).map(|i| st.open.swap_remove(i).1);
+        // Counted again below if it is still kept.
+        if let Some(msg) = &begun {
+            st.bytes = st.bytes.saturating_sub(msg.len());
+        }
         if !st.wanted {
             return;
         }
@@ -450,17 +463,19 @@ impl MidiFeed {
                 }
             }
         }
-        if st.bytes.saturating_add(msg.len()) > MAX_SYSEX_BYTES {
+        // One budget for the messages kept and the ones still coming in, on every port.
+        if st.bytes.saturating_add(msg.len()) > MAX_SYSEX_BYTES || (ended && st.kept >= MAX_SYSEX_MESSAGES) {
             st.dropped = st.dropped.saturating_add(1);
             return;
         }
+        st.bytes = st.bytes.saturating_add(msg.len());
         if !ended {
             st.open.push((port, msg));
             return;
         }
         let n = st.next;
         st.next = n.wrapping_add(1);
-        st.bytes = st.bytes.saturating_add(msg.len());
+        st.kept += 1;
         st.whole.push_back((n, msg));
         let [id1, id2, ..] = n.to_le_bytes();
         // Queued while the store is held: placeholders are in the queue in the order of the
@@ -665,7 +680,9 @@ impl MidiFeed {
             // No more SysEx is kept. A message begun and not ended is not part of the take.
             let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
             st.wanted = false;
-            let unfinished = u32::try_from(std::mem::take(&mut st.open).len()).unwrap_or(u32::MAX);
+            let open = std::mem::take(&mut st.open);
+            st.bytes = st.bytes.saturating_sub(open.iter().map(|(_, msg)| msg.len()).sum());
+            let unfinished = u32::try_from(open.len()).unwrap_or(u32::MAX);
             st.dropped = st.dropped.saturating_add(unfinished);
             self.sysex_open.store(0, Ordering::Release);
         }
@@ -767,7 +784,8 @@ impl MidiFeed {
 
     /// UI thread: [`Self::take_recorded`], with the SysEx messages: their bytes go to the end of
     /// `sysex`, and each [`RecordedMidi::SYSEX`] entry names its place there. A message that
-    /// would take the pass past [`MAX_SYSEX_BYTES`] or 65,536 messages is dropped and counted.
+    /// would take the pass past [`MAX_SYSEX_BYTES`] or [`MAX_SYSEX_MESSAGES`] is dropped and
+    /// counted.
     pub fn take_recorded_sysex(&self, out: &mut Vec<RecordedMidi>, sysex: &mut RecordedSysex) {
         self.take_recorded_into(out, Some(sysex));
     }
@@ -1344,6 +1362,63 @@ mod tests {
         assert_eq!(out.iter().map(|e| e.status).collect::<Vec<_>>(), [0xF0], "only the whole message is in the take");
         assert_eq!(sysex.messages, [vec![0xF0, 0x43, 0x10, 0x4C, 0xF7]]);
         assert_eq!(f.dropped(), 0, "none of it is a lost channel event");
+    }
+
+    #[test]
+    fn unfinished_sysex_counts_against_the_budget_of_the_pass() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        // Two ports each begin a message of 9 MiB: together they do not fit, the second goes.
+        let mut nine = vec![0x01; 9 << 20];
+        nine[0] = 0xF0;
+        f.receive(0, &nine);
+        f.receive(1, &nine);
+        assert_eq!(f.take_sysex_dropped(), 1);
+        assert_eq!(f.sysex.lock().unwrap().bytes, 9 << 20);
+        // Its next piece is not a continuation of anything; a short message in between still fits.
+        f.receive(1, &[0x01, 0xF7]);
+        f.receive(2, &[0xF0, 0x02, 0xF7]);
+        // The first message grows past the budget as its pieces come in: it goes too.
+        f.receive(0, &vec![0x01; 7 << 20]);
+        assert_eq!(f.take_sysex_dropped(), 1);
+        assert_eq!(f.sysex.lock().unwrap().bytes, 3, "only the short message is held");
+        // Unfinished messages that go free their bytes: cut off, and left open at the end.
+        f.receive(0, &[0xF0, 0x01]);
+        f.receive(0, &[0x90, 60, 100]);
+        f.receive(1, &[0xF0, 0x01]);
+        f.end_pass();
+        assert_eq!(f.take_sysex_dropped(), 2);
+        assert_eq!(f.sysex.lock().unwrap().bytes, 3);
+        let (_, sysex) = record_all(&f);
+        assert_eq!(sysex.messages, [vec![0xF0, 0x02, 0xF7]]);
+        assert_eq!(f.sysex.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn a_later_sysex_is_never_taken_for_one_whose_placeholder_was_dropped() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        let msg = |n: u32| vec![0xF0, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F, 0xF7];
+        // The queue to the audio thread fills with the first 1024; the placeholders of the
+        // next ones are dropped while it stays full, but their bytes are stored.
+        for n in 0..66_560 {
+            f.receive(0, &msg(n));
+        }
+        assert!(f.dropped() > 0);
+        let (_, sysex) = record_all(&f);
+        assert_eq!(sysex.messages, (0..1024).map(msg).collect::<Vec<_>>());
+        // The next one would share its 16-bit name with message 1024, still stored: the pass
+        // keeps no more than that many, so it is dropped and counted, not mistaken for it.
+        f.take_sysex_dropped();
+        f.receive(0, &msg(66_560));
+        let (out, sysex) = record_all(&f);
+        assert!(sysex.messages.is_empty(), "{:?}", sysex.messages.first());
+        assert!(out.iter().all(|e| e.status != RecordedMidi::SYSEX));
+        assert_eq!(f.take_sysex_dropped(), 1);
+        // A new pass keeps messages again.
+        f.begin_pass();
+        f.receive(0, &msg(7));
+        assert_eq!(record_all(&f).1.messages, [msg(7)]);
     }
 
     #[test]
