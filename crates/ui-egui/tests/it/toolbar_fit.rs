@@ -18,10 +18,8 @@ struct Painted {
 
 fn paint(width: f32) -> Painted {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut harness = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-        .with_size(vec2(width, 956.0))
-        .build_ui_state(
+    let mut harness =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 956.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
