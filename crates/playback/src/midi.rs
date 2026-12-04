@@ -450,6 +450,12 @@ impl MidiFeed {
         for &b in bytes {
             match b {
                 0xF8..=0xFF => {}
+                // No room for this byte in the pass's budget: the message goes before it is copied
+                // any further (a device may hand over a huge one in one piece).
+                SYSEX_END | RecordedMidi::SYSEX | 0..=0x7F if st.bytes.saturating_add(msg.len()) >= MAX_SYSEX_BYTES => {
+                    st.dropped = st.dropped.saturating_add(1);
+                    return;
+                }
                 SYSEX_END => {
                     msg.push(b);
                     ended = true;
@@ -463,7 +469,8 @@ impl MidiFeed {
                 }
             }
         }
-        // One budget for the messages kept and the ones still coming in, on every port.
+        // One budget for the messages kept and the ones still coming in, on every port (checked
+        // byte by byte above), and a number of messages for the pass.
         if st.bytes.saturating_add(msg.len()) > MAX_SYSEX_BYTES || (ended && st.kept >= MAX_SYSEX_MESSAGES) {
             st.dropped = st.dropped.saturating_add(1);
             return;
@@ -1353,6 +1360,20 @@ mod tests {
         big.push(0xF7);
         f.receive(0, &big);
         assert_eq!(f.take_sysex_dropped(), 1);
+        // One that fills the budget exactly fits; one byte more, in one piece or in two, does not,
+        // and is not copied past the budget.
+        let mut exact = vec![0x01; MAX_SYSEX_BYTES];
+        exact[0] = 0xF0;
+        exact[MAX_SYSEX_BYTES - 1] = 0xF7;
+        let g = MidiFeed::default();
+        g.begin_pass();
+        g.receive(0, &exact);
+        assert_eq!((g.take_sysex_dropped(), g.sysex.lock().unwrap().bytes), (0, MAX_SYSEX_BYTES));
+        g.let_go_of_sysex();
+        g.begin_pass();
+        g.receive(0, &exact[..MAX_SYSEX_BYTES - 1]);
+        g.receive(0, &[0x01, 0xF7]);
+        assert_eq!((g.take_sysex_dropped(), g.sysex.lock().unwrap().bytes), (1, 0));
         // Left unfinished when the pass ends.
         f.receive(2, &[0xF0, 0x01]);
         f.end_pass();
