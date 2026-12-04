@@ -70,7 +70,7 @@ pub fn tool_definitions() -> Vec<Value> {
             &[],
             Effect::Replaces,
         ),
-        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Replaces),
+        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
             "save_session",
             "Save Session",
@@ -85,7 +85,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track.",
             json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}}),
             &["path"],
-            Effect::Edits,
+            Effect::Files,
         ),
         tool(
             "bounce_mix",
@@ -315,6 +315,7 @@ mod tests {
         assert_eq!(tools.len(), tool_definitions().len());
         let lookers = ["list_commands", "inspect_session", "parity", "ui_inspect"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke"];
+        let file_readers = ["open_session", "import_audio"];
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");
@@ -322,6 +323,9 @@ mod tests {
             assert_eq!(read_only, Some(lookers.contains(&name)), "{name} readOnlyHint");
             if writers.contains(&name) {
                 assert_eq!(t["annotations"]["destructiveHint"], true, "{name} destructiveHint");
+            }
+            if file_readers.contains(&name) {
+                assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
             }
         }
     }
