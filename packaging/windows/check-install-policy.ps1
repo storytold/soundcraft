@@ -101,7 +101,7 @@ try {
     Where-Object { $_[0] -match 'WINDOWSBUILDNUMBER' })
   if ($osGuards.Count -ne 1) { throw 'Expected one Windows 10 minimum launch guard.' }
   if ($osGuards[0][1] -notmatch 'Windows 10') { throw 'The operating-system guard must name the Windows 10 minimum.' }
-  $searches = @(Read-Rows $database "SELECT `Signature_`, `Property_` FROM `AppSearch` WHERE `Property_` = 'WINDOWSBUILDNUMBER'" 2)
+  $searches = @(Read-Rows $database "SELECT `Signature_`, `Property` FROM `AppSearch` WHERE `Property` = 'WINDOWSBUILDNUMBER'" 2)
   if ($searches.Count -ne 1) { throw 'The Windows build number must come from one AppSearch row.' }
   $locators = @(Read-Rows $database ("SELECT `Root`, `Key`, `Name` FROM `RegLocator` WHERE `Signature_` = '{0}'" -f $searches[0][0]) 3)
   if ($locators.Count -ne 1 -or $locators[0][0] -ne '2' -or
