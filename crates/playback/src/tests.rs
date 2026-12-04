@@ -820,8 +820,9 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     st.fill(&mut out, 2);
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 64), (0x80, 64)]);
-    // One callback is 1024 frames; each event arrived as its callback started.
-    assert_eq!((rec[0].at, rec[1].at), (48_000 + 1024, 48_000 + 2048));
+    // One callback is 1024 frames; each event arrived as its callback started, when the player
+    // had heard the frame before it.
+    assert_eq!((rec[0].at, rec[1].at), (48_000 + 1023, 48_000 + 2047));
     assert_eq!(feed.take_recorded_lost(), 0);
 }
 
@@ -939,8 +940,9 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.data1).collect::<Vec<_>>(), [60, 62, 64, 65], "in the order they arrived");
     assert!(rec.windows(2).all(|w| w[0].at <= w[1].at), "and in time order: {rec:?}");
-    // They arrived as the second callback started, at 10 000 + 512.
-    assert!(rec.iter().all(|e| e.at == 10_000 + 512), "{rec:?}");
+    // They arrived as the second callback started, at 10 000 + 512: the player had heard the frame
+    // before.
+    assert!(rec.iter().all(|e| e.at == 10_000 + 511), "{rec:?}");
 }
 
 #[test]
@@ -1013,7 +1015,7 @@ fn the_recorded_position_does_not_move_with_the_size_of_later_callbacks() {
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.len(), 1, "written down when it is taken, not when it is played");
-    assert_eq!(rec[0].at, 1024);
+    assert_eq!(rec[0].at, 1023);
     let mut sounded = false;
     for _ in 0..40 {
         st.fill(&mut short, 2);
@@ -1128,7 +1130,7 @@ fn loop_recording_says_in_the_take_where_the_loop_went_round() {
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.status).collect::<Vec<_>>(), [0x90, midi::RecordedMidi::WRAP, 0x80]);
     assert!(rec[1].is_wrap() && !rec[1].is_lost());
-    assert_eq!((rec[0].at, rec[2].at), (1024, 2048), "{rec:?}");
+    assert_eq!((rec[0].at, rec[2].at), (1023, 2047), "{rec:?}");
     // A key pressed while the playhead stands at the end of the loop stays inside the loop: just
     // before its end, in the round that is ending, or at its start, after the mark. Never at
     // the end itself, where the take would leave it out.
@@ -1326,7 +1328,7 @@ fn a_loop_pass_says_where_it_stopped_with_its_answer_not_where_the_engine_is_lat
     assert!(feed.captured(pass));
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
-    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024)], "no round is marked: {rec:?}");
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1023)], "no round is marked: {rec:?}");
     // The engine is in the next round by now. The stop that goes with the take is in the first.
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 1024);
     assert_eq!(feed.stopped_at(pass), Some(3072));
@@ -2081,6 +2083,29 @@ fn midi_played_before_the_first_beat_of_a_pass_from_stop_is_heard_at_its_start()
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 48_000), (0x80, 48_000 + 3072 - 2400)]);
+}
+
+#[test]
+fn without_an_output_latency_what_a_callback_reads_goes_before_its_playhead() {
+    // No output latency reported: the player hears the frame the render is at.
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // A key less than a frame before the callback that renders from 1024, then Stop: the player
+    // had heard 1023, and the pass, which stops at 1024, keeps the key.
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1023)]);
 }
 
 #[test]
