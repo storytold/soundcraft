@@ -382,6 +382,40 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Cancel input and capture work bound to the window being replaced by a graphics restart.
+///
+/// A fresh egui input pass must never receive events queued for the dead window. Waiting for the
+/// ordinary gesture timeout would also leave automation clients silent for seconds after recovery,
+/// so every held reply is failed now; a client can retry against the replacement window.
+pub(crate) fn abort_window_bound_requests(app: &mut SoundApp) {
+    const REASON: &str = "the window was restarted after a graphics device loss";
+    for mut ack in std::mem::take(&mut app.injected_acks) {
+        if let Some(tx) = ack.reply.take() {
+            let _ = tx.send(err(REASON));
+        }
+    }
+    for mut ack in std::mem::take(&mut app.gesture_acks) {
+        if let Some(tx) = ack.reply.take() {
+            let _ = tx.send(err(REASON));
+        }
+    }
+    app.synthetic.clear();
+    app.synthetic_batch = None;
+    app.synthetic_pointer_active = false;
+    app.cancel_synthetic_pointer = false;
+    app.cancel_synthetic_keys = false;
+    app.cancel_synthetic_scroll = false;
+    app.input_before_scroll = None;
+    app.injected_events.clear();
+    app.injected_at = 0;
+    app.host_keys_down = None;
+    app.pointer_down = false;
+    app.gesture = None;
+    for mut shot in std::mem::take(&mut app.pending_shots) {
+        shot.fail(REASON);
+    }
+}
+
 fn ok(v: Value) -> Value {
     json!({"ok": true, "result": v})
 }

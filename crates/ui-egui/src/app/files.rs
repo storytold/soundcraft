@@ -73,6 +73,37 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
     }
 
+    /// Prepare for the window and graphics device to be recreated: take plugin states out of any
+    /// open editors, close those native editor windows, and write unsaved changes now rather than
+    /// waiting for the next timed autosave. Playback, the engine and the session stay open.
+    pub fn prepare_graphics_restart(&mut self) -> crate::GraphicsRestartSave {
+        self.capture_plugin_states();
+        if let Some(player) = &self.player {
+            player.close_editors();
+        }
+        // The replacement window gets a fresh egui context: input queued for the dead one, texture
+        // handles and context-bound panel state cannot carry over. Failing those control requests
+        // is part of the restart contract; session state (including undo) stays open.
+        crate::control::abort_window_bound_requests(self);
+        self.video = Default::default();
+        self.fonts_ready = false;
+        self.fonts_installed = false;
+        self.theme_applied = None;
+        self.docking_context = None;
+        self.sample_drop_targets.clear();
+        self.pending_drops.clear();
+        self.host_drops.clear();
+        if !self.has_unsaved_changes() {
+            crate::GraphicsRestartSave::NoChanges
+        } else if self.autosave_dir.is_none() {
+            crate::GraphicsRestartSave::Unavailable
+        } else if self.write_autosave() {
+            crate::GraphicsRestartSave::Written
+        } else {
+            crate::GraphicsRestartSave::Failed
+        }
+    }
+
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
     pub(super) fn release_autosave(&mut self, keep: bool) {
         if let Some(w) = &self.autosaver {
@@ -117,11 +148,12 @@ impl SoundApp {
         };
     }
 
-    /// Replace the open session with unsaved work an earlier run left behind.
-    pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+    /// Replace the open session with unsaved work an earlier run left behind; false when it was
+    /// not recovered.
+    pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) -> bool {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
-            return;
+            return false;
         }
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
@@ -138,8 +170,12 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                true
             }
-            Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
+            Err(e) => {
+                self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+                false
+            }
         }
     }
 
