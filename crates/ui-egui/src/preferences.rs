@@ -170,10 +170,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    link_record_play_faders: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    link_record_play_faders_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -184,10 +186,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            link_record_play_faders: app.ui.link_record_play_faders,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            link_record_play_faders_edited: false,
         }
     }
 
@@ -205,6 +209,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.link_record_play_faders_edited {
+            self.link_record_play_faders = app.ui.link_record_play_faders;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -213,6 +220,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.link_record_play_faders_edited |= self.link_record_play_faders != before.link_record_play_faders;
     }
 }
 
@@ -246,6 +254,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    LinkRecordPlayFaders,
 }
 
 impl Control {
@@ -262,6 +271,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::LinkRecordPlayFaders => "Link Record and Play Faders",
         }
     }
 
@@ -369,7 +379,7 @@ const OPERATION: &[Section] = &[
         controls: &[
             Control::Choice("Record Enable Buttons", "Latch Audio Tracks"),
             Control::Check("Enable Automation in Record"),
-            Control::Check("Link Record and Play Faders"),
+            Control::LinkRecordPlayFaders,
             Control::Check("Audio Track Record Lock"),
             Control::Check("Transport Record Lock"),
             Control::Check("Disable Input Monitoring when Disarming a Stopped Track"),
@@ -877,6 +887,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.link_record_play_faders", json!({"value": draft.link_record_play_faders}));
             open = false;
             app.preferences.discard_draft();
         }
@@ -1034,6 +1045,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::LinkRecordPlayFaders => {
+            ui.checkbox(&mut draft.link_record_play_faders, label("Link Record and Play Faders"));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1466,6 +1480,28 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// Link Record and Play Faders starts off, as in Pro Tools, is a working checkbox, and reaches
+    /// the engine on OK but not on Cancel (Pro Tools p.146, p.784).
+    #[test]
+    fn link_record_and_play_faders_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            harness.run_steps(4);
+            assert!(!harness.state().ui.link_record_play_faders, "off by default");
+            let check = harness.get_by_label("Link Record and Play Faders");
+            assert!(!check.accesskit_node().is_disabled(), "the checkbox is not a placeholder");
+            check.click();
+            harness.run_steps(2);
+            assert!(!harness.state().engine.link_record_play_faders(), "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.link_record_play_faders, expected, "after {button}");
+            assert_eq!(harness.state().engine.link_record_play_faders(), expected, "the engine follows after {button}");
+            assert!(!harness.state().engine.is_dirty(), "a preference never modifies the session");
         }
     }
 

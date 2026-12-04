@@ -640,7 +640,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pannable = !m.pan.is_empty() && track.kind != TrackKind::Vca && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
-        let vol_text = crate::widgets::db_text(m.volume_db);
+        // A record-enabled audio track shows its record level; its popup fader is red (Pro Tools p.783–784).
+        let level = app.engine.fader_db(track);
+        let vol_text = crate::widgets::db_text(level);
         let vol = readout_button(
             &ui,
             vol_row,
@@ -660,7 +662,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
+        if vol.clicked() && alt && level.abs() > f32::EPSILON {
             // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
             let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
         }
@@ -725,11 +727,13 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
 fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let t = Tokens::current();
     let id = track.id;
-    let db = track.mixer.volume_db;
+    let (db, record) = (app.engine.fader_db(track), app.engine.on_record_level(track));
     let key = format!("fader:{}", id.0);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
+    // The level is part of the id: arming or disarming the track while a value is typed ends the
+    // draft, so it never lands on a level it was not typed against.
+    let readout_id = ui.scope_id().with(("io-vol", id.0, record));
     let (_, typed) = crate::mix_window::editable_readout(
         ui,
         well,
@@ -748,7 +752,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
+    if let Some(moved) = crate::widgets::track_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), record) {
         app.gesture = Some(Gesture::Fader { track: id, start_db: db });
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
     }

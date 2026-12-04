@@ -369,6 +369,42 @@ fn a_value_typed_in_the_fader_popup_sets_the_volume() {
     assert_eq!(kick(&h).mixer.volume_db, -12.0);
 }
 
+/// A value typed against the play level does not land on the record level: arming the track
+/// while the popup's readout is being edited ends the draft, and Enter then changes neither level.
+#[test]
+fn arming_the_track_ends_a_value_typed_in_the_fader_popup() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    let record_db = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        soundcraft_engine::record_level::record_volume_db(s, s.track(id).unwrap())
+    };
+    let (play, record) = (kick(&h).mixer.volume_db, record_db(&h));
+    click(&mut h, vol_at(row));
+    let popup = popup_rect(&h);
+    click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
+    let key = |key, modifiers| {
+        [
+            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+    h.state_mut().synthetic.extend(key(egui::Key::A, CMD));
+    h.state_mut().synthetic.push(Event::Text("-20".into()));
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    h.state_mut().run("mix.record_arm", json!({"track": id.0, "value": true})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    h.state_mut().synthetic.extend(key(egui::Key::Enter, Modifiers::NONE));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert_eq!(record_db(&h), record, "the record level did not take the draft");
+    assert_eq!(kick(&h).mixer.volume_db, play, "nor did the play level");
+}
+
 #[test]
 fn opening_the_pan_popup_leaves_a_pan_off_the_percent_grid_alone() {
     let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");

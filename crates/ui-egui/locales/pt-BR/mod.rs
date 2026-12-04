@@ -939,6 +939,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Voice for {}" => "Voz da faixa {}",
         "Input for {}" => "Entrada da faixa {}",
         "Output for {}" => "Saída da faixa {}",
+        "Record level" => "Nível de gravação",
         "Record enable" => "Habilitação de gravação",
         "Input monitoring" => "Monitoramento de entrada",
         "Solo" => "Solo",

@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, selector_box_named, shade, surround_panner, text_toggle, track_fader, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -589,8 +589,10 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let fh = (r.max.y - STRIP_FOOT_H - y).max(120.0);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
-    if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
+    // A record-enabled audio track's fader is on its record level, drawn red (Pro Tools p.783–784).
+    let (level, record) = (app.engine.fader_db(track), app.engine.on_record_level(track));
+    if let Some(db) = track_fader(ui, fr, level, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
+        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level });
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
@@ -627,14 +629,17 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Volume readout and name.
     let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
     inset(ui.painter(), vr, t.counter_bg);
+    let (level, record) = (app.engine.fader_db(track), app.engine.on_record_level(track));
     let (_, entered) = editable_readout(
         ui,
         vr,
-        ui.scope_id().with(("volume-value", id.0)),
+        // The level is part of the id: arming or disarming the track while a value is typed ends
+        // the draft, so it never lands on a level it was not typed against.
+        ui.scope_id().with(("volume-value", id.0, record)),
         Readout {
             name: &crate::localized_format!("{} volume", track.name),
-            display: &db_text(track.mixer.volume_db),
-            edit_initial: &format!("{:.1}", track.mixer.volume_db),
+            display: &db_text(level),
+            edit_initial: &format!("{level:.1}"),
             parse: parse_db,
             reset: 0.0,
         },

@@ -19,6 +19,7 @@ pub mod file_access;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
+pub mod record_level;
 pub mod score;
 
 use serde_json::{Value, json};
@@ -212,6 +213,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
+    link_record_play_faders: bool,
 }
 
 impl Default for Engine {
@@ -244,6 +247,7 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            link_record_play_faders: false,
         }
     }
 

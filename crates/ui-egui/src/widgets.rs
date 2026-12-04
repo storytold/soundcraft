@@ -486,9 +486,21 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+    track_fader(ui, r, db, id, name, false)
+}
+
+/// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
+/// fader is while it shows and sets the record level (Pro Tools p.776, p.784), and gives it the
+/// accessible description "Record level".
+pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    if record {
+        // The red cap is not the only sign: assistive technology reads which level the fader sets,
+        // also when the record and play levels are equal.
+        let _ = ui.ctx().accesskit_node_builder(id, |node| node.set_description(crate::localization::text("Record level")));
+    }
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -512,8 +524,14 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let g = Color32::from_gray;
     p.rect_filled(cap, 3.0, g(34));
     let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
+    let lower = Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0);
+    if record {
+        rounded_vgradient(p, face, 2.0, t.rec.lerp_to_gamma(Color32::WHITE, 0.35), t.rec.lerp_to_gamma(Color32::BLACK, 0.3));
+        p.rect_filled(lower, 0.0, t.rec);
+    } else {
+        rounded_vgradient(p, face, 2.0, g(236), g(104));
+        vgradient(p, lower, g(214), g(150));
+    }
     p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
