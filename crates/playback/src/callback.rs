@@ -372,6 +372,9 @@ impl AudioState {
                 }
                 Cmd::Locate(at) => {
                     self.midi_stopped = None;
+                    // Rounds the render went before the move are not the player's any more: what
+                    // is played next is heard from the new place (`heard_from`).
+                    self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
                     self.heard_from = at;
