@@ -22,4 +22,26 @@ impl HostWindow {
     pub fn close(self) {}
 }
 
-pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
+/// The largest client area a new window should get (no host windows on this platform).
+pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// Like [`fit_client`] (no host windows on this platform).
+pub fn fit_client_at(_window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// A host window's position and client size (no host windows on this platform).
+pub fn bounds(_window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
+    None
+}
+
+pub fn resize(_window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// Puts a host window back where [`bounds`] found it (no host windows on this platform).
+pub fn resize_at(_window: *mut c_void, _x: i32, _y: i32, w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}

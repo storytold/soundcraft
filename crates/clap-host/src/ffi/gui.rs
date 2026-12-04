@@ -1,5 +1,5 @@
 use super::events::ostream_write;
-use super::host::HostState;
+use super::host::{GUI_RESIZE_EXACT, HostState};
 use super::{
     Arc, CStr, CString, Mutex, Ordering, PoisonError, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_state, clap_window, hostwin,
 };
@@ -48,6 +48,7 @@ pub(super) struct GuiInner {
     pub(super) visible: bool,
     /// The host window of an embedded editor (`None` for floating editors).
     pub(super) window: Option<hostwin::HostWindow>,
+    pub(super) accepted_size: Option<(u32, u32)>,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -77,6 +78,7 @@ impl Default for GuiLink {
                 created: false,
                 visible: false,
                 window: None,
+                accepted_size: None,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -161,7 +163,7 @@ impl GuiLink {
             None => false,
         };
         if !shown {
-            GuiLink::destroy(&mut g);
+            self.destroy(&mut g);
             return Err("the plugin could not show its editor".into());
         }
         g.visible = true;
@@ -191,21 +193,53 @@ impl GuiLink {
                 (w, h) = (a.min(16_384), b.min(16_384));
             }
         }
+        // #1448: a GUI too big for the monitor under the pointer gets the plugin's own nearest
+        // supported size; one that cannot resize keeps its size — the window then opens with its
+        // title bar on-screen so every control stays reachable by dragging, never clipped.
+        let (fw, fh) = hostwin::fit_client(f64::from(w), f64::from(h));
+        let mut negotiated = false;
+        if (fw, fh) != (f64::from(w), f64::from(h))
+            && let (Some(can), Some(adjust)) = (vt.can_resize, vt.adjust_size)
+            // SAFETY: live plugin with a created GUI; both out-pointers are valid locals.
+            && unsafe { can(g.plugin) }
+        {
+            let (mut aw, mut ah) = (fw as u32, fh as u32);
+            // SAFETY: as above; `adjust` writes the nearest size the plugin supports.
+            if unsafe { adjust(g.plugin, &mut aw, &mut ah) } && aw > 0 && ah > 0 {
+                (w, h) = (aw.min(16_384), ah.min(16_384));
+                negotiated = true;
+            }
+        }
         let win = match hostwin::HostWindow::new(title, f64::from(w), f64::from(h)) {
             Ok(win) => win,
             Err(e) => {
-                GuiLink::destroy(g);
+                self.destroy(g);
                 return Err(e);
             }
         };
+        self.host.gui_window.store(win.raw(), Ordering::Relaxed);
+        self.host.gui_embedded.store(true, Ordering::Relaxed);
         let parent = clap_window { api: api.as_ptr(), specific: win.handle() };
         // SAFETY: live plugin with a created embedded GUI; `parent` names our live window and
         // outlives the call.
         if !unsafe { set_parent(g.plugin, &parent) } {
+            self.host.gui_window.store(std::ptr::null_mut(), Ordering::Relaxed);
             win.close();
-            GuiLink::destroy(g);
+            self.destroy(g);
             return Err("the editor could not attach to its window".into());
         }
+        if negotiated && let Some(f) = vt.set_size {
+            // SAFETY: live plugin with a parented embedded GUI; it is told the size it agreed
+            // to. A refusal leaves a window sized for a GUI that never came: close it and the
+            // editor, as when `set_parent` fails.
+            if !unsafe { f(g.plugin, w, h) } {
+                self.host.gui_window.store(std::ptr::null_mut(), Ordering::Relaxed);
+                win.close();
+                self.destroy(g);
+                return Err("the plugin refused its negotiated editor size".into());
+            }
+        }
+        g.accepted_size = Some((w, h));
         g.window = Some(win);
         let shown = match vt.show {
             // SAFETY: live plugin with a created, parented GUI.
@@ -213,7 +247,7 @@ impl GuiLink {
             None => true,
         };
         if !shown {
-            GuiLink::destroy(g);
+            self.destroy(g);
             return Err("the plugin could not show its editor".into());
         }
         if let Some(win) = &g.window {
@@ -223,7 +257,7 @@ impl GuiLink {
         Ok(())
     }
 
-    fn destroy(g: &mut GuiInner) {
+    fn destroy(&self, g: &mut GuiInner) {
         if g.created
             && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
         {
@@ -236,6 +270,9 @@ impl GuiLink {
         if let Some(w) = g.window.take() {
             w.close();
         }
+        self.host.gui_embedded.store(false, Ordering::Relaxed);
+        self.host.gui_window.store(std::ptr::null_mut(), Ordering::Relaxed);
+        g.accepted_size = None;
     }
 
     /// `clap_plugin_state.save` into memory (`None` without the extension, on failure, or once the
@@ -259,7 +296,8 @@ impl GuiLink {
         if !on_main_thread() {
             return;
         }
-        GuiLink::destroy(&mut self.lock());
+        let mut g = self.lock();
+        self.destroy(&mut g);
     }
 
     pub fn is_open(&self) -> bool {
@@ -287,24 +325,62 @@ impl GuiLink {
         #[cfg(all(unix, not(target_os = "macos")))]
         self.dispatch(&g);
         if g.created {
-            let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            let resize = self.host.gui_resize.swap(0, Ordering::AcqRel);
+            let exact = resize & GUI_RESIZE_EXACT != 0;
+            let resize = resize & !GUI_RESIZE_EXACT;
             if resize != 0
-                && let Some(win) = &g.window
+                && let Some(win) = g.window.as_ref().map(hostwin::HostWindow::raw)
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
-                hostwin::resize(win.raw(), f64::from(w), f64::from(h));
-                if let Some(f) = GuiLink::vt(&g).and_then(|v| v.set_size) {
-                    // SAFETY: live plugin with a created embedded GUI, main thread.
-                    unsafe { f(g.plugin, w, h) };
+                // #1448: the plugin asked for this size itself, so the request is honoured
+                // even when the editor cannot be resized by dragging — `can_resize` gates
+                // the host's resize affordance, not the plugin's own request. A request already
+                // accepted on the main thread stays exact; an asynchronous one is capped at the
+                // work area of the monitor the window is on and negotiated with `adjust_size`.
+                let vt = GuiLink::vt(&g);
+                let (mut tw, mut th) = (f64::from(w), f64::from(h));
+                if !exact {
+                    let resizable = vt.and_then(|v| v.can_resize).is_some_and(|f| unsafe { f(g.plugin) });
+                    let (fw, fh) = hostwin::fit_client_at(win, f64::from(w), f64::from(h));
+                    (tw, th) = (fw, fh);
+                    if resizable
+                        && (fw, fh) != (f64::from(w), f64::from(h))
+                        && let Some(adj) = vt.and_then(|v| v.adjust_size)
+                    {
+                        let (mut aw, mut ah) = (fw as u32, fh as u32);
+                        // SAFETY: live plugin, main thread; `adj` writes the nearest size
+                        // the plugin supports into valid locals.
+                        if unsafe { adj(g.plugin, &mut aw, &mut ah) } && aw > 0 && ah > 0 {
+                            tw = f64::from(aw.min(16_384));
+                            th = f64::from(ah.min(16_384));
+                        }
+                    }
+                }
+                let before = hostwin::bounds(win);
+                let (aw, ah) = hostwin::resize(win, tw, th);
+                let size = (aw.max(0.0) as u32, ah.max(0.0) as u32);
+                let accepted = match vt.and_then(|v| v.set_size) {
+                    Some(f) => {
+                        // SAFETY: live plugin, main thread; it is told the size applied.
+                        unsafe { f(g.plugin, size.0, size.1) }
+                    }
+                    // Without `set_size` there is nothing to notify; the resize stands.
+                    None => true,
+                };
+                if accepted {
+                    g.accepted_size = Some(size);
+                } else if let Some((bx, by, bw, bh)) = before {
+                    let (rw, rh) = g.accepted_size.map(|(w, h)| (f64::from(w), f64::from(h))).unwrap_or((bw, bh));
+                    hostwin::resize_at(win, bx, by, rw, rh);
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
                 // The user closed the embedded editor's host window: free the editor.
-                GuiLink::destroy(&mut g);
+                self.destroy(&mut g);
             } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
                 // The user closed the floating window (or the plugin lost its GUI): free it.
                 self.host.gui_destroyed.store(false, Ordering::Relaxed);
-                GuiLink::destroy(&mut g);
+                self.destroy(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
                 if self.host.gui_show.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.show
@@ -333,12 +409,15 @@ impl GuiLink {
         let mut g = self.lock();
         if g.created {
             if on_main_thread() {
-                GuiLink::destroy(&mut g);
+                self.destroy(&mut g);
             } else {
                 log::warn!("clap: editor still open while its plugin is destroyed off the main thread");
                 g.created = false;
                 // Window calls are main-thread only: leave the host window rather than crash.
                 g.window = None;
+                self.host.gui_embedded.store(false, Ordering::Relaxed);
+                self.host.gui_window.store(std::ptr::null_mut(), Ordering::Relaxed);
+                g.accepted_size = None;
             }
         }
         g.alive = false;
@@ -372,5 +451,219 @@ impl GuiLink {
                 }
             }
         }
+    }
+}
+
+/// Windows regressions for the resize request path: a constrained editor that rounds every size
+/// to its supported 800×500, and one that refuses `set_size` (#1448).
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    /// Serialises the window tests: the fake editor's state and real windows are shared.
+    static GUARD: Mutex<()> = Mutex::new(());
+    static SET_SIZE: AtomicU64 = AtomicU64::new(0);
+    static RESIZABLE: AtomicBool = AtomicBool::new(true);
+    static ACCEPT: AtomicBool = AtomicBool::new(true);
+
+    unsafe extern "C" fn can_resize(_: *const clap_plugin) -> bool {
+        RESIZABLE.load(Ordering::Relaxed)
+    }
+
+    /// A constrained editor: whatever it is offered becomes its only supported size, 800×500.
+    unsafe extern "C" fn adjust_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: the host's out-pointers.
+        unsafe {
+            *w = 800;
+            *h = 500;
+        }
+        true
+    }
+
+    unsafe extern "C" fn set_size(_: *const clap_plugin, w: u32, h: u32) -> bool {
+        SET_SIZE.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+        ACCEPT.load(Ordering::Relaxed)
+    }
+
+    static GUI: clap_plugin_gui = clap_plugin_gui {
+        is_api_supported: None,
+        get_preferred_api: None,
+        create: None,
+        destroy: None,
+        set_scale: None,
+        get_size: None,
+        can_resize: Some(can_resize),
+        get_resize_hints: None,
+        adjust_size: Some(adjust_size),
+        set_size: Some(set_size),
+        set_parent: None,
+        set_transient: None,
+        suggest_title: None,
+        show: None,
+        hide: None,
+    };
+
+    static PLUGIN: clap_plugin = clap_plugin {
+        desc: std::ptr::null(),
+        plugin_data: std::ptr::null_mut(),
+        init: None,
+        destroy: None,
+        activate: None,
+        deactivate: None,
+        start_processing: None,
+        stop_processing: None,
+        reset: None,
+        process: None,
+        get_extension: None,
+        on_main_thread: None,
+    };
+
+    /// A link whose fake embedded editor is open and shown in a real host window of `w`×`h`.
+    fn editor_link(w: f64, h: f64) -> Result<GuiLink, String> {
+        let link = GuiLink::default();
+        let win = hostwin::HostWindow::new("editor", w, h)?;
+        win.raise();
+        let raw = win.raw();
+        let mut g = link.lock();
+        g.plugin = &PLUGIN;
+        g.gui = &GUI;
+        g.alive = true;
+        g.created = true;
+        g.visible = true;
+        g.accepted_size = Some((w as u32, h as u32));
+        g.window = Some(win);
+        drop(g);
+        link.host.gui_embedded.store(true, Ordering::Relaxed);
+        link.host.gui_window.store(raw, Ordering::Relaxed);
+        Ok(link)
+    }
+
+    fn on_main(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(f)
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "the test thread panicked".to_string())
+    }
+
+    /// An oversized request is negotiated to the editor's supported size and that size is
+    /// applied to both the window and `set_size` — never the shrunk work-area fit (#1448).
+    #[test]
+    fn a_resize_is_negotiated_before_the_window_moves() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            SET_SIZE.store(0, Ordering::Relaxed);
+            RESIZABLE.store(true, Ordering::Relaxed);
+            ACCEPT.store(true, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            link.host.gui_resize.store((9_000u64 << 32) | 9_000, Ordering::Relaxed);
+            link.idle();
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (800u64 << 32) | 500, "set_size got the negotiated size");
+            let win = link.lock().window.as_ref().unwrap().raw();
+            assert_eq!(hostwin::client_size(win), Some((800.0, 500.0)), "the window got it too");
+            link.close();
+        })
+        .unwrap();
+    }
+
+    /// When the editor refuses the negotiated size, the window is restored to what it was —
+    /// position included, since keeping a grown window reachable may have moved it — so the
+    /// window and the GUI it holds stay as they were (#1448).
+    #[test]
+    fn a_refused_resize_restores_the_window() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            SET_SIZE.store(0, Ordering::Relaxed);
+            RESIZABLE.store(true, Ordering::Relaxed);
+            ACCEPT.store(false, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            let win = link.lock().window.as_ref().unwrap().raw();
+            // Park the window far outside every work area: the resize below must move it to
+            // keep its title bar reachable, so a rollback that only restored the size would
+            // leave it moved.
+            assert_eq!(hostwin::resize_at(win, 60_000, 60_000, 400.0, 300.0), (400.0, 300.0));
+            let before = hostwin::bounds(win);
+            link.host.gui_resize.store((9_000u64 << 32) | 9_000, Ordering::Relaxed);
+            link.idle();
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (800u64 << 32) | 500, "the plugin was still asked");
+            assert_eq!(hostwin::client_size(win), Some((400.0, 300.0)), "the window was restored");
+            assert_eq!(hostwin::bounds(win), before, "the window's position was restored too");
+            link.close();
+        })
+        .unwrap();
+    }
+
+    /// A main-thread request that was accepted exact stays exact even when the window no
+    /// longer fits where it has been moved by the next `idle` — the acceptance was already
+    /// reported to the plugin, so the host cannot negotiate it down after the fact.
+    #[test]
+    fn an_accepted_exact_resize_is_not_renegotiated() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            SET_SIZE.store(0, Ordering::Relaxed);
+            RESIZABLE.store(true, Ordering::Relaxed);
+            ACCEPT.store(true, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            let win = link.lock().window.as_ref().unwrap().raw();
+            let (fw, fh) = hostwin::fit_client_at(win, 16_384.0, 16_384.0);
+            let (w, h) = (fw as u32 + 1, fh as u32 + 1);
+            assert!(w <= 16_384 && h <= 16_384, "the test monitor leaves room above its work area");
+            link.host.gui_resize.store(GUI_RESIZE_EXACT | (u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+            link.idle();
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (u64::from(w) << 32) | u64::from(h), "set_size got the accepted size");
+            assert_eq!(hostwin::client_size(win), Some((f64::from(w), f64::from(h))), "the window was not negotiated down");
+            link.close();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_resize_restores_the_last_accepted_size() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            SET_SIZE.store(0, Ordering::Relaxed);
+            RESIZABLE.store(true, Ordering::Relaxed);
+            ACCEPT.store(true, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            link.host.gui_resize.store((500u64 << 32) | 400, Ordering::Relaxed);
+            link.idle();
+            let win = link.lock().window.as_ref().unwrap().raw();
+            assert_eq!(hostwin::client_size(win), Some((500.0, 400.0)), "the first resize was accepted");
+            let Some((x, y, _, _)) = hostwin::bounds(win) else { panic!("the test window exists") };
+            assert_eq!(hostwin::resize_at(win, x, y, 400.0, 300.0), (400.0, 300.0));
+            ACCEPT.store(false, Ordering::Relaxed);
+            link.host.gui_resize.store((600u64 << 32) | 450, Ordering::Relaxed);
+            link.idle();
+            assert_eq!(
+                hostwin::client_size(win),
+                Some((500.0, 400.0)),
+                "rollback used the size the plugin last accepted, not the lagging window size"
+            );
+            link.close();
+        })
+        .unwrap();
+    }
+
+    /// A plugin-initiated resize request is honoured even when the editor cannot be resized by
+    /// dragging — `can_resize` gates the host's resize affordance, not the plugin's own request:
+    /// the window gets the requested size and `set_size` is told it (#1448).
+    #[test]
+    fn an_unresizable_editor_still_gets_its_requested_size() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            SET_SIZE.store(0, Ordering::Relaxed);
+            RESIZABLE.store(false, Ordering::Relaxed);
+            ACCEPT.store(true, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            link.host.gui_resize.store((700u64 << 32) | 500, Ordering::Relaxed);
+            link.idle();
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (700u64 << 32) | 500, "set_size got the requested size");
+            let win = link.lock().window.as_ref().unwrap().raw();
+            assert_eq!(hostwin::client_size(win), Some((700.0, 500.0)), "the window got it too");
+            link.close();
+        })
+        .unwrap();
     }
 }

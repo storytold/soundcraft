@@ -543,7 +543,9 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let host = unsafe { &*f.host };
     let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
     let hg = unsafe { hg.as_ref() }.expect("host gui extension");
-    assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
+    // A floating editor's window belongs to the plugin: the host cannot resize it, so the
+    // request is refused (only an embedded editor's host window can be).
+    assert!(!unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
     true
 }
 

@@ -156,15 +156,59 @@ impl HostWindow {
     }
 }
 
-/// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.
-pub fn resize(window: *mut c_void, w: f64, h: f64) {
-    let Some(x) = x().filter(|_| on_main_thread()) else { return };
-    let Ok(id) = Window::try_from(window as usize) else { return };
+/// The largest client area a new window should get: the requested size — X11 hosts do not
+/// constrain editor windows to a work area.
+pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// Like [`fit_client`]: X11 hosts do not constrain editor windows to a work area, existing or
+/// new (#1448).
+pub fn fit_client_at(_window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    (w, h)
+}
+
+/// A host window's root position and size — `(x, y, w, h)` as [`resize_at`] takes them (`window`
+/// from [`HostWindow::raw`]); main thread only. X11 host windows have no inner chrome, so the
+/// window's geometry is its client size. `None` without a display or for a dead window.
+pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
+    let xc = x().filter(|_| on_main_thread())?;
+    let Ok(id) = Window::try_from(window as usize) else { return None };
     if id == 0 {
-        return;
+        return None;
+    }
+    let g = xc.conn.get_geometry(id).ok()?.reply().ok()?;
+    let root = xc.conn.translate_coordinates(id, xc.root, 0, 0).ok()?.reply().ok()?;
+    Some((i32::from(root.dst_x), i32::from(root.dst_y), f64::from(g.width), f64::from(g.height)))
+}
+
+/// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.
+/// Returns the applied size (the requested one — the window manager applies it as asked).
+pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    let Some(x) = x().filter(|_| on_main_thread()) else { return (w, h) };
+    let Ok(id) = Window::try_from(window as usize) else { return (w, h) };
+    if id == 0 {
+        return (w, h);
     }
     let (width, height) = dims(w, h);
     x.size_hints(id, width.into(), height.into());
     let _ = x.conn.configure_window(id, &ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height)));
     let _ = x.conn.flush();
+    (w, h)
+}
+
+/// Puts a host window back exactly where [`bounds`] found it — position `left`,`top` and size
+/// `w`×`h` (`window` from [`HostWindow::raw`]); main thread only. The rollback for a refused
+/// resize (#1448). Returns the applied size.
+pub fn resize_at(window: *mut c_void, left: i32, top: i32, w: f64, h: f64) -> (f64, f64) {
+    let Some(xc) = x().filter(|_| on_main_thread()) else { return (w, h) };
+    let Ok(id) = Window::try_from(window as usize) else { return (w, h) };
+    if id == 0 {
+        return (w, h);
+    }
+    let (width, height) = dims(w, h);
+    xc.size_hints(id, width.into(), height.into());
+    let _ = xc.conn.configure_window(id, &ConfigureWindowAux::new().x(left).y(top).width(u32::from(width)).height(u32::from(height)));
+    let _ = xc.conn.flush();
+    (w, h)
 }

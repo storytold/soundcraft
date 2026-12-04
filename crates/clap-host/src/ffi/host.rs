@@ -1,5 +1,5 @@
 use super::{
-    AtomicBool, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
+    AtomicBool, AtomicPtr, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
     CLAP_LOG_WARNING, CStr, EDIT_CAP, Mutex, Ordering, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params,
     clap_host_state, clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, read_cstr,
 };
@@ -7,6 +7,8 @@ use super::{
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_host_posix_fd_support, clap_host_timer_support};
 
 // ---- host side -----------------------------------------------------------------------------
+
+pub(crate) const GUI_RESIZE_EXACT: u64 = 1 << 63;
 
 /// Flags the plugin raises through the host callbacks (any thread).
 pub(crate) struct HostState {
@@ -22,8 +24,13 @@ pub(crate) struct HostState {
     pub gui_destroyed: AtomicBool,
     pub gui_show: AtomicBool,
     pub gui_hide: AtomicBool,
-    /// A size an embedded editor asked for (`width << 32 | height`; 0 = none pending).
+    /// A size an embedded editor asked for (`width << 32 | height`, with `GUI_RESIZE_EXACT` set
+    /// when the main thread already accepted that exact size; 0 = none pending).
     pub gui_resize: AtomicU64,
+    pub gui_window: AtomicPtr<c_void>,
+    /// An embedded editor's host window exists and `idle` can resize it. A floating editor's
+    /// window belongs to the plugin, which resizes it itself — `request_resize` is refused.
+    pub gui_embedded: AtomicBool,
     /// Parameter changes the plugin reported (output events: typically edits in its GUI),
     /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<(u32, f64)>>,
@@ -47,6 +54,8 @@ impl Default for HostState {
             gui_show: AtomicBool::new(false),
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
+            gui_window: AtomicPtr::new(std::ptr::null_mut()),
+            gui_embedded: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
@@ -130,16 +139,28 @@ unsafe extern "C" fn host_state_mark_dirty(host: *const clap_host) {
 unsafe extern "C" fn host_gui_resize_hints_changed(_host: *const clap_host) {}
 
 unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32, height: u32) -> bool {
-    // Floating windows belong to the plugin, which resizes them itself; an embedded editor's host
-    // window is resized by the editor's `idle` on the main thread.
+    // Only an embedded editor's host window can be resized by the host — a floating editor's
+    // window belongs to the plugin, which resizes it itself. An accepted size is applied by
+    // the editor's `idle` on the main thread.
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) }
-        && width > 0
-        && height > 0
-    {
-        s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    match unsafe { state(host) } {
+        Some(s) if width > 0 && width <= 16_384 && height > 0 && height <= 16_384 && s.gui_embedded.load(Ordering::Relaxed) => {
+            let win = s.gui_window.load(Ordering::Relaxed);
+            if win.is_null() {
+                return false;
+            }
+            let main = super::gui::on_main_thread();
+            if main {
+                let (fw, fh) = super::hostwin::fit_client_at(win, f64::from(width), f64::from(height));
+                if (fw, fh) != (f64::from(width), f64::from(height)) {
+                    return false;
+                }
+            }
+            s.gui_resize.store((if main { GUI_RESIZE_EXACT } else { 0 }) | (u64::from(width) << 32) | u64::from(height), Ordering::Release);
+            true
+        }
+        _ => false,
     }
-    true
 }
 
 unsafe extern "C" fn host_gui_request_show(host: *const clap_host) -> bool {
@@ -277,4 +298,80 @@ unsafe extern "C" fn host_modify_fd(host: *const clap_host, fd: i32, flags: u32)
 unsafe extern "C" fn host_unregister_fd(host: *const clap_host, fd: i32) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     unsafe { state(host) }.is_some_and(|s| s.run_loop.remove_fd(fd))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn host_for(state: &HostState) -> clap_host {
+        clap_host {
+            clap_version: clap_sys::version::CLAP_VERSION,
+            host_data: (state as *const HostState).cast_mut().cast::<c_void>(),
+            name: c"SoundCraft test".as_ptr(),
+            vendor: c"SoundCraft contributors".as_ptr(),
+            url: c"https://github.com/storytold/soundcraft".as_ptr(),
+            version: c"0.1.0".as_ptr(),
+            get_extension: None,
+            request_restart: None,
+            request_process: None,
+            request_callback: None,
+        }
+    }
+
+    fn on_main(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(f)
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "the test thread panicked".to_string())
+    }
+
+    #[test]
+    fn a_main_thread_resize_request_is_accepted_only_when_its_exact_size_fits() {
+        on_main(|| {
+            let state = HostState::default();
+            let win = super::super::hostwin::HostWindow::new("editor", 400.0, 300.0).unwrap();
+            state.gui_window.store(win.raw(), Ordering::Relaxed);
+            state.gui_embedded.store(true, Ordering::Relaxed);
+            let host = host_for(&state);
+            let host = &host as *const clap_host;
+            // SAFETY: `host` is a live host struct whose data is `state`; both outlive the call.
+            assert!(unsafe { host_gui_request_resize(host, 400, 300) });
+            assert_eq!(state.gui_resize.load(Ordering::Relaxed), GUI_RESIZE_EXACT | (400u64 << 32) | 300);
+            let (fw, fh) = super::super::hostwin::fit_client_at(win.raw(), 16_384.0, 16_384.0);
+            let (ow, oh) = if (fw as u32) < 16_384 { (fw as u32 + 1, 1) } else { (1, fh as u32 + 1) };
+            assert!(ow <= 16_384 && oh <= 16_384, "the test monitor leaves one dimension below the host cap");
+            // SAFETY: as above; the rejected request must not replace the accepted one.
+            assert!(!unsafe { host_gui_request_resize(host, ow, oh) });
+            assert_eq!(state.gui_resize.load(Ordering::Relaxed), GUI_RESIZE_EXACT | (400u64 << 32) | 300);
+            win.close();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_off_main_thread_resize_request_keeps_its_asynchronous_meaning() {
+        on_main(|| {
+            let state = HostState::default();
+            let win = super::super::hostwin::HostWindow::new("editor", 400.0, 300.0).unwrap();
+            state.gui_window.store(win.raw(), Ordering::Relaxed);
+            state.gui_embedded.store(true, Ordering::Relaxed);
+            let host = host_for(&state);
+            let accepted = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        // SAFETY: `host` is a live host struct whose data is `state`; both outlive the scoped thread.
+                        unsafe { host_gui_request_resize(&host as *const clap_host, 9_000, 9_000) }
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert!(accepted);
+            assert_eq!(state.gui_resize.load(Ordering::Relaxed), (9_000u64 << 32) | 9_000);
+            win.close();
+        })
+        .unwrap();
+    }
 }

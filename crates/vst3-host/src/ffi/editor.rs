@@ -14,14 +14,21 @@ pub(crate) struct PlugFrame {
     /// The host window (an `NSWindow*` on macOS, the X11 window id on Linux), not owned; null
     /// when there is none.
     window: std::sync::atomic::AtomicPtr<c_void>,
+    /// Set when `resizeView` told the view the size actually applied — including a `resizeView`
+    /// the plugin runs from inside `attached`, which `open` must not follow with a stale
+    /// negotiated `onSize`.
+    size_notified: std::sync::atomic::AtomicBool,
+    accepted_size: std::sync::atomic::AtomicU64,
     #[cfg(all(unix, not(target_os = "macos")))]
     run_loop: run_loop::RunLoop,
 }
 
 impl PlugFrame {
-    fn new(window: *mut c_void) -> PlugFrame {
+    fn new(window: *mut c_void, w: u32, h: u32) -> PlugFrame {
         PlugFrame {
             window: std::sync::atomic::AtomicPtr::new(window),
+            size_notified: std::sync::atomic::AtomicBool::new(false),
+            accepted_size: std::sync::atomic::AtomicU64::new((u64::from(w) << 32) | u64::from(h)),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: run_loop::RunLoop::default(),
         }
@@ -75,13 +82,40 @@ impl IPlugFrameTrait for PlugFrame {
     unsafe fn resizeView(&self, view: *mut sb::IPlugView, new_size: *mut sb::ViewRect) -> sb::tresult {
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
-        let (w, h) = rect_size(r);
-        window::resize(self.window.load(Ordering::Relaxed), w, h);
         // SAFETY: the plugin passes its own live view (or null, handled).
-        if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
-            // SAFETY: valid view; `r` is the plugin's own writable rect.
-            unsafe { v.onSize(r) };
+        let Some(v) = (unsafe { vst3::ComRef::from_raw(view) }) else { return sb::kInvalidArgument };
+        let win = self.window.load(Ordering::Relaxed);
+        // #1448: negotiate before touching the host. The request is capped at the work area's
+        // fit of the monitor this window is on, then `checkSizeConstraint` writes the nearest
+        // size the view supports — the size the window is moved to and the size `onSize` is
+        // told, so both sides agree. A view that refuses the fitted size keeps everything as
+        // it was.
+        let (w, h) = rect_size(r);
+        let (fw, fh) = window::fit_client_at(win, w, h);
+        let mut fit = sb::ViewRect { left: r.left, top: r.top, right: r.left + fw as i32, bottom: r.top + fh as i32 };
+        // SAFETY: valid view; `fit` is writable and the plugin may adjust it in place.
+        if (fw, fh) != (w, h) && !ok(unsafe { v.checkSizeConstraint(&mut fit) }) {
+            return sb::kResultFalse;
         }
+        let (tw, th) = rect_size(&fit);
+        // Where the window was, so a refused `onSize` restores it — position included, since
+        // keeping a grown window reachable may have moved it.
+        let before = window::bounds(win);
+        let (aw, ah) = window::resize(win, tw, th);
+        fit.right = fit.left + aw as i32;
+        fit.bottom = fit.top + ah as i32;
+        // SAFETY: valid view; `fit` is writable. A view that refuses the applied size gets its
+        // window restored, so the window and the view it holds stay as they were (#1448).
+        if !ok(unsafe { v.onSize(&mut fit) }) {
+            if let Some((bx, by, bw, bh)) = before {
+                let accepted = self.accepted_size.load(Ordering::Relaxed);
+                let (rw, rh) = if accepted == 0 { (bw, bh) } else { (f64::from((accepted >> 32) as u32), f64::from(accepted as u32)) };
+                window::resize_at(win, bx, by, rw, rh);
+            }
+            return sb::kResultFalse;
+        }
+        self.accepted_size.store(((aw.max(0.0) as u64) << 32) | u64::from(ah.max(0.0) as u32), Ordering::Relaxed);
+        self.size_notified.store(true, Ordering::Relaxed);
         sb::kResultOk
     }
 }
@@ -174,9 +208,23 @@ impl EditorLink {
         let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
-        let (w, h) = rect_size(&r);
+        let (mut w, mut h) = rect_size(&r);
+        // #1448: a view too big for the monitor under the pointer gets the plugin's own nearest
+        // supported size; a view that cannot resize keeps its size — the window then opens with
+        // its title bar on-screen so every control stays reachable by dragging, never clipped.
+        let (fw, fh) = window::fit_client(w, h);
+        let mut negotiated = false;
+        if (fw, fh) != (w, h) && unsafe { view.canResize() } == sb::kResultTrue {
+            let mut fit = sb::ViewRect { left: r.left, top: r.top, right: r.left + fw as i32, bottom: r.top + fh as i32 };
+            // SAFETY: valid view; `fit` is writable and the plugin may adjust it in place.
+            if ok(unsafe { view.checkSizeConstraint(&mut fit) }) {
+                r = fit;
+                (w, h) = rect_size(&r);
+                negotiated = true;
+            }
+        }
         let win = window::HostWindow::new(title, w, h)?;
-        let frame = ComWrapper::new(PlugFrame::new(win.raw()));
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), w as u32, h as u32));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
@@ -191,6 +239,22 @@ impl EditorLink {
             frame.run_loop.clear();
             win.close();
             return Err("the editor could not attach to its window".into());
+        }
+        if negotiated && !frame.size_notified.load(Ordering::Relaxed) {
+            // SAFETY: valid, attached view; `r` is the size the plugin agreed to and got —
+            // unless a `resizeView` during `attached` already told it the size actually
+            // applied, which this notification would contradict.
+            if !ok(unsafe { view.onSize(&mut r) }) {
+                // SAFETY: valid, attached view; detach it before closing its window.
+                unsafe {
+                    view.removed();
+                    view.setFrame(std::ptr::null_mut());
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                frame.run_loop.clear();
+                win.close();
+                return Err("the editor refused its negotiated size".into());
+            }
         }
         win.raise();
         g.view = Some(view);
@@ -390,7 +454,7 @@ mod tests {
     fn the_run_loop_fires_due_timers_and_ready_descriptors() {
         use sb::Linux::IRunLoopTrait;
         use std::time::{Duration, Instant};
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), 1, 1));
         let rl = frame.as_com_ref::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         let ticks = ComWrapper::new(Ticks::default());
         let timer = ticks.as_com_ref::<sb::Linux::ITimerHandler>().unwrap().as_ptr();
@@ -466,7 +530,7 @@ mod tests {
     #[test]
     fn releasing_a_handler_may_call_back_into_the_run_loop() {
         use sb::Linux::IRunLoopTrait;
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), 1, 1));
         let rl = frame.to_com_ptr::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         for case in 0..3 {
             let handler = ComWrapper::new(Reentrant { run_loop: rl.clone() });
@@ -494,5 +558,231 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// Windows regressions for `resizeView`: a view that constrains every size to its supported
+/// minimum, and one that refuses `checkSizeConstraint` or `onSize` (#1448).
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use vst3::Steinberg::IPluginBaseTrait;
+
+    /// Serialises the window tests: the fake view's state and real windows are shared.
+    static GUARD: Mutex<()> = Mutex::new(());
+    static ONSIZE: AtomicU64 = AtomicU64::new(0);
+    static REFUSE_CONSTRAINT: AtomicBool = AtomicBool::new(false);
+    static REFUSE_SIZE: AtomicBool = AtomicBool::new(false);
+    /// The fake view's minimum size (`width << 32 | height`).
+    static MIN: AtomicU64 = AtomicU64::new(0);
+
+    /// A view with a supported-size contract: `checkSizeConstraint` never allows less than its
+    /// minimum and `onSize` can refuse outright.
+    struct ConstrainedView;
+
+    impl Class for ConstrainedView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPluginBaseTrait for ConstrainedView {
+        unsafe fn initialize(&self, _context: *mut sb::FUnknown) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn terminate(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    impl IPlugViewTrait for ConstrainedView {
+        unsafe fn isPlatformTypeSupported(&self, _type: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+
+        unsafe fn attached(&self, _parent: *mut c_void, _type: sb::FIDString) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn removed(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn onWheel(&self, _distance: f32) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn onKeyDown(&self, _key: sb::char16, _key_code: sb::int16, _modifiers: sb::int16) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn onKeyUp(&self, _key: sb::char16, _key_code: sb::int16, _modifiers: sb::int16) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn getSize(&self, size: *mut sb::ViewRect) -> sb::tresult {
+            // SAFETY: the host's writable out-rect.
+            unsafe {
+                *size = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
+            }
+            sb::kResultOk
+        }
+
+        unsafe fn onSize(&self, new_size: *mut sb::ViewRect) -> sb::tresult {
+            // SAFETY: the host's readable in-rect.
+            let r = unsafe { &*new_size };
+            ONSIZE.store((u64::from((r.right - r.left) as u32) << 32) | u64::from((r.bottom - r.top) as u32), Ordering::Relaxed);
+            if REFUSE_SIZE.load(Ordering::Relaxed) { sb::kResultFalse } else { sb::kResultOk }
+        }
+
+        unsafe fn onFocus(&self, _state: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn setFrame(&self, _frame: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultTrue
+        }
+
+        unsafe fn checkSizeConstraint(&self, rect: *mut sb::ViewRect) -> sb::tresult {
+            if REFUSE_CONSTRAINT.load(Ordering::Relaxed) {
+                return sb::kResultFalse;
+            }
+            // SAFETY: the host's writable in/out rect; the only supported size is written in place.
+            let r = unsafe { &mut *rect };
+            let min = MIN.load(Ordering::Relaxed);
+            if min != 0 {
+                let (mw, mh) = ((min >> 32) as i32, min as u32 as i32);
+                r.right = r.left + mw;
+                r.bottom = r.top + mh;
+            }
+            sb::kResultTrue
+        }
+    }
+
+    /// A frame on a real host window and a fake view, as the plugin would hand `resizeView`.
+    fn fixture() -> Result<(window::HostWindow, ComWrapper<PlugFrame>, ComWrapper<ConstrainedView>, *mut sb::IPlugView), String> {
+        let win = window::HostWindow::new("editor", 400.0, 300.0)?;
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), 400, 300));
+        let view = ComWrapper::new(ConstrainedView);
+        let ptr = view.as_com_ref::<sb::IPlugView>().ok_or_else(|| "the fake view exposes no IPlugView".to_string())?.as_ptr();
+        Ok((win, frame, view, ptr))
+    }
+
+    fn on_main(f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(f)
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "the test thread panicked".to_string())
+    }
+
+    fn reset() {
+        ONSIZE.store(0, Ordering::Relaxed);
+        REFUSE_CONSTRAINT.store(false, Ordering::Relaxed);
+        REFUSE_SIZE.store(false, Ordering::Relaxed);
+        MIN.store(0, Ordering::Relaxed);
+    }
+
+    /// An oversized request is negotiated to the view's supported size — a fixed-size editor's
+    /// only answer — and that size is applied to both the window and `onSize`, never the shrunk
+    /// work-area fit (#1448).
+    #[test]
+    fn a_resize_is_negotiated_before_the_window_moves() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            reset();
+            MIN.store((800u64 << 32) | 600, Ordering::Relaxed);
+            let (win, frame, view, ptr) = fixture().unwrap();
+            let mut r = sb::ViewRect { left: 0, top: 0, right: 9_000, bottom: 9_000 };
+            // SAFETY: `frame` and `view` are our own live objects; `r` is writable.
+            let result = unsafe { frame.resizeView(ptr, &mut r) };
+            assert_eq!(result, sb::kResultOk);
+            assert_eq!(ONSIZE.load(Ordering::Relaxed), (800u64 << 32) | 600, "onSize got the negotiated size");
+            assert_eq!(window::client_size(win.raw()), Some((800.0, 600.0)), "the window got it too");
+            drop((frame, view));
+            win.close();
+        })
+        .unwrap();
+    }
+
+    /// A view that refuses the constraint check gets `kResultFalse`: the window is untouched and
+    /// `onSize` is never called (#1448).
+    #[test]
+    fn a_refusing_view_keeps_its_window() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            reset();
+            REFUSE_CONSTRAINT.store(true, Ordering::Relaxed);
+            let (win, frame, view, ptr) = fixture().unwrap();
+            let mut r = sb::ViewRect { left: 0, top: 0, right: 9_000, bottom: 9_000 };
+            // SAFETY: as above.
+            let result = unsafe { frame.resizeView(ptr, &mut r) };
+            assert_eq!(result, sb::kResultFalse);
+            assert_eq!(ONSIZE.load(Ordering::Relaxed), 0, "onSize was not called");
+            assert_eq!(window::client_size(win.raw()), Some((400.0, 300.0)), "the window was untouched");
+            drop((frame, view));
+            win.close();
+        })
+        .unwrap();
+    }
+
+    /// A view that refuses `onSize` gets `kResultFalse` and the window is restored to what it
+    /// was — position included, since keeping a grown window reachable may have moved it — so
+    /// the window and the view it holds stay as they were (#1448).
+    #[test]
+    fn a_refused_size_restores_the_window() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            reset();
+            REFUSE_SIZE.store(true, Ordering::Relaxed);
+            let (win, frame, view, ptr) = fixture().unwrap();
+            // Park the window far outside every work area: the resize below must move it to
+            // keep its title bar reachable, so a rollback that only restored the size would
+            // leave it moved.
+            assert_eq!(window::resize_at(win.raw(), 60_000, 60_000, 400.0, 300.0), (400.0, 300.0));
+            let before = window::bounds(win.raw());
+            let mut r = sb::ViewRect { left: 0, top: 0, right: 700, bottom: 500 };
+            // SAFETY: as above.
+            let result = unsafe { frame.resizeView(ptr, &mut r) };
+            assert_eq!(result, sb::kResultFalse);
+            assert_eq!(ONSIZE.load(Ordering::Relaxed), (700u64 << 32) | 500, "the view was still asked");
+            assert_eq!(window::client_size(win.raw()), Some((400.0, 300.0)), "the window was restored");
+            assert_eq!(window::bounds(win.raw()), before, "the window's position was restored too");
+            drop((frame, view));
+            win.close();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_size_restores_the_last_accepted_size() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            reset();
+            let (win, frame, view, ptr) = fixture().unwrap();
+            let mut first = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+            // SAFETY: as above.
+            assert_eq!(unsafe { frame.resizeView(ptr, &mut first) }, sb::kResultOk);
+            assert_eq!(window::client_size(win.raw()), Some((500.0, 400.0)), "the first resize was accepted");
+            let Some((x, y, _, _)) = window::bounds(win.raw()) else { panic!("the test window exists") };
+            assert_eq!(window::resize_at(win.raw(), x, y, 400.0, 300.0), (400.0, 300.0));
+            REFUSE_SIZE.store(true, Ordering::Relaxed);
+            let mut second = sb::ViewRect { left: 0, top: 0, right: 600, bottom: 450 };
+            // SAFETY: as above.
+            assert_eq!(unsafe { frame.resizeView(ptr, &mut second) }, sb::kResultFalse);
+            assert_eq!(
+                window::client_size(win.raw()),
+                Some((500.0, 400.0)),
+                "rollback used the size the view last accepted, not the lagging window size"
+            );
+            drop((frame, view));
+            win.close();
+        })
+        .unwrap();
     }
 }
