@@ -658,6 +658,15 @@ impl Recorder {
         self.shared.quiet_frames().map(|frames| Duration::from_micros(frames.saturating_mul(1_000_000) / rate))
     }
 
+    /// The input frames delivered (see [`Recorder::input_frames`]) up to the end of the last block
+    /// that held a sample that is not exactly zero, on any channel: `None` while it has delivered no
+    /// signal since the stream opened. Unlike [`Recorder::quiet_for`] it does not read as a recent
+    /// signal when the stream stops calling back: whether a signal came after a moment is whether
+    /// this passed the frames delivered at that moment.
+    pub fn signal_frames(&self) -> Option<u64> {
+        self.shared.heard.load(Ordering::Relaxed).then(|| self.shared.last_any.load(Ordering::Relaxed))
+    }
+
     /// The device channels the take recording now records (0-based; "In 5" is 4), each with how
     /// long it has delivered only exact zeros: since its last sample that is not exactly zero, or
     /// since the recording started. Empty while not recording. Unlike [`Recorder::signal`] this is
@@ -1108,8 +1117,10 @@ mod tests {
         }
         assert_eq!(r.quiet_for(), Some(Duration::from_millis(1_200)), "1200 frames at 1 kHz");
         assert_eq!(r.signal(), InputSignal::Heard, "the sticky signal stays");
+        assert_eq!(r.signal_frames(), Some(200), "the signal ended at frame 200, however long the stream runs");
         r.listen_for_test(&[1e-5, 0.0].repeat(100));
         assert_eq!(r.quiet_for(), Some(Duration::ZERO), "a signal again");
+        assert_eq!(r.signal_frames(), Some(r.input_frames()));
     }
 
     /// 12 channels at 1 kHz, 100 frames a block: In 1 (channel 0) exact zeros as a Model 12's unused

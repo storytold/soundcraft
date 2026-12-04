@@ -1446,6 +1446,10 @@ automation	trim	微调
 	Audio device “{name}”: its interface “{interface}” is not connected. SoundCraft reopens it when it is back.	音频设备“{name}”：其音频接口“{interface}”未连接。接口恢复后，SoundCraft 会重新打开它。
 	Audio device “{name}” is back. SoundCraft reopened it.	音频设备“{name}”已恢复。SoundCraft 已重新打开它。
 	Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected.	音频设备“{want}”不可用：SoundCraft 改为打开了“{opened}”。连接该设备后，请在“设置 › 播放引擎”中重新选择它。
+	the interface “{interface}” behind “{name}” was unplugged and plugged back in	“{name}”背后的音频接口“{interface}”曾被拔出又重新插入
+	an audio interface was unplugged and plugged back in while “{name}” was open	“{name}”打开期间，有音频接口被拔出又重新插入
+	Audio device “{name}” is back. SoundCraft reopened it. The recording stopped when it went away; the take is kept up to there.	音频设备“{name}”已恢复。SoundCraft 已重新打开它。设备断开时录音已停止，此前的录音已保留。
+	The interface behind it may be unplugged or switched off: check that it is connected and switched on. {then}	其背后的音频接口可能已拔出或关闭：请检查它是否已连接并开启。{then}
 	Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface.	{done}，但 {inputs} 只录到了静音（每个采样都恰好为零）。请检查线缆或音频接口。
