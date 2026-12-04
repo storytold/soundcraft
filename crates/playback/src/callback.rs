@@ -181,6 +181,10 @@ pub(crate) struct AudioState {
     /// the UI ends the pass only when it notices; for a Stop it gives the time itself, a little
     /// earlier). The ages of the pass's last events are counted up to then.
     midi_stopped: Option<i64>,
+    /// The loop a pass was recording when the transport stopped (`midi_stopped`): the transport
+    /// no longer plays it, but the pass goes on in it until the command that ends it, and is
+    /// confirmed in the round the player was hearing.
+    midi_stopped_loop: Option<Range>,
     /// A command of this callback started a pass that the UI had begun while the transport was
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
@@ -257,6 +261,7 @@ impl AudioState {
             midi_wraps: 0,
             midi_ended: None,
             midi_stopped: None,
+            midi_stopped_loop: None,
             midi_started: false,
             heard_from: 0,
             #[cfg(test)]
@@ -348,6 +353,7 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.midi_stopped_loop = self.looped;
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
@@ -668,6 +674,7 @@ impl AudioState {
                 // still belongs to it.
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.midi_stopped_loop = None;
                 }
                 self.playing = false;
                 self.end = None;
@@ -748,7 +755,8 @@ impl AudioState {
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
-            looped: self.looped,
+            // A pass the transport stopped in goes on in the loop it was recording.
+            looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
             wraps: self.midi_wraps,
             rate: self.session.sample_rate.as_f64(),
