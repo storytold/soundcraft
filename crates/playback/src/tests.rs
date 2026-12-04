@@ -2387,12 +2387,13 @@ fn a_burst_read_by_a_late_callback(late: i64) -> Vec<(Samples, u8)> {
 
 #[test]
 fn a_callback_that_runs_late_does_not_place_what_it_reads_before_what_was_played_earlier() {
+    // 640 values, one every 100 µs over three callbacks, in the order they were played.
+    let played: Vec<u8> = (0..640u16).map(|i| (i & 0x7F) as u8).collect();
     let on_time = a_burst_read_by_a_late_callback(0);
+    assert_eq!(on_time.iter().map(|e| e.1).collect::<Vec<_>>(), played, "on time: the whole burst, in order");
     for late in [1_000, 3_000] {
         let placed = a_burst_read_by_a_late_callback(late);
-        assert_eq!(placed.len(), on_time.len(), "every event is in the take");
-        let out_of_order: Vec<_> = placed.windows(2).filter(|w| w[1].1 != (w[0].1 + 1) & 0x7F).collect();
-        assert!(out_of_order.is_empty(), "{late} µs late: placed out of the order played: {out_of_order:?}");
+        assert_eq!(placed.iter().map(|e| e.1).collect::<Vec<_>>(), played, "{late} µs late: the whole burst, in the order played");
         // Nothing moves later than where it was played, nor earlier than its callback's lateness.
         for (p, o) in placed.iter().zip(&on_time) {
             assert!(p.0 <= o.0 && o.0 - p.0 <= late * 48 / 1000 + 1, "{late} µs late: {p:?} against {o:?}");
@@ -2423,6 +2424,60 @@ fn a_release_read_by_a_late_callback_does_not_come_before_its_key() {
     feed.take_recorded(&mut rec);
     let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at).unwrap();
     assert!(at(0x80) >= at(0x90), "{rec:?}");
+}
+
+#[test]
+fn a_pass_begun_while_playing_keeps_the_order_of_what_it_wrote_before_its_start_was_read() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // Record while the transport runs. The callback writes the key to the take before it reads
+    // the command that starts the pass; the release comes at the start of the next callback,
+    // which runs 3 ms late.
+    feed.set_clock(42_000);
+    feed.begin_pass();
+    feed.set_clock(42_500);
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.set_clock(42_666);
+    st.fill(&mut out, 2);
+    feed.set_clock(43_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(42_666 + 21_333 + 3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at).unwrap();
+    assert!(at(0x80) >= at(0x90), "{rec:?}");
+}
+
+#[test]
+fn a_pass_moved_back_places_what_follows_where_it_was_heard_after_the_move() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    feed.set_clock(0);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(20_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(21_333);
+    st.fill(&mut out, 2);
+    // The playhead moves back to 1000 and renders 1000..2024; a key 1 ms (48 frames) before the
+    // next callback is not held behind the one written at 48 961 before the move.
+    tx.send(Cmd::Locate(1_000)).unwrap();
+    feed.set_clock(42_666);
+    st.fill(&mut out, 2);
+    feed.set_clock(62_999);
+    feed.receive(0, &[0x90, 62, 100]);
+    feed.set_clock(63_999);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().filter(|e| e.data1 == 62).map(|e| e.at).collect::<Vec<_>>(), [2024 - 48], "{rec:?}");
 }
 
 #[test]
