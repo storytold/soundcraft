@@ -1,5 +1,15 @@
 //! Pixel conversion: Y'CbCr → RGBA (BT.601 / BT.709, limited or full range) and RGBA downscaling.
 
+#[cfg(test)]
+std::thread_local! {
+    static RGB_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn rgb_conversions() -> usize {
+    RGB_CONVERSIONS.get()
+}
+
 /// Y'CbCr → R'G'B' matrix coefficients in 1/65536 units: (Cr→R, Cb→G, Cr→G, Cb→B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Matrix {
@@ -39,6 +49,8 @@ impl Matrix {
     /// Convert one 8-bit sample triple.
     #[inline]
     pub fn rgb(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        #[cfg(test)]
+        RGB_CONVERSIONS.set(RGB_CONVERSIONS.get() + 1);
         let (y, cb, cr) = (i32::from(y), i32::from(cb) - 128, i32::from(cr) - 128);
         let (y, cb, cr) = if self.full_range {
             (y << 16, cb, cr)
@@ -51,6 +63,12 @@ impl Matrix {
         let g = (y - self.cb_g * cb - self.cr_g * cr) >> 16;
         let b = (y + self.cb_b * cb) >> 16;
         [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]
+    }
+
+    #[inline]
+    pub(crate) fn rgba(&self, y: u8, cb: u8, cr: u8) -> [u8; 4] {
+        let [r, g, b] = self.rgb(y, cb, cr);
+        [r, g, b, 255]
     }
 }
 
@@ -83,48 +101,69 @@ pub fn planar_to_rgba(p: &Planes<'_>, m: &Matrix) -> Vec<u8> {
             let yy = yl.get(col).copied().unwrap_or(16);
             let cb = ul.get(col / cx).copied().unwrap_or(128);
             let cr = vl.get(col / cx).copied().unwrap_or(128);
-            let [r, g, b] = m.rgb(yy, cb, cr);
-            px.copy_from_slice(&[r, g, b, 255]);
+            *px = m.rgba(yy, cb, cr);
         }
     }
     out
 }
 
+/// Convert only the samples used by the RGBA scaler, rounding and clipping each before averaging.
+pub(crate) fn scale_planar_to_rgba(p: &Planes<'_>, m: &Matrix, dw: usize, dh: usize) -> Vec<u8> {
+    let (cx, cy) = (p.cx.max(1), p.cy.max(1));
+    scale_rgba_with(p.width, p.height, dw, dh, |x, y| {
+        let luma = y * p.y_stride + x;
+        let chroma = y / cy * p.uv_stride + x / cx;
+        let yy = p.y.get(luma).copied().unwrap_or(16);
+        let cb = p.u.get(chroma).copied().unwrap_or(128);
+        let cr = p.v.get(chroma).copied().unwrap_or(128);
+        m.rgba(yy, cb, cr)
+    })
+}
+
 /// Area-average downscale (or nearest upscale) of packed RGBA.
 pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let pixels = src.as_chunks::<4>().0;
+    if sw.checked_mul(sh).is_none_or(|area| pixels.len() < area) {
+        return vec![0; dw.max(1) * dh.max(1) * 4];
+    }
+    scale_rgba_with(sw, sh, dw, dh, |x, y| pixels[y * sw + x])
+}
+
+pub(crate) fn scale_rgba_with(sw: usize, sh: usize, dw: usize, dh: usize, mut sample: impl FnMut(usize, usize) -> [u8; 4]) -> Vec<u8> {
     let (dw, dh) = (dw.max(1), dh.max(1));
     let mut out = vec![0u8; dw * dh * 4];
-    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+    if sw == 0 || sh == 0 {
         return out;
     }
-    for dy in 0..dh {
+    let pixels = out.as_chunks_mut::<4>().0;
+    if (sw, sh) == (dw, dh) {
+        for (y, line) in pixels.chunks_exact_mut(dw).enumerate() {
+            for (x, pixel) in line.iter_mut().enumerate() {
+                *pixel = sample(x, y);
+            }
+        }
+        return out;
+    }
+    for (dy, line) in pixels.chunks_exact_mut(dw).enumerate() {
         let y0 = dy * sh / dh;
         let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
-        for dx in 0..dw {
+        for (dx, pixel) in line.iter_mut().enumerate() {
             let x0 = dx * sw / dw;
             let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
             // Sample at most a 4x4 grid inside the source box (keeps big reductions cheap).
             let (sx, sy) = ((x1 - x0).div_ceil(4).max(1), (y1 - y0).div_ceil(4).max(1));
             let mut acc = [0u32; 4];
             let mut n = 0u32;
-            let mut y = y0;
-            while y < y1 {
-                let mut x = x0;
-                while x < x1 {
-                    if let Some(p) = src.get((y * sw + x) * 4..(y * sw + x) * 4 + 4) {
-                        for (a, v) in acc.iter_mut().zip(p) {
-                            *a += u32::from(*v);
-                        }
-                        n += 1;
+            for y in (y0..y1).step_by(sy) {
+                for x in (x0..x1).step_by(sx) {
+                    for (a, v) in acc.iter_mut().zip(sample(x, y)) {
+                        *a += u32::from(v);
                     }
-                    x += sx;
+                    n += 1;
                 }
-                y += sy;
             }
-            if let Some(o) = out.get_mut((dy * dw + dx) * 4..(dy * dw + dx) * 4 + 4) {
-                for (o, a) in o.iter_mut().zip(acc) {
-                    *o = (a / n.max(1)) as u8;
-                }
+            for (o, a) in pixel.iter_mut().zip(acc) {
+                *o = (a / n.max(1)) as u8;
             }
         }
     }
@@ -171,5 +210,34 @@ mod tests {
         let out = planar_to_rgba(&Planes { width: 4, height: 4, y: &[235; 3], y_stride: 4, u: &[], v: &[], uv_stride: 2, cx: 2, cy: 2 }, &m);
         assert_eq!(out.len(), 64);
         assert_eq!(&out[..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn sampled_padded_yuv_matches_the_rgba_grid_for_both_matrices_and_ranges() {
+        // Distinct samples across rows and columns, including values outside limited range.
+        let pattern = |len, step, start| (0..len).map(|i| ((i * step + start) % 256) as u8).collect::<Vec<_>>();
+        let (y, u, v) = (pattern(15 * 9, 43, 0), pattern(8 * 5, 151, 19), pattern(8 * 5, 53, 223));
+        let p = Planes { width: 11, height: 9, y: &y, y_stride: 15, u: &u, v: &v, uv_stride: 8, cx: 2, cy: 2 };
+        for bt709 in [false, true] {
+            for full_range in [false, true] {
+                let m = Matrix::new(bt709, full_range);
+                let packed = planar_to_rgba(&p, &m);
+                let pixels = packed.as_chunks::<4>().0;
+                // The old scaler's box for an 11×9 source and a 1×1 target steps by 3 in each direction.
+                let mut channels = [0u32; 4];
+                for row in [0, 3, 6] {
+                    for col in [0, 3, 6, 9] {
+                        for (sum, byte) in channels.iter_mut().zip(pixels[row * p.width + col]) {
+                            *sum += u32::from(byte);
+                        }
+                    }
+                }
+                let expected = channels.map(|sum| (sum / 12) as u8);
+                let before = rgb_conversions();
+                assert_eq!(scale_planar_to_rgba(&p, &m, 1, 1), expected);
+                assert_eq!(rgb_conversions() - before, 12);
+                assert_eq!(scale_rgba(&packed, p.width, p.height, 1, 1), expected);
+            }
+        }
     }
 }
