@@ -16,6 +16,7 @@ impl Rig {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({})).unwrap();
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new(), time: 0.0 };
+        soundcraft_ui_egui::framework::install_headless(&r.ctx);
         r.frame(vec![]);
         r.frame(vec![]);
         r
