@@ -569,6 +569,38 @@ pub struct MidiPort {
     pub open: bool,
 }
 
+/// Devices that went away or came back since the UI last asked ([`MidiInputs::take_news`]), by
+/// port name. A port the user switched off is not among them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortNews {
+    /// Ports that were open and are no longer listed: the device was unplugged or closed.
+    pub gone: Vec<String>,
+    /// Ports in an earlier `gone` that are listed and open again.
+    pub back: Vec<String>,
+}
+
+impl PortNews {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.back.is_empty()
+    }
+
+    /// A port went away: it is news as gone, not as back.
+    fn gone(&mut self, name: &str) {
+        self.back.retain(|b| b != name);
+        if !self.gone.iter().any(|g| g == name) {
+            self.gone.push(name.to_string());
+        }
+    }
+
+    /// A port came back: it is news as back, not as gone.
+    fn back(&mut self, name: &str) {
+        self.gone.retain(|g| g != name);
+        if !self.back.iter().any(|b| b == name) {
+            self.back.push(name.to_string());
+        }
+    }
+}
+
 /// The MIDI input ports of this machine and the connections to the enabled ones.
 pub struct MidiInputs {
     feed: Arc<MidiFeed>,
@@ -579,6 +611,10 @@ pub struct MidiInputs {
     backend: backend::Backend,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// Ports that went away while open and have not come back, by name.
+    missing: Vec<String>,
+    /// What changed since [`MidiInputs::take_news`] was last called.
+    news: PortNews,
 }
 
 impl MidiInputs {
@@ -591,6 +627,8 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: None,
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -608,6 +646,8 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: Some(names),
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -669,6 +709,7 @@ impl MidiInputs {
             Ok(ports) => {
                 self.ports = ports;
                 self.error = None;
+                self.follow_devices(&before);
             }
             Err(e) => {
                 if self.error.as_deref() != Some(e.as_str()) {
@@ -683,6 +724,44 @@ impl MidiInputs {
         }
         self.feed.set_connected(self.ports.iter().filter(|p| p.open).count());
         before != self.ports
+    }
+
+    /// The devices that went away or came back since the last call (for the status line), and
+    /// none of them again until something else changes.
+    pub fn take_news(&mut self) -> PortNews {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Note which ports went away since the scan that found `before`, and which of the ports that
+    /// went away earlier are back. A port that is still listed did not go away, whether or not it
+    /// is open: switched off by the user, or failing to open (that is said where it fails).
+    fn follow_devices(&mut self, before: &[MidiPort]) {
+        for b in before.iter().filter(|b| b.open) {
+            if !self.ports.iter().any(|p| p.name == b.name) {
+                log::warn!("MIDI input {}: disconnected", b.name);
+                if !self.missing.contains(&b.name) {
+                    self.missing.push(b.name.clone());
+                }
+                self.news.gone(&b.name);
+            }
+        }
+        let ports = &self.ports;
+        let mut back = Vec::new();
+        self.missing.retain(|name| match ports.iter().find(|p| p.name == *name) {
+            // Listed and open: back. Listed but switched off: the user's choice, nothing to say.
+            Some(p) if p.open || !p.enabled => {
+                if p.open {
+                    back.push(name.clone());
+                }
+                false
+            }
+            // Not listed yet, or listed and not open yet (it may still fail): still missing.
+            _ => true,
+        });
+        for name in back {
+            log::info!("MIDI input {name}: connected again");
+            self.news.back(&name);
+        }
     }
 
     /// Close every connection and open them again (after a device was replugged in place).
@@ -997,6 +1076,40 @@ mod tests {
         f.receive(0, &[0xD0, 0x40]);
         let got: Vec<(u8, u8, u8)> = std::iter::from_fn(|| f.next()).map(|(_, e)| (e.status, e.data1, e.data2)).collect();
         assert_eq!(got, [(0x9F, 0x7F, 0x00), (0xC2, 0x05, 0x19), (0xD0, 0x40, 0x00)]);
+    }
+
+    #[test]
+    fn a_device_that_goes_away_or_comes_back_is_news_and_a_switch_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let mut m = MidiInputs::with_port_names(Vec::new(), names(&["Keys", "Pad"]));
+        assert!(m.take_news().is_empty(), "the devices found at the start are not news");
+        // Pad is switched off: not gone.
+        m.set_enabled("Pad", false);
+        assert!(m.take_news().is_empty(), "a port the user switched off did not go away");
+        // Keys is unplugged; Pad, switched off, goes away too.
+        m.set_port_names(Vec::new());
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        assert!(m.take_news().is_empty(), "said once");
+        m.rescan();
+        assert!(m.take_news().is_empty(), "still gone is not news");
+        // Pad comes back switched off: nothing to say. Keys comes back: back.
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        // Gone and back again between two looks: the last thing that happened is the news.
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        // A new device that was never there before is not "back".
+        m.set_port_names(names(&["Pad", "Drums"]));
+        m.rescan();
+        assert!(m.take_news().is_empty());
     }
 
     #[test]
