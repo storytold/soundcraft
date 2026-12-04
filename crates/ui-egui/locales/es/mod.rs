@@ -1828,6 +1828,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround: arrastra el disco · doble clic: centro frontal · Alt-arrastrar: divergencia"
         }
+        "Suspend All Groups" => "Suspender todos los grupos",
         "Sustain" => "Sustain",
         "Swing %" => "Swing %",
         "Sync Point" => "Punto de sincronización",

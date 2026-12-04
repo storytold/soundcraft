@@ -333,3 +333,31 @@ fn pro_tools_shift_keys_bypass_inserts_and_mute_sends() {
         assert_eq!(after_dyn[0], after_eq[0], "{os:?}: Shift+C leaves the EQ");
     }
 }
+
+/// #1991: Cmd+Shift+G (Ctrl+Shift+G off macOS) suspends every group, and a second press brings back the ones
+/// that were active.
+#[test]
+fn cmd_shift_g_suspends_all_groups_and_a_second_press_resumes_them() {
+    let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    for (os, cmd) in [(OperatingSystem::Mac, mac_cmd), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let drums = app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        app.run("track.group", json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        app.run("track.group", json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        app.run("track.group_toggle", json!({"group": drums})).unwrap();
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.set_os(os);
+        for _ in 0..3 {
+            type_in_app(&ctx, &mut app, &[]);
+        }
+        let active = |app: &SoundApp| app.engine.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&app), [false, true, true], "{os:?}");
+        let chord = Modifiers { shift: true, ..cmd };
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, false, false], "{os:?}: {}", app.ui.status);
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, true, true], "{os:?}: {}", app.ui.status);
+    }
+}
