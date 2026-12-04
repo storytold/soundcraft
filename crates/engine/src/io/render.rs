@@ -19,7 +19,11 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
         return Err(crate::cmd::bad(cmd, format!("selection is too long to consolidate on `{}` (at most {secs:.0} s)", tr.name)));
     }
     let r = Range::new(start, start + len);
+    let reads = soundcraft_mix::read_failures(s);
     let audio = soundcraft_mix::render_clips(s, t, r);
+    if soundcraft_mix::read_failures(s) > reads {
+        return Err(EngineError::Io(format!("{}: a streamed source could not be read", tr.name)));
+    }
     if audio.iter().any(|ch| ch.len() as i64 != len) {
         return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
     }
