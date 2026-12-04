@@ -653,7 +653,9 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
             painter.line_segment([pos2(roll.min.x, y + row_h), pos2(roll.max.x, y + row_h)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
         }
     }
-    // Grid: the lines on screen only.
+    // Grid: the lines on screen only, clipped to the roll. Scrolled along the clip, the first line is the
+    // grid step at or before `left_tick`, left of the roll's edge, and must not cross the keys.
+    let painter = painter.with_clip_rect(roll);
     let step = grid_stride(grid_ticks, px_per_tick);
     let last = (left_tick + f64::from(roll.width()) / f64::from(px_per_tick.max(f32::MIN_POSITIVE))).ceil().min(len_ticks as f64) as i64;
     let mut tick = (left_tick.max(0.0) as i64 / step) * step;
