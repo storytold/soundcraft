@@ -783,6 +783,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Start to Insertion" => "Do início até o ponto de inserção",
         "Step Input..." => "Entrada passo a passo...",
         "Stretch..." => "Alongar...",
+        "Room Tone" => "Som ambiente",
+        "Set Room Tone" => "Definir som ambiente",
+        "Fill Gaps with Room Tone" => "Preencher lacunas com som ambiente",
+        "Clear Room Tone" => "Limpar som ambiente",
         "Strip Silence" => "Remover silêncio",
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
@@ -2072,8 +2076,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} canais",
         "{b}-bit" => "{b} bits",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}s",
@@ -2122,6 +2126,7 @@ error_templates! {
     "internal error in `{c}`: {why}" => "erro interno em `{c}`: {why}",
     "stop recording first" => "pare a gravação primeiro",
     "journal entry cap" => "limite de entradas do diário atingido",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "O arquivo MIDI excede um dos limites: {events} eventos, {tracks} pistas ou {bytes} bytes de dados SysEx",
     "MIDI file: more than {n} meter changes" => "arquivo MIDI: mais de {n} mudanças de compasso",
     "MIDI file: more than {n} tempo changes" => "arquivo MIDI: mais de {n} mudanças de andamento",
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",

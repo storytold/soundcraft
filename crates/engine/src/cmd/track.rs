@@ -295,7 +295,23 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
     };
     let name = str_param(p, "name").map(str::to_string);
     let ticks = str_param(p, "timebase").map(|t| t == "ticks");
-    let instrument = str_param(p, "instrument").map(str::to_string);
+    // A missing instrument asks for the default; an explicit value must be a string plugin id,
+    // even before a non-instrument row ignores it, so a number is not silently treated as absent.
+    let instrument = match p.get("instrument") {
+        None => None,
+        Some(value) => {
+            let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
+            if kind == TrackKind::Instrument {
+                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", format!("unknown plugin `{id}`")))?;
+                if !info.is_instrument {
+                    return Err(bad("track.new", format!("`{id}` is not an instrument")));
+                }
+                Some(info.id.to_string())
+            } else {
+                None
+            }
+        }
+    };
     let s = e.session_mut();
     let mut ids = Vec::new();
     for _ in 0..count {
@@ -1280,5 +1296,31 @@ mod tests {
         assert_eq!(vca(&e), None);
         assert!(e.undo());
         assert_eq!(vca(&e), Some(master.0));
+    }
+
+    #[test]
+    fn new_instrument_track_validates_the_instrument_id() {
+        let mut e = Engine::default();
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": "no.such.plugin"})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": "eq_7band"})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // An explicit non-string is malformed, not a request for the default.
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": 42})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // In a batch, a malformed second row rolls the first row back too.
+        let batch = json!({"rows": [
+            {"kind": "instrument", "instrument": "drum_synth"},
+            {"kind": "instrument", "instrument": 42},
+        ]});
+        assert!(e.execute("track.new", &batch).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // Omitted still asks for the default instrument.
+        let r = e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let id = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "subtractive_synth");
+        let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
+        let id = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
     }
 }
