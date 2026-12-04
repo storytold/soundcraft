@@ -2480,6 +2480,32 @@ fn a_pass_begun_while_playing_keeps_the_order_of_what_it_wrote_before_its_start_
 }
 
 #[test]
+fn what_the_end_of_a_pass_takes_in_does_not_go_before_what_the_callback_wrote_first() {
+    // No output latency reported (WASAPI, the silent clock).
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // The callback that renders from 1024 reads a key less than a frame old; its release comes
+    // before the callback reads the command that ends the pass, and is taken in by the capture
+    // that ends it.
+    feed.receive(0, &[0x90, 60, 100]);
+    let (f, tx2) = (Arc::clone(&feed), tx.clone());
+    st.before_commands = Some(Box::new(move || {
+        f.receive(0, &[0x80, 60, 0]);
+        let pass = f.end_pass();
+        let _ = tx2.send(Cmd::Recording(false, pass));
+    }));
+    st.fill(&mut out, 2);
+    st.before_commands = None;
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1023), (0x80, 1023)], "{rec:?}");
+}
+
+#[test]
 fn a_pass_moved_back_places_what_follows_where_it_was_heard_after_the_move() {
     let (mut st, tx, feed, ..) = keyboard_session();
     let mut out = vec![0.0f32; 2048];
