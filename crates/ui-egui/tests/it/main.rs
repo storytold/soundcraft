@@ -50,6 +50,7 @@ mod sampler_window;
 mod save_as_replace;
 mod save_changes;
 mod scroll_into_view;
+mod send_fine_adjustment;
 mod send_window;
 mod session_view_focus;
 mod shared_controls;
