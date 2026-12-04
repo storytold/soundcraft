@@ -149,6 +149,10 @@ pub(crate) struct AudioState {
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
+    /// The record pass records MIDI only ([`soundcraft_mix::MixEngine::midi_only`]).
+    midi_only: bool,
+    /// [`Cmd::MidiOnlyPass`] came: the next pass that starts is MIDI only.
+    next_midi_only: bool,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -243,6 +247,8 @@ impl AudioState {
             device_rate,
             input: None,
             recording: false,
+            midi_only: false,
+            next_midi_only: false,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -263,11 +269,31 @@ impl AudioState {
         }
     }
 
+    /// Recording on or off (see [`Cmd::Recording`]).
+    fn set_recording(&mut self, r: bool, pass: u64) {
+        self.recording = r;
+        // Only the pass `MidiOnlyPass` announced is MIDI only.
+        self.midi_only = r && std::mem::take(&mut self.next_midi_only);
+        self.midi_wraps = 0;
+        self.midi_stopped = None;
+        // The pass has begun here: its start is no longer waited for.
+        if r && let Some(feed) = &self.midi {
+            self.midi_started = self.playing && feed.begin_pending();
+            feed.pass_begun();
+        }
+        // The UI thread waits for this pass before it builds the clips. It is told once the
+        // callback has also taken what arrived since it last looked at the MIDI queue (see `fill`).
+        if !r && pass != 0 {
+            self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
+        }
+    }
+
     fn drain(&mut self) {
         let mut changed = false;
         while let Ok(c) = self.rx.try_recv() {
             match c {
                 Cmd::Input(r) => self.input = Some(r),
+                Cmd::MidiOnlyPass => self.next_midi_only = true,
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -287,22 +313,22 @@ impl AudioState {
                     }
                     self.forget_meters();
                 }
-                Cmd::Recording(r, pass) => {
-                    self.recording = r;
-                    self.midi_wraps = 0;
-                    self.midi_stopped = None;
-                    // The pass has begun here: its start is no longer waited for.
-                    if r && let Some(feed) = &self.midi {
-                        self.midi_started = self.playing && feed.begin_pending();
-                        feed.pass_begun();
+                Cmd::RecordingInLine(at) => {
+                    // In the callback recording starts in: no wrap can fall between the two.
+                    // The UI punched in at the playhead it last read, `at`. If the loop went
+                    // round since, the playhead moves on by those rounds, to where it would be
+                    // had the loop not gone round: the take is laid out in a line from `at`.
+                    if let Some(l) = self.looped
+                        && (l.start..=l.end).contains(&at)
+                        && (l.start..at).contains(&self.pos)
+                    {
+                        let len = l.len().max(1);
+                        self.pos = self.pos.saturating_add((at - self.pos).saturating_add(len - 1) / len * len);
                     }
-                    // The UI thread waits for this pass before it builds the clips. It is told
-                    // once the callback has also taken what arrived since it last looked at the
-                    // MIDI queue (see `fill`).
-                    if !r && pass != 0 {
-                        self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
-                    }
+                    self.looped = None;
+                    self.set_recording(true, 0);
                 }
+                Cmd::Recording(r, pass) => self.set_recording(r, pass),
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -656,6 +682,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.midi_only = self.midi_only;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;

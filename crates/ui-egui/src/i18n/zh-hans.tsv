@@ -1423,3 +1423,8 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# Options › Punch Recording (QuickPunch) and Record during playback.
+	Punch Recording	穿插录音
+	Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.	穿插录音已关闭：播放中按录音不会穿插录入音频轨道。请打开“选项 › 穿插录音”，或从选区开始录音。
+	Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.	穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。
