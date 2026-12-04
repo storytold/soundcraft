@@ -2264,6 +2264,29 @@ fn a_loop_pass_moved_back_stops_where_it_was_heard_after_the_move() {
 }
 
 #[test]
+fn a_loop_pass_moved_while_a_round_is_owed_records_what_follows_from_the_new_place() {
+    let (mut st, tx, feed) = latent_keyboard_session(1_440);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..5 {
+        st.fill(&mut out, 2);
+    }
+    // The render is at 1024 of the second round, which the player has not heard yet: that round
+    // is owed. The playhead moves to 100, and a key comes a callback later, within the first
+    // output latency after the move.
+    tx.send(Cmd::Locate(100)).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    // Nothing of the round owed before the move: the key is at the new place, and no mark of a
+    // round is in the take.
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 100)], "{rec:?}");
+}
+
+#[test]
 fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_rounds() {
     // Playback starts at 2048, inside the loop 0..4096; Record comes in the second round.
     let (mut st, tx, feed) = latent_keyboard_session(480);
