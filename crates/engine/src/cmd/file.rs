@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, tracks?: [..] (default all), track?: id|name, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
             let r = if r.is_empty() { soundcraft_time::Range::new(0, e.session().content_end().max(1)) } else { r };
@@ -109,7 +109,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 _ => craft_audio::BitDepth::Int24,
             };
             let fold = fold_down_param(p, "file.bounce_stems")?;
-            let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
+            if p.get("tracks").is_some_and(|tracks| !tracks.is_array()) {
+                return Err(bad("file.bounce_stems", "`tracks` must be an array of track ids or names"));
+            }
+            let only = if p.get("tracks").is_some() || p.get("track").is_some() {
+                let tracks = tracks_param(e, "file.bounce_stems", p)?;
+                if tracks.is_empty() {
+                    return Err(bad("file.bounce_stems", "`tracks` must name at least one track"));
+                }
+                Some(tracks)
+            } else {
+                None
+            };
+            let files = crate::io::bounce_stems_with(
+                e,
+                &dir,
+                r,
+                &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)),
+                fold,
+                only.as_deref(),
+            )?;
             Ok(json!({"files": files}))
         }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?}", always, |e, p| {

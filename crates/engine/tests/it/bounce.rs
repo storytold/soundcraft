@@ -67,6 +67,32 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
+fn stem_bounces_can_be_limited_to_the_requested_tracks() {
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        e.execute("track.new", &serde_json::json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    let dir = scratch("bounce-stem-tracks");
+    let result = e
+        .execute("file.bounce_stems", &serde_json::json!({"dir": dir, "tracks": ["Alpha", "Beta"], "start": 0, "end": 32, "dither": false}))
+        .unwrap();
+    let files: Vec<&str> = result["files"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.iter().any(|path| path.contains("Alpha")), "{files:?}");
+    assert!(files.iter().any(|path| path.contains("Beta")), "{files:?}");
+    assert!(!files.iter().any(|path| path.contains("Gamma")), "{files:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let mut lengths = Vec::new();
+    for path in files {
+        let (_, audio) = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap();
+        assert!(audio.frames() > 0, "{path}");
+        lengths.push(audio.frames());
+    }
+    assert!(lengths.windows(2).all(|pair| pair[0] == pair[1]), "stems do not share a timeline length: {lengths:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
