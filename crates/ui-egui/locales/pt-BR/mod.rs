@@ -2093,6 +2093,41 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " {n} dos arquivos são usados por {users}",
         " The file stays on disk." => " O arquivo permanece no disco.",
         " The files stay on disk." => " Os arquivos permanecem no disco.",
+        "WASAPI mode" => "Modo WASAPI",
+        "Shared" => "Compartilhado",
+        "Exclusive" => "Exclusivo",
+        "unknown" => "desconhecido",
+        "No audio output: {e}" => "Sem saída de áudio: {e}",
+        "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in." => {
+            "Exclusivo: só o SoundCraft usa o dispositivo, no formato dele (todos os canais, na taxa da sessão quando o dispositivo a aceita); enquanto isso, outros aplicativos não podem usá-lo. A latência depende do driver. Compartilhado: outros aplicativos continuam usando o dispositivo, no formato em que o Windows faz a mixagem."
+        }
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s) in Shared mode. Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
+            "“{track}” grava {inputs}, mas “{device}” tem {n} canal(is) de entrada no modo Compartilhado. Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."
+        }
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s)." => {
+            "“{track}” grava {inputs}, mas “{device}” tem {n} canal(is) de entrada."
+        }
+        "Nothing was recorded: “{device}” delivered no input during the pass. Check the device, then use Reconnect audio device in Setup › Playback Engine." => {
+            "Nada foi gravado: “{device}” não entregou entrada durante a passagem. Verifique o dispositivo e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
+        "{status}, but {inputs} received only digital silence: Windows' shared format ({mix}) differs from the device format of “{device}” ({format}). Choose Exclusive mode in Setup › Playback Engine, or set the device's format in Windows sound settings." => {
+            "{status}, mas {inputs} recebeu(ram) apenas silêncio digital: o formato compartilhado do Windows ({mix}) difere do formato do dispositivo “{device}” ({format}). Escolha o modo Exclusivo em Configurar › Mecanismo de reprodução, ou defina o formato do dispositivo nas configurações de som do Windows."
+        }
+        "“{device}” did not play at {slow} samples in Exclusive mode; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel)." => {
+            "“{device}” não tocou com {slow} amostras no modo Exclusivo; agora funciona com {running} amostras. Para usar um buffer menor, reduza o buffer da própria interface (no painel de controle dela)."
+        }
+        "“{device}” does not play in Exclusive mode, even at {running} samples. Lower the interface's own buffer (its control panel), or choose Shared mode." => {
+            "“{device}” não toca no modo Exclusivo, nem com {running} amostras. Reduza o buffer da própria interface (no painel de controle dela) ou escolha o modo Compartilhado."
+        }
+        "“{device}” plays only every {ms} ms in Exclusive mode and does not keep up even at {running} samples: the output may not play. Lower the interface's own buffer (its control panel), or choose Shared mode." => {
+            "“{device}” só toca a cada {ms} ms no modo Exclusivo e não acompanha nem com {running} amostras: a saída pode não tocar. Reduza o buffer da própria interface (no painel de controle dela) ou escolha o modo Compartilhado."
+        }
+        "“{device}” plays only every {ms} ms in Exclusive mode, so {slow} samples could not keep up; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel)." => {
+            "“{device}” só toca a cada {ms} ms no modo Exclusivo, então {slow} amostras não acompanharam; agora funciona com {running} amostras. Para usar um buffer menor, reduza o buffer da própria interface (no painel de controle dela)."
+        }
+        "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode." => {
+            "O formato compartilhado do Windows ({mix}) difere do formato do dispositivo ({format}): o modo Compartilhado pode gravar apenas silêncio digital. Escolha o modo Exclusivo."
+        }
         _ => return error_translation(source),
     })
 }

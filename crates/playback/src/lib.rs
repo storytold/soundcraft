@@ -55,6 +55,8 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod callback;
 mod stream;
+#[cfg(windows)]
+mod wasapi;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
 #[cfg(test)]
@@ -175,10 +177,7 @@ pub struct Player {
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
     side: Mutex<Side>,
-    #[cfg(not(target_arch = "wasm32"))]
-    _stream: Option<cpal::Stream>,
-    #[cfg(target_arch = "wasm32")]
-    _stream: Option<cpal::Stream>,
+    _stream: Option<OutputStream>,
     pub device_name: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
@@ -191,6 +190,71 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// On WASAPI, the mode the output opened in; `None` on other systems.
+    pub wasapi_mode: Option<devices::WasapiMode>,
+    /// Why the chosen device did not open, when the reason should reach the user (an exclusive
+    /// open the device refused); the player then runs the silent clock.
+    pub open_error: Option<String>,
+    /// WASAPI Exclusive: the output did not keep up at the period it first opened at and runs at
+    /// a larger one (#1963); the status says so.
+    pub exclusive_pace: Option<PaceNote>,
+}
+
+/// A WASAPI Exclusive output that did not keep up at the buffer it first opened at, and what it
+/// runs at instead (#1963; `soundcraft_wasapi_host::PaceNote` on Windows): the driver signalled
+/// only every `event_interval_hns`, so its frames (and the device position) went out at `ratio` × the rate and the
+/// output did not play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceNote {
+    /// The buffer (frames) that did not keep up.
+    pub slow_frames: u32,
+    /// The mean time between the driver's events there, in 100 ns units (0: no event came).
+    pub event_interval_hns: u64,
+    /// How fast the frames went out there, as a share of the rate.
+    pub ratio: f64,
+    /// The buffer (frames) the output runs at now.
+    pub running: u32,
+    /// Whether it keeps up at `running` (false: no larger period was left to try).
+    pub keeps_up: bool,
+}
+
+impl PaceNote {
+    /// The time between the driver's events in milliseconds, to 0.1 ms.
+    pub fn event_interval_ms(&self) -> f64 {
+        (self.event_interval_hns as f64 / 1_000.0).round() / 10.0
+    }
+}
+
+/// The open output stream; dropping it closes the stream.
+enum OutputStream {
+    Cpal {
+        _stream: cpal::Stream,
+    },
+    #[cfg(windows)]
+    Exclusive {
+        _stream: soundcraft_wasapi_host::Stream,
+    },
+}
+
+impl OutputStream {
+    /// Render passes the WASAPI Exclusive stream skipped because `GetBuffer` had no packet
+    /// (`AUDCLNT_E_BUFFER_ERROR`), counted afresh from here when `take`; 0 for other streams.
+    fn skipped_passes(&self, take: bool) -> u64 {
+        match self {
+            OutputStream::Cpal { .. } => {
+                let _ = take;
+                0
+            }
+            #[cfg(windows)]
+            OutputStream::Exclusive { _stream: s } => {
+                if take {
+                    s.take_buffer_errors()
+                } else {
+                    s.buffer_errors()
+                }
+            }
+        }
+    }
 }
 
 impl Player {
@@ -224,15 +288,20 @@ impl Player {
 
     /// How the realtime path has kept up since the output opened or the last
     /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
-    /// worst callback load.
+    /// worst callback load. A WASAPI Exclusive render pass skipped because the device had no
+    /// buffer for it counts as an underrun.
     pub fn health(&self) -> AudioHealth {
-        self.fault.health()
+        let mut h = self.fault.health();
+        h.xruns += self._stream.as_ref().map_or(0, |s| s.skipped_passes(false));
+        h
     }
 
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
-        self.fault.take_health()
+        let mut h = self.fault.take_health();
+        h.xruns += self._stream.as_ref().map_or(0, |s| s.skipped_passes(true));
+        h
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
@@ -257,6 +326,13 @@ impl Player {
             side.gone_tracks(&session);
             Mutex::new(side)
         };
+        #[cfg(windows)]
+        {
+            let host = devices::host(cfg);
+            if devices::exclusive_applies(cfg.wasapi_mode, host.id().name()) {
+                return wasapi::open_player(&host, shared, &session, cfg, new_side);
+            }
+        }
         match open_device(want, want_ch, cfg) {
             Ok((device, config, format, name, buffer_range)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
@@ -296,6 +372,10 @@ impl Player {
                             buffer.map_or("default".to_string(), |n| n.to_string()),
                             running.map_or(String::new(), |n| format!(" (runs at {n})"))
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let wasapi_mode = devices::host(cfg).id().name().eq_ignore_ascii_case("WASAPI").then_some(devices::WasapiMode::Shared);
+                        #[cfg(target_arch = "wasm32")]
+                        let wasapi_mode = None;
                         Player {
                             shared,
                             fault,
@@ -303,7 +383,7 @@ impl Player {
                             watch: Mutex::new(None),
                             tx,
                             side: new_side(grx),
-                            _stream: Some(stream),
+                            _stream: Some(OutputStream::Cpal { _stream: stream }),
                             device_name: name,
                             device_rate: rate,
                             device_channels: config.channels,
@@ -311,6 +391,9 @@ impl Player {
                             device_buffer_range: buffer_range,
                             device_buffer_running: running,
                             silent: false,
+                            wasapi_mode,
+                            open_error: None,
+                            exclusive_pace: None,
                         }
                     }
                     None => {
@@ -390,6 +473,9 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            wasapi_mode: None,
+            open_error: None,
+            exclusive_pace: None,
         }
     }
 
@@ -415,6 +501,9 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            wasapi_mode: None,
+            open_error: None,
+            exclusive_pace: None,
         }
     }
 

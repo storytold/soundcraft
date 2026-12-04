@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-28 · **Change:** minor (G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-30 · **Change:** minor (G-01: WASAPI Exclusive mode for input and output, and a WASAPI pass of digital silence or of no input is no longer reported as success, #1942; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -66,6 +66,24 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
+- **Done (2026-11-30, #1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
+  before) or Exclusive, as in Pro Tools (Reference Guide 2026.11, p. 114–115); also
+  `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
+  `IAudioClient` in exclusive mode, the input with the most channels the driver takes (12, 10, 8,
+  6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
+  and the output with the fewest that hold the main output (stereo: 2), as the shared output, the
+  session's rate where the device takes it, event-driven at the Playback Engine's buffer size as
+  the period (raised to the device's minimum period, or to the next period the driver takes; the
+  buffer it runs at is reported, and the input asks for the output's), as Pro Tools ties latency
+  to H/W Buffer Size (p. 117, p. 784) (`soundcraft-wasapi-host`); an output whose driver signals
+  only at its own larger buffer (it then does not play) is reopened at a period that covers it,
+  and the status says so (#1963); a refused open says why and never
+  falls back to shared mode, and a chosen device that is missing is not replaced by the default
+  (the status names it). A WASAPI pass that delivers no frames, or in Shared mode exact digital
+  silence while the endpoint's device format and Windows' mix format differ, is reported as such
+  instead of plain success; a track whose input lies beyond the open input's channels is refused
+  instead of recording another channel. The control method `audio.health` reports the input.
+  Hardware runs: see the PR.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
@@ -271,6 +289,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-30 | minor | G-01: WASAPI mode (Shared, Exclusive) in the Playback Engine and `ui.audio_device`; Exclusive opens the input with the most channels the driver takes and the output as wide as the main output, at the Playback Engine's buffer size as the period; silent WASAPI passes and inputs beyond the open input are reported, not recorded as success (#1942); estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |

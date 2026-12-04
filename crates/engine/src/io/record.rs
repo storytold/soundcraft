@@ -272,9 +272,13 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 2");
         let gtr = armed(&mut e, "Gtr", "stereo", "In 3-4");
         write_take(&dir.join("Audio Files/Vox_01.wav"), 10);
-        let plan = plan_takes(&e, &dir, 4);
+        let plan = plan_takes(&e, &dir, 4).unwrap();
         assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
-        assert_eq!(plan_takes(&e, &dir, 2)[1].1, vec![0, 1]);
+        // In 3-4 on a 2-channel input is refused: it never records In 1-2 again (#1942).
+        let refused = plan_takes(&e, &dir, 2).unwrap_err();
+        assert_eq!((refused.track.as_str(), refused.missing, refused.available), ("Gtr", vec![2, 3], 2));
+        let mono = plan_takes(&e, &dir, 3).unwrap_err();
+        assert_eq!(mono.missing, vec![3], "only the channel beyond the input");
 
         let session = dir.join("Song.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();

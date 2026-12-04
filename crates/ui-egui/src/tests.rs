@@ -115,6 +115,39 @@ fn record_with_nothing_armed_says_what_to_do() {
     assert_eq!(app.record_hint(), None, "arming a track answers the hint");
 }
 
+/// When the input refuses to open (here an endpoint that does not allow exclusive mode, as the
+/// WASAPI host reports it), Record says that reason, not "no audio input device" (#1942 hands-on).
+#[test]
+fn record_gives_the_reason_the_input_did_not_open() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    app.run("mix.record_arm", json!({})).unwrap();
+    let why = "“Microphone (Model 12)” does not allow exclusive mode. Turn on “Allow applications to take exclusive control of this device” in its Advanced properties in Windows sound settings, or choose Shared mode.";
+    app.input_opened(Err(why.into()));
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(!app.engine.transport.recording);
+    let status = &app.ui.status;
+    assert!(status.starts_with("Cannot record: ") && status.contains(why), "{status}");
+}
+
+/// The input of an interface goes first and stops the recording; its output follows 0.7 s later.
+/// The status still says the take is kept and names both sides; a later loss gets its own message.
+#[test]
+fn an_output_lost_just_after_the_input_keeps_the_recording_message() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let (input, output) = ("“Microphone (Model 12)” is unavailable", "“Speakers (Model 12)” is unavailable");
+    app.device_lost(input, "Reconnect it.", true, "Audio input: …".into());
+    app.uptime += 0.7;
+    app.device_lost(output, "Check the audio device.", false, "Audio output: …".into());
+    let status = app.ui.status.clone();
+    assert!(status.starts_with("Recording stopped: ") && status.contains("The take is kept up to there"), "{status}");
+    assert!(status.contains(input) && status.contains(output), "{status}");
+    app.uptime += 10.0;
+    app.device_lost(output, "Check the audio device.", false, "Audio output: later".into());
+    assert_eq!(app.ui.status, "Audio output: later");
+}
+
 #[test]
 fn a_hidden_window_still_autosaves() {
     let dir = std::env::temp_dir().join(format!("soundcraft-hidden-autosave-{}", std::process::id()));

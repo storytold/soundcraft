@@ -6159,6 +6159,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-wasapi-host",
 ]
 
 [[package]]
@@ -6231,6 +6232,14 @@ dependencies = [
  "vst3",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "soundcraft-wasapi-host"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "windows",
 ]
 
 [[package]]

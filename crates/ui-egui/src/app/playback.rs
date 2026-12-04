@@ -1,4 +1,4 @@
-use super::audio::{age_meters, feed_meter};
+use super::audio::{age_meters, feed_meter, missing_input_text};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 
@@ -195,8 +195,12 @@ impl SoundApp {
             None if self.engine.path.is_some() => std::path::PathBuf::new(),
             None => self.fallback_take_dir()?,
         };
-        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
+        let Some(r) = &mut self.recorder else {
+            // Why the input is not open, when it was tried: the host's reason, not just "no device".
+            return Err(self.input_error.clone().unwrap_or_else(|| crate::localization::text("no audio input device").into()));
+        };
+        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels)
+            .map_err(|m| missing_input_text(&m, &r.device_name, &r.input))?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
@@ -295,6 +299,30 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        // A WASAPI pass that delivered nothing, or digital silence while the device and mix
+        // formats differ, is not plain success (#1942); takes of digital silence are kept.
+        if let Some(r) = &self.recorder
+            && let Some(w) = r.last_pass().and_then(|pass| soundcraft_playback::record::pass_warning(&r.input, pass))
+        {
+            log::warn!("recording: {w:?} on “{}” (input {:?})", r.device_name, r.input);
+            self.ui.status = super::audio::pass_warning_text(&self.ui.status, &w, &r.device_name, &r.input);
+        }
+        // In exclusive mode exact zeros are inputs with nothing connected, or a source switched
+        // off: no warning, only a note in the log of which inputs they were.
+        if let Some(r) = &self.recorder
+            && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)
+            && let Some(pass) = r.last_pass()
+        {
+            let silent = soundcraft_playback::record::silent_inputs(pass);
+            if !silent.is_empty() {
+                let names: Vec<String> = silent.iter().map(|i| format!("In {}", i + 1)).collect();
+                log::info!(
+                    "recording: {} on “{}” recorded only digital silence (WASAPI exclusive: nothing connected, or the source is off)",
+                    names.join(", "),
+                    r.device_name
+                );
+            }
+        }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
@@ -430,7 +458,7 @@ impl SoundApp {
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
-                    self.recorder_failed = false;
+                    self.input_error = None;
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();

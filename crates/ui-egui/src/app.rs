@@ -31,7 +31,7 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
-        SoundApp {
+        let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
@@ -40,7 +40,8 @@ impl SoundApp {
             recorder: None,
             record_start: 0,
             punch: None,
-            recorder_failed: false,
+            input_error: None,
+            record_loss: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -137,6 +138,24 @@ impl SoundApp {
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
             synthetic_applied_batches: 0,
+        };
+        app.note_output();
+        app
+    }
+
+    /// Take the saved preferences at launch (they replace the UI state, the status line included),
+    /// then say again what the output opened at launch needs said ([`SoundApp::note_output`]).
+    pub fn set_preferences(&mut self, prefs: UiState) {
+        self.ui = prefs;
+        self.note_output();
+    }
+
+    /// The output opened at launch: say why it did not open, or that it runs at a larger buffer
+    /// (#1963), as a later reopen does.
+    fn note_output(&mut self) {
+        if let Some(player) = self.player.take() {
+            self.note_open_error(&player);
+            self.player = Some(player);
         }
     }
 
@@ -228,7 +247,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
-        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        if self.recorder.is_none() && self.input_error.is_none() && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.

@@ -19,6 +19,10 @@ serde.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal.workspace = true
 
+# WASAPI exclusive mode (cpal opens shared mode only).
+[target.'cfg(windows)'.dependencies]
+soundcraft-wasapi-host.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
 

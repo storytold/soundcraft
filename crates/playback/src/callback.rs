@@ -32,7 +32,8 @@ pub(crate) struct Fault {
 pub struct AudioHealth {
     /// Device callbacks (none for the silent clock).
     pub callbacks: u64,
-    /// Underruns (dropouts) the device reported.
+    /// Underruns (dropouts) the device reported; in WASAPI Exclusive mode also render passes
+    /// skipped because the device had no buffer for them (`AUDCLNT_E_BUFFER_ERROR`).
     pub xruns: u64,
     /// Callbacks that overran their buffer period. Not every one is an audible gap, and the
     /// device may report the same overrun as an xrun too (CoreAudio does).
@@ -127,6 +128,22 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
         fault.failed.store(true, Ordering::Relaxed);
         shared.playing.store(false, Ordering::Relaxed);
         out.fill(0.0);
+    }
+}
+
+/// The exclusive output's render callback: each packet the device asks for is filled with the
+/// mix at the packet's own length (the period the stream runs at, whatever buffer was chosen),
+/// guarded like the other outputs, and counted in `fault`'s health at that length. The stream
+/// hands it the packet and the channels the stream opened with.
+#[cfg(any(windows, test))]
+pub(crate) fn render_callback(mut state: AudioState, fault: Arc<Fault>, rate: f64) -> impl FnMut(&mut [f32], usize) {
+    let shared = Arc::clone(&state.shared);
+    move |out: &mut [f32], channels: usize| {
+        crate::mark_audio_thread();
+        let started = std::time::Instant::now();
+        let channels = channels.max(1);
+        guarded_block(&fault, &shared, out, |d| state.fill(d, channels));
+        fault.note_callback(started.elapsed(), out.len() / channels, rate);
     }
 }
 

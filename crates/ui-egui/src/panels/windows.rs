@@ -494,7 +494,41 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     combo.response.accessible_name(crate::localization::text(name));
 }
 
+/// The help under the WASAPI mode choice: the trade-off between the two modes.
+pub(crate) const WASAPI_MODE_HELP: &str = "Exclusive: SoundCraft alone uses the device, at its own format (every channel, the session's rate where the device takes it); other applications can't use it meanwhile. Latency depends on the driver. Shared: other applications keep using the device, at the format Windows mixes in.";
+
+/// WASAPI mode picker (Shared, Exclusive), labelled, with the trade-off as its hover text.
+fn wasapi_mode_combo(ui: &mut egui::Ui, value: &mut soundcraft_playback::devices::WasapiMode) {
+    use soundcraft_playback::devices::WasapiMode;
+    let label = ui.label(crate::localization::text("WASAPI mode"));
+    let name = |m: WasapiMode| {
+        crate::localization::text(match m {
+            WasapiMode::Shared => "Shared",
+            WasapiMode::Exclusive => "Exclusive",
+        })
+    };
+    let combo = egui::ComboBox::from_id_salt("pe-wasapi-mode").width(300.0).selected_text(name(*value)).show_ui(ui, |ui| {
+        for m in [WasapiMode::Shared, WasapiMode::Exclusive] {
+            ui.selectable_value(value, m, name(m));
+        }
+    });
+    combo.response.labelled_by(label.id).on_hover_text(crate::localization::text(WASAPI_MODE_HELP));
+}
+
 /// Optional-number picker with a Device default entry and a unit, labelled for accessibility.
+/// The buffer sizes the Playback Engine offers: the standard sizes inside the range the output
+/// device reports (all of them when it reports none). A WASAPI device's range comes from shared
+/// mode (the engine's 10 ms period at each rate, 80–3840 frames, #1860), which leaves out 32 and
+/// 64; in Exclusive mode the buffer is the device period itself, so every standard size is
+/// offered: one below the device's minimum period opens at the minimum, and the window then says
+/// the size the device runs at.
+pub(crate) fn buffer_choices(out: Option<&DeviceInfo>, wasapi_exclusive: bool) -> Vec<u32> {
+    match out {
+        Some(d) if !wasapi_exclusive => d.buffer_sizes(),
+        _ => soundcraft_playback::devices::STANDARD_BUFFERS.to_vec(),
+    }
+}
+
 fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>, options: &[u32], unit: &str) {
     let shown = value.map_or_else(
         || crate::localization::text("Device default").to_string(),
@@ -661,6 +695,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             system.response.labelled_by(system_label.id);
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
+            if sys.is_some_and(|s| s.name.eq_ignore_ascii_case("WASAPI")) {
+                wasapi_mode_combo(ui, &mut draft.wasapi_mode);
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Output device"));
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
             ui.end_row();
@@ -674,7 +712,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Buffer size"));
             // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
             // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+            let exclusive = sys.is_some_and(|s| s.name.eq_ignore_ascii_case("WASAPI"))
+                && draft.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive;
+            let buffers = buffer_choices(out, exclusive);
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });
@@ -726,6 +766,19 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            if let Some(r) = app.recorder.as_ref().filter(|r| r.input.formats_differ && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Shared)) {
+                ui.label("");
+                let unknown = crate::localization::text("unknown").to_string();
+                ui.label(
+                    egui::RichText::new(crate::localized_format!(
+                        "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode.",
+                        mix = r.input.mix_format.clone().unwrap_or_else(|| unknown.clone()),
+                        format = r.input.device_format.clone().unwrap_or(unknown)
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -772,10 +825,15 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
-/// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
-/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
+/// `{system?, output?, input?, sample_rate?, buffer_size?, wasapi_mode?}` (a `null` value means
+/// "default"; `wasapi_mode` is `shared`, the default, or `exclusive`) sets the choice and reopens
+/// the devices. Always returns the choice, the open device (with the driver's `buffer_range`, null
+/// when it reports none, `buffer_running`, the size the stream reports it runs at, its
+/// `wasapi_mode` on WASAPI, `open_error` when the chosen device refused to open, and
+/// `exclusive_pace` when an exclusive output runs at a larger buffer because it did not keep up,
+/// see `audio.health`), the open
+/// input (null until the first record or monitor) and a `buffer_note` when the device does not run
+/// at the chosen buffer size.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -795,14 +853,25 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
             changed = true;
         }
     }
+    if let Some(v) = p.get("wasapi_mode") {
+        cfg.wasapi_mode = match v {
+            Value::Null => soundcraft_playback::devices::WasapiMode::default(),
+            v => v
+                .as_str()
+                .and_then(soundcraft_playback::devices::WasapiMode::parse)
+                .ok_or("`wasapi_mode` must be \"shared\", \"exclusive\" or null")?,
+        };
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
     let device = app.player.as_ref().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "wasapi_mode": pl.wasapi_mode, "open_error": pl.open_error, "exclusive_pace": crate::control::pace_json(pl.exclusive_pace.as_ref())})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
+    let input = app.recorder.as_ref().map(crate::control::input_json);
+    let mut out = json!({"config": app.ui.audio, "device": device, "input": input, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
@@ -1064,5 +1133,31 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod buffer_choice_tests {
+    use super::buffer_choices;
+    use soundcraft_playback::devices::DeviceInfo;
+
+    /// A WASAPI device lists shared mode's range (10 ms at 8 kHz to 384 kHz: 80–3840 frames,
+    /// measured, #1860), which leaves out the small sizes; in Exclusive mode the buffer is the
+    /// period, so they are offered too.
+    #[test]
+    fn exclusive_mode_offers_buffers_below_the_shared_range() {
+        let shared_range = DeviceInfo {
+            name: "Speakers (Model 12)".into(),
+            is_default: true,
+            max_channels: 2,
+            sample_rates: vec![48_000],
+            buffer_min: Some(80),
+            buffer_max: Some(3840),
+        };
+        let shared = buffer_choices(Some(&shared_range), false);
+        assert!(!shared.contains(&64), "shared mode keeps the device's range: {shared:?}");
+        let exclusive = buffer_choices(Some(&shared_range), true);
+        assert!(exclusive.contains(&32) && exclusive.contains(&64), "{exclusive:?}");
+        assert!(shared.iter().all(|b| exclusive.contains(b)), "nothing shared offers is lost");
     }
 }

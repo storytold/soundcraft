@@ -86,7 +86,7 @@ mod tests {
         let gtr = new_track(&mut e, "stereo");
         e.execute("track.input", &json!({"tracks": [vox.0, gtr.0], "input": "none"})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [vox.0, gtr.0], "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, &dir, 30);
+        let plan = crate::io::plan_takes(&e, &dir, 30).unwrap();
         assert_eq!(
             plan.iter().map(|(t, inputs, _)| (*t, inputs.clone())).collect::<Vec<_>>(),
             vec![(vox, vec![NO_INPUT_CHANNEL]), (gtr, vec![NO_INPUT_CHANNEL; 2])]
