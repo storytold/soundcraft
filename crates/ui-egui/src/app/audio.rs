@@ -514,7 +514,7 @@ impl SoundApp {
             // A device that stopped providing audio and is now not even listed: still waited for
             // as one that stopped, with its status.
             if let Some((_, since, s)) = stopped {
-                self.show_device_problem(s.status.clone(), Side::Output);
+                self.show_device_problem(s.shown(), Side::Output);
                 let now = self.clock_now();
                 if let Some(away) = &mut self.awaiting {
                     away.next = now + retry_delay(s.tries);
@@ -693,8 +693,12 @@ impl SoundApp {
         self.settle_take_tail();
         let at = self.close_audio();
         self.run_without_device(at);
-        self.show_device_problem(s.status.clone(), Side::Output);
-        self.awaiting = Some(AwaitDevice { name, next: self.clock_now() + delay, since, probe: None, stopped: Some(s), cut: false });
+        // A Record press still waiting keeps saying so.
+        self.show_device_problem(s.shown(), Side::Output);
+        // Never before the interface just plugged in has had its moment (see `ARRIVAL_SETTLE`).
+        let now = self.clock_now();
+        let next = s.arrived.map_or(now + delay, |a| (now + delay).max(a + ARRIVAL_SETTLE));
+        self.awaiting = Some(AwaitDevice { name, next, since, probe: None, stopped: Some(s), cut: false });
     }
 
     /// While a chosen device is away (`wait_for_device`, `stop_and_watch`), look for it every
@@ -726,7 +730,11 @@ impl SoundApp {
                 s.quick = ARRIVAL_RETRIES.len();
                 s.arrived = Some(now);
             }
-            away.next = away.next.min(now + ARRIVAL_SETTLE);
+            // Not before then, however the lookup stood: one due while the interface was away
+            // (no lookup runs then) would otherwise run now, find the driver listed, and reopen
+            // it at once (Windows hands-on: "is listed: reopening it" 0.2 s after the arrival,
+            // a reopen that never ran).
+            away.next = now + ARRIVAL_SETTLE;
         }
         if let Some((since, base)) = check {
             let elapsed = now.saturating_duration_since(since);
@@ -787,7 +795,13 @@ impl SoundApp {
             return;
         }
         if let Some(probe) = away.probe.take_if(|p| p.is_finished()) {
-            if probe.join().unwrap_or(false) && !busy && absent.is_none() {
+            let listed = probe.join().unwrap_or(false);
+            // A lookup that ran across an arrival is not acted on: the device is looked for again
+            // once the interface just plugged in has had its moment (`away.next`).
+            if now < away.next {
+                return;
+            }
+            if listed && !busy && absent.is_none() {
                 log::info!("audio device “{}” is listed: reopening it", away.name);
                 self.reopen_devices(true);
                 return;
@@ -1229,14 +1243,15 @@ const RUN_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 /// ([`soundcraft_playback::record::SILENT_AFTER`]); this is for an input that does not call back.
 const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How soon after an audio endpoint arrives the device waited for is looked for: the driver of an
-/// interface just plugged in may need a moment before it opens. Windows hands-on, ASIO4ALL with a
-/// TASCAM Model 12 (the endpoint list is read every second, so an arrival is seen up to 1 s after
-/// the replug): the reopen 1 s after the arrival never ran, the one about 3 s after it did (back
-/// 4.1 s and 4.9 s after the replug), and a reopen about 3.4 s and 3.6 s after the replug ran the
-/// first time. 2 s puts the first reopen there; the quick reopens ([`ARRIVAL_RETRIES`]) stay for a
-/// slower machine.
-const ARRIVAL_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How soon after an audio endpoint arrives the device waited for is looked for, and the earliest
+/// it is reopened however it is found listed: the driver of an interface just plugged in may need
+/// a moment before it opens. Windows hands-on, ASIO4ALL with a TASCAM Model 12 (an arrival is seen
+/// up to 1 s after the replug, the endpoint list being read every second): a first reopen 0.2 s,
+/// 1 s and 2.3 s after the arrival never ran; every reopen 3.5 s or more after it ran (back about
+/// 4 s after it). A first reopen that does not run costs over 2 s (its check, [`RUN_CHECK`], and
+/// the quick reopen after it, [`ARRIVAL_RETRIES`]); waiting longer costs only the extra wait. So
+/// 3.5 s, where every reopen ran; the quick reopens stay for a slower machine.
+const ARRIVAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(3_500);
 
 /// How long after the devices were reopened for an endpoint arrival a first signal of the input is
 /// still the device back (see `SoundApp::watch_interface`): after it, a signal is the user's
@@ -3075,6 +3090,7 @@ mod device_return_tests {
         model12_unplugged(&mut app, true);
         app.awaiting.as_mut().unwrap().stopped.as_mut().unwrap().tries = 2;
         look_arrival(&mut app);
+        app.advance_test_clock(super::ARRIVAL_SETTLE);
         reopen_as_asio4all(&mut app, 15);
         feed(app.recorder.as_ref().unwrap(), false, 11);
         app.advance_test_clock(std::time::Duration::from_millis(1_200));
@@ -3401,7 +3417,7 @@ mod device_return_tests {
 
     /// Windows hands-on: after an arrival the reopen 1 s later never ran, and a Record pressed
     /// then was dropped when it did not. The first reopen after an arrival comes
-    /// [`super::ARRIVAL_SETTLE`] (2 s) after it, a Record pressed meanwhile does not move it
+    /// [`super::ARRIVAL_SETTLE`] after it, a Record pressed meanwhile does not move it
     /// earlier, and the press waits through the quick reopens that follow.
     #[test]
     fn after_an_arrival_the_first_reopen_waits_and_a_record_press_waits_with_it() {
@@ -3410,14 +3426,15 @@ mod device_return_tests {
         app.awaiting.as_mut().unwrap().stopped.as_mut().unwrap().tries = 2;
         let arrived = app.clock_now();
         look_arrival(&mut app);
-        app.advance_test_clock(std::time::Duration::from_millis(1_500));
+        let early = super::ARRIVAL_SETTLE - std::time::Duration::from_millis(500);
+        app.advance_test_clock(early);
         app.watch_device_return(false);
-        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "not yet 1.5 s after the arrival");
+        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "not yet {early:?} after the arrival");
         assert!(app.reopen_before_record());
         assert_eq!(app.awaiting.as_ref().map(|a| a.next), Some(arrived + super::ARRIVAL_SETTLE), "a Record press does not reopen sooner");
         app.advance_test_clock(std::time::Duration::from_millis(500));
         app.watch_device_return(false);
-        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for 2 s after the arrival");
+        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for once the arrival has settled");
         // That reopen does not run yet: the press waits for the next one.
         reopen_as_asio4all(&mut app, 0);
         app.advance_test_clock(std::time::Duration::from_millis(1_200));
@@ -3426,6 +3443,110 @@ mod device_return_tests {
         if let Some(p) = app.player.take() {
             p.stop();
         }
+    }
+
+    /// Windows hands-on (12-05; S2b learned, L2, U, S1): with the interface known and away no
+    /// lookup runs, so the one due stood in the past; its endpoints back, "is listed: reopening
+    /// it" came 0.2 s after the arrival, a reopen that never ran (back about 4.9 s after it). The
+    /// lookup, and the reopen, wait for [`super::ARRIVAL_SETTLE`] however long the interface was
+    /// away.
+    #[test]
+    fn the_known_interface_back_is_not_reopened_before_it_has_settled() {
+        static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
+        *LIST.lock().unwrap() = line_and_speakers();
+        let mut app = asio4all();
+        app.watch_endpoints = || watching(&LIST);
+        knows_model12(&mut app);
+        open_asio4all(&mut app);
+        look(&mut app);
+        LIST.lock().unwrap().retain(|e| !e.contains("Model 12"));
+        look_until(&mut app, "the loss was not told", |app| app.awaiting.is_some());
+        app.advance_test_clock(std::time::Duration::from_secs(60));
+        look(&mut app);
+        LIST.lock().unwrap().push("Line (Model 12)".into());
+        let arrived = app.clock_now();
+        look_until(&mut app, "the arrival was not acted on", |app| {
+            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.arrived.is_some())
+        });
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            look(&mut app);
+        }
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert!(away.probe.is_none(), "no lookup before the arrival has settled");
+        assert_eq!(away.next, arrived + super::ARRIVAL_SETTLE);
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "not reopened");
+        // A reopen tried (here one that cannot open) would have spent a quick reopen.
+        assert_eq!(away.stopped.as_ref().map(|s| s.quick), Some(super::ARRIVAL_RETRIES.len()), "no reopen tried");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A lookup that was running when an endpoint arrived and finds the device listed does not
+    /// reopen it then: it is looked for again once the arrival has settled.
+    #[test]
+    fn a_lookup_across_an_arrival_does_not_reopen_before_it_has_settled() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        let now = app.clock_now();
+        let away = app.awaiting.as_mut().unwrap();
+        away.next = now;
+        let probe = std::thread::spawn(|| true);
+        while !probe.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        away.probe = Some(probe);
+        look_arrival(&mut app);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert!(away.probe.is_none(), "its finding is dropped");
+        assert_eq!(away.next, now + super::ARRIVAL_SETTLE, "looked for again once the arrival has settled");
+        assert!(app.player.as_ref().is_some_and(|p| p.silent), "not reopened");
+        // A reopen tried (here one that cannot open) would have spent a quick reopen.
+        assert_eq!(away.stopped.as_ref().map(|s| s.quick), Some(super::ARRIVAL_RETRIES.len()), "no reopen tried");
+    }
+
+    /// An endpoint that arrives while a reopen is checked: the reopen after it, if this one does
+    /// not run, does not come before the arrival has settled either.
+    #[test]
+    fn a_reopen_after_a_failed_one_waits_for_an_arrival_to_settle() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        reopen_as_asio4all(&mut app, 0);
+        let arrived = app.clock_now();
+        look_arrival(&mut app);
+        app.advance_test_clock(std::time::Duration::from_millis(1_200));
+        app.watch_device_return(false);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert_eq!(away.next, arrived + super::ARRIVAL_SETTLE, "not 1 s after the failed reopen");
+    }
+
+    /// Windows hands-on (12-05, S2b fresh and learned): while a Record press waited for a reopen,
+    /// the status went back to "… SoundCraft reopens it when it is back." between reopens, then
+    /// to "… then starts recording." again. It says the press waits for as long as it does.
+    #[test]
+    fn a_waiting_record_press_stays_said_between_reopens() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        look_arrival(&mut app);
+        assert!(app.reopen_before_record());
+        let waiting = "Audio output: “ASIO4ALL v2” stopped providing audio at its configured rate. SoundCraft reopens it, then starts recording.";
+        assert_eq!(app.ui.status, waiting);
+        app.advance_test_clock(super::ARRIVAL_SETTLE);
+        reopen_as_asio4all(&mut app, 0);
+        app.advance_test_clock(std::time::Duration::from_millis(1_200));
+        app.watch_device_return(false);
+        assert!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.record), "still waiting to record");
+        assert_eq!(app.ui.status, waiting, "between reopens");
+        // Once the quick reopens are spent the press is dropped: the status says only the wait.
+        for _ in 0..super::ARRIVAL_RETRIES.len() {
+            app.advance_test_clock(std::time::Duration::from_secs(3));
+            reopen_as_asio4all(&mut app, 0);
+            app.advance_test_clock(std::time::Duration::from_millis(1_200));
+            app.watch_device_return(false);
+        }
+        assert!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| !s.record));
+        assert_eq!(app.ui.status, stopped_status());
     }
 
     /// Windows hands-on (S2b): a take cut by a device loss that came back within seconds showed
