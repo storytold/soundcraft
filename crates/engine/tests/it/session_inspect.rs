@@ -65,10 +65,8 @@ fn track<'a>(v: &'a Value, id: &Value) -> &'a Value {
 #[test]
 fn readme_describes_inspect_as_current_state() {
     let text = readme();
-    let sentence = [
-        "`session.inspect` returns the session's current state (tracks, clips, mixer, markers)",
-        "and the last undo and redo step labels",
-    ];
+    let sentence =
+        ["`session.inspect` returns the session's current state (tracks, clips, mixer, markers)", "and the last undo and redo step labels"];
     assert!(text.contains(&sentence.join(" ")), "README sentence about session.inspect");
     assert!(!text.contains("reports exactly what changed"), "the old change-report wording is back");
 }
