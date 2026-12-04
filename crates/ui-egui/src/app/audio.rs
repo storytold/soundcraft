@@ -173,33 +173,104 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
-pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], gr: f32, dt: f32) {
+/// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
+/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`.
+pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
     let fall = 10f32.powf(-26.0 * dt / 20.0);
-    for c in 0..2 {
-        let v = peak.get(c).copied().unwrap_or(0.0);
-        let lvl = d.level.get(c).copied().unwrap_or(0.0);
-        let nv = if v >= lvl { v } else { (lvl * fall).max(v) };
-        if let Some(x) = d.level.get_mut(c) {
-            *x = if nv < 1e-5 { 0.0 } else { nv };
+    // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
+    let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
+    for (c, ((lvl, hold), age)) in channels {
+        let v = if c < 2 { peak.get(c) } else { peaks.get(c) }.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let nv = if v >= *lvl { v } else { (*lvl * fall).max(v) };
+        *lvl = if nv < 1e-5 { 0.0 } else { nv };
+        if v >= *hold {
+            *hold = v;
+            *age = 0.0;
         }
-        // Only a signal holds: silence meeting a hold of 0 would restart the shared hold time
-        // every frame and keep the other channel's hold up for good.
-        if v > 0.0 && v >= d.hold.get(c).copied().unwrap_or(0.0) {
-            if let Some(h) = d.hold.get_mut(c) {
-                *h = v;
-            }
-            d.hold_age = 0.0;
+        *age += dt;
+        if *age > 2.0 {
+            *hold = *lvl;
         }
         if v >= 1.0 {
             d.clip = true;
         }
     }
-    d.hold_age += dt;
-    if d.hold_age > 2.0 {
-        d.hold = d.level;
-    }
     d.gr = if gr > d.gr { gr } else { d.gr * fall };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MeterDisplay, feed_meter};
+
+    #[test]
+    fn surround_channels_get_levels_holds_and_clip_like_the_stereo_pair() {
+        let mut d = MeterDisplay::default();
+        // A 5.1 strip: L R C LFE Ls Rs; the surround right channel clips.
+        let peaks = [0.5, 0.4, 0.3, 0.2, 0.1, 1.0];
+        feed_meter(&mut d, [0.5, 0.4], &peaks, 0.0, 0.05);
+        assert_eq!(d.level.get(..6), Some(&peaks[..]));
+        assert_eq!(d.hold.get(..6), Some(&peaks[..]));
+        assert!(d.clip, "a clip on any channel lights the clip light");
+        assert!(d.level.get(6..).is_some_and(|rest| rest.iter().all(|v| *v == 0.0)));
+        // Silence: every channel falls back smoothly, and its peak hold stays up for now.
+        feed_meter(&mut d, [0.0, 0.0], &[], 0.0, 0.05);
+        let c = d.level.get(2).copied().unwrap_or_default();
+        assert!(c > 0.0 && c < 0.3, "C falls, not drops: {c}");
+        assert_eq!(d.hold.get(2).copied(), Some(0.3));
+    }
+
+    #[test]
+    fn peak_holds_expire_after_two_seconds_of_silence_on_a_strip_with_unused_channels() {
+        let mut d = MeterDisplay::default();
+        // A stereo strip: every channel past the pair is unused and reads 0.
+        feed_meter(&mut d, [0.5, 0.4], &[0.5, 0.4], 0.0, 0.05);
+        for _ in 0..50 {
+            feed_meter(&mut d, [0.0, 0.0], &[], 0.0, 0.05);
+        }
+        let l = d.hold.first().copied().unwrap_or_default();
+        assert!(l < 0.5, "the L hold drops back to the falling level: {l}");
+        assert_eq!(d.hold, d.level);
+    }
+
+    #[test]
+    fn a_busy_channel_does_not_keep_a_silent_channels_peak_hold_up() {
+        let mut d = MeterDisplay::default();
+        // A 5.1 strip: L peaks once, then only C carries a steady signal.
+        feed_meter(&mut d, [0.5, 0.0], &[0.5, 0.0, 0.3], 0.0, 0.05);
+        for _ in 0..50 {
+            feed_meter(&mut d, [0.0, 0.0], &[0.0, 0.0, 0.3], 0.0, 0.05);
+        }
+        let l = d.hold.first().copied().unwrap_or_default();
+        assert!(l < 0.5, "the L hold expires while C plays on: {l}");
+        assert_eq!(d.hold.get(2).copied(), Some(0.3));
+    }
+
+    #[test]
+    fn a_meter_moving_only_past_the_stereo_pair_still_needs_repaints() {
+        let mut d = MeterDisplay::default();
+        assert!(!d.is_moving());
+        // A 5.1 strip with signal on C only.
+        feed_meter(&mut d, [0.0, 0.0], &[0.0, 0.0, 0.3], 0.0, 0.05);
+        assert!(d.is_moving());
+        // Its level has fallen away but the C hold is still up.
+        d.level = Default::default();
+        assert!(d.is_moving(), "the hold has yet to expire");
+        d.hold = Default::default();
+        assert!(!d.is_moving());
+    }
+
+    #[test]
+    fn a_misbehaving_plugin_cannot_stick_a_meter() {
+        let mut d = MeterDisplay::default();
+        // Non-finite readings on the stereo pair and past it read as silence, not as a clip.
+        feed_meter(&mut d, [f32::NAN, f32::INFINITY], &[f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY], 0.0, 0.05);
+        assert!(d.level.iter().chain(&d.hold).all(|v| *v == 0.0) && !d.clip, "{d:?}");
+        // And the next good reading shows on every channel.
+        feed_meter(&mut d, [0.5, 0.4], &[0.5, 0.4, 0.3, 0.2], 0.0, 0.05);
+        assert_eq!(d.level.get(..4), Some(&[0.5, 0.4, 0.3, 0.2][..]));
+        assert_eq!(d.hold.get(..4), Some(&[0.5, 0.4, 0.3, 0.2][..]));
+    }
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
@@ -338,8 +409,8 @@ mod meter_tests {
                 age_meters(&mut snap, fresh, now, &mut last_block);
                 last_poll = now;
             }
-            let m = snap.tracks.get(&t).map_or([0.0; 2], |m| m.peak);
-            feed_meter(&mut d, m, 0.0, dt as f32);
+            let (peak, peaks) = snap.tracks.get(&t).map_or(([0.0; 2], Vec::new()), |m| (m.peak, m.peaks.clone()));
+            feed_meter(&mut d, peak, &peaks, 0.0, dt as f32);
             if now > 0.0 {
                 lowest = lowest.min(d.level[0]);
             }
@@ -352,15 +423,15 @@ mod meter_tests {
     fn meters_fall_to_silence_when_the_device_stops_calling_back() {
         // Blocks come for a second, then the device is switched off: no callback ever again.
         let (d, _) = run(6.0, [0.4; 2], |_, now| now < 1.0);
-        assert!(d.level == [0.0; 2] && d.hold == [0.0; 2], "the meter still reads {d:?}");
+        assert!(d.level.iter().chain(&d.hold).all(|v| *v == 0.0), "the meter still reads {d:?}");
     }
 
     /// A silent channel does not keep the other channel's peak hold up: 0.0 meets a hold of 0.0
-    /// every frame, which must not restart the shared hold time.
+    /// every frame, which must not restart the other channel's hold time.
     #[test]
     fn a_silent_channel_does_not_keep_the_other_channels_peak_hold() {
         let (d, _) = run(6.0, [0.4, 0.0], |_, now| now < 1.0);
-        assert!(d.level == [0.0; 2] && d.hold == [0.0; 2], "the meter still reads {d:?}");
+        assert!(d.level.iter().chain(&d.hold).all(|v| *v == 0.0), "the meter still reads {d:?}");
     }
 
     #[test]
