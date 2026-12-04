@@ -26,10 +26,14 @@ cpal = { workspace = true, features = ["wasm-bindgen"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 midir.workspace = true
 
+# The names of the installed ASIO drivers, read without loading them (`asio` feature).
+[target.'cfg(target_os = "windows")'.dependencies]
+asio-sys = { workspace = true, optional = true }
+
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
 # (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.
-asio = ["cpal/asio"]
+asio = ["cpal/asio", "dep:asio-sys"]
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -495,7 +495,9 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            // A driver known by name only (ASIO, while another one is open) has no channel count yet.
+            let label = if d.name_only { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
+            ui.selectable_value(value, Some(d.name.clone()), label);
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
