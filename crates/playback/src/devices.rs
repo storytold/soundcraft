@@ -207,7 +207,25 @@ pub(crate) fn keep_opened(device: &cpal::Device) {
     };
     let outputs = describe(device, None, true).into_iter().collect();
     let inputs = describe(device, None, false).into_iter().collect();
-    remember(name, outputs, inputs, true, None);
+    remember_opened(name, outputs, inputs);
+}
+
+/// [`remember`] what an opened device offers (`outputs`, `inputs`: the device, described without
+/// knowing the default). Whether it is the default is kept from what is known of it: the default
+/// a listing found stays the default (an installed driver that cannot be loaded is not listed,
+/// and is not the one the default opens). A device nothing is known of is not marked.
+fn remember_opened(system: &str, mut outputs: Vec<DeviceInfo>, mut inputs: Vec<DeviceInfo>) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    {
+        let listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, kept_out, kept_in)) = listed.iter().find(|(s, ..)| s == system) {
+            for (now, kept) in [(&mut outputs, kept_out), (&mut inputs, kept_in)] {
+                for d in now.iter_mut() {
+                    d.is_default = kept.iter().any(|k| k.name == d.name && k.is_default);
+                }
+            }
+        }
+    }
+    remember(system, outputs, inputs, true, None)
 }
 
 /// The devices `kept` from a whole list, brought up to date with a list `now` that may have ended
@@ -611,6 +629,29 @@ mod tests {
         assert_eq!(shown(&out), expect(&[("A", 2, false), ("B", 8, false), ("D", 0, true)]));
         assert_eq!(shown(&ins), expect(&[("B", 8, false), ("D", 0, true)]));
         assert_eq!(ins.iter().filter(|d| d.is_default).count(), 1);
+    }
+
+    /// The working driver is the default and one listed before it cannot be loaded (cpal leaves
+    /// it out): once the default is opened it stays the default, and the other one, completed by
+    /// name, is not taken for it.
+    #[test]
+    fn an_opened_driver_keeps_being_the_default_a_listing_found() {
+        let system = "test: opened default stays the default";
+        let installed = ["A", "B"].map(String::from);
+        let mut b = listed("B", 8);
+        b.is_default = true;
+        remember(system, vec![b.clone()], vec![b], false, None);
+        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)]);
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false)]));
+        for l in [&out, &ins] {
+            assert_eq!(l.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["B"]);
+        }
+        // Nothing known of it: not marked, and the first installed one is taken for the default.
+        let system = "test: opened without anything known";
+        remember_opened(system, vec![listed("B", 10)], Vec::new());
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(out.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A"]);
     }
 
     #[test]

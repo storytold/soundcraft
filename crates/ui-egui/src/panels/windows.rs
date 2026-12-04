@@ -448,6 +448,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // The audio device choice is a per-machine preference, and the device open now stays open.
+    st.audio = app.ui.audio.clone();
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -763,8 +765,16 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     if refresh {
         audio_systems(ctx, app, true);
     }
-    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+    if apply {
+        match app.apply_audio_config(draft.clone()) {
+            // A driver listed by name only may be the one opened now: what it offers is known
+            // since it opened, so the list is read again (once, not every frame).
+            Ok(()) if systems.iter().flat_map(|s| s.outputs.iter().chain(&s.inputs)).any(|d| d.name_only) => {
+                audio_systems(ctx, app, true);
+            }
+            Ok(()) => {}
+            Err(e) => app.ui.status = e,
+        }
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
