@@ -197,6 +197,11 @@ fn open_ports(open: &[(u8, Vec<u8>)]) -> u64 {
     open.iter().fold(0, |bits, (port, _)| bits | midi_port_bit(*port))
 }
 
+/// Whether the connection that delivers through `open` was shut off ([`MidiFeed::close_port`]).
+fn shut_off(open: Option<&AtomicBool>) -> bool {
+    open.is_some_and(|o| !o.load(Ordering::Acquire))
+}
+
 /// SysEx messages of the record pass on their way from the device threads to the UI thread.
 #[derive(Default)]
 struct SysexStore {
@@ -387,7 +392,7 @@ impl MidiFeed {
         }
         // Any other status byte ends a message the port left open: it is incomplete.
         if sysex_open && first < 0xF8 {
-            self.end_open_sysex(port);
+            self.end_open_sysex(open, port);
         }
         let Some(&status) = Some(&first).filter(|s| (0x80..0xF0).contains(*s)) else { return };
         // Program change and channel pressure have one data byte, the rest two.
@@ -410,13 +415,22 @@ impl MidiFeed {
     /// and counted.
     fn receive_sysex(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
+        // From a connection that was shut off ([`Self::close_port`]): a late piece must not
+        // become part of a message the port's next connection is sending.
+        if shut_off(open) {
+            return;
+        }
         self.sysex_piece(&mut st, open, port, bytes);
         self.sysex_open.store(open_ports(&st.open), Ordering::Release);
     }
 
     /// A message `port` left open is cut off by another status byte: it is dropped and counted.
-    fn end_open_sysex(&self, port: u8) {
+    /// Not by one from a connection that was shut off.
+    fn end_open_sysex(&self, open: Option<&AtomicBool>, port: u8) {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
+        if shut_off(open) {
+            return;
+        }
         if let Some(i) = st.open.iter().position(|(p, _)| *p == port) {
             let (_, msg) = st.open.swap_remove(i);
             st.bytes = st.bytes.saturating_sub(msg.len());
@@ -532,11 +546,22 @@ impl MidiFeed {
     /// being closed: shut it off and mark the port as having lost its input, in one step. What
     /// the connection delivered before is in the queue with an earlier time than the loss; what
     /// its device thread delivers from now on is discarded. Dropping the connection afterwards
-    /// may or may not wait for that thread (the system decides): it no longer matters.
+    /// may or may not wait for that thread (the system decides): it no longer matters. A SysEx
+    /// message the connection left unfinished is dropped and counted: the port's next connection
+    /// does not continue it.
     pub fn close_port(&self, open: &AtomicBool, port: u8) {
+        // The store first (device threads take it before `writers`): a piece the connection
+        // delivers is either put together before the close or discarded.
+        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
         self.port_lost(port);
+        if let Some(i) = st.open.iter().position(|(p, _)| *p == port) {
+            let (_, msg) = st.open.swap_remove(i);
+            st.bytes = st.bytes.saturating_sub(msg.len());
+            st.dropped = st.dropped.saturating_add(1);
+        }
+        self.sysex_open.store(open_ports(&st.open), Ordering::Release);
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
@@ -1440,6 +1465,30 @@ mod tests {
         f.begin_pass();
         f.receive(0, &msg(7));
         assert_eq!(record_all(&f).1.messages, [msg(7)]);
+    }
+
+    #[test]
+    fn a_closed_connection_neither_ends_nor_adds_to_a_sysex_of_the_next_one() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        let (old, new) = (AtomicBool::new(true), AtomicBool::new(true));
+        // The old connection leaves a message unfinished and is closed: the message goes, counted,
+        // and the next connection's data does not continue it.
+        f.receive_while_open(&old, 0, &[0xF0, 0x01]);
+        f.close_port(&old, 0);
+        assert_eq!(f.take_sysex_dropped(), 1);
+        f.receive_while_open(&new, 0, &[0x02, 0xF7]);
+        // The new connection begins a message; late pieces of the old one, data or a status byte,
+        // change nothing.
+        f.receive_while_open(&new, 0, &[0xF0, 0x41]);
+        f.receive_while_open(&old, 0, &[0x22]);
+        f.receive_while_open(&old, 0, &[0x90, 60, 100]);
+        f.receive_while_open(&old, 0, &[0xF0, 0x55, 0xF7]);
+        f.receive_while_open(&new, 0, &[0x33, 0xF7]);
+        let (out, sysex) = record_all(&f);
+        assert_eq!(sysex.messages, [vec![0xF0, 0x41, 0x33, 0xF7]]);
+        assert_eq!(out.iter().filter(|e| e.status == RecordedMidi::SYSEX).count(), 1);
+        assert_eq!(f.take_sysex_dropped(), 0);
     }
 
     #[test]
