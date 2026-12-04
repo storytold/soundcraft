@@ -48,6 +48,20 @@ fn delay_line_change_keeps_buffers_and_history() {
 }
 
 #[test]
+fn note_off_at_the_clip_end_on_a_block_boundary_releases_the_note() {
+    // The note ends with its 24,000-sample clip; 480-frame blocks put that
+    // note-off at the first sample of the block after the clip.
+    let mut s = synth_session(-6.0);
+    if let Some(ins) = s.tracks[0].instrument.as_mut() {
+        ins.params.insert("amp_release".into(), 20.0);
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 480);
+    let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak(12_000..24_000) > 0.01, "the synth should sound");
+    assert!(peak(30_000..48_000) < 1e-4, "the note must be released at the clip end");
+}
+
+#[test]
 fn stored_instrument_params_reach_the_plugin() {
     // #152: a saved instrument level of -12 dB must render quieter than -6 dB.
     // RMS over the held part of the note, past any parameter smoothing.
@@ -87,6 +101,102 @@ fn add_dc_track(s: &mut Session, level: f32, frames: usize) -> TrackId {
         pl.clips.push(Clip::audio(id, "dc", SourceId(900), 0, 0, frames as i64));
     }
     t
+}
+
+/// Per track: the solo mutes it ([`solo_mutes`]).
+fn shaded(s: &Session) -> Vec<bool> {
+    s.tracks.iter().map(|t| solo_mutes(s, t)).collect()
+}
+
+#[test]
+fn soloing_a_vca_solos_its_members() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    // Quieter than the member, so the render tells which of the two sounds.
+    let other = add_dc_track(&mut s, 0.5, 4800);
+    s.track_mut(other).unwrap().mixer.volume_db = -6.0;
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    s.track_mut(member).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(other).unwrap().mixer.mute = true;
+    let only_member = render_range(&s, Range::new(0, 4800), 512);
+    assert!(only_member[0][2000].abs() > 0.1, "the member should sound");
+    s.track_mut(other).unwrap().mixer.mute = false;
+    s.track_mut(vca).unwrap().mixer.solo = true;
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), only_member);
+    assert_eq!(shaded(&s), [false, true, false], "member, other, VCA");
+    // A soloed member leaves its VCA unshaded.
+    s.track_mut(vca).unwrap().mixer.solo = false;
+    s.track_mut(member).unwrap().mixer.solo = true;
+    assert_eq!(shaded(&s), [false, true, false], "member soloed: member, other, VCA");
+}
+
+#[test]
+fn soloing_an_empty_vca_mutes_nothing() {
+    let (mut s, _) = session_with_dc(0.5, 4800);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    let all = render_range(&s, Range::new(0, 4800), 512);
+    s.track_mut(vca).unwrap().mixer.solo = true;
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), all);
+    assert_eq!(shaded(&s), [false, false], "track, VCA");
+}
+
+/// A member of a VCA that is not soloed itself, reaching an aux through its output or through a send, next to a
+/// track the solo mutes. Tracks: member, other, aux, VCA. The solo goes on the member, or on its VCA.
+fn member_through_aux(by_send: bool, solo_vca: bool) -> Session {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    add_dc_track(&mut s, 0.5, 4800);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    let tr = s.track_mut(member).unwrap();
+    tr.mixer.vca = Some(vca.0);
+    if by_send {
+        tr.mixer.output = Route::None;
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.level_db = 0.0; // a new send sits at -144 dB
+        tr.mixer.sends[0] = Some(send);
+    } else {
+        tr.mixer.output = Route::Bus(bus);
+    }
+    if solo_vca {
+        s.track_mut(vca).unwrap().mixer.solo = true;
+    } else {
+        s.track_mut(member).unwrap().mixer.solo = true;
+    }
+    s
+}
+
+#[test]
+fn a_soloed_vcas_member_feeds_its_aux_through_the_output() {
+    let (vca, own) = (member_through_aux(false, true), member_through_aux(false, false));
+    let out = render_range(&vca, Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.1, "the aux carries the member: {}", out[0][2000]);
+    // Soloing the VCA sounds as soloing the member itself.
+    assert_eq!(out, render_range(&own, Range::new(0, 4800), 512));
+    assert_eq!(shaded(&vca), [false, true, false, false], "member, other, aux, VCA");
+    assert_eq!(shaded(&own), shaded(&vca));
+}
+
+#[test]
+fn a_soloed_vcas_member_feeds_its_send_return() {
+    let (vca, own) = (member_through_aux(true, true), member_through_aux(true, false));
+    let out = render_range(&vca, Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.1, "the send return carries the member: {}", out[0][2000]);
+    assert_eq!(out, render_range(&own, Range::new(0, 4800), 512));
+    assert_eq!(shaded(&vca), [false, true, false, false], "member, other, aux, VCA");
+    assert_eq!(shaded(&own), shaded(&vca));
+}
+
+#[test]
+fn an_inactive_track_does_not_solo_its_aux() {
+    // An inactive track plays nothing, so it is no solo source for an aux, whether soloed itself or through its VCA.
+    // `other` keeps the solo on.
+    for solo_vca in [false, true] {
+        let mut s = member_through_aux(false, solo_vca);
+        s.tracks[1].mixer.solo = true;
+        s.tracks[0].inactive = true;
+        assert_eq!(shaded(&s), [false, false, true, false], "solo_vca {solo_vca}: member, other, aux, VCA");
+    }
 }
 
 #[test]
@@ -434,6 +544,36 @@ impl Plugin for Ears {
 }
 
 #[test]
+fn notes_held_across_a_seek_are_struck_again() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    // A two-note chord over the first two beats at 120 BPM (0..48_000), then a note from beat 3.
+    for pitch in [60, 64] {
+        seq.notes.push(soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    }
+    seq.notes.push(soundcraft_midi::Note { pitch: 67, velocity: 90, release_velocity: 64, channel: 0, start: 1920, length: 960 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty(), "continuing playback does not strike held notes again");
+    // Seek into the middle of the chord: both notes sound again from the block start.
+    render_block(&mut eng, &s, 24_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    // Seek past the chord into the later note: only that one is chased.
+    render_block(&mut eng, &s, 60_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(67, 90)]);
+}
+
+#[test]
 fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -599,6 +739,31 @@ fn an_insert_that_puts_out_nan_is_taken_out_until_the_next_reset() {
     assert_eq!(render_block(&mut eng, &s, 1024), both);
     eng.reset();
     assert_eq!(render_block(&mut eng, &s, 1536), only_b);
+    assert_eq!(eng.meters[&a].plugin_failures.count, 2);
+}
+
+/// A plugin that fails again after its one reset retry stays failed for the session, instead of
+/// oscillating the track's latency (and its delay-line reallocations) on every stop/seek (#919).
+#[test]
+fn a_repeatedly_failing_insert_gets_only_one_reset_retry() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    let _b = add_dc_track(&mut s, 0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[2] = Some(Insert::new("clap:test.nan"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let both = render_block(&mut eng, &s, 0);
+    eng.adopt(nan(a, 2, 1));
+    let only_b = render_block(&mut eng, &s, 512);
+    assert!((only_b - both / 2.0).abs() < 1e-6, "{only_b} vs {both}");
+    // While failed it passes the track's audio through, dry.
+    assert_eq!(render_block(&mut eng, &s, 1024), both);
+    // The first reset grants the single retry; it fails again.
+    eng.reset();
+    assert_eq!(render_block(&mut eng, &s, 1536), only_b);
+    assert_eq!(eng.meters[&a].plugin_failures.count, 2);
+    // A later reset does not retry it again: the block stays dry and the count does not move.
+    eng.reset();
+    assert_eq!(render_block(&mut eng, &s, 2048), both);
     assert_eq!(eng.meters[&a].plugin_failures.count, 2);
 }
 
@@ -1022,6 +1187,7 @@ fn a_hosted_instruments_latency_is_compensated() {
 #[test]
 fn input_monitoring_replaces_clips() {
     let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
     let mut out = vec![vec![0.0; 512]; 2];
@@ -1038,6 +1204,23 @@ fn input_monitoring_replaces_clips() {
     s.track_mut(t).unwrap().mixer.input_monitor = false;
     eng.render(&s, 1024, 512, &mut out);
     assert!(out[0][100].abs() < 1e-6, "stopped, unmonitored: silence");
+}
+
+/// A track whose input is "no input" (`Route::None`) hears nothing, not hardware input 1.
+#[test]
+fn a_track_with_no_input_monitors_nothing() {
+    let (mut s, t) = session_with_dc(0.0, 4800);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512], vec![0.5; 512]];
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    s.track_mut(t).unwrap().mixer.input = Route::None;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().all(|c| c.iter().all(|x| *x == 0.0)), "no input: silence, not In 1");
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 2".into());
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "In 2 is heard: {}", out[0][100]);
 }
 
 #[test]
@@ -1309,6 +1492,268 @@ fn volume_automation_follows_its_breakpoints_in_any_block_size() {
     }
 }
 
+/// Delays its input by `n` samples from its first block, like a lookahead limiter, but reports
+/// that latency only after its first block and an `idle`, the way a CLAP plugin applies a new
+/// latency through a restart (LSP Limiter: 0 at `activate`, a restart request once it processed).
+struct LateLatency {
+    inner: Box<dyn Plugin>,
+    n: usize,
+    lines: Vec<std::collections::VecDeque<f32>>,
+    processed: bool,
+    reported: usize,
+    /// What it reports at each `idle` once it has processed (the last one stays).
+    steps: std::collections::VecDeque<usize>,
+    /// How many times it was prepared.
+    prepares: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LateLatency {
+    /// Prepared, as the host hands it over.
+    fn new(n: usize) -> Self {
+        Self::stepping(n, &[n])
+    }
+
+    /// Delays by `n` from the start, but reports `steps` one `idle` at a time.
+    fn stepping(n: usize, steps: &[usize]) -> Self {
+        let mut p = LateLatency {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            n,
+            lines: Vec::new(),
+            processed: false,
+            reported: 0,
+            steps: steps.iter().copied().collect(),
+            prepares: Arc::default(),
+        };
+        p.prepare(48_000.0, 512, 2);
+        p
+    }
+}
+
+impl Plugin for LateLatency {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.lines = vec![std::iter::repeat_n(0.0, self.n).collect(); ch];
+        self.prepares.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn reset(&mut self) {
+        self.lines.iter_mut().for_each(|l| l.iter_mut().for_each(|x| *x = 0.0));
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for (c, line) in io.iter_mut().zip(&mut self.lines) {
+            for x in c.iter_mut().take(frames) {
+                line.push_back(*x);
+                *x = line.pop_front().unwrap();
+            }
+        }
+        self.processed = true;
+    }
+    fn latency(&self) -> usize {
+        self.reported
+    }
+    fn idle(&mut self) {
+        if self.processed
+            && let Some(r) = self.steps.pop_front()
+        {
+            self.reported = r;
+        }
+    }
+}
+
+/// A hosted insert that reports its latency only after the first block (on a track, or on the
+/// master, whose latency is read before it processes) still lines up from the first sample.
+#[test]
+fn offline_renders_follow_a_latency_reported_after_the_first_block() {
+    for kind in [TrackKind::Audio, TrackKind::Master] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let n = 4096;
+        let mut clicks = vec![0.0f32; n];
+        for at in [100, 3000] {
+            clicks[at] = 0.25;
+        }
+        s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+        let mut tracks = Vec::new();
+        for _ in 0..2 {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(902), 0, 0, n as i64));
+            tracks.push(t);
+        }
+        let target = if kind == TrackKind::Audio { tracks[0] } else { s.add_track(TrackKind::Master, ChannelFormat::Stereo, None) };
+        s.track_mut(target).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+        let render = |s: &Session| {
+            let mut r = RangeRender::new(s, None, Range::new(0, n as i64), 512);
+            r.engine().set_external_instances(true);
+            r.engine().adopt(vec![PreparedInstance {
+                track: target,
+                slot: 0,
+                id: "clap:test.late".into(),
+                ch: 2,
+                plugin: Box::new(LateLatency::new(240)),
+            }]);
+            let mut out = vec![Vec::new(); 2];
+            while let Some((chunk, k)) = r.next_block(s) {
+                for (o, c) in out.iter_mut().zip(chunk) {
+                    o.extend_from_slice(&c[..k]);
+                }
+            }
+            out
+        };
+        // Both tracks play the clicks: they land where they are on the timeline.
+        let out = render(&s);
+        assert_eq!(out[0].len(), n);
+        assert_eq!(impulse_at(&out[0]), vec![100, 3000], "{kind:?}: the plugin's 240 samples are compensated from the start");
+        // The second track flipped: with the two lined up, nothing is left.
+        s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
+        let out = render(&s);
+        assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
+    }
+}
+
+/// An echo 1000 samples later whose memory survives `reset` and is cleared only by `prepare`,
+/// like a VST3 processor: its reset only flushes notes, and activating it again clears its audio.
+struct KeepsTail {
+    inner: Box<dyn Plugin>,
+    ring: Vec<Vec<f32>>,
+    pos: usize,
+}
+
+impl KeepsTail {
+    /// Prepared, as the host hands it over.
+    fn new() -> Self {
+        let mut p = KeepsTail { inner: soundcraft_dsp::create("gain").unwrap(), ring: Vec::new(), pos: 0 };
+        p.prepare(48_000.0, 512, 2);
+        p
+    }
+}
+
+impl Plugin for KeepsTail {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.ring = vec![vec![0.0; 1000]; ch];
+        self.pos = 0;
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for i in 0..frames {
+            for (c, ring) in io.iter_mut().zip(&mut self.ring) {
+                let old = std::mem::replace(&mut ring[self.pos], c[i]);
+                c[i] += 0.5 * old;
+            }
+            self.pos = (self.pos + 1) % 1000;
+        }
+    }
+}
+
+/// Starting the first block over must not keep what the discarded pass left in an insert whose
+/// own reset keeps its audio (a VST3 tail), on any track.
+#[test]
+fn a_first_block_rendered_again_carries_nothing_from_the_discarded_pass() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    let mut clicks = vec![0.0f32; n];
+    for at in [100, 3000] {
+        clicks[at] = 0.25;
+    }
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+    let mut tracks = Vec::new();
+    for slot in ["clap:test.late", "clap:test.tail"] {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(903), 0, 0, n as i64));
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(slot));
+        tracks.push(t);
+    }
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![
+        PreparedInstance { track: tracks[0], slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) },
+        PreparedInstance { track: tracks[1], slot: 0, id: "clap:test.tail".into(), ch: 2, plugin: Box::new(KeepsTail::new()) },
+    ]);
+    let mut out = vec![Vec::new(); 2];
+    while let Some((chunk, k)) = r.next_block(&s) {
+        for (o, c) in out.iter_mut().zip(chunk) {
+            o.extend_from_slice(&c[..k]);
+        }
+    }
+    assert_eq!(impulse_at(&out[0]), vec![100, 1100, 3000, 4000], "the clicks and their echoes, and no echo of the first pass");
+}
+
+/// Clicks at 100 and 3000 on a stereo track with `plugin` as its insert, rendered in 512-sample
+/// blocks: where the clicks land.
+fn clicks_through(plugin: LateLatency) -> Vec<usize> {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    let mut clicks = vec![0.0f32; n];
+    for at in [100, 3000] {
+        clicks[at] = 0.25;
+    }
+    s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(904), 0, 0, n as i64));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(plugin) }]);
+    let mut out = Vec::new();
+    while let Some((chunk, k)) = r.next_block(&s) {
+        out.extend_from_slice(&chunk[0][..k]);
+    }
+    impulse_at(&out)
+}
+
+/// A plugin whose latency settles in two steps (it changes again on the first block rendered a
+/// second time) still lines up: the render starts over until no latency changes.
+#[test]
+fn a_latency_that_settles_in_two_steps_still_lines_up() {
+    assert_eq!(clicks_through(LateLatency::stepping(240, &[120, 240])), vec![100, 3000]);
+    assert_eq!(clicks_through(LateLatency::new(240)), vec![100, 3000], "one step");
+}
+
+/// An instrument's latency is compensated like an insert's (#1476), so either one reported late
+/// renders the first block again (every hosted instance is prepared a second time).
+#[test]
+fn an_insert_or_instrument_latency_reported_late_renders_the_first_block_again() {
+    for insert_too in [false, true] {
+        let (mut s, a) = session_with_dc(0.5, 4096);
+        let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.inst"));
+        let synth = LateLatency::new(64);
+        let prepares = Arc::clone(&synth.prepares);
+        let mut adopt = vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.inst".into(), ch: 2, plugin: Box::new(synth) }];
+        if insert_too {
+            s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+            adopt.push(PreparedInstance { track: a, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(LateLatency::new(240)) });
+        }
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        r.engine().set_external_instances(true);
+        r.engine().adopt(adopt);
+        while r.next_block(&s).is_some() {}
+        assert_eq!(prepares.load(std::sync::atomic::Ordering::Relaxed), 2, "with an insert reporting late too: {insert_too}");
+    }
+}
+
 /// A master fader's breakpoint acts on its own sample too.
 #[test]
 fn master_volume_automation_follows_its_breakpoints_in_any_block_size() {
@@ -1509,4 +1954,533 @@ fn consolidate_many_tiny_effect_clips_stays_fast() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     assert!((out[0][1000] - 0.5 * db_to_gain(-6.0)).abs() < 1e-6);
     assert_eq!(out[0][1001], 0.0);
+}
+
+fn peak(x: &[f32]) -> f32 {
+    x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+/// Renders `blocks` stopped blocks, the events in the first one, and returns the last block's peak.
+fn live_peak(eng: &mut MixEngine, s: &Session, events: &[(u8, u8, u8)], blocks: usize) -> f32 {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = true;
+    eng.midi.clear();
+    eng.midi.extend(events.iter().map(|&(status, data1, data2)| LiveMidi { offset: 0, port: 0, status, data1, data2 }));
+    for _ in 0..blocks {
+        eng.render(s, 0, 512, &mut out);
+        eng.midi.clear();
+        eng.midi_lost = 0;
+    }
+    peak(&out[0])
+}
+
+#[test]
+fn live_midi_plays_record_enabled_instruments_while_stopped() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // Not record-enabled: the keyboard is not heard, and neither is the clip while stopped.
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8), 0.0);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    assert!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8) > 0.01, "a held key sounds");
+    assert!(live_peak(&mut eng, &s, &[], 40) > 0.01, "and keeps sounding: a stopped transport is not a seek");
+    // The sustain pedal holds the note past its note-off (a note-on with velocity 0 here).
+    assert!(live_peak(&mut eng, &s, &[(0xB0, 64, 127), (0x90, 60, 0)], 40) > 0.01);
+    assert!(live_peak(&mut eng, &s, &[(0xB0, 64, 0)], 400) < 1e-4, "pedal up releases it");
+    // Taking the track out of record releases a held key.
+    assert!(live_peak(&mut eng, &s, &[(0x91, 64, 100)], 8) > 0.01);
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4);
+}
+
+#[test]
+fn live_midi_honours_the_track_input_device_and_channel() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let ports = Arc::new(MidiPorts::default());
+    ports.assign("Keys");
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.midi_ports = Some(Arc::clone(&ports));
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.input_monitor = true;
+    tr.mixer.input = soundcraft_model::MidiInput { device: Some("Pad"), channel: None }.route();
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8), 0.0, "another device");
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::MidiInput { device: Some("Keys"), channel: Some(1) }.route();
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8), 0.0, "another channel");
+    assert!(live_peak(&mut eng, &s, &[(0x91, 60, 100)], 8) > 0.01);
+}
+
+#[test]
+fn live_midi_sounds_on_top_of_the_clips_during_playback() {
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    let render = |events: &[LiveMidi]| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut all = Vec::new();
+        for b in 0..80 {
+            eng.midi.clear();
+            if b == 60 {
+                eng.midi.extend_from_slice(events);
+            }
+            eng.render(&s, b * 512, 512, &mut out);
+            all.extend_from_slice(&out[0]);
+        }
+        all
+    };
+    let (dry, played) = (render(&[]), render(&[LiveMidi { offset: 100, port: 0, status: 0x90, data1: 72, data2: 110 }]));
+    // The clip's note ends at 24 000 samples; block 60 starts at 30 720.
+    assert_eq!(dry[..30_720 + 100], played[..30_720 + 100], "nothing changes before the key goes down");
+    assert!(peak(&played[31_000..]) > peak(&dry[31_000..]) + 0.01);
+}
+
+#[test]
+fn a_port_that_lost_events_lets_go_of_its_held_key_and_pedal() {
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // A key and the pedal are down, then the queue drops the releases.
+    assert!(live_peak(&mut eng, &s, &[(0xB0, 64, 127), (0x90, 60, 100), (0x90, 64, 100), (0x80, 64, 0)], 8) > 0.01);
+    eng.midi_lost = midi_port_bit(7);
+    assert!(live_peak(&mut eng, &s, &[], 40) > 0.01, "another port's loss leaves them alone");
+    eng.midi_lost = midi_port_bit(0);
+    assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4, "nothing is left sounding");
+    // The pedal went with them: a new note ends at its note-off.
+    assert!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8) > 0.01);
+    assert!(live_peak(&mut eng, &s, &[(0x80, 60, 0)], 400) < 1e-4);
+}
+
+/// A record-enabled instrument track whose instrument writes down the MIDI messages it gets.
+fn ears_session() -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<(usize, [u8; 3])>>>) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(t).unwrap();
+    tr.instrument = Some(Insert::new("clap:test.ears"));
+    tr.mixer.record_arm = true;
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ears = Ears { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears) }]);
+    (s, t, eng, heard)
+}
+
+#[test]
+fn live_controllers_bend_aftertouch_and_program_reach_the_instrument_at_their_offsets() {
+    let (mut s, t, mut eng, heard) = ears_session();
+    let ev = |offset, status, data1, data2| LiveMidi { offset, port: 0, status, data1, data2 };
+    eng.midi.extend([
+        ev(10, 0xB3, 1, 90),       // mod wheel on channel 4: the channel is dropped
+        ev(200, 0xE0, 0x7F, 0x7F), // pitch bend, full up
+        ev(300, 0xD0, 55, 99),     // channel pressure: one data byte
+        ev(301, 0xA0, 60, 70),     // poly pressure
+        ev(400, 0xC1, 0xFF, 0xFF), // program change; a data byte above 127 is masked
+        ev(410, 0xB0, 64, 127),    // sustain: handled by the host, not passed on
+        ev(420, 0xB0, 123, 0),     // all notes off: handled by the host
+        ev(430, 0xB0, 126, 0),     // another channel mode message: not passed on
+        ev(440, 0xF8, 0, 0),       // not a channel message
+        ev(9_999, 0xB0, 7, 100),   // an offset past the block lands on its last sample
+    ]);
+    render_block(&mut eng, &s, 0);
+    let want = vec![
+        (0, [0xB0, 121, 0]), // the first block's controller reset
+        (10, [0xB0, 1, 90]),
+        (200, [0xE0, 0x7F, 0x7F]),
+        (300, [0xD0, 55, 0]),
+        (301, [0xA0, 60, 70]),
+        (400, [0xC0, 0x7F, 0]),
+        (511, [0xB0, 7, 100]),
+    ];
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), want);
+    // Out of record: the controllers go back to what the clips say (a reset; there are none).
+    // The reset leaves the volume the device set, so that goes back to MIDI's default.
+    eng.midi.clear();
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty());
+    render_block(&mut eng, &s, 1024);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 100])]);
+    render_block(&mut eng, &s, 1536);
+    assert!(heard.lock().unwrap().is_empty(), "once");
+}
+
+/// One playing block at `pos` with `events`; the left channel.
+fn live_block(eng: &mut MixEngine, s: &Session, pos: i64, events: &[(u32, u8, u8, u8)]) -> Vec<f32> {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = false;
+    eng.midi.clear();
+    eng.midi.extend(events.iter().map(|&(offset, status, data1, data2)| LiveMidi { offset, port: 0, status, data1, data2 }));
+    eng.render(s, pos, 512, &mut out);
+    eng.midi.clear();
+    out.swap_remove(0)
+}
+
+/// A record-enabled synth track with no clips.
+fn live_synth_session() -> Session {
+    let mut s = synth_session(-6.0);
+    s.tracks[0].playlist_mut().unwrap().clips.clear();
+    s.tracks[0].mixer.record_arm = true;
+    s
+}
+
+#[test]
+fn several_live_events_in_one_block_play_in_order_at_their_offsets() {
+    let s = live_synth_session();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // The note starts at its offset, not at the start of the block.
+    let out = live_block(&mut eng, &s, 0, &[(300, 0x90, 60, 100)]);
+    assert!(out[..300].iter().all(|x| *x == 0.0), "silent before the key goes down");
+    assert!(peak(&out[300..]) > 0.001);
+    // On and off in one block: the note ends. The tail is over well within a second.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_block(&mut eng, &s, 0, &[(100, 0x90, 60, 100), (400, 0x80, 60, 0)]);
+    let tail = (1..100).map(|b| peak(&live_block(&mut eng, &s, b * 512, &[]))).last().unwrap();
+    assert!(tail < 1e-4, "{tail}");
+    // A release that comes before the key goes down does not end the note that follows.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_block(&mut eng, &s, 0, &[(100, 0x80, 60, 0), (400, 0x90, 60, 100)]);
+    let held = (1..100).map(|b| peak(&live_block(&mut eng, &s, b * 512, &[]))).last().unwrap();
+    assert!(held > 0.01, "{held}");
+    // An offset past the block still plays, in this block.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_block(&mut eng, &s, 0, &[(u32::MAX, 0x90, 60, 100)]);
+    assert!(peak(&live_block(&mut eng, &s, 512, &[])) > 0.001);
+}
+
+#[test]
+fn a_seek_and_a_stop_silence_live_notes() {
+    let s = live_synth_session();
+    let quiet_after = |then: &dyn Fn(&mut MixEngine) -> i64| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        live_block(&mut eng, &s, 0, &[(0, 0xB0, 64, 127), (0, 0x90, 60, 100)]);
+        assert!(peak(&live_block(&mut eng, &s, 512, &[])) > 0.01);
+        let pos = then(&mut eng);
+        (0..100).map(|b| peak(&live_block(&mut eng, &s, pos + b * 512, &[]))).last().unwrap()
+    };
+    // Playing on: the key and the pedal keep the note.
+    assert!(quiet_after(&|_| 1024) > 0.01);
+    // A seek (the next block is somewhere else) and a transport reset end it, pedal or not.
+    assert!(quiet_after(&|_| 480_000) < 1e-4, "seek");
+    assert!(
+        quiet_after(&|eng| {
+            eng.reset();
+            1024
+        }) < 1e-4,
+        "stop"
+    );
+}
+
+#[test]
+fn muted_inactive_and_solo_shaded_tracks_do_not_sound_live_input() {
+    let level = |change: &dyn Fn(&mut Session)| {
+        let mut s = live_synth_session();
+        change(&mut s);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        live_block(&mut eng, &s, 0, &[(0, 0x90, 60, 100)]);
+        peak(&live_block(&mut eng, &s, 512, &[]))
+    };
+    assert!(level(&|_| {}) > 0.01);
+    assert_eq!(level(&|s| s.tracks[0].mixer.mute = true), 0.0, "muted");
+    assert_eq!(level(&|s| s.tracks[0].inactive = true), 0.0, "inactive");
+    assert_eq!(
+        level(&|s| {
+            let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            s.track_mut(other).unwrap().mixer.solo = true;
+        }),
+        0.0,
+        "another track is soloed"
+    );
+    // A track taken out of record with a key down and put back has no note left over.
+    let mut s = live_synth_session();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_block(&mut eng, &s, 0, &[(0, 0x90, 60, 100)]);
+    s.tracks[0].mixer.record_arm = false;
+    live_block(&mut eng, &s, 512, &[]);
+    s.tracks[0].mixer.record_arm = true;
+    let tail = (2..100).map(|b| peak(&live_block(&mut eng, &s, b * 512, &[]))).last().unwrap();
+    assert!(tail < 1e-4, "{tail}");
+}
+
+/// The peak of each of `blocks` playing blocks from `first`, with `events` in block `at`.
+fn live_levels(eng: &mut MixEngine, s: &Session, first: i64, blocks: i64, at: i64, events: &[(u32, u8, u8, u8)]) -> Vec<f32> {
+    (first..first + blocks).map(|b| peak(&live_block(eng, s, b * 512, if b == at { events } else { &[] }))).collect()
+}
+
+#[test]
+fn a_clip_note_and_a_live_key_on_one_pitch_do_not_cut_each_other() {
+    // The clip plays C4 (60) from 0 to 24 000 samples: blocks 0 to 46.
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    // The key goes down during the clip's note and stays down past its end: it keeps sounding.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let levels = live_levels(&mut eng, &s, 0, 200, 20, &[(0, 0x90, 60, 100)]);
+    assert!(levels[199] > 0.01, "the clip's note-off silenced the key that is still down: {}", levels[199]);
+    // The key's release then ends it.
+    let after = live_levels(&mut eng, &s, 200, 200, 200, &[(0, 0x80, 60, 0)]);
+    assert!(after[199] < 1e-4, "{}", after[199]);
+    // The other way round: a key pressed and released during the clip's note does not cut it.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
+    let during = live_levels(&mut eng, &s, 10, 30, 10, &[(0, 0x80, 60, 0)]);
+    assert!(during[29] > 0.01, "the live release cut the clip's note: {}", during[29]);
+    // And the clip's own note-off ends it on time.
+    let end = live_levels(&mut eng, &s, 40, 160, -1, &[]);
+    assert!(end[159] < 1e-4, "{}", end[159]);
+    // Another pitch is not affected by any of this.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_levels(&mut eng, &s, 0, 60, 5, &[(0, 0x90, 72, 100)]);
+    assert!(live_levels(&mut eng, &s, 60, 100, -1, &[])[99] > 0.01, "the other key is still down");
+}
+
+#[test]
+fn clip_notes_end_when_playback_runs_out_while_the_track_is_still_monitored() {
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Playback stops by itself in the middle of the clip's note (no reset, as at a range end),
+    // and the armed track goes on being rendered for live input.
+    let stopped = |eng: &mut MixEngine, out: &mut Vec<Vec<f32>>, live: &[LiveMidi]| {
+        eng.monitor_only = true;
+        eng.midi.clear();
+        eng.midi.extend_from_slice(live);
+        eng.render(&s, 5_120, 512, out);
+        eng.midi.clear();
+        peak(&out[0])
+    };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(live_levels(&mut eng, &s, 0, 10, -1, &[])[9] > 0.01);
+    let tail = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(tail < 1e-4, "the clip's note was left on: {tail}");
+    // A key held on the same pitch at that moment stays, and ends with its own release.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
+    let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(held > 0.01, "{held}");
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(released < 1e-4, "{released}");
+}
+
+#[test]
+fn the_clips_sustain_pedal_goes_up_when_playback_runs_out_under_monitoring() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    // The clip holds the pedal down from its start and never lifts it before playback ends.
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+    sequence.ctrls.push(CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let stopped = |eng: &mut MixEngine, out: &mut Vec<Vec<f32>>, live: &[LiveMidi]| {
+        eng.monitor_only = true;
+        eng.midi.clear();
+        eng.midi.extend_from_slice(live);
+        eng.render(&s, 5_120, 512, out);
+        eng.midi.clear();
+        peak(&out[0])
+    };
+    // Playback stops by itself in the middle of the note (no reset): the note-off alone would
+    // leave the instrument sustaining it for as long as the track is monitored.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(live_levels(&mut eng, &s, 0, 10, -1, &[])[9] > 0.01);
+    let tail = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(tail < 1e-4, "the clip's pedal kept its note on: {tail}");
+    // A key held live on the same pitch stays, and ends with its own release.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
+    let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(held > 0.01, "{held}");
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
+    assert!(released < 1e-4, "{released}");
+}
+
+#[test]
+fn a_lost_ports_controllers_are_reset_and_the_other_ports_kept() {
+    let (s, _, mut eng, heard) = ears_session();
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    // Port 0 bends the pitch; port 1 sets the volume.
+    eng.midi.extend([ev(0, 0xE0, 0, 0x7F), ev(1, 0xB0, 7, 100)]);
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    heard.lock().unwrap().clear();
+    // Port 0 is unplugged while the track goes on playing port 1: the bend must not stay. The
+    // controllers are reset (to the clips' values: there are none) and port 1's volume is sent
+    // again.
+    eng.midi_lost = midi_port_bit(0);
+    render_block(&mut eng, &s, 512);
+    eng.midi_lost = 0;
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 100])]);
+    // A port that set no controller changes nothing; neither does the same port again.
+    eng.midi_lost = midi_port_bit(5) | midi_port_bit(0);
+    render_block(&mut eng, &s, 1024);
+    assert!(heard.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_clip_controller_at_the_start_of_the_block_a_port_is_lost_in_keeps_its_new_value() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
+    let (mut s, t, mut eng, heard) = ears_session();
+    // The clip sets the mod wheel at its start and again 24 ticks in: sample 600 at 120 bpm.
+    let mut seq = Sequence::default();
+    seq.ctrls.push(CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(1), value: 10 });
+    seq.ctrls.push(CtrlEvent { tick: 24, channel: 0, kind: CtrlKind::Cc(1), value: 90 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 24_000, seq));
+    // A device bends the pitch in the block before the one that starts at sample 600.
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F });
+    render_block(&mut eng, &s, 88);
+    eng.midi.clear();
+    heard.lock().unwrap().clear();
+    // The device goes away. Its bend is taken back (a reset, then the clip's value as it stood
+    // before this block), and only then come the clip's events of this block: the mod wheel
+    // ends at the value the clip gives it here, not at the one from before.
+    eng.midi_lost = midi_port_bit(0);
+    render_block(&mut eng, &s, 600);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 1, 10]), (0, [0xB0, 1, 90])]);
+}
+
+#[test]
+fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_stopped() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    // The clip holds the pedal down from its start; playback runs out in the middle of it.
+    let mut s = synth_session(-6.0);
+    s.tracks[0].mixer.record_arm = true;
+    let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+    sequence.ctrls.push(CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut eng = MixEngine::new(48_000.0, 512);
+    live_levels(&mut eng, &s, 0, 10, -1, &[]);
+    let mut stopped = |eng: &mut MixEngine, lost: u64, live: &[LiveMidi]| {
+        eng.monitor_only = true;
+        eng.midi_lost = lost;
+        eng.midi.clear();
+        eng.midi.extend_from_slice(live);
+        eng.render(&s, 5_120, 512, &mut out);
+        eng.midi.clear();
+        eng.midi_lost = 0;
+        peak(&out[0])
+    };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    // Stopped, two devices play: one bends the pitch and is then unplugged. The controllers are
+    // set again from the clips, whose pedal is down at this position and will never come up.
+    stopped(&mut eng, 0, &[ev(0, 0xE0, 0, 0x7F)]);
+    stopped(&mut eng, midi_port_bit(0), &[]);
+    // A key of the other device sounds while it is held, and ends with its release.
+    stopped(&mut eng, 0, &[ev(1, 0x90, 64, 100)]);
+    let held = (0..20).map(|_| stopped(&mut eng, 0, &[])).last().unwrap();
+    assert!(held > 0.01, "the live note plays: {held}");
+    stopped(&mut eng, 0, &[ev(1, 0x80, 64, 0)]);
+    let tail = (0..200).map(|_| stopped(&mut eng, 0, &[])).last().unwrap();
+    assert!(tail < 1e-4, "the clips' pedal held the live note: {tail}");
+}
+
+#[test]
+fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let lost = |eng: &mut MixEngine, s: &Session, pos: i64, bits: u64| {
+        eng.midi.clear();
+        eng.midi_lost = bits;
+        render_block(eng, s, pos);
+        eng.midi_lost = 0;
+    };
+    // Port 0 turns the volume down to nothing and the pan hard left, and is unplugged. The
+    // reset of the controllers does not touch those two: they are set to MIDI's defaults.
+    let (s, _, mut eng, heard) = ears_session();
+    eng.midi.extend([ev(0, 0xB0, 7, 0), ev(0, 0xB0, 10, 0), ev(0, 0xB0, 1, 50)]);
+    render_block(&mut eng, &s, 0);
+    heard.lock().unwrap().clear();
+    lost(&mut eng, &s, 512, midi_port_bit(0));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 100]), (0, [0xB0, 10, 64])]);
+    lost(&mut eng, &s, 1024, midi_port_bit(0));
+    assert!(heard.lock().unwrap().is_empty(), "once");
+    // A device that is still there has the say: its volume is sent again, no default.
+    let (s, _, mut eng, heard) = ears_session();
+    eng.midi.extend([ev(1, 0xB0, 7, 90), ev(0, 0xB0, 7, 0)]);
+    render_block(&mut eng, &s, 0);
+    heard.lock().unwrap().clear();
+    lost(&mut eng, &s, 512, midi_port_bit(0));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 90])]);
+    // That device is the one whose volume the instrument has now: when it goes too, the default.
+    lost(&mut eng, &s, 1024, midi_port_bit(1));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 100])]);
+    // So have the clips: their volume at this position, no default.
+    let (mut s, t, mut eng, heard) = ears_session();
+    let mut seq = Sequence::default();
+    seq.ctrls.push(CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(7), value: 80 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 24_000, seq));
+    render_block(&mut eng, &s, 0);
+    eng.midi.push(ev(0, 0xB0, 7, 0));
+    render_block(&mut eng, &s, 512);
+    heard.lock().unwrap().clear();
+    lost(&mut eng, &s, 1024, midi_port_bit(0));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])]);
+    // The track leaves record with the volume down: the next block's reset is followed by the
+    // default as well.
+    let (mut s, t, mut eng, heard) = ears_session();
+    eng.midi.push(ev(0, 0xB0, 7, 0));
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    render_block(&mut eng, &s, 512);
+    heard.lock().unwrap().clear();
+    render_block(&mut eng, &s, 1024);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 100])]);
+}
+
+#[test]
+fn a_volume_the_full_controller_table_forgot_is_reset_only_when_its_own_device_goes() {
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let (s, _, mut eng, heard) = ears_session();
+    // Keys (port 0) sets the volume. A third device then sets so many controllers that the
+    // table forgets that value, and Pad (port 1) bends the pitch.
+    eng.midi.push(ev(0, 0xB0, 7, 30));
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    eng.midi.extend((0..crate::live_midi::MAX_LIVE_CTRLS as u8).map(|n| ev(2, 0xB0, 20 + n, 1)));
+    eng.midi.push(ev(1, 0xE0, 0, 0x7F));
+    render_block(&mut eng, &s, 512);
+    let lost = |eng: &mut MixEngine, pos: i64, port: u8| {
+        heard.lock().unwrap().clear();
+        eng.midi.clear();
+        eng.midi_lost = midi_port_bit(port);
+        render_block(eng, &s, pos);
+        eng.midi_lost = 0;
+        heard.lock().unwrap().iter().filter(|(_, m)| m[1] == 7 || m[1] == 121).map(|(_, m)| *m).collect::<Vec<_>>()
+    };
+    // Pad goes: the controllers are reset for its bend, but the volume is Keys', who is still
+    // there, and is left alone.
+    assert_eq!(lost(&mut eng, 1024, 1), [[0xB0, 121, 0]]);
+    // Keys goes: now the volume goes back to the default.
+    assert_eq!(lost(&mut eng, 1536, 0), [[0xB0, 121, 0], [0xB0, 7, 100]]);
+    // Two devices set the volume one after the other, and the table forgets both values. The
+    // instrument has the later one: when the earlier setter goes, it stays.
+    eng.midi.extend([ev(0, 0xB0, 7, 20), ev(3, 0xB0, 7, 30), ev(0, 0xE0, 0, 0x7F)]);
+    eng.midi.extend((0..crate::live_midi::MAX_LIVE_CTRLS as u8).map(|n| ev(2, 0xB0, 20 + n, 2)));
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(lost(&mut eng, 2560, 0), [[0xB0, 121, 0]], "the later setter is still there");
+    assert_eq!(lost(&mut eng, 3072, 3), [[0xB0, 121, 0], [0xB0, 7, 100]]);
+}
+
+#[test]
+fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_goes_away() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    // The clip sets the volume at tick 960; the track's MIDI delay of -960 ticks plays it at 0.
+    let (mut s, t, mut eng, heard) = ears_session();
+    let mut seq = Sequence::default();
+    seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(7), value: 80 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 48_000, seq));
+    s.edit.values.insert(format!("rtp.{}.delay", t.0), -960.0);
+    render_block(&mut eng, &s, 0);
+    // A device turns the volume down and is unplugged, long before tick 960.
+    eng.midi.push(ev(0, 0xB0, 7, 0));
+    render_block(&mut eng, &s, 512);
+    heard.lock().unwrap().clear();
+    eng.midi.clear();
+    eng.midi_lost = midi_port_bit(0);
+    render_block(&mut eng, &s, 1024);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
