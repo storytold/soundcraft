@@ -10,9 +10,14 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $policy = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'install-policy.json') | ConvertFrom-Json
 function Read-Rows($Database, [string] $Sql, [int] $Columns) {
-  $view = $Database.OpenView($Sql)
+  $view = $null
   try {
-    [void]$view.Execute()
+    try {
+      $view = $Database.OpenView($Sql)
+      [void]$view.Execute()
+    } catch {
+      throw "MSI query failed: $Sql :: $($_.Exception.Message)"
+    }
     while ($null -ne ($record = $view.Fetch())) {
       try {
         $values = @(for ($i = 1; $i -le $Columns; $i++) {
@@ -22,8 +27,10 @@ function Read-Rows($Database, [string] $Sql, [int] $Columns) {
       } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record) }
     }
   } finally {
-    [void]$view.Close()
-    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+    if ($null -ne $view) {
+      [void]$view.Close()
+      [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+    }
   }
 }
 function Set-SessionProperty($Session, [string] $Name, [string] $Value) {
