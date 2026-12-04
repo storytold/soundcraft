@@ -245,6 +245,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"algorithm": alg}))
             }
         ),
+        cmd!(
+            "track.group_suspend_all",
+            "Suspend All Groups",
+            [],
+            Some("Cmd+Shift+G"),
+            "{suspend?: bool} (toggles when omitted; resuming brings back exactly the groups the suspension turned off)",
+            always,
+            suspend_all_groups
+        ),
     ]
 }
 
@@ -384,6 +393,33 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
         active = gr.active;
     }
     Ok(json!({"active": active}))
+}
+
+/// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
+/// brings back exactly the groups that were active. The suspension and the groups it turned off are
+/// kept in the session's edit flags, so they are saved with the session and undone with the edit.
+fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
+    const SUSPENDED: &str = "groups_suspended";
+    let was = |g: &Group| format!("{SUSPENDED}.{}", g.id.0);
+    let s = e.session_mut();
+    let suspended = s.edit.flag(SUSPENDED);
+    let suspend = match p.get("suspend") {
+        None => !suspended,
+        Some(v) => v.as_bool().ok_or_else(|| bad("track.group_suspend_all", "`suspend` must be a bool"))?,
+    };
+    if suspend && !suspended {
+        for g in s.groups.iter_mut().filter(|g| g.active) {
+            s.edit.set_flag(&was(g), true);
+            g.active = false;
+        }
+        s.edit.set_flag(SUSPENDED, true);
+    } else if !suspend && suspended {
+        for g in &mut s.groups {
+            g.active |= s.edit.flag(&was(g));
+        }
+        s.edit.flags.retain(|f| f != SUSPENDED && !f.starts_with(&format!("{SUSPENDED}.")));
+    }
+    Ok(json!({"suspended": suspend}))
 }
 
 /// Change an existing group's name, membership and Edit/Mix linking. Omitted fields keep their value.
@@ -1322,5 +1358,43 @@ mod tests {
         let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
         let id = TrackId(r["tracks"][0].as_u64().unwrap());
         assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
+    }
+
+    /// #1991: Cmd+Shift+G suspends every group at once; pressed again, it brings back exactly the groups
+    /// that were active.
+    #[test]
+    fn suspend_all_groups_restores_the_groups_it_turned_off() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false, true, true]);
+        let spec = crate::cmd::command_specs().iter().find(|c| c.id == "track.group_suspend_all");
+        assert_eq!(spec.and_then(|c| c.shortcut), Some("Cmd+Shift+G"));
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!((r["suspended"].as_bool(), active(&e)), (Some(true), vec![false, false, false]));
+        // Suspended groups no longer link edits: selecting Bass leaves Pad out.
+        e.execute("edit.select", &json!({"tracks": ["Bass"]})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, [e.session().track_by_name("Bass").unwrap().id]);
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false));
+        assert_eq!(active(&e), [false, true, true], "Drums was off before the suspension and stays off");
+        assert!(e.session().edit.flags.iter().all(|f| !f.starts_with("groups_suspended")), "{:?}", e.session().edit.flags);
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, false, false], "one undo step per press");
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, true, true]);
+
+        // An explicit value sets rather than toggles, and a repeat changes nothing.
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        assert_eq!(active(&e), [false, true, true]);
+        assert!(e.execute("track.group_suspend_all", &json!({"suspend": "yes"})).is_err());
     }
 }
