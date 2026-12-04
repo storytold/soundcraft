@@ -1,6 +1,6 @@
 //! [`Movie`]: open an MP4/MOV, report its picture format, and decode frames at times to RGBA.
 
-use crate::convert::{Matrix, Planes, planar_to_rgba, scale_rgba};
+use crate::convert::{Matrix, Planes, planar_to_rgba, scale_planar_to_rgba, scale_rgba, scale_rgba_with};
 use crate::isobmff::{self, ByteSource, CodecConfig, Mp4File, TrackKind};
 use crate::{Result, VideoError};
 use std::collections::VecDeque;
@@ -322,7 +322,7 @@ impl Movie {
             Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
             Codec::ProRes | Codec::Jpeg => {
                 let s = self.order.get(index).copied().ok_or(VideoError::OutOfRange)?;
-                Arc::new(self.decode_intra(s, index)?)
+                Arc::new(self.decode_intra(s, index, None)?)
             }
             Codec::H264 { .. } => self.decode_h264(index)?,
         };
@@ -346,24 +346,25 @@ impl Movie {
         if let Some(f) = self.thumbs.get((key, max_h)) {
             return Ok(f);
         }
-        let full = if let Some(f) = self.cache.get(key) {
-            f
+        let w = (f64::from(max_h) * self.info.display_aspect()).round().clamp(1.0, 4096.0) as u32;
+        let max_size = (w, max_h);
+        let thumb = if let Some(f) = self.cache.get(key) {
+            f.fit(w, max_h)
         } else {
             match &self.codec {
                 Codec::Unsupported(why) => return Err(VideoError::Unsupported(why.clone())),
                 Codec::H264 { avcc } => {
                     let avcc = avcc.clone();
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_h264_single(&avcc, s, key)?)
+                    self.decode_h264_single(&avcc, s, key, max_size)?
                 }
-                _ => {
+                Codec::ProRes | Codec::Jpeg => {
                     let s = self.order.get(key).copied().ok_or(VideoError::OutOfRange)?;
-                    Arc::new(self.decode_intra(s, key)?)
+                    self.decode_intra(s, key, Some(max_size))?
                 }
             }
         };
-        let w = (f64::from(max_h) * self.info.display_aspect()).round().clamp(1.0, 4096.0) as u32;
-        let t = Arc::new(full.fit(w, max_h));
+        let t = Arc::new(thumb);
         self.thumbs.put((key, max_h), Arc::clone(&t));
         Ok(t)
     }
@@ -394,7 +395,7 @@ impl Movie {
         self.mp4.read_sample(&*self.src, self.track, sample).map_err(|e| VideoError::Container(e.to_string()))
     }
 
-    fn decode_intra(&mut self, sample: usize, index: usize) -> Result<Frame> {
+    fn decode_intra(&mut self, sample: usize, index: usize, max_size: Option<(u32, u32)>) -> Result<Frame> {
         let data = self.read(sample)?;
         let time = self.times.get(index).copied().unwrap_or(0.0);
         self.decoded += 1;
@@ -410,10 +411,22 @@ impl Movie {
                 let f = crate::prores::decode_frame_with_limits(&data, &opts, &limits).map_err(|e| VideoError::Decode(e.to_string()))?;
                 let (w, h) = (f.width as usize, f.height as usize);
                 let cw = f.chroma_width() as usize;
-                let narrow = |p: &[u16]| p.iter().map(|&v| v.min(255) as u8).collect::<Vec<u8>>();
-                let (y, u, v) = (narrow(&f.y), narrow(&f.cb), narrow(&f.cr));
                 let cx = if cw < w { 2 } else { 1 };
                 let m = Matrix::for_code(f.color.matrix, f.height, false);
+                let narrow = |v: u16| v.min(255) as u8;
+                if let Some((max_w, max_h)) = max_size {
+                    let (width, height) = fit_size(f.width, f.height, max_w, max_h);
+                    let rgba = scale_rgba_with(w, h, width as usize, height as usize, |x, y| {
+                        let chroma = y * cw + x / cx;
+                        let yy = f.y.get(y * w + x).copied().map_or(16, narrow);
+                        let cb = f.cb.get(chroma).copied().map_or(128, narrow);
+                        let cr = f.cr.get(chroma).copied().map_or(128, narrow);
+                        m.rgba(yy, cb, cr)
+                    });
+                    return Ok(Frame { width, height, rgba, index, time });
+                }
+                let narrow_plane = |p: &[u16]| p.iter().copied().map(narrow).collect::<Vec<u8>>();
+                let (y, u, v) = (narrow_plane(&f.y), narrow_plane(&f.cb), narrow_plane(&f.cr));
                 let rgba = planar_to_rgba(&Planes { width: w, height: h, y: &y, y_stride: w, u: &u, v: &v, uv_stride: cw, cx, cy: 1 }, &m);
                 Ok(Frame { width: f.width, height: f.height, rgba, index, time })
             }
@@ -425,33 +438,41 @@ impl Movie {
                     e => VideoError::Decode(e.to_string()),
                 })?;
                 let rgba = mjpeg_rgba(&decoded)?;
-                Ok(Frame { width: decoded.width, height: decoded.height, rgba, index, time })
+                let f = Frame { width: decoded.width, height: decoded.height, rgba, index, time };
+                Ok(match max_size {
+                    Some((w, h)) => f.fit(w, h),
+                    None => f,
+                })
             }
             _ => Err(VideoError::Unsupported("not an intra-frame codec".into())),
         }
     }
 
-    fn h264_to_frame(&self, p: &crate::h264::Picture, index: usize) -> Frame {
+    fn h264_to_frame(&self, p: &crate::h264::Picture, index: usize, max_size: Option<(u32, u32)>) -> Frame {
         let m = Matrix::for_code(p.color.matrix, p.height, p.color.full_range);
-        let rgba = planar_to_rgba(
-            &Planes {
-                width: p.width as usize,
-                height: p.height as usize,
-                y: &p.y,
-                y_stride: p.y_stride,
-                u: &p.u,
-                v: &p.v,
-                uv_stride: p.uv_stride,
-                cx: 2,
-                cy: 2,
-            },
-            &m,
-        );
-        Frame { width: p.width, height: p.height, rgba, index, time: self.times.get(index).copied().unwrap_or(0.0) }
+        let planes = Planes {
+            width: p.width as usize,
+            height: p.height as usize,
+            y: &p.y,
+            y_stride: p.y_stride,
+            u: &p.u,
+            v: &p.v,
+            uv_stride: p.uv_stride,
+            cx: 2,
+            cy: 2,
+        };
+        let (width, height, rgba) = match max_size {
+            Some((max_w, max_h)) => {
+                let (w, h) = fit_size(p.width, p.height, max_w, max_h);
+                (w, h, scale_planar_to_rgba(&planes, &m, w as usize, h as usize))
+            }
+            None => (p.width, p.height, planar_to_rgba(&planes, &m)),
+        };
+        Frame { width, height, rgba, index, time: self.times.get(index).copied().unwrap_or(0.0) }
     }
 
     /// Decode one sample with a fresh decoder (keyframe thumbnails).
-    fn decode_h264_single(&mut self, avcc: &[u8], sample: usize, index: usize) -> Result<Frame> {
+    fn decode_h264_single(&mut self, avcc: &[u8], sample: usize, index: usize, max_size: (u32, u32)) -> Result<Frame> {
         let mut dec = crate::h264::Decoder::from_avcc(avcc).map_err(|e| VideoError::Decode(e.to_string()))?;
         dec.set_max_picture_luma_samples(MAX_PIXELS);
         let data = self.read(sample)?;
@@ -459,7 +480,7 @@ impl Movie {
         pics.extend(dec.flush());
         self.decoded += 1;
         let p = pics.iter().find(|p| p.pts == index as i64).or(pics.first()).ok_or_else(|| VideoError::Decode("no picture decoded".into()))?;
-        Ok(self.h264_to_frame(p, index))
+        Ok(self.h264_to_frame(p, index, Some(max_size)))
     }
 
     /// Most sample bytes one frame request feeds the decoder (eight samples at the 256 MiB cap):
@@ -491,7 +512,7 @@ impl Movie {
             let Some(st) = self.h264.as_mut() else { break };
             st.ready.retain(|q, _| *q >= index);
             if let Some(p) = st.ready.remove(&index) {
-                return Ok(Arc::new(self.h264_to_frame(&p, index)));
+                return Ok(Arc::new(self.h264_to_frame(&p, index, None)));
             }
             if st.next == usize::MAX {
                 break;
