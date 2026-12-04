@@ -100,6 +100,9 @@ impl SoundApp {
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
         let sysex_dropped = feed.take_sysex_dropped();
+        // The take is collected: SysEx is no longer kept (a pass that records no MIDI was not
+        // ended on the feed, and SysEx sent while stopped would be kept until the next pass).
+        feed.let_go_of_sysex();
         self.midi_take_lost = 0;
         let events: Vec<MidiTakeEvent> = self
             .midi_take

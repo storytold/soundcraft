@@ -84,9 +84,10 @@ System Exclusive (SysEx) messages are recorded too: a patch dump, a GM/GS/XG res
 parameter change sent during the pass goes into the clip at the place it arrived, with its bytes
 as they came. A SysEx message has no channel, so a track takes the SysEx of the device its input
 listens to (of every device when the input is *All*), whatever channel it is set to. A pass that
-received only SysEx still makes a clip. A message longer than one delivery (Windows hands SysEx
-over 1 KiB at a time) is put together again. Sending recorded SysEx back to an instrument or
-device on playback is not there yet.
+received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
+recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
+delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
+back to an instrument or device on playback is not there yet.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
 Exclusive) out of recordings. To record a SysEx dump alone, as in Pro Tools, filter every kind

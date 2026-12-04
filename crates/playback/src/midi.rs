@@ -33,7 +33,8 @@
 //! # System Exclusive
 //!
 //! A SysEx message has no fixed length, so it does not travel in the queues itself. While a
-//! record pass runs ([`MidiFeed::begin_pass`] to [`MidiFeed::end_pass`]) the device thread puts
+//! record pass runs ([`MidiFeed::begin_pass`] to [`MidiFeed::end_pass`], or to
+//! [`MidiFeed::let_go_of_sysex`] for a pass that is not ended on the feed) the device thread puts
 //! the whole message (`F0` … `F7`, put together again when the system hands it over in pieces)
 //! into a store, and a placeholder with status `F0` that names it goes through the queues like a
 //! channel message: the audio thread gives it its timeline position and writes it into the take,
@@ -671,6 +672,17 @@ impl MidiFeed {
         // The cutoff is in force from this one store on ([`Self::record_until`]).
         self.pass_end.store(self.now(), Ordering::Release);
         self.passes.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    /// UI thread: the take of the pass was collected ([`Self::take_recorded_sysex`]). SysEx is
+    /// no longer kept, and what is left of it goes. This also ends a pass [`Self::end_pass`] was
+    /// not called for (no track records its MIDI, or no audio engine writes it down), so what
+    /// a device sends while the transport is stopped is never kept.
+    pub fn let_go_of_sysex(&self) {
+        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = st.next;
+        *st = SysexStore { next, ..SysexStore::default() };
+        self.sysex_open.store(0, Ordering::Release);
     }
 
     /// Audio thread: up to when arriving events belong to the take. While an ended pass is not
@@ -1358,6 +1370,31 @@ mod tests {
         f.receive(0, &[0xF0, 0x04, 0xF7]);
         f.begin_pass();
         assert!(f.sysex.lock().unwrap().whole.is_empty());
+    }
+
+    #[test]
+    fn sysex_is_not_kept_once_the_take_was_collected_also_without_the_end_of_the_pass() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        f.receive(0, &[0xF0, 0x01, 0xF7]);
+        f.receive(0, &[0xF0, 0x02]);
+        // A pass that records no MIDI is not ended on the feed (nothing to wait for): its take is
+        // collected and that is all.
+        f.let_go_of_sysex();
+        let st = f.sysex.lock().unwrap();
+        assert!(!st.wanted && st.whole.is_empty() && st.open.is_empty() && st.bytes == 0);
+        drop(st);
+        // Stopped: a whole message, and a broken one, are neither kept nor counted.
+        f.receive(0, &[0xF0, 0x03, 0xF7]);
+        f.receive(0, &[0xF0, 0x04]);
+        f.receive(0, &[0x90, 60, 100]);
+        assert!(f.sysex.lock().unwrap().whole.is_empty());
+        assert_eq!(f.take_sysex_dropped(), 0);
+        // The next pass keeps SysEx again, numbered on from the last message kept: a
+        // placeholder still queued from before never names one of its messages.
+        f.begin_pass();
+        f.receive(0, &[0xF0, 0x05, 0xF7]);
+        assert_eq!(f.sysex.lock().unwrap().whole.front().map(|(n, _)| *n), Some(1));
     }
 
     #[test]
