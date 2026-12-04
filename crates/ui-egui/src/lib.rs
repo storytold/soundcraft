@@ -315,6 +315,9 @@ pub enum Gesture {
 
 pub struct SoundApp {
     pub engine: Engine,
+    /// The name of the file the browser opened, kept apart from `engine.path`, which names the
+    /// future `.scraftz` save target there. `None` when nothing was opened by name.
+    pub(crate) opened_name: Option<String>,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,

@@ -35,6 +35,7 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            opened_name: None,
             engine,
             player,
             recorder: None,
@@ -143,6 +144,18 @@ impl SoundApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
+    }
+
+    /// The window title naming the open document and marking unsaved changes. The document is the
+    /// opened file's name once the session has a path; the session name is the unsaved fallback.
+    pub fn window_title(&self) -> String {
+        let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = self
+            .opened_name
+            .clone()
+            .or_else(|| self.engine.path.as_deref().and_then(file_name))
+            .unwrap_or_else(|| self.engine.session().name.clone());
+        format!("{name}{} — SoundCraft", if self.engine.is_dirty() { " •" } else { "" })
     }
 
     /// Per-frame logic: control channel, transport, document sync.
