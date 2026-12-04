@@ -1423,3 +1423,8 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	Open from the cloud…	从云端打开…
+	Save to the cloud…	保存到云端…
+	Use a local file instead	改用本地文件
+	Saves a SoundCraft session (.scraft).	保存 SoundCraft 会话（.scraft）。
+	{missing} missing media after opening from the cloud	从云端打开后缺少 {missing} 个媒体文件
