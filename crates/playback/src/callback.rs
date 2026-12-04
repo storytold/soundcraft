@@ -997,8 +997,14 @@ impl TakeWriter<'_> {
     /// yet: an entry from then goes to where the transport started (`floor`), so a key played
     /// with the first beat of a pass from stop stays at its start. The take keeps only what is
     /// inside its range: before a punch-in (in the pre-roll) is still outside.
+    ///
+    /// What the callback reads arrived before it read it, and the player had heard no further
+    /// than the frame before the playhead: an entry is never placed at the playhead itself, also
+    /// without an output latency and for an entry less than a frame old. So the capture that
+    /// ends a pass, which places its entries before the playhead, never puts one before an
+    /// entry an earlier read of the same callback wrote.
     fn at(&mut self, age: i64) -> Samples {
-        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag);
+        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         let Some(l) = self.looped else {
             let at = at.max(self.floor);
             // A pass that is being ended stops at the playhead, and its range ends there: what
