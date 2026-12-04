@@ -775,6 +775,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Start to Insertion" => "დასაწყისი ჩასმის წერტილამდე",
         "Step Input..." => "ნაბიჯ-ნაბიჯ შეყვანა...",
         "Stretch..." => "გაწელვა...",
+        "Room Tone" => "ოთახის ფონი",
+        "Set Room Tone" => "ოთახის ფონის დაყენება",
+        "Fill Gaps with Room Tone" => "შუალედების შევსება ოთახის ფონით",
+        "Clear Room Tone" => "ოთახის ფონის გასუფთავება",
         "Strip Silence" => "სიჩუმის მოცილება",
         "Sync Point" => "სინქრონიზაციის წერტილი",
         "Synchronization" => "სინქრონიზაცია",
@@ -2063,8 +2067,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} არხი",
         "{b}-bit" => "{b} ბიტი",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "გაგზავნა {which} → {name}: {db} dB\nდაწკაპეთ გაგზავნის ფეიდერისთვის · გადაათრიეთ ვერტიკალურად დასარეგულირებლად · Shift+გადათრევა ზუსტი რეგულირებისთვის · Alt+დაწკაპება 0 dB-სთვის · მარჯვენა დაწკაპება პარამეტრებისთვის"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "გაგზავნა {which} → {name}: {db} dB\nდაწკაპეთ გაგზავნის ფეიდერისთვის · გადაათრიეთ ვერტიკალურად დასარეგულირებლად · {fine_drag} ან Shift+გადათრევა ზუსტი რეგულირებისთვის · Alt+დაწკაპება 0 dB-სთვის · მარჯვენა დაწკაპება პარამეტრებისთვის"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}",
@@ -2080,6 +2084,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " {n} ფაილს იყენებს {users}",
         " The file stays on disk." => " ფაილი დისკზე რჩება.",
         " The files stay on disk." => " ფაილები დისკზე რჩება.",
+        "Unloop" => "ციკლის მოხსნა",
+        "Flatten" => "დაფიქსირება",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "„წაშლა“ შლის ციკლის გამეორებებს და ტოვებს საწყის კლიპს. „დაფიქსირება“ ციკლის თითოეულ გამეორებას ცალკე კლიპად ტოვებს."
+        }
         _ => return error_translation(source),
     })
 }
@@ -2108,6 +2117,7 @@ error_templates! {
     "internal error in `{c}`: {why}" => "შიდა შეცდომა ბრძანებაში `{c}`: {why}",
     "stop recording first" => "ჯერ შეაჩერეთ ჩაწერა",
     "journal entry cap" => "ჟურნალის ჩანაწერების ლიმიტი ამოიწურა",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "MIDI ფაილი ერთ-ერთ ლიმიტს აჭარბებს: {events} მოვლენა, {tracks} ტრეკი ან SysEx მონაცემების {bytes} ბაიტი",
     "MIDI file: more than {n} meter changes" => "MIDI ფაილი: ტაქტის ზომის {n}-ზე მეტი ცვლილება",
     "MIDI file: more than {n} tempo changes" => "MIDI ფაილი: ტემპის {n}-ზე მეტი ცვლილება",
     "MIDI file: more than {n} tracks" => "MIDI ფაილი: {n}-ზე მეტი ტრეკი",
