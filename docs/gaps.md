@@ -102,11 +102,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
-- **Missing:** gain, fades, transitions, embedded essence, split channels and mixed sample rates in
-  AAF; AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+  copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- **Missing:** original transition curves, plugin and pan automation,
+  mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. Only the strict AAF subset can come in; other AAFs
-  and handing a session back remain blocked for post-production interchange.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.

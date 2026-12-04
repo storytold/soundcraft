@@ -1,5 +1,7 @@
 //! AAF boundary: the reusable interchange crate constructs the source document, then this module
 //! verifies and decodes media and maps new tracks into the destination as one undoable edit.
+#[cfg(not(target_arch = "wasm32"))]
+mod embedded;
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Plan, build_session};
@@ -16,6 +18,10 @@ fn bad(message: impl Into<String>) -> EngineError {
 }
 
 pub fn preview(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(preview) = embedded::analyze(path, media_dir, composition)? {
+        return Ok(preview);
+    }
     let plan = crate::io::read_aaf_plan(path, media_dir, composition)?;
     let parsed: Plan = serde_json::from_value(plan.clone()).map_err(|e| bad(e.to_string()))?;
     let built = build_session(parsed).map_err(|e| bad(e.to_string()))?;
@@ -32,38 +38,13 @@ pub fn preview(path: &str, media_dir: &str, composition: Option<&str>) -> Result
 }
 
 /// No destination mutation until all options, times and decoded source files have been checked.
-/// Every source must be a file directly inside `media_dir`, the folder given to the analysis.
+/// External WAV sources are confined to the supplied media folder. Embedded sources are
+/// read from the original AAF after checking its preview token and automation roots.
 pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     let plan_value = params.get("plan").ok_or_else(|| bad("`plan` from file.preview_aaf is required"))?;
-    let mut plan: Plan = serde_json::from_value(plan_value.clone()).map_err(|e| bad(e.to_string()))?;
-    // The plan comes from the caller, so its media is confined again here, not only at analysis.
-    let media_dir = params.get("media_dir").and_then(Value::as_str).ok_or_else(|| bad("`media_dir` used for file.preview_aaf is required"))?;
-    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let indices = params.get("selected").and_then(Value::as_array).ok_or_else(|| bad("`selected` track indices required"))?;
-    let mut selected = HashSet::new();
-    for v in indices {
-        let n =
-            v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n < plan.tracks.len()).ok_or_else(|| bad("invalid source track index"))?;
-        if !selected.insert(n) {
-            return Err(bad("duplicate source track selection"));
-        }
-    }
-    if selected.is_empty() {
-        return Err(bad("select at least one source track"));
-    }
-    let mut i = 0;
-    plan.tracks.retain(|_| {
-        let keep = selected.contains(&i);
-        i += 1;
-        keep
-    });
-    let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.source.clone())).collect();
-    plan.sources.retain(|s| used.contains(&s.key));
-    let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
-    let mut incoming = built.session;
     let media = params.get("media").and_then(Value::as_str).unwrap_or("copy");
     if media != "copy" {
-        return Err(bad("only full-source copy is supported; external linking is not preserved by Save Session"));
+        return Err(bad("only copy is supported; external linking is not preserved by Save Session"));
     }
     let mapping = params.get("mapping").and_then(Value::as_str).unwrap_or("absolute");
     if !matches!(mapping, "absolute" | "relative") {
@@ -73,6 +54,11 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
         None => 0,
         Some(v) => v.as_i64().filter(|n| n.abs_diff(0) <= MAX_POSITION as u64).ok_or_else(|| bad("invalid track offset in samples"))?,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let built = if let Some(token) = plan_value.get("embedded_aaf") { embedded::import(token, params)? } else { external(plan_value, params)? };
+    #[cfg(target_arch = "wasm32")]
+    let built = external(plan_value, params)?;
+    let mut incoming = built.session;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     if !empty && incoming.sample_rate != destination.sample_rate {
         return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
@@ -92,26 +78,6 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
                 return Err(bad("mapped end exceeds time limit"));
             }
         }
-    }
-    let mut total_samples = 0u64;
-    for src in &incoming.sources {
-        if !Path::new(&src.path).is_absolute() {
-            return Err(bad("source paths must be absolute"));
-        }
-        total_samples = total_samples
-            .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
-            .filter(|n| *n <= 1 << 27)
-            .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
-        let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
-        let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
-        if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
-            || soundcraft_model::FileFormat::of(&info) != soundcraft_model::FileFormat::Wav
-        {
-            return Err(bad(format!("media changed since analysis: {}", src.path)));
-        }
-        let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
-        incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
     }
     let mut target = destination.clone();
     if empty {
@@ -153,4 +119,58 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
     let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"warnings":built.report.warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media});
     Ok((target, report))
+}
+
+fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
+    let indices = params.get("selected").and_then(Value::as_array).ok_or_else(|| bad("`selected` track indices required"))?;
+    let mut selected = HashSet::new();
+    for v in indices {
+        let n = v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n < count).ok_or_else(|| bad("invalid source track index"))?;
+        if !selected.insert(n) {
+            return Err(bad("duplicate source track selection"));
+        }
+    }
+    if selected.is_empty() {
+        return Err(bad("select at least one source track"));
+    }
+    Ok(selected)
+}
+
+fn external(plan_value: &Value, params: &Value) -> Result<soundcraft_interchange::Imported> {
+    let mut plan: Plan = serde_json::from_value(plan_value.clone()).map_err(|e| bad(e.to_string()))?;
+    // The plan comes from the caller, so its media is confined again here, not only at analysis.
+    let media_dir = params.get("media_dir").and_then(Value::as_str).ok_or_else(|| bad("`media_dir` used for file.preview_aaf is required"))?;
+    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    let selected = selection(params, plan.tracks.len())?;
+    let mut i = 0;
+    plan.tracks.retain(|_| {
+        let keep = selected.contains(&i);
+        i += 1;
+        keep
+    });
+    let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.source.clone())).collect();
+    plan.sources.retain(|s| used.contains(&s.key));
+    let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
+    let mut incoming = built.session;
+    let mut total_samples = 0u64;
+    for src in &incoming.sources {
+        if !Path::new(&src.path).is_absolute() {
+            return Err(bad("source paths must be absolute"));
+        }
+        total_samples = total_samples
+            .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
+            .filter(|n| *n <= 1 << 27)
+            .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
+        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
+        let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
+        let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+        if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
+            || soundcraft_model::FileFormat::of(&info) != soundcraft_model::FileFormat::Wav
+        {
+            return Err(bad(format!("media changed since analysis: {}", src.path)));
+        }
+        let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+        incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
+    }
+    Ok(soundcraft_interchange::Imported { session: incoming, report: built.report })
 }

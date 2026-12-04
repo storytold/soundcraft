@@ -1,6 +1,13 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF com áudio incorporado",
+        "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
+        "Copy full sources when saving" => "Copiar as fontes completas ao salvar",
+        "Clips retain all available audio before and after each edit." => "Os clipes mantêm todo o áudio disponível antes e depois de cada corte.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "O ganho estático dos clipes e as durações das transições são importados. Consulte os avisos de importação sobre efeitos e aproximações."
+        }
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
