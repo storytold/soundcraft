@@ -1436,7 +1436,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Score title" => "スコアのタイトル",
         "Scroll Into View" => "表示位置へスクロール",
         "Scroll Timeline" => "タイムラインをスクロール",
-        "Scroll to Track Banks Controllers" => "コントローラーのトラックバンクへスクロール",
+        "Scroll to Track Banks Controllers" => "トラックへスクロールするとコントローラーのバンクを切り替え",
         "Scroll to Track..." => "トラックへスクロール...",
         "Scrubber" => "スクラブツール",
         "Search" => "検索",
