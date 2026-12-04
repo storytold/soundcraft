@@ -115,6 +115,32 @@ fn view_commands_refuse_bad_numbers_and_keep_the_view() {
     }
     assert!(app.run("ui.midi_view", json!({"row_height": -3})).is_err());
     assert_eq!(app.midi.view, before);
+
+    // Another clip selected but not drawn yet: a refused request doesn't switch the editor to it either.
+    let shown = app.midi.clip;
+    let other = app.run("midi.new_clip", json!({"track": "Keys", "start": 768_000, "length": 96_000})).unwrap();
+    app.run("edit.select", json!({"clips": [other["clip"]]})).unwrap();
+    assert!(app.run("ui.midi_zoom", json!({"x": -1.0})).is_err());
+    assert_eq!((app.midi.clip, app.midi.view), (shown, before), "a refused request switched clips");
+}
+
+#[test]
+fn a_clip_fitted_before_the_editor_is_drawn_opens_with_its_notes_in_the_middle() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let created = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 384_000})).unwrap();
+    app.run("midi.note_add", json!({"clip": created["clip"], "pitch": 60, "start_ticks": 0})).unwrap();
+    app.run("edit.select", json!({"clips": [created["clip"]]})).unwrap();
+    app.run("ui.midi_fit", json!({})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let v = app.midi.view;
+    let rows = (v.roll.y / v.row_h) as i32;
+    let below_top = v.top_pitch() - 60;
+    assert!(rows > 6 && below_top > rows / 3 && below_top < rows * 2 / 3, "pitch 60 is row {below_top} of {rows}: {v:?}");
 }
 
 /// The demo session's Keys clip in the MIDI Editor, in a kittest harness.

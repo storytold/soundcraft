@@ -63,11 +63,14 @@ pub struct MidiView {
     pub roll: Vec2,
     /// The clip's length in ticks when last drawn.
     pub len_ticks: i64,
+    /// Pitches `lo..=hi` to centre the rows on once the roll has a height: a clip opened before the
+    /// editor was ever drawn is centred on its first draw.
+    pub centre_on: Option<(i32, i32)>,
 }
 
 impl Default for MidiView {
     fn default() -> Self {
-        Self { x_zoom: 1.0, left_tick: 0.0, row_h: ROW_H, scroll: 0.0, roll: Vec2::ZERO, len_ticks: 1 }
+        Self { x_zoom: 1.0, left_tick: 0.0, row_h: ROW_H, scroll: 0.0, roll: Vec2::ZERO, len_ticks: 1, centre_on: None }
     }
 }
 
@@ -135,11 +138,27 @@ impl MidiView {
         self.clamp();
     }
 
-    /// Centre the rows on the pitches `lo..=hi`.
+    /// Centre the rows on the pitches `lo..=hi`. Before the roll has a height this is a first guess,
+    /// and the rows are centred again when it gets one.
     fn centre_rows(&mut self, lo: i32, hi: i32) {
+        self.centre_on = (self.roll.y <= 0.0).then_some((lo, hi));
         let rows = (self.roll.y / self.row_h).floor() as i32;
         self.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * self.row_h;
         self.clamp();
+    }
+
+    /// The time scroll bar's thumb on a bar `bar_w` points wide: its width, its offset from the bar's
+    /// left edge, and the ticks one point of thumb travel scrolls. The thumb is at least 24 pt wide, and
+    /// its travel spans the scrollable ticks; when the whole clip fits it neither moves nor scrolls.
+    fn scroll_thumb(&self, bar_w: f32) -> (f32, f32, f64) {
+        let w = (bar_w / self.x_zoom.max(1.0)).max(24.0).min(bar_w);
+        let travel = bar_w - w;
+        let max_left = (self.len() - self.visible_ticks()).max(0.0);
+        if travel <= 0.0 || max_left <= 0.0 {
+            return (w, 0.0, 0.0);
+        }
+        let off = (self.left_tick / max_left).clamp(0.0, 1.0) as f32 * travel;
+        (w, off, max_left / f64::from(travel))
     }
 
     /// Show the whole clip, with the rows centred on `lo..=hi`.
@@ -187,8 +206,19 @@ fn sync_view(app: &mut SoundApp, cid: ClipId, sequence: &soundcraft_midi::Sequen
         app.midi.switch_clip(cid);
         let (lo, hi) = pitch_span(sequence);
         app.midi.view.centre_rows(lo, hi);
+    } else if let Some((lo, hi)) = app.midi.view.centre_on {
+        app.midi.view.centre_rows(lo, hi);
     }
     app.midi.view.clamp();
+}
+
+/// A view command's parameters, read and checked before the view changes.
+enum ViewRequest {
+    Set { x_zoom: Option<f32>, row_h: Option<f32>, left: Option<f64>, scroll: Option<f32>, top: Option<f32> },
+    Zoom { x: Option<f32>, y: Option<f32>, anchor_px: Option<f32>, anchor_y_px: Option<f32> },
+    Fit,
+    ZoomX(f32),
+    ZoomY(f32),
 }
 
 #[derive(Debug, Clone)]
@@ -273,14 +303,30 @@ fn view_command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String
             x => Ok(x),
         }
     };
+    // Every parameter is checked before the view syncs to the clip, so a refused request changes nothing.
+    let request = match id {
+        "ui.midi_view" => ViewRequest::Set {
+            x_zoom: positive("x_zoom")?,
+            row_h: positive("row_height")?,
+            left: wide("left_tick")?,
+            scroll: number("scroll")?,
+            top: number("top_pitch")?,
+        },
+        "ui.midi_zoom" => {
+            ViewRequest::Zoom { x: positive("x")?, y: positive("y")?, anchor_px: number("anchor_px")?, anchor_y_px: number("anchor_y_px")? }
+        }
+        "ui.midi_fit" => ViewRequest::Fit,
+        "ui.midi_zoom_in" => ViewRequest::ZoomX(2.0),
+        "ui.midi_zoom_out" => ViewRequest::ZoomX(0.5),
+        "ui.midi_zoom_in_vertical" => ViewRequest::ZoomY(ROW_STEP),
+        _ => ViewRequest::ZoomY(1.0 / ROW_STEP),
+    };
     let len_ticks = clip_len_ticks(app, &clip);
     sync_view(app, cid, sequence, len_ticks, None);
     let v = &mut app.midi.view;
     let (centre_x, centre_y) = (v.roll.x / 2.0, v.roll.y / 2.0);
-    match id {
-        "ui.midi_view" => {
-            let (x_zoom, row_h) = (positive("x_zoom")?, positive("row_height")?);
-            let (left, scroll, top) = (wide("left_tick")?, number("scroll")?, number("top_pitch")?);
+    match request {
+        ViewRequest::Set { x_zoom, row_h, left, scroll, top } => {
             if let Some(z) = x_zoom {
                 v.zoom_x(z / v.x_zoom, centre_x);
             }
@@ -296,26 +342,26 @@ fn view_command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String
             if let Some(top) = top {
                 v.scroll = (127.0 - top.round()) * v.row_h;
             }
+            if scroll.is_some() || top.is_some() {
+                // An explicit scroll wins over centring the rows on the first draw.
+                v.centre_on = None;
+            }
             v.clamp();
         }
-        "ui.midi_zoom" => {
-            let (x, y) = (positive("x")?, positive("y")?);
-            let (ax, ay) = (number("anchor_px")?.unwrap_or(centre_x), number("anchor_y_px")?.unwrap_or(centre_y));
+        ViewRequest::Zoom { x, y, anchor_px, anchor_y_px } => {
             if let Some(x) = x {
-                v.zoom_x(x, ax);
+                v.zoom_x(x, anchor_px.unwrap_or(centre_x));
             }
             if let Some(y) = y {
-                v.zoom_y(y, ay);
+                v.zoom_y(y, anchor_y_px.unwrap_or(centre_y));
             }
         }
-        "ui.midi_fit" => {
+        ViewRequest::Fit => {
             let (lo, hi) = pitch_span(sequence);
             v.fit(lo, hi);
         }
-        "ui.midi_zoom_in" => v.zoom_x(2.0, centre_x),
-        "ui.midi_zoom_out" => v.zoom_x(0.5, centre_x),
-        "ui.midi_zoom_in_vertical" => v.zoom_y(ROW_STEP, centre_y),
-        _ => v.zoom_y(1.0 / ROW_STEP, centre_y),
+        ViewRequest::ZoomX(factor) => v.zoom_x(factor, centre_x),
+        ViewRequest::ZoomY(factor) => v.zoom_y(factor, centre_y),
     }
     Ok(app.midi.view.to_json())
 }
@@ -518,10 +564,8 @@ fn footer(app: &mut SoundApp, ui: &mut Ui, foot: Rect, roll: Rect, cid: ClipId) 
         return;
     }
     ui.painter().rect_filled(bar, 3.0, t.panel_bg);
-    let frac = (1.0 / v.x_zoom).clamp(0.0, 1.0);
-    let off = (v.left_tick / v.len()).clamp(0.0, 1.0) as f32;
-    let w = (bar.width() * frac).max(24.0).min(bar.width());
-    let thumb = Rect::from_min_size(pos2((bar.min.x + bar.width() * off).min(bar.max.x - w), bar.min.y), vec2(w, bar.height()));
+    let (w, off, ticks_per_pt) = v.scroll_thumb(bar.width());
+    let thumb = Rect::from_min_size(pos2(bar.min.x + off, bar.min.y), vec2(w, bar.height()));
     ui.painter().rect_filled(thumb, 3.0, t.text_dim);
     let resp = ui.interact(bar, ui.scope_id().with(("midi-time-scroll", cid.0)), Sense::click_and_drag());
     let percent = if v.x_zoom > 1.0 { v.left_tick / (v.len() - v.visible_ticks()) * 100.0 } else { 0.0 };
@@ -532,7 +576,7 @@ fn footer(app: &mut SoundApp, ui: &mut Ui, foot: Rect, roll: Rect, cid: ClipId) 
     let page = v.visible_ticks();
     let mut to = None;
     if resp.dragged() {
-        to = Some(v.left_tick + f64::from(resp.drag_delta().x / bar.width()) * v.len());
+        to = Some(v.left_tick + f64::from(resp.drag_delta().x) * ticks_per_pt);
     } else if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -965,6 +1009,25 @@ mod tests {
             assert!((MIN_ROW_H..=MAX_ROW_H).contains(&v.row_h), "row height {}", v.row_h);
             assert!(v.scroll >= 0.0 && v.scroll <= 128.0 * v.row_h - v.roll.y, "scrolled past the rows: {v:?}");
         }
+    }
+
+    #[test]
+    fn the_scroll_thumb_reaches_the_bar_end_only_at_the_clip_end() {
+        // Zoomed in far enough that the thumb is wider than its share of the bar.
+        let bar_w = 240.0;
+        let mut v = MidiView { x_zoom: 20.0, ..view() };
+        let (w, _, ticks_per_pt) = v.scroll_thumb(bar_w);
+        assert!(w > bar_w / v.x_zoom, "the thumb is held at its minimum width");
+        let max_left = v.len() - v.visible_ticks();
+        v.left_tick = max_left * 0.95;
+        let (_, off, _) = v.scroll_thumb(bar_w);
+        assert!(off + w < bar_w, "the thumb is at the bar's end before the view is at the clip's end");
+        v.left_tick = max_left;
+        let (_, off, _) = v.scroll_thumb(bar_w);
+        assert!((off + w - bar_w).abs() < 0.01, "at the clip's end the thumb is at the bar's end");
+        assert!((f64::from(bar_w - w) * ticks_per_pt - max_left).abs() < 1.0, "dragging the thumb across its travel scrolls the whole clip");
+        let whole = MidiView { x_zoom: 1.0, ..view() };
+        assert_eq!(whole.scroll_thumb(bar_w), (bar_w, 0.0, 0.0), "a fitted clip fills the bar and does not scroll");
     }
 
     #[test]
