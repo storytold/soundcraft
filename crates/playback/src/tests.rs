@@ -168,7 +168,7 @@ fn a_spike_in_one_block_among_quiet_ones_reaches_the_ui() {
     assert!(ui.main.peak[0] > 0.5 && ui.main.peaks.iter().all(|p| *p > 0.5), "{:?}", ui.main);
     // Taking starts a new period: the next quiet blocks read quiet.
     st.fill(&mut out, 2);
-    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
     assert!(ui.tracks[&t].peak[0] < 0.05 && ui.main.peak[0] < 0.05);
     // No block since the last take: the reading stays rather than dropping to silence, and the
     // reader is told, so it can clear readings that stay stale (the device stopped calling back).
