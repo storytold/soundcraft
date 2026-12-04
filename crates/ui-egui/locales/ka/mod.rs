@@ -2085,9 +2085,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " The file stays on disk." => " ფაილი დისკზე რჩება.",
         " The files stay on disk." => " ფაილები დისკზე რჩება.",
         "Unloop" => "ციკლის მოხსნა",
-        "Flatten" => "დაფიქსირება",
+        "Flatten" => "კლიპებად დაშლა",
         "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
-            "„წაშლა“ შლის ციკლის გამეორებებს და ტოვებს საწყის კლიპს. „დაფიქსირება“ ციკლის თითოეულ გამეორებას ცალკე კლიპად ტოვებს."
+            "„წაშლა“ შლის ციკლის გამეორებებს და ტოვებს საწყის კლიპს. „კლიპებად დაშლა“ ციკლის თითოეულ გამეორებას ცალკე კლიპად ტოვებს."
         }
         _ => return error_translation(source),
     })
