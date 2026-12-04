@@ -501,8 +501,8 @@ impl MidiFeed {
 
     /// Audio thread: recording was switched off for `pass`, and everything played before that is
     /// recorded. `at` is where the heard playhead stood then (the render position less the
-    /// output latency): the positions in the take, and the marks of the loop going round, are
-    /// all from before it.
+    /// output latency), and not before anything the take holds in that round: the positions in
+    /// the take, and the marks of the loop going round, are all from before it or at it.
     pub(crate) fn capture_done(&self, pass: u64, at: Samples) {
         self.stop_at.store(at, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);

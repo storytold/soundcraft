@@ -2168,6 +2168,77 @@ fn a_loop_pass_stopped_before_the_player_heard_the_loop_go_round_stops_in_the_ro
 }
 
 #[test]
+fn a_loop_pass_whose_stop_and_end_reach_two_callbacks_stops_in_the_round_the_player_heard() {
+    let (mut st, tx, feed) = latent_keyboard_session(1_440);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..5 {
+        st.fill(&mut out, 2);
+    }
+    // The render is at 1024 of the second round, the player at 1024 - 1440 + 4096 of the first:
+    // a key, then the Stop. The command that ends the pass only reaches the next callback, which
+    // no longer plays the loop.
+    feed.receive(0, &[0x90, 62, 100]);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    // The pass still stops in the round the player was hearing, and no round nobody heard is
+    // marked.
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 4096 + 1024 - 1440)], "{rec:?}");
+    assert_eq!(feed.stopped_at(pass), Some(4096 + 1024 - 1440));
+}
+
+#[test]
+fn a_loop_pass_does_not_stop_before_what_its_take_holds_when_the_output_latency_grows() {
+    let (mut st, tx, feed) = latent_keyboard_session(128);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // A key, heard at 1024 - 128 and still held when the pass ends.
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // The output latency grows to 1920 frames (40 ms) before the pass ends: the heard playhead,
+    // 2048 - 1920, is now before the key.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_micros(40_000)));
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 128)]);
+    assert_eq!(feed.stopped_at(pass), Some(1024 - 128), "not before the key the take holds");
+}
+
+#[test]
+fn a_loop_pass_moved_back_stops_where_it_was_heard_after_the_move() {
+    let (mut st, tx, feed) = latent_keyboard_session(128);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..4 {
+        st.fill(&mut out, 2);
+    }
+    // A key at 4096 - 128, then the playhead moves back to 100.
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Locate(100)).unwrap();
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    // How far the take reached before the move does not hold the stop there.
+    assert_eq!(feed.stopped_at(pass), Some(100 + 1024 - 128));
+}
+
+#[test]
 fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_rounds() {
     // Playback starts at 2048, inside the loop 0..4096; Record comes in the second round.
     let (mut st, tx, feed) = latent_keyboard_session(480);
