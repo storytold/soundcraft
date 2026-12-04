@@ -4,8 +4,98 @@ use super::{
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
 };
 
-/// Largest import we accept (samples per channel × channels), ~4 GiB of f32.
-pub(crate) const MAX_IMPORT_SAMPLES: usize = 1 << 30;
+/// Largest import we accept (samples per channel × channels). On a 64-bit host this is ~4 GiB
+/// of f32; a 32-bit process (including wasm32) has far less address space, so its ceiling is
+/// ~256 MiB instead.
+pub(crate) const MAX_IMPORT_SAMPLES: usize = if cfg!(target_pointer_width = "32") { 1 << 26 } else { 1 << 30 };
+
+/// Upper bound on decoded external audio in one in-memory session pool (frames × channels).
+/// Compressed files are refused while decoding once they cross what remains of it, so several
+/// tiny files cannot multiply into an unbounded allocation. This is a safety ceiling, not a
+/// substitute for streaming long recordings from disk.
+pub(crate) const MAX_SESSION_AUDIO_SAMPLES: u64 = MAX_IMPORT_SAMPLES as u64;
+
+/// The decoded sample slots `buf` has allocated, counted as frames × channels rather than bytes.
+/// Capacity is what costs memory: decoded vectors can hold spare space beyond their length.
+pub(crate) fn buffer_sample_capacity(buf: &AudioBuffer) -> u64 {
+    buf.channels.iter().fold(0u64, |total, ch| total.saturating_add(ch.capacity() as u64))
+}
+
+/// Decode compressed or PCM audio with a caller-supplied sample ceiling, never more than this
+/// platform's per-file maximum. `craft_audio`'s default ceiling is the old per-file maximum;
+/// callers decoding hostile files pass what their session can still hold so growth stops before
+/// the allocation is made.
+pub(crate) fn decode_bounded(bytes: &[u8], ext: Option<&str>, max_samples: u64) -> craft_audio::Result<(craft_audio::AudioInfo, AudioBuffer)> {
+    let max_samples = max_samples.min(MAX_IMPORT_SAMPLES as u64);
+    craft_audio::decode_with(bytes, ext, &craft_audio::DecodeOptions::default().with_max_samples(max_samples))
+}
+
+pub(crate) fn usize_samples(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// Unique decoded audio allocations already in a session pool. Several source records can share
+/// one decoded file; the shared allocation is charged once.
+#[derive(Debug, Default)]
+pub(crate) struct DecodedAudioUse {
+    seen: std::collections::HashSet<usize>,
+    samples: u64,
+}
+
+impl DecodedAudioUse {
+    pub(crate) fn from_session(s: &Session) -> Self {
+        let mut use_ = Self::default();
+        for id in s.pool.ids() {
+            if let Some(audio) = s.pool.get(id) {
+                use_.charge_source(audio);
+            }
+        }
+        use_
+    }
+
+    pub(crate) fn charge_source(&mut self, audio: &Arc<SourceAudio>) -> u64 {
+        if !self.seen.insert(Arc::as_ptr(audio) as usize) {
+            return 0;
+        }
+        let n = buffer_sample_capacity(&audio.buffer);
+        self.samples = self.samples.saturating_add(n);
+        n
+    }
+
+    pub(crate) fn charge_buffer(&mut self, buf: &AudioBuffer) -> u64 {
+        let n = buffer_sample_capacity(buf);
+        self.samples = self.samples.saturating_add(n);
+        n
+    }
+
+    pub(crate) fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    pub(crate) fn remaining(&self, limit: u64) -> u64 {
+        limit.saturating_sub(self.samples)
+    }
+}
+
+/// What remains of the session's decoded-audio budget.
+pub fn remaining_decoded_audio_budget(s: &Session) -> u64 {
+    DecodedAudioUse::from_session(s).remaining(MAX_SESSION_AUDIO_SAMPLES)
+}
+
+fn audio_budget_error() -> EngineError {
+    EngineError::Io("too much decoded audio in the session".into())
+}
+
+pub(crate) fn ensure_additional_source(s: &Session, audio: &Arc<SourceAudio>, limit: u64) -> Result<()> {
+    let mut use_ = DecodedAudioUse::from_session(s);
+    use_.charge_source(audio);
+    if use_.samples() > limit { Err(audio_budget_error()) } else { Ok(()) }
+}
+
+pub(crate) fn ensure_additional_buffer(s: &Session, buf: &AudioBuffer, limit: u64) -> Result<()> {
+    let use_ = DecodedAudioUse::from_session(s);
+    if buffer_sample_capacity(buf) > use_.remaining(limit) { Err(audio_budget_error()) } else { Ok(()) }
+}
 
 /// The most a file's audio may grow when converted to the session rate. Sessions run at 8 kHz to
 /// 768 kHz (96×); past this a file is lying about its rate, and converting a few kilobytes would
@@ -15,7 +105,7 @@ const MAX_RATE_EXPANSION: u32 = 128;
 /// Why [`at_rate`] refused a conversion.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RateError {
-    /// The converted audio would hold more samples than the limit.
+    /// The input and converted audio together would pass the limit.
     TooLarge,
     /// The file's rate is so far below the session's that converting would grow it past [`MAX_RATE_EXPANSION`].
     Ratio { from: u32, to: u32 },
@@ -33,15 +123,19 @@ impl RateError {
     }
 }
 
-/// `buf` converted to `rate`, unless it would then hold more than `limit` samples, or grow more
-/// than [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
+/// `buf` converted to `rate`, unless converting would grow it more than [`MAX_RATE_EXPANSION`]-
+/// fold or the original and converted audio together would pass `limit` samples. Conversion holds
+/// both for a time, so the copy is part of what a caller can afford.
 pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
     let from = buf.sample_rate.max(1);
     // widened integers: dividing first would truncate 128.86-fold down to 128
     if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
         return Err(RateError::Ratio { from, to: rate });
     }
-    if buf.frames() as f64 * buf.num_channels() as f64 * f64::from(rate) / f64::from(from) > limit as f64 {
+    let converted: u64 = buf.channels.iter().map(|ch| soundcraft_dsp::offline::resampled_len(ch.len(), from, rate) as u64).sum();
+    let input = buffer_sample_capacity(&buf);
+    let needed = if from == rate { input } else { input.saturating_add(converted) };
+    if needed > limit as u64 {
         return Err(RateError::TooLarge);
     }
     if from != rate {
@@ -133,19 +227,21 @@ impl DecodedImport {
     }
 }
 
-/// Reads and decodes the audio file at `path` for a session at `rate`. Thread-safe and slow (the
-/// whole file is read, decoded, resampled and given peaks): run it off the UI thread.
-pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
+/// Reads and decodes the audio file at `path` for a session at `rate`, refusing it once it uses
+/// more than `max_samples` decoded samples. Thread-safe and slow (the whole file is read,
+/// decoded, resampled and given peaks): run it off the UI thread.
+pub fn decode_import(path: &str, rate: u32, max_samples: u64) -> Result<DecodedImport> {
     let bytes = read_file(path)?;
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
-    let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
+    let (info, audio) = decode_import_bytes_within(name, &bytes, rate, max_samples)?;
     Ok(DecodedImport { key: file_key(Path::new(path)), rate, info, audio })
 }
 
-fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
+fn decode_import_bytes_within(name: &str, bytes: &[u8], rate: u32, max_samples: u64) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
     let ext = Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
-    let (info, buf) = craft_audio::decode(bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
-    let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| EngineError::Io(format!("{name}: {}", e.message("file is too large to import"))))?;
+    let cap = (MAX_IMPORT_SAMPLES as u64).min(max_samples);
+    let (info, buf) = decode_bounded(bytes, ext.as_deref(), cap).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let buf = at_rate(buf, rate, usize_samples(cap)).map_err(|e| EngineError::Io(format!("{name}: {}", e.message("file is too large to import"))))?;
     if buf.frames() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
@@ -154,7 +250,20 @@ fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_aud
 
 /// Decode and place an audio file. With no target track, a new track of matching width is made.
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
-    let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz())?;
+    import_audio_bytes_within(e, name, bytes, path, target, at, MAX_SESSION_AUDIO_SAMPLES)
+}
+
+fn import_audio_bytes_within(
+    e: &mut Engine,
+    name: &str,
+    bytes: &[u8],
+    path: Option<&str>,
+    target: Option<TrackId>,
+    at: Samples,
+    session_audio_limit: u64,
+) -> Result<Value> {
+    let budget = DecodedAudioUse::from_session(e.session()).remaining(session_audio_limit);
+    let (info, audio) = decode_import_bytes_within(name, bytes, e.session().sample_rate.hz(), budget)?;
     place_import(e, name, &info, audio, path, target, at)
 }
 
@@ -172,6 +281,7 @@ fn place_import(
     target: Option<TrackId>,
     at: Samples,
 ) -> Result<Value> {
+    ensure_additional_source(e.session(), &audio, MAX_SESSION_AUDIO_SAMPLES)?;
     let channels = audio.buffer.channels.len();
     let file_rate = info.sample_rate;
     let s = e.session_mut();
@@ -265,6 +375,27 @@ mod rate_tests {
     }
 
     #[test]
+    fn conversion_counts_the_input_copy_until_conversion_finishes() {
+        let frames = 100;
+        let buf = || AudioBuffer { sample_rate: 24_000, channels: vec![vec![0.5; frames]] };
+        let converted = soundcraft_dsp::offline::resampled_len(frames, 24_000, 48_000);
+        let input = buf().channels[0].capacity();
+        assert!(at_rate(buf(), 48_000, converted).is_err(), "the output alone fitting is not enough while the input is still held");
+        assert!(at_rate(buf(), 48_000, converted + input).is_ok());
+    }
+
+    #[test]
+    fn allocated_but_unused_input_samples_count_without_a_conversion() {
+        let buf = || {
+            let mut ch = Vec::with_capacity(20);
+            ch.resize(10, 0.5);
+            AudioBuffer { sample_rate: 48_000, channels: vec![ch] }
+        };
+        assert!(at_rate(buf(), 48_000, 19).is_err(), "the allocation is already paid for even though only 10 samples are used");
+        assert!(at_rate(buf(), 48_000, 20).is_ok());
+    }
+
+    #[test]
     fn an_extreme_rate_expansion_is_refused_whatever_the_sample_budget() {
         let buf = |rate| AudioBuffer { sample_rate: rate, channels: vec![vec![0.5; 100]; 2] };
         // 100 frames at 300 Hz would fit the budget as 128 000 samples, but grow 640-fold.
@@ -276,5 +407,55 @@ mod rate_tests {
         // a short file that is only over the sample budget is a size refusal, not a rate one
         assert_eq!(at_rate(buf(48_000), 48_000, 10).unwrap_err(), RateError::TooLarge);
         assert!(RateError::Ratio { from: 300, to: 192_000 }.message("big").contains("300 Hz"));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn flac(frames: usize, channels: usize) -> Vec<u8> {
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]; channels] };
+        craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap()
+    }
+
+    #[test]
+    fn decoding_an_import_stops_at_the_caller_budget() {
+        let mut bytes = flac(480, 2);
+        assert!(bytes.len() < 480 * 2 * 4, "the compressed input is much smaller than its decoded audio");
+        assert_eq!(&bytes[..4], b"fLaC");
+        assert_eq!(bytes[4] & 0x7f, 0, "the first FLAC metadata block is STREAMINFO");
+        bytes[21] &= 0xf0;
+        bytes[22..26].fill(0);
+        assert!(decode_import_bytes_within("a.flac", &bytes, 48_000, 960).is_ok());
+        let err = decode_import_bytes_within("a.flac", &bytes, 48_000, 959).unwrap_err().to_string();
+        assert!(err.contains("decode limit"), "{err}");
+    }
+
+    #[test]
+    fn an_import_over_the_session_budget_is_refused_before_changing_the_session() {
+        let mut e = Engine::default();
+        let existing = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 100]] };
+        add_source(e.session_mut(), "old.wav", existing, None, FileFormat::Wav);
+        let wav = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 10]] };
+        let bytes = craft_audio::encode(&wav, &craft_audio::EncodeOptions::default()).unwrap();
+        let before = serde_json::to_value(e.session()).unwrap();
+
+        let err = import_audio_bytes_within(&mut e, "new.wav", &bytes, None, None, 0, 100).unwrap_err().to_string();
+        assert!(err.contains("decode limit") || err.contains("too much decoded audio"), "{err}");
+        assert_eq!(serde_json::to_value(e.session()).unwrap(), before);
+    }
+
+    #[test]
+    fn shared_session_audio_spends_the_import_budget_once() {
+        let mut s = Session::default();
+        let shared = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 100]] }));
+        let id = SourceId(s.alloc());
+        s.pool.insert(id, Arc::clone(&shared));
+        assert!(ensure_additional_source(&s, &shared, 100).is_ok(), "the same allocation is already counted");
+
+        let more = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1]] }));
+        let err = ensure_additional_source(&s, &more, 100).unwrap_err().to_string();
+        assert!(err.contains("too much decoded audio"), "{err}");
     }
 }

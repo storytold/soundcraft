@@ -508,6 +508,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| x.0);
     needed.dedup();
     let sr = e.session().sample_rate.hz();
+    let mut audio_use = crate::io::DecodedAudioUse::from_session(e.session());
     let s = e.session_mut();
     let mut files = crate::io::DecodedFiles::new();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
@@ -518,8 +519,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         match crate::io::stored_path(&src.path, Path::new(&path)) {
             Ok(abs) => {
                 ns.path = abs.to_string_lossy().into_owned();
-                match crate::io::decode_file(&mut files, &abs, sr) {
+                let remaining = audio_use.remaining(crate::io::MAX_SESSION_AUDIO_SAMPLES);
+                match crate::io::decode_file_within(&mut files, &abs, sr, remaining) {
                     Ok(audio) => {
+                        audio_use.charge_source(&audio);
                         ns.frames = audio.buffer.frames() as u64;
                         ns.sample_rate = sr;
                         ns.unsaved = true;

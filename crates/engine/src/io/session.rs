@@ -1,7 +1,7 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
+use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, MAX_SESSION_AUDIO_SAMPLES, at_rate, decode_bounded, relink_videos, usize_samples};
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, SourceAudio, file_key, read_file, read_session_text, stored_path, write_session,
 };
@@ -44,16 +44,26 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
+    open_session_linked_within(e, path, links, MAX_SESSION_AUDIO_SAMPLES)
+}
+
+fn open_session_linked_within(e: &mut Engine, path: &Path, links: &Path, audio_limit: u64) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
     let mut files = DecodedFiles::new();
+    let mut audio_use = DecodedAudioUse::default();
     for src in &s.sources {
-        let decoded =
-            stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path)).and_then(|p| decode_file(&mut files, &p, s.sample_rate.hz()));
+        let remaining = audio_use.remaining(audio_limit);
+        let decoded = stored_path(&src.path, links)
+            .map_err(|why| format!("{}: {why}", src.path))
+            .and_then(|p| decode_file_within(&mut files, &p, s.sample_rate.hz(), remaining));
         match decoded {
-            Ok(audio) => s.pool.insert(src.id, audio),
+            Ok(audio) => {
+                audio_use.charge_source(&audio);
+                s.pool.insert(src.id, audio);
+            }
             Err(err) => missing.push(err),
         }
     }
@@ -69,10 +79,11 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     Ok(missing)
 }
 
-/// Decode one source's audio file at the session rate.
-pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
-    let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
-    let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
+/// Decode one source's audio file at the session rate, holding it to `max_samples` while it grows.
+pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, max_samples: u64) -> std::result::Result<Arc<SourceAudio>, String> {
+    let cap = (MAX_IMPORT_SAMPLES as u64).min(max_samples);
+    let (_, buf) = decode_bounded(bytes, ext, cap).map_err(|err| err.to_string())?;
+    let buf = at_rate(buf, rate, usize_samples(cap)).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
@@ -81,13 +92,13 @@ pub(crate) type DecodedFiles = std::collections::HashMap<PathBuf, std::result::R
 /// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
 /// names the file.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
-pub(crate) fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
+pub(crate) fn decode_file_within(files: &mut DecodedFiles, p: &Path, rate: u32, max_samples: u64) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
         .or_insert_with(|| {
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
-            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate).map_err(|err| format!("{}: {err}", p.display()))
+            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, max_samples).map_err(|err| format!("{}: {err}", p.display()))
         })
         .clone()
 }
@@ -431,6 +442,36 @@ mod open_tests {
         let (sources, pool) = (&e.session().sources, &e.session().pool);
         let first = pool.get(sources[0].id).unwrap();
         assert!(sources.iter().all(|src| pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, first))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_counts_shared_audio_once_against_the_session_budget() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let bytes = craft_audio::encode(&audio, &EncodeOptions::default()).unwrap();
+        std::fs::write(dir.join("a.wav"), &bytes).unwrap();
+        std::fs::write(dir.join("b.wav"), &bytes).unwrap();
+        let mut s = Session::default();
+        for _ in 0..3 {
+            add_source(&mut s, "a", audio.clone(), Some("a.wav"), FileFormat::Wav);
+        }
+        add_source(&mut s, "b", audio, Some("b.wav"), FileFormat::Wav);
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+
+        let probe = decode_source(&bytes, Some("wav"), 48_000, u64::MAX).unwrap();
+        let one_file: u64 = probe.buffer.channels.iter().map(|ch| ch.capacity() as u64).sum();
+        drop(probe);
+        let mut e = Engine::default();
+        let missing = open_session_linked_within(&mut e, &path, &path, one_file).unwrap();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("b.wav"), "{missing:?}");
+        let first = e.session().pool.get(e.session().sources[0].id).unwrap();
+        assert!(e.session().sources[..3].iter().all(|src| e.session().pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, first))));
+        assert!(e.session().pool.get(e.session().sources[3].id).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
