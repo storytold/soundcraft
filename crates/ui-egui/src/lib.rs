@@ -40,6 +40,8 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+#[cfg(not(target_arch = "wasm32"))]
+mod wingman;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -144,6 +146,7 @@ pub struct UiState {
     pub show_playback_engine: bool,
     /// Setup › Preferences. The selected page is kept per machine; the search and staged values
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
+    pub show_wingman_pane: bool,
     pub show_preferences: bool,
     pub preferences_page: preferences::PreferencesPage,
     pub preferences_window_pos: Option<[f32; 2]>,
@@ -224,6 +227,7 @@ impl Default for UiState {
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
+            show_wingman_pane: false,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
             preferences_window_pos: None,
@@ -438,6 +442,8 @@ pub struct SoundApp {
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    wingman: wingman::Pane,
     doc_epoch: u64,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,

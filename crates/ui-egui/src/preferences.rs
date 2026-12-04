@@ -170,6 +170,8 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    show_wingman_pane: bool,
+    show_wingman_pane_edited: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
@@ -184,6 +186,8 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            show_wingman_pane: app.ui.show_wingman_pane,
+            show_wingman_pane_edited: false,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
@@ -193,6 +197,9 @@ impl PreferencesDraft {
 
     /// Pulls in scripted setting changes while retaining fields edited in this window.
     fn sync_unedited_from_live(&mut self, app: &SoundApp) {
+        if !self.show_wingman_pane_edited {
+            self.show_wingman_pane = app.ui.show_wingman_pane;
+        }
         if !self.theme_edited {
             self.theme = app.ui.theme;
         }
@@ -209,6 +216,7 @@ impl PreferencesDraft {
 
     /// Remembers which values the user changed during the current UI frame.
     fn remember_user_edits(&mut self, before: Self) {
+        self.show_wingman_pane_edited |= self.show_wingman_pane != before.show_wingman_pane;
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
@@ -243,6 +251,8 @@ enum Control {
     Button(&'static str),
     Radios(&'static str, &'static [&'static str]),
     Theme,
+    #[cfg(not(target_arch = "wasm32"))]
+    Wingman,
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
@@ -259,6 +269,8 @@ impl Control {
             | Self::Value(label, _)
             | Self::Radios(label, _) => label,
             Self::Theme => "UI Theme",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Wingman => "Show Wingman pane",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
@@ -308,6 +320,8 @@ const DISPLAY: &[Section] = &[
             Control::Choice("Language", "English"),
             Control::Check("Default Automatic Naming to English"),
             Control::Theme,
+            #[cfg(not(target_arch = "wasm32"))]
+            Control::Wingman,
             Control::ReduceVisualEffects,
         ],
     },
@@ -873,6 +887,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match action {
         Some(Action::Apply) => {
+            app.ui.show_wingman_pane = draft.show_wingman_pane;
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
@@ -1003,6 +1018,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
     };
     let id = ("preference", page, section, index);
     match control {
+        #[cfg(not(target_arch = "wasm32"))]
+        Control::Wingman => {
+            ui.checkbox(&mut draft.show_wingman_pane, label("Show Wingman pane"));
+        }
         Control::Theme => {
             egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
                 for mode in ThemeMode::ALL {
@@ -1259,12 +1278,19 @@ mod tests {
         draft.remember_user_edits(before);
 
         app.ui.theme = ThemeMode::System;
+        app.ui.show_wingman_pane = true;
         app.ui.reduce_visual_effects = ReduceVisualEffects::Always;
         app.ui.undo_levels = 17;
         app.ui.sends_default = SendsDefault::Unity;
         draft.sync_unedited_from_live(&app);
 
         assert_eq!(draft.theme, ThemeMode::Light);
+        assert!(draft.show_wingman_pane);
+        let before = draft;
+        draft.show_wingman_pane = false;
+        draft.remember_user_edits(before);
+        draft.sync_unedited_from_live(&app);
+        assert!(!draft.show_wingman_pane);
         assert_eq!(draft.reduce_visual_effects, ReduceVisualEffects::Always);
         assert_eq!(draft.undo_levels, 17);
         assert_eq!(draft.sends_default, SendsDefault::Unity);

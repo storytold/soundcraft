@@ -110,6 +110,8 @@ where things are.
 
 ### Feature tour
 
+On desktop, enable **Preferences → Display → Show Wingman pane** and click the Wingman icon. Open the configuration from the pane to choose your provider. Use `@session` and `@selection` to discuss the current arrangement, or ask Wingman to split a track at a sample, rename clips and tracks, or adjust a clip gain or track fader. Approved edits use the normal Undo history. See [Wingman examples](docs/wingman.md).
+
 - **Editing:** Shuffle, Slip, Spot and Grid modes; Smart, Selector, Grabber, Trim, Pencil, Zoom and
   Scrubber tools; cut, copy, paste, duplicate, repeat, shift, insert silence, separate (at
   selection, on grid, at transients), heal, consolidate, strip silence, nudge; fades and

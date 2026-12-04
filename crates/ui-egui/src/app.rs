@@ -98,6 +98,8 @@ impl SoundApp {
             control_rx: None,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman: Default::default(),
             doc_epoch: 0,
             host_geometry: None,
             last_tick: None,
@@ -153,6 +155,8 @@ impl SoundApp {
     /// Each host iteration starts with `raw_input_hook`; its editor-poll admission prevents an
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wingman.hide_if_disabled(self.ui.show_wingman_pane);
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
@@ -350,7 +354,16 @@ impl SoundApp {
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
-            MainWindow::Mix => mix_window::show(self, ui),
+            MainWindow::Mix => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ui.show_wingman_pane {
+                    egui::Panel::top("wingman-mix-ribbon").exact_size(32.).frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).show(ui, |ui| {
+                        crate::wingman::ribbon(self, ui, true);
+                    });
+                    crate::wingman::show(self, ui);
+                }
+                mix_window::show(self, ui);
+            }
         }
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
