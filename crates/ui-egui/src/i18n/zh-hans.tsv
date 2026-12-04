@@ -693,6 +693,9 @@
 	Remove from Folder	从文件夹中移除
 	Remove send	移除发送
 	Remove	移除
+	Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.	移除会删除循环迭代并保留源片段。展平会将每个循环迭代保留为单独的片段。
+	Flatten	展平
+	Unloop	取消循环
 	Rename bus…	重命名总线…
 	Renders and AudioSuite processes run to completion before returning.	渲染与 AudioSuite 处理会执行完毕后再返回。
 	Reopen the audio devices with these settings	使用这些设置重新打开音频设备
