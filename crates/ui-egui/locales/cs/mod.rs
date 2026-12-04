@@ -768,6 +768,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Start to Insertion" => "Začátek do bodu vložení",
         "Step Input..." => "Krokové zadávání…",
         "Stretch..." => "Protáhnout…",
+        "Room Tone" => "Zvuk prostoru",
+        "Set Room Tone" => "Nastavit zvuk prostoru",
+        "Fill Gaps with Room Tone" => "Vyplnit mezery zvukem prostoru",
+        "Clear Room Tone" => "Vymazat zvuk prostoru",
         "Strip Silence" => "Odstranit ticho",
         "Sync Point" => "Synchronizační bod",
         "Synchronization" => "Synchronizace",
@@ -1513,7 +1517,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Snare Snappy" => "Struník virblu",
         "Snare Tune" => "Ladění virblu",
         "Spread" => "Rozptyl",
-        "Strip" => "Odstranit",
+        "Strip" => "Kan. pás",
         "SubHarm" => "Subharm.",
         "SubSynth" => "Sub. synt.",
         "Subharmonic" => "Subharmonický",
@@ -2058,8 +2062,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "Kanály: {n}",
         "{b}-bit" => "Bitů: {b}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Odeslání (send) {which} do {name}: {db} dB\nKliknutím otevřete fader odeslání · svislým tažením upravíte úroveň · Shift+tažení pro jemné ovládání · Alt+kliknutí pro 0 dB · pravé tlačítko pro možnosti"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "Odeslání (send) {which} do {name}: {db} dB\nKliknutím otevřete fader odeslání · svislým tažením upravíte úroveň · {fine_drag} nebo Shift+tažení pro jemné ovládání · Alt+kliknutí pro 0 dB · pravé tlačítko pro možnosti"
         }
         "1 {what}" => "{what}: 1",
         "{n} {what}s" => "{what}: {n}",
@@ -2075,6 +2079,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " Použité soubory: {n} — {users}",
         " The file stays on disk." => " Soubor zůstane na disku.",
         " The files stay on disk." => " Soubory zůstanou na disku.",
+        "Unloop" => "Zrušit smyčku",
+        "Flatten" => "Převést na klipy",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "„Odebrat“ smaže opakování smyčky a ponechá zdrojový klip. „Převést na klipy“ ponechá každé opakování smyčky jako samostatný klip."
+        }
         _ => return error_translation(source),
     })
 }
@@ -2103,6 +2112,7 @@ error_templates! {
     "internal error in `{c}`: {why}" => "vnitřní chyba v `{c}`: {why}",
     "stop recording first" => "nejprve zastavte nahrávání",
     "journal entry cap" => "limit záznamů žurnálu",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "MIDI soubor překračuje některý z limitů: {events} událostí, {tracks} stop nebo {bytes} bajtů dat SysEx",
     "MIDI file: more than {n} meter changes" => "MIDI soubor: více než {n} změn taktu",
     "MIDI file: more than {n} tempo changes" => "MIDI soubor: více než {n} změn tempa",
     "MIDI file: more than {n} tracks" => "MIDI soubor: více než {n} stop",

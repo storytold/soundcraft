@@ -207,10 +207,10 @@ fn match_template(template: &str, message: &str) -> Option<(usize, Vec<(String, 
                     Some(Piece::Literal(next)) => rest.find(next.as_str())?,
                     Some(Piece::Field(_)) => return None,
                 };
-                if end == 0 {
+                let name = name.split(':').next().unwrap_or_default();
+                if end == 0 && (name != "plural" || !matches!(pieces.get(index + 1), Some(Piece::Literal(_)))) {
                     return None;
                 }
-                let name = name.split(':').next().unwrap_or_default();
                 captures.push((name.to_owned(), rest.get(..end)?.to_owned()));
                 pos += end;
             }
@@ -620,6 +620,9 @@ mod tests {
         let pt = Language::PortugueseBrazil;
         assert_eq!(pt.text("Strip Silence"), "Remover silêncio", "the dialog's action button");
         assert_eq!(pt.text("Strip"), "Canal", "the Channel Strip plug-in's short name keeps its own key");
+        let cs = Language::Czech;
+        assert_eq!(cs.text("Strip Silence"), "Odstranit ticho", "the dialog's action button");
+        assert_eq!(cs.text("Strip"), "Kan. pás", "the Channel Strip plug-in's short name keeps its own key");
     }
 
     /// Every string passed to `text` / `localized_format!` in this crate must have an entry in
@@ -716,12 +719,31 @@ mod tests {
     #[test]
     fn czech_error_counts_do_not_inherit_an_english_plural_suffix() {
         let _scope = enter(Language::Czech);
-        assert_eq!(
-            error_text("`Kick` is used by 3 clips on the timeline; pass `with_clips: true` to remove them too"),
-            "`Kick` používají klipy na časové ose (počet: 3); pro jejich odebrání zadejte `with_clips: true`"
-        );
+        for (n, plural) in [(1, ""), (3, "s")] {
+            assert_eq!(
+                error_text(&format!("`Kick` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too")),
+                format!("`Kick` používají klipy na časové ose (počet: {n}); pro jejich odebrání zadejte `with_clips: true`")
+            );
+        }
         // A user-provided name that happens to be "s" must remain unchanged.
         assert_eq!(error_text("no bus `s`"), "žádná sběrnice `s`");
+    }
+
+    #[test]
+    fn only_plural_captures_can_be_empty_before_a_matching_literal() {
+        for field in ["plural", "plural:s"] {
+            let (_, captures) = super::match_template(&format!("clip{{{field}}} on the timeline"), "clip on the timeline").expect("empty plural");
+            assert_eq!(captures, vec![("plural".to_owned(), String::new())]);
+            assert!(super::match_template(&format!("clip{{{field}}} on the timeline"), "clip elsewhere").is_none());
+        }
+        for field in ["name", "name:s", "n", "plurality"] {
+            assert!(super::match_template(&format!("`{{{field}}}` is used"), "`` is used").is_none());
+            assert!(super::match_template(&format!("value: {{{field}}}"), "value: ").is_none());
+        }
+        assert!(super::match_template("clip{plural}", "clip").is_none());
+        // `{plural}` followed by a literal in the middle of the template (the `rest.find` branch)
+        let (_, captures) = super::match_template("clip{plural} on {track}", "clip on Kick").expect("middle literal");
+        assert_eq!(captures, vec![("plural".to_owned(), String::new()), ("track".to_owned(), "Kick".to_owned())]);
     }
 
     /// Borrowed audio/size names, product names, abbreviations, numbers and readout notation are
