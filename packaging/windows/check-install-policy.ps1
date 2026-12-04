@@ -10,14 +10,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $policy = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'install-policy.json') | ConvertFrom-Json
 function Read-Rows($Database, [string] $Sql, [int] $Columns) {
-  $view = $null
+  $view = $Database.OpenView($Sql)
   try {
-    try {
-      $view = $Database.OpenView($Sql)
-      [void]$view.Execute()
-    } catch {
-      throw "MSI query failed: $Sql :: $($_.Exception.Message)"
-    }
+    [void]$view.Execute()
     while ($null -ne ($record = $view.Fetch())) {
       try {
         $values = @(for ($i = 1; $i -le $Columns; $i++) {
@@ -27,10 +22,8 @@ function Read-Rows($Database, [string] $Sql, [int] $Columns) {
       } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record) }
     }
   } finally {
-    if ($null -ne $view) {
-      [void]$view.Close()
-      [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
-    }
+    [void]$view.Close()
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
   }
 }
 function Set-SessionProperty($Session, [string] $Name, [string] $Value) {
@@ -108,13 +101,9 @@ try {
     Where-Object { $_[0] -match 'WINDOWSBUILDNUMBER' })
   if ($osGuards.Count -ne 1) { throw 'Expected one Windows 10 minimum launch guard.' }
   if ($osGuards[0][1] -notmatch 'Windows 10') { throw 'The operating-system guard must name the Windows 10 minimum.' }
-  $tableNames = @(Read-Rows $database 'SELECT `Name` FROM `_Tables`' 1 | ForEach-Object { $_[0] })
-  foreach ($table in @('AppSearch', 'RegLocator')) {
-    if ($table -notin $tableNames) { throw "The Windows build registry search needs the $table table." }
-  }
-  $searches = @(Read-Rows $database "SELECT `Signature_`, `Property` FROM `AppSearch` WHERE `Property` = 'WINDOWSBUILDNUMBER'" 2)
+  $searches = @(Read-Rows $database 'SELECT `Signature_`, `Property` FROM `AppSearch` WHERE `Property` = ''WINDOWSBUILDNUMBER''' 2)
   if ($searches.Count -ne 1) { throw 'The Windows build number must come from one AppSearch row.' }
-  $locators = @(Read-Rows $database ("SELECT `Root`, `Key`, `Name` FROM `RegLocator` WHERE `Signature_` = '{0}'" -f $searches[0][0]) 3)
+  $locators = @(Read-Rows $database ('SELECT `Root`, `Key`, `Name` FROM `RegLocator` WHERE `Signature_` = ''{0}''' -f $searches[0][0]) 3)
   if ($locators.Count -ne 1 -or $locators[0][0] -ne '2' -or
       $locators[0][1] -ne 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' -or $locators[0][2] -ne 'CurrentBuildNumber') {
     throw 'The Windows build number must come from the native Windows NT CurrentVersion registry key.'
