@@ -332,11 +332,12 @@ fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'stat
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
         Key::R | Key::T if plain => {
-            if let Some(x) = centred_selection_end_x(app) {
-                let factor = if key == Key::T { 2.0 } else { 0.5 };
+            let zoom_in = key == Key::T;
+            if let Some(x) = selection_end_zoom_anchor(app, zoom_in) {
+                let factor = if zoom_in { 2.0 } else { 0.5 };
                 return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
             }
-            Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
+            Some((if zoom_in { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
         }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
@@ -522,7 +523,7 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 }
 
 /// Hold the end when Right Arrow has brought it to the centre and the start is past the left edge.
-fn centred_selection_end_x(app: &SoundApp) -> Option<f64> {
+fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
     let edit = &app.engine.session().edit;
     let (selection, zoom) = (edit.selection, edit.zoom);
     let half = timeline_half_width(app);
@@ -532,7 +533,16 @@ fn centred_selection_end_x(app: &SoundApp) -> Option<f64> {
     let offset = selection.end - zoom.scroll;
     let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
     // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
-    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| offset as f64 / zoom.samples_per_px)
+    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| {
+        let x = offset as f64 / zoom.samples_per_px;
+        if zoom_in {
+            x
+        } else {
+            // R doubles the samples per point. Reflect x across the midpoint so the
+            // rounded offset does not double its error on each press.
+            2.0 * half - x
+        }
+    })
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
