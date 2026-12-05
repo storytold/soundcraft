@@ -99,6 +99,14 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
   budget;
 - with a system Han font installed, every family draws Chinese text.
 
+The system-font checks skip when no CJK font is installed, so a green run on a bare machine proves
+nothing about CJK rendering. An acceptance run sets `SOUNDCRAFT_REQUIRE_CJK_FONT=1` to turn those
+skips into failures, so the glyphs must actually draw:
+
+```sh
+SOUNDCRAFT_REQUIRE_CJK_FONT=1 cargo test -p soundcraft-ui-egui --lib fonts::
+```
+
 `cargo xtask ci` runs those with the rest of the gates (fmt, clippy, assets, layers, wasm).
 
 ## Adding another language

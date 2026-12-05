@@ -289,11 +289,19 @@ mod tests {
         }
     }
 
-    /// Korean names draw in every family, not as boxes; skipped when the system has no Korean font.
+    /// An acceptance run sets `SOUNDCRAFT_REQUIRE_CJK_FONT=1` so a machine without the font fails
+    /// instead of skipping: a green run must then have drawn the glyphs, not skipped the check.
+    fn require_cjk_font() -> bool {
+        std::env::var_os("SOUNDCRAFT_REQUIRE_CJK_FONT").is_some()
+    }
+
+    /// Korean names draw in every family, not as boxes; skipped when the system has no Korean font
+    /// unless `SOUNDCRAFT_REQUIRE_CJK_FONT` demands it.
     #[test]
     fn every_family_draws_hangul_with_a_system_korean_font() {
         let defs = definitions(true);
         if !defs.font_data.contains_key("system-hangul") {
+            assert!(!require_cjk_font(), "SOUNDCRAFT_REQUIRE_CJK_FONT is set but no Korean system font is installed");
             eprintln!("skipping: no Korean system font");
             return;
         }
@@ -322,11 +330,13 @@ mod tests {
         assert!(!han_before_hangul("ko-kr"));
     }
 
-    /// Chinese names draw in every family, not as boxes; skipped when the system has no Han font.
+    /// Chinese names draw in every family, not as boxes; skipped when the system has no Han font
+    /// unless `SOUNDCRAFT_REQUIRE_CJK_FONT` demands it.
     #[test]
     fn every_family_draws_han_with_a_system_han_font() {
         let defs = definitions(true);
         if !defs.font_data.contains_key("system-han") {
+            assert!(!require_cjk_font(), "SOUNDCRAFT_REQUIRE_CJK_FONT is set but no Han system font is installed");
             eprintln!("skipping: no Han system font");
             return;
         }
@@ -357,6 +367,7 @@ mod tests {
             }
         }
         if compared == 0 {
+            assert!(!require_cjk_font(), "SOUNDCRAFT_REQUIRE_CJK_FONT is set but no system Han and Hangul fonts resolved");
             eprintln!("skipping: no system Han and Hangul fonts resolved");
         }
     }
