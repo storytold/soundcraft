@@ -1167,6 +1167,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Trim and Downmix" => "修剪并缩混",
         "Trim to All Enabled" => "微调到全部已启用项",
         "Trim to Current" => "微调到当前项",
+        "Turkish" => "土耳其语",
         "Type" => "类型",
         "Type to search preferences" => "输入以搜索首选项",
         "UI Customization" => "界面自定义",

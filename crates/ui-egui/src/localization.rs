@@ -6,6 +6,8 @@ mod es;
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
+#[path = "../locales/tr/mod.rs"]
+mod tr;
 #[path = "../locales/zh-Hans/mod.rs"]
 mod zh_hans;
 
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "tr")]
+    Turkish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Turkish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Turkish => "tr",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Turkish => "Turkish",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Turkish => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Turkish => tr::translate(source).unwrap_or(source),
         }
     }
 }
@@ -114,6 +121,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Turkish => tr::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -382,12 +390,15 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" TR "), Some(Language::Turkish));
     }
 
     #[test]
     fn language_translations_fall_back_to_the_english_source() {
         assert_ne!(Language::PortugueseBrazil.text("Appearance"), "Appearance");
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        assert_ne!(Language::Turkish.text("Appearance"), "Appearance");
+        assert_eq!(Language::Turkish.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
         for language in [Language::French, Language::Spanish] {
@@ -452,6 +463,15 @@ mod tests {
         for path in include_str!("../../engine/catalog/menus.txt").lines() {
             for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
                 assert!(super::es::translate(label).is_some(), "missing es menu label: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn turkish_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::tr::translate(label).is_some(), "missing tr menu label: {label}");
             }
         }
     }
