@@ -58,6 +58,74 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
+type FolderSpans = std::collections::HashMap<TrackId, Vec<Range>>;
+
+/// Only the outermost collapsed ancestor can show a clip's span. Walk each track's parent
+/// chain once, regardless of order or disclosure inside that folder.
+fn folder_spans(s: &Session) -> FolderSpans {
+    let folders: std::collections::HashMap<_, _> = s.tracks.iter().filter(|t| t.is_folder()).map(|t| (t.id, t)).collect();
+    let mut spans = FolderSpans::new();
+    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.clips().is_empty()) {
+        let mut parent = track.folder;
+        let mut collapsed = None;
+        // Bound malformed parent chains just as the session's visibility check does.
+        for _ in 0..64 {
+            let Some(folder) = parent.and_then(|id| folders.get(&id)) else {
+                parent = None;
+                break;
+            };
+            if !folder.folder_open {
+                collapsed = Some(folder.id);
+            }
+            parent = folder.folder;
+        }
+        if parent.is_none()
+            && let Some(folder) = collapsed
+        {
+            spans.entry(folder).or_default().extend(track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()));
+        }
+    }
+    for ranges in spans.values_mut() {
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start < prev.end {
+                prev.end = prev.end.max(next.end);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    spans
+}
+
+fn draw_folder_preview(app: &SoundApp, painter: &egui::Painter, s: &Session, id: TrackId, tl: Rect, lane: Rect, view: Range) {
+    use std::sync::Arc;
+
+    let ctx = painter.ctx();
+    let key = egui::Id::unique("folder_clip_spans");
+    let revision = app.engine.revision;
+    let cached = ctx.data(|d| d.get_temp::<(u64, Arc<FolderSpans>)>(key));
+    let spans = if let Some((_, spans)) = cached.filter(|(at, _)| *at == revision) {
+        spans
+    } else {
+        let spans = Arc::new(folder_spans(s));
+        ctx.data_mut(|d| d.insert_temp(key, (revision, Arc::clone(&spans))));
+        spans
+    };
+    let Some(ranges) = spans.get(&id) else { return };
+    let first = ranges.partition_point(|r| r.end <= view.start);
+    let band = lane.shrink2(vec2(0.0, lane.height() * 0.3));
+    let color = Tokens::current().accent;
+    for span in ranges[first..].iter().take_while(|r| r.start < view.end) {
+        let x0 = x_of(s, tl, span.start).max(lane.min.x);
+        let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(lane.max.x);
+        if x0 < x1 {
+            painter.rect_filled(Rect::from_min_max(pos2(x0, band.min.y), pos2(x1, band.max.y)), 1.0, color);
+        }
+    }
+}
+
 /// Draw one track: its header, optional columns and lane, with grid positions shared by all lanes
 /// in the current frame. The header is the same width for every track (the widest meter shown):
 /// what the row leaves of the header column `tl` starts after, once the columns take theirs.
@@ -91,6 +159,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+    if track.is_folder() && !track.folder_open {
+        draw_folder_preview(app, &painter, &s, id, tl, lane, view);
+    }
     let auto_view = AutoParam::parse(&track.view);
     let sorted = track.clips().is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(track.clips());
