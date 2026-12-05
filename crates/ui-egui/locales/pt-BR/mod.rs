@@ -359,6 +359,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "32-bit float" => "32 bits (ponto flutuante)",
         "clip" => "clipe",
         "file" => "arquivo",
+        "Status bar" => "Barra de status",
         _ => return menu_translate(source),
     })
 }
