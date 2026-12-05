@@ -1023,7 +1023,17 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.trim_clip", "pass `start` and/or `end`"));
     }
     let sh = shuffle(e.session());
-    let c = ops::trim_clip(e.session_mut(), id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    let s = e.session_mut();
+    let previous = s.edit.selection;
+    // Only a range owned by this clip follows its trim. A time or multi-clip selection keeps its bounds.
+    let follows = s.edit.selected_clips.as_slice() == [id] && s.find_clip(id).is_some_and(|(_, clip)| clip.range() == previous);
+    let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    if follows {
+        s.edit.selection = c.range();
+        if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
+            s.edit.timeline_selection = c.range();
+        }
+    }
     Ok(json!({"start": c.start, "end": c.end()}))
 }
 
@@ -1050,6 +1060,7 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
+    use soundcraft_time::Range;
 
     #[test]
     fn targeted_fade_curvature_saves_reopens_and_undoes_without_changing_lengths() {
@@ -1255,6 +1266,40 @@ mod tests {
 
     fn bounds(e: &Engine, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
         e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect()
+    }
+
+    #[test]
+    fn trim_clip_preserves_independent_edit_ranges_and_selected_clips() {
+        for (selected, span) in
+            [(vec![0], Range::new(20_000, 25_000)), (vec![0, 1], Range::new(20_000, 45_000)), (vec![1], Range::new(40_000, 45_000))]
+        {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0), (40_000, 5_000, 0)]);
+            let selected: Vec<_> = selected.into_iter().map(|i| ids[i]).collect();
+            e.execute("edit.select", &json!({"clips": selected})).unwrap();
+            // A time selection can coexist with selected clip IDs.
+            e.session_mut().edit.selection = span;
+            e.session_mut().edit.timeline_selection = span;
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            let edit = &e.session().edit;
+            assert_eq!(edit.selection, span);
+            assert_eq!(edit.timeline_selection, span);
+            assert_eq!(edit.selected_clips, selected);
+            assert_eq!(edit.selected_tracks, [t]);
+            assert_eq!(bounds(&e, t), [(20_000, 27_000, 0), (40_000, 45_000, 0)]);
+        }
+    }
+
+    #[test]
+    fn trim_clip_leaves_the_unlinked_timeline_range_alone() {
+        let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": 10_000})).unwrap();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        e.execute("edit.select", &json!({"clips": ids})).unwrap();
+        let timeline = e.session().edit.timeline_selection;
+        e.execute("edit.trim_clip", &json!({"clip": ids[0], "start": 22_000})).unwrap();
+        let s = e.session();
+        assert_eq!(s.edit.selection, s.find_clip(ids[0]).unwrap().1.range());
+        assert_eq!(s.edit.timeline_selection, timeline);
     }
 
     #[test]
