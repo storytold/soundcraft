@@ -140,10 +140,10 @@ On desktop, enable **Preferences → Display → Show Wingman pane** and click t
   Feet+Frames and Samples; tempo and meter maps with a tempo editor; linear, parabolic and
   S-curve tempo ramps; key signatures and detected chords; Beat Analysis and Identify Beat;
   pitch-preserving Elastic Audio warping.
-- **Audio files:** WAV/BWF/RF64, AIFF/AIFC and FLAC in and out; MP3, Ogg Vorbis, AAC, ALAC, CAF
+- **Audio files:** WAV/BWF/RF64, AIFF/AIFC, FLAC, MP3 and AAC/M4A in and out; Ogg Vorbis, ALAC, CAF
   and the audio of MP4/MOV movies in. Any sample rate and bit depth.
-- **Bounce:** mix or stems to WAV, AIFF or FLAC at 16/24/32-bit float with optional dither and
-  normalisation, reporting peak, true peak and integrated loudness (LUFS).
+- **Bounce:** export the mix or stems to WAV, AIFF, FLAC, MP3 or M4A (AAC). WAV/AIFF can retain
+  32-bit float headroom. Normalisation is optional; the bounce reports peak, true peak and LUFS.
 - **Fast:** a parallel mix engine, copy-on-write undo, and a UI that holds 120 frames per second
   with seventy-odd tracks playing.
 
@@ -155,10 +155,25 @@ from source with Rust 1.95 or later:
 ```sh
 git clone https://github.com/storytold/soundcraft
 cd soundcraft
-cargo run --release -p soundcraft -- --demo     # opens the demo song
+cargo build --locked --release -p soundcraft --bin soundcraft
+cargo run --locked --release -p soundcraft --bin soundcraft -- --demo
 ```
 
-Linux needs the ALSA headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
+The desktop binary is `target/release/soundcraft` (`soundcraft.exe` on Windows).
+Linux builds need `pkg-config` and the ALSA headers (`libasound2-dev` on Debian/Ubuntu,
+`alsa-lib-devel` on Fedora); Windows MSVC builds need the C++ build tools and Windows SDK.
+WAV, MP3 and M4A encoding is built in. No FFmpeg, LAME, external codec pack, audio device or
+Wingman model server is needed for offline mixdown.
+
+Choose **File › Export › Audio Mixdown…** (also **File › Bounce Mix…**). Pick **WAV**, **MP3** or
+**M4A (AAC)**, choose a destination and click **Bounce**. An edit selection limits the render;
+clear it to export the whole song. MP3 supports mono/stereo at 16, 22.05, 24, 32, 44.1 or 48 kHz;
+AAC writes an M4A container at supported AAC sample rates. For automation, pass a destination
+such as `{"path":"Mix.m4a"}` to `file.bounce_mix`; the extension selects the encoder.
+
+To resize the entire interface, open **Setup › Preferences › Display › Interface scale**, choose
+50–300% and click **OK**. The setting is per machine, not per song. **Setup › Appearance** adjusts
+the same percentage directly.
 
 The web build:
 

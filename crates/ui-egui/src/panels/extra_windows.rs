@@ -15,7 +15,6 @@ pub struct ExtraState {
     pub show_renderer: bool,
     pub show_ui_customization: bool,
     pub auto_update_config: bool,
-    pub ui_scale: f32,
     pub tooltips: bool,
     last_auto_update: f64,
     applied: Option<(f32, bool)>,
@@ -23,15 +22,7 @@ pub struct ExtraState {
 
 impl Default for ExtraState {
     fn default() -> Self {
-        Self {
-            show_renderer: false,
-            show_ui_customization: false,
-            auto_update_config: false,
-            ui_scale: 1.0,
-            tooltips: true,
-            last_auto_update: 0.0,
-            applied: None,
-        }
+        Self { show_renderer: false, show_ui_customization: false, auto_update_config: false, tooltips: true, last_auto_update: 0.0, applied: None }
     }
 }
 
@@ -69,7 +60,8 @@ fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
         crate::preferences::ReduceVisualEffects::Playback => app.is_playing(),
         crate::preferences::ReduceVisualEffects::Always => true,
     };
-    let want = (app.extra.ui_scale.clamp(0.75, 1.5), reduce);
+    let bounds = crate::preferences::SCALE_PERCENT;
+    let want = (app.ui.ui_scale.clamp(f32::from(*bounds.start()) / 100.0, f32::from(*bounds.end()) / 100.0), reduce);
     // Rescaling mid-drag would move the Interface scale slider out from under the pointer.
     if app.extra.applied == Some(want) || ctx.input(|i| i.pointer.any_down()) {
         return;
@@ -175,12 +167,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
             // Each control carries its own visible label, which is also its accessible name. A
             // label in a neighbouring grid cell is only painted text: a screen reader (and the
             // kittest accessibility check) would see an unnamed slider, checkbox or combo box.
-            ui.add(
-                egui::Slider::new(&mut app.extra.ui_scale, 0.75..=1.5)
-                    .step_by(0.05)
-                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                    .text(crate::localization::text("Interface scale")),
-            );
+            crate::preferences::scale_slider(ui, &mut app.ui.ui_scale, crate::localization::text("Interface scale"));
             let mut chosen_effects = None;
             egui::ComboBox::from_label(crate::localization::text("Reduce visual effects"))
                 .selected_text(crate::localization::text(app.ui.reduce_visual_effects.label()))
@@ -224,7 +211,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
             crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, crate::localization::text("Auto-update configuration"));
             ui.add_space(4.0);
             if ui.button(crate::localization::text("Reset")).clicked() {
-                app.extra.ui_scale = 1.0;
+                app.ui.ui_scale = 1.0;
                 let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
                 let _ = app.run("ui.theme", json!({"mode": crate::theme::ThemeMode::default().id()}));
             }

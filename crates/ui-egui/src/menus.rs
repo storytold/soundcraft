@@ -80,6 +80,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.set", "Set UI State", "", None),
     ("ui.language", "Language", "", None),
     ("ui.theme", "Appearance", "", None),
+    ("ui.scale", "Interface scale", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
@@ -558,6 +559,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
+    ("File > Export > Audio Mixdown...", "file.bounce_mix"),
     ("File > Import > Session Data...", "file.import_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
@@ -866,6 +868,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.theme = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.scale" => {
+            if let Some(value) = p.get("percent") {
+                let Some(percent) = value.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| crate::preferences::SCALE_PERCENT.contains(n))
+                else {
+                    return Some(Err("percent must be a whole number from 50 to 300".into()));
+                };
+                app.ui.ui_scale = f32::from(percent) / 100.0;
+            }
+            json!({"percent": (app.ui.ui_scale * 100.0).round() as u16})
         }
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
