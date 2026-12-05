@@ -551,6 +551,16 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
         );
     }
+    let unplayed = m.feed().unplayed();
+    if unplayed > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            crate::localized_format!(
+                "{count} MIDI event(s) could not play live after the playback queue filled. Held notes on affected inputs were released.",
+                count = unplayed,
+            ),
+        );
+    }
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
     {
