@@ -109,6 +109,7 @@ impl SoundApp {
             last_rev: 0,
             fonts_ready: false,
             fonts_installed: false,
+            font_language: crate::localization::Language::default(),
             system_fonts: true,
             theme_applied: None,
             docking_context: None,
@@ -161,6 +162,13 @@ impl SoundApp {
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
             self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
             self.recent_changed = true;
+        }
+        // A language switch reorders the CJK fallbacks (Han before Hangul except under Korean),
+        // so the fonts are installed again for the new language.
+        if self.font_language != self.ui.language {
+            self.font_language = self.ui.language;
+            self.fonts_installed = false;
+            self.fonts_ready = false;
         }
         // Fonts set now take effect next frame, so draw only from the frame after.
         if !self.fonts_ready {

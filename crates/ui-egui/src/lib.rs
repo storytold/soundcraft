@@ -459,6 +459,9 @@ pub struct SoundApp {
     last_rev: u64,
     fonts_ready: bool,
     fonts_installed: bool,
+    /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
+    /// (Han before Hangul except under Korean), so the fonts are installed again.
+    font_language: localization::Language,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
     /// The palette last applied to the context (light?), so visuals are set only on a change.
