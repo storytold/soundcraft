@@ -357,6 +357,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Se ha perdido entrada MIDI durante la toma: está incompleta y las notas sostenidas en ese momento terminan ahí"
         }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Se descartaron mensajes SysEx durante la toma (demasiado grandes, dañados o sin terminar al detener la grabación): está incompleta"
+        }
         "MIDI Merge Release Mode" => "Modo de liberación de la fusión MIDI",
         "MIDI Note 60" => "Nota MIDI 60",
         "MIDI Note Color Shows Velocity" => "El color de las notas MIDI muestra la velocidad",

@@ -565,6 +565,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI in: all" => "MIDI 输入：全部",
         "MIDI input" => "MIDI 输入",
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => "录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束",
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => "录音过程中有 SysEx 消息被丢弃（过大、损坏或停止录音时尚未结束）：该次录音不完整",
         "MIDI..." => "MIDI...",
         "Machine Track Arming" => "机器轨道待录",
         "Machine Track Arming Profiles..." => "机器轨道待录配置文件...",

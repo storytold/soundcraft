@@ -80,8 +80,18 @@ pressed before a punch range (during the pre-roll) and still held when it starts
 from the start of the range.
 One **Undo** removes the take.
 
-**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+System Exclusive (SysEx) messages are recorded too: a patch dump, a GM/GS/XG reset or a SysEx
+parameter change sent during the pass goes into the clip at the place it arrived, with its bytes
+as they came. A SysEx message has no channel, so a track takes the SysEx of the device its input
+listens to (of every device when the input is *All*), whatever channel it is set to. A pass that
+received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
+recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
+delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
+back to an instrument or device on playback is not there yet.
+
+**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
+Exclusive) out of recordings. To record a SysEx dump alone, as in Pro Tools, filter every kind
+except System Exclusive.
 
 ## If something is lost
 
@@ -95,6 +105,13 @@ that were held end at that point in the clip. The status line also says so when 
 did not answer at the end of the pass (an audio device that stopped): the last notes played may
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
 shows how many messages were dropped.
+
+A SysEx message that cannot be recorded whole is left out of the take, and the status line says
+so: one that is broken (cut off by another message from the device; clock and other real-time
+messages inside it are fine), one begun again before it ended, one still unfinished when the
+pass stops or its device is disconnected, and one that would take the pass past 16 MiB of SysEx (counting messages still
+coming in) or past 65,536 SysEx messages.
+Notes are not affected.
 
 ## For agents
 
