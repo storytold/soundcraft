@@ -1,6 +1,7 @@
 # Localization parity
 
 > **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-27 · **Change:** minor (Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending; previously minor: CJK font fallback: the UI families append system Japanese, Chinese and Korean faces, so Japanese and Chinese session, track and clip names draw instead of missing-glyph boxes, #141) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
 Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
@@ -20,14 +21,21 @@ English, German, Spanish, French, Japanese, Korean, Simplified Chinese, Traditio
 a native-speaker pass). Remaining ≈ 55–90 h: RTL layout and complex-script shaping (egui has
 neither: ≈ 25–40 h, or ship Arabic/Hindi menus-only), the remaining catalogs (≈ 3–5 h of agent
 translation each), the Japanese/Korean font faces, and native-speaker review (human).
+**Localization: ~12 %** (measured: 1 of the target's 8 UI languages, and English is the only one
+complete). Remaining ≈ 70–110 h: a catalog and extraction pass (≈ 15–25 h), font fallbacks for
+Devanagari/Arabic (system CJK faces landed, #141), RTL layout and complex-script shaping (egui has neither:
+≈ 25–40 h, or ship Arabic/Hindi menus-only), then ≈ 3–5 h of agent translation per language, plus
+native-speaker review (human).
 
 Open work: completing the French catalog (rows also kept in storytold/craft-i18n for
-when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue #67 (Ukrainian).
+when SoundCraft reads it), #141 (system CJK fallback landed; Devanagari/Arabic fallback and RTL
+shaping still open), issue #67 (Ukrainian).
 
 | Language | Code | UI strings translated | Dialogs / tooltips / help | Script support | Native review | Status | Est. to full (h) | In Pro Tools |
 |---|---|---|---|---|---|---|---:|---|
 | English | en | all (source) | ✅ | Latin ✅ | — | **full** | 0 | ✅ |
 | Simplified Chinese | zh-Hans | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages | ✅ | Han ✅ (system font on the desktop, OFL subset on the web) | no | **full** | 0–4 (native review) | ✅ |
+| Simplified Chinese | zh-Hans | 0 (0 %) | ❌ | 🟡 system Chinese font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Spanish | es | ✅ 100 % of fixed UI strings (1,960) and engine errors (254), as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | yes (es-ES, sound engineer; terminology reviewed) | full | 0–2 | ✅ |
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
 | Arabic | ar | 0 (0 %) | ❌ | ❌ no RTL layout, no shaping | no | none | 15–25 | ❌ |
@@ -37,6 +45,9 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
+| Japanese | ja | 0 (0 %) | ❌ | 🟡 system Japanese font fallback, no IME testing | no | none | 6–10 | ✅ |
+| German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
+| Korean | ko | 0 (0 %) | ❌ | 🟡 system Hangul font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
 Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
@@ -70,4 +81,6 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |
 | 2026-11-13 | minor | Completed the pt-BR catalog: tooltips passed to buttons and toggles, `Not available yet.`, the send hover help, `no instrument`, the search placeholders, the Edit-window status bar (bit depth, track count, undo, ms/frame), the remove-session question and the transport/sample-rate readouts; engine errors now reach the status line through `error_text` |
 | 2026-11-05 | minor | Added persisted language selection, the `ui.language` command, English fallback and a pt-BR catalog (menus, dialogs, tooltips, accessibility text, formatted messages); added a Usage section and catalog tests |
+| 2026-10-10 | major | Created: English only, no catalog; the twelve key languages at 0 %; Pro Tools' 8 languages listed from its bundle |
+| 2026-10-22 | minor | CJK font fallback: system Japanese, Chinese and Korean faces are appended to every UI family, so Japanese and Chinese session, track and clip names draw instead of boxes (#141) |
 | 2026-10-10 | major | Created: English only, no catalog; the twelve key languages at 0 %; Pro Tools' 8 languages listed from its bundle |
