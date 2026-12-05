@@ -393,7 +393,11 @@ pub(crate) fn synthetic_delivered(app: &mut SoundApp, delivered: usize) {
 pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.clock_now();
     if app.injected_acks.iter().any(|ack| now >= ack.deadline) {
-        WindowHost::of(ctx).withdraw_injected(egui::ViewportId::ROOT);
+        // A timed-out request is abandoned, not retargeted: `withdraw_injected` keeps keys and text
+        // queued for the current focus. `end_injection` drops everything still queued or in flight
+        // and queues the release of any key, button or modifier a delivered press still holds, so a
+        // tap cut between its press and release does not leave the key down.
+        WindowHost::of(ctx).end_injection();
         for mut ack in std::mem::take(&mut app.injected_acks) {
             if let Some(tx) = ack.reply.take() {
                 let _ = tx.send(err("synthetic input was not delivered"));
