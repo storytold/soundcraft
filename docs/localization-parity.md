@@ -1,10 +1,10 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-01 · **Change:** minor (added Czech with the same source keys and error templates as pt-BR, language selection, decimal commas and catalog tests; AI-assisted, skimmed by a native speaker, not reviewed line by line; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
-Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
-the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
+SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
+Simplified Chinese and Czech. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
+the French catalog is partial (missing strings show in English). The pt-BR, cs and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
 names, dialogs and buttons, tooltips (including those localized inside buttons and toggles),
@@ -13,7 +13,7 @@ messages. Engine errors are matched against catalog templates at display time by
 `localization::error_text`; zh-Hans keeps engine diagnostics in English. Values built at run time
 (file, track and device names), engine command parameter documentation and third-party plugin names
 stay as they are, and neither the pt-BR nor the zh-Hans catalog has been independently or
-native-speaker reviewed. Pro Tools ships its UI in **8 languages** (bundle `.lproj` folders:
+native-speaker reviewed. Czech is **AI-assisted, skimmed by a native speaker, not reviewed line by line**. Pro Tools ships its UI in **8 languages** (bundle `.lproj` folders:
 English, German, Spanish, French, Japanese, Korean, Simplified Chinese, Traditional Chinese).
 
 **Localization: ~19 %** (measured: 2 of the target's 8 UI languages, and neither translation has had
@@ -27,6 +27,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Language | Code | UI strings translated | Dialogs / tooltips / help | Script support | Native review | Status | Est. to full (h) | In Pro Tools |
 |---|---|---|---|---|---|---|---:|---|
 | English | en | all (source) | ✅ | Latin ✅ | — | **full** | 0 | ✅ |
+| Czech | cs | 100 % of the fixed UI source keys in pt-BR, including menus and engine error templates | ✅ fixed UI; runtime values excluded | Latin ✅; Czech diacritics included in the bundled-font test | AI-assisted, skimmed by a native speaker, not reviewed line by line | catalog complete; line-by-line review pending | 0–4 | ❌ |
 | Simplified Chinese | zh-Hans | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages | ✅ | Han ✅ (system font on the desktop, OFL subset on the web) | no | **full** | 0–4 (native review) | ✅ |
 | Spanish | es | ✅ 100 % of fixed UI strings (1,960) and engine errors (254), as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | yes (es-ES, sound engineer; terminology reviewed) | full | 0–2 | ✅ |
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
@@ -39,7 +40,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
-Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
+Other languages shipped: **2** (Brazilian Portuguese and Czech). (Pro Tools also ships Traditional Chinese, zh-Hant.)
 
 Per-language hours exclude the shared catalog and script work above. A Han face now ships for the
 desktop (system font, never redistributed) and the web (an OFL subset); Traditional Chinese and
@@ -48,14 +49,15 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"cs"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English, and the tests check placeholder parity,
-  duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR and a
-  zh-Hans entry.
-- How a catalog is edited depends on how it is kept. pt-BR, fr and es are hand-written: add a
+  duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR, a
+  zh-Hans and a cs entry; the Czech catalog must also keep exactly the pt-BR source keys and
+  error templates.
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es and cs are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See
@@ -65,6 +67,7 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Added Czech (`locales/cs`, the same source keys and error templates as pt-BR): language selection and `ui.language` tag `cs`, decimal comma, catalog, menu, source-coverage and key-parity tests, Czech diacritics in the bundled-font test; AI-assisted, skimmed by a native speaker, not reviewed line by line |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |

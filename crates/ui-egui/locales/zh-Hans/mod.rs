@@ -296,6 +296,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cut" => "剪切",
         "Cut Special" => "特殊剪切",
         "Cut Time..." => "剪切时间...",
+        "Czech" => "捷克语",
         "D-Verb" => "D-Verb",
         "DC Offset Removal" => "去除直流偏移",
         "DESTINATION" => "目标",
