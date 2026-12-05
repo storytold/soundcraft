@@ -20,6 +20,7 @@ pub mod inspect;
 pub mod io;
 pub mod no_input;
 pub mod score;
+mod selection_repeat;
 
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, TrackId, ZoomState};
