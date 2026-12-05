@@ -1704,8 +1704,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Enviar al fondo",
         "Send To..." => "Enviar a...",
         "Send {which}" => "Envío {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic derecho para opciones"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic con {mute_key} para silenciar · clic derecho para opciones"
         }
         "Send {which} · Choose destination" => "Envío {which} · Elegir destino",
         "Send {} · {}" => "Envío {} · {}",
