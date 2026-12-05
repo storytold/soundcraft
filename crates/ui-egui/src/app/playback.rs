@@ -406,7 +406,9 @@ impl SoundApp {
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         if s.edit.loop_playback && !sel.is_empty() {
-            self.start_play(sel.start, None, Some(sel));
+            // The pre-roll plays once, before the first round; each round goes from the selection
+            // start to its end, without post-roll.
+            self.start_play((sel.start - preroll).max(0), None, Some(sel));
         } else if !sel.is_empty() {
             self.start_play((sel.start - preroll).max(0), Some(sel.end + postroll), None);
         } else {
