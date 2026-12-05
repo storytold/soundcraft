@@ -273,6 +273,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -638,6 +639,32 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
     for (offset, track) in moved.into_iter().enumerate() {
         s.tracks.insert((insert_at + offset).min(s.tracks.len()), track);
+    }
+}
+
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last.
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    let mut at = s.track_index(anchor).map_or(s.tracks.len(), |i| i + 1);
+    while s.tracks.get(at).is_some_and(|t| in_folder(s, t.id, anchor)) {
+        at += 1;
+    }
+    at = at.min(s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len()));
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
     }
 }
 
