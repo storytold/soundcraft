@@ -314,7 +314,7 @@ impl SoundApp {
         let playing = self.is_playing();
         self.hold_automation_pass();
         if !playing && self.touched.is_empty() && self.touched_sends.is_empty() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::hui::clear_pending_touch_samples(self, false);
             self.last_write_at = i64::MIN;
             if self.engine.merge_key() == Some(AUTOMATION_PASS) {
@@ -327,7 +327,7 @@ impl SoundApp {
         if playing && !automation_step_due(pos, self.last_write_at, step) {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if playing {
             crate::hui::clear_pending_touch_samples(self, true);
             crate::hui::clamp_touch_starts(self, pos);
@@ -350,9 +350,9 @@ impl SoundApp {
             .iter()
             .filter_map(|t| {
                 let m = t.mixer.automation_mode;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let surface_touched = crate::hui::touching(self, t.id);
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let surface_touched = false;
                 let touched_now = (dragging && fader_track == Some(t.id)) || surface_touched;
                 let write = match m {
@@ -398,7 +398,7 @@ impl SoundApp {
         for (t, param, v) in points {
             // A new physical touch may start after another gesture ended between two samples.
             // Retain the old release and the automation before the new touch.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let from = if self.ui.hui.is_some()
                 && param == "volume"
                 && self.engine.session().track(t).is_some_and(|tr| tr.mixer.automation_mode == M::Touch)
@@ -414,7 +414,7 @@ impl SoundApp {
             let _ = self.engine.execute_merged("automation.set_point", &point, AUTOMATION_PASS);
         }
         if !playing {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::hui::clear_pending_touch_samples(self, false);
             self.touched.clear();
             self.touched_sends.clear();

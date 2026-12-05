@@ -26,9 +26,9 @@ impl SoundApp {
         if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
             self.gesture = None;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let surface_gesture = crate::hui::gesture_active(self);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let surface_gesture = false;
         // A pass may already contain a mixer gesture on a Read track before it writes a point.
         let ongoing_pass = self.engine.merge_key() == Some(AUTOMATION_PASS) && self.is_playing();
@@ -54,7 +54,7 @@ impl SoundApp {
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
         SoundApp {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hui: crate::hui::Surface::default(),
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -207,7 +207,7 @@ impl SoundApp {
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.hui.set_context(ctx);
         crate::control::drain(self, ctx);
         self.note_recent_session();
@@ -220,7 +220,7 @@ impl SoundApp {
             updates_ui::tick(self, ctx);
         }
         self.finish_idle_mixer_gesture();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.ui.hui.is_some() {
             self.hold_automation_pass();
             crate::hui::poll(self, ctx);
@@ -229,7 +229,7 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::hui::feedback(self);
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;

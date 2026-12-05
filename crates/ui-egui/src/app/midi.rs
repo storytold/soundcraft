@@ -131,9 +131,9 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         match &mut self.midi_inputs {
             None => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let reserved = self.ui.hui.as_ref().map(crate::HuiPorts::input);
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let reserved = None;
                 let m = MidiInputs::open_reserving(self.ui.midi_inputs_off.clone(), reserved);
                 p.set_midi(std::sync::Arc::clone(m.feed()));

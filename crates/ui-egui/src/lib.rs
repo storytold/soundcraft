@@ -58,12 +58,14 @@ pub use panels::sampler_window;
 pub use panels::score_editor;
 pub use panels::video_window;
 pub use panels::windows;
-#[cfg(windows)]
+// MIDI control surfaces (HUI/MCU) are built on Windows and macOS, where they have been tested.
+// Linux would go through the same `midir` calls (ALSA) but is left out until it is tested.
+#[cfg(any(windows, target_os = "macos"))]
 mod hui;
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod surface_protocol;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use hui::Ports as HuiPorts;
 
 mod app;
@@ -79,7 +81,7 @@ pub use state::{DragSource, MainWindow};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct UiState {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub hui: Option<HuiPorts>,
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
@@ -173,7 +175,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         UiState {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hui: None,
             recent_sessions: Vec::new(),
             docking: docking::edit_default(),
@@ -289,7 +291,7 @@ pub enum Gesture {
 }
 
 pub struct SoundApp {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hui: hui::Surface,
     pub engine: Engine,
     /// The session path as of the last frame, and whether the recent list changed since the host

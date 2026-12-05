@@ -144,8 +144,9 @@ impl Surface {
             }
         }
         self.motion = Motion::default();
-        // A timed-out WinMM handle may stay invalid after USB has re-enumerated.
-        // Drop it before opening both ports again by name.
+        // A timed-out port handle may stay invalid after USB has re-enumerated (WinMM keeps
+        // stale handles; on CoreMIDI a reopen is harmless). Drop it and open both ports again
+        // by name.
         if self.connection_due(now) {
             match Link::connect(ports, Some(ctx.clone()), now) {
                 Ok(link) => {
@@ -199,6 +200,8 @@ impl Link {
         let input = MidiInput::new(NAME).map_err(|e| e.to_string())?;
         let output = MidiOutput::new(NAME).map_err(|e| e.to_string())?;
         let (tx, packets) = sync_channel(512);
+        // Ports match by the exact name the system gives them (WinMM, or CoreMIDI, which may
+        // localize it); of two ports with the same name, the first is used.
         let in_port = input
             .ports()
             .into_iter()
@@ -314,8 +317,9 @@ impl Link {
                 true
             }
         };
-        // Reassert the current Stop lamp to detect stale WinMM handles when a device went
-        // away and came back between two scans, with no ordinary feedback changes.
+        // Reassert the current Stop lamp to detect a stale output handle (a WinMM failure mode;
+        // on CoreMIDI the send just succeeds) when a device went away and came back between two
+        // scans, with no ordinary feedback changes.
         if self.protocol == Protocol::Mcu
             && let Some(lamps) = self.lamps
             && let Some(packet) = mcu::lamp(STRIPS, 0, lamps[STRIPS][0])
@@ -953,7 +957,7 @@ mod tests {
     #[test]
     fn midi_failures_are_contained_and_missing_either_configured_port_requires_reopening() {
         assert_eq!(guarded(|| Ok(1)), Ok(1));
-        assert!(guarded::<()>(|| panic!("WinMM test failure")).unwrap_err().contains("MIDI service failed"));
+        assert!(guarded::<()>(|| panic!("MIDI test failure")).unwrap_err().contains("MIDI service failed"));
         let ports = Ports { input: "in".into(), output: "out".into(), protocol: Protocol::Mcu, motorized: false };
         assert!(ports_present(&ports, &["in".into()], &["out".into()]));
         assert!(!ports_present(&ports, &[], &["out".into()]));

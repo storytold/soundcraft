@@ -68,15 +68,15 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     // Taken for this frame only: a strip that isn't drawn (hidden track) must not scroll the Mix
     // whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let controlled = crate::hui::controlled_tracks(app);
     egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
             for id in ids {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let hui_controlled = controlled.contains(&Some(id));
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let hui_controlled = false;
                 strip(app, ui, id, snap.as_ref(), scroll_to == Some(id), hui_controlled);
             }

@@ -35,7 +35,7 @@ image.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 midir.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

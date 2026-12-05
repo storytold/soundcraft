@@ -22,7 +22,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     workspace(app, ctx);
     configurations(app, ctx);
     playback_engine(app, ctx);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::hui::show(app, ctx);
     io_setup(app, ctx);
     shortcuts_window(app, ctx);
@@ -443,7 +443,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.configurations = app.ui.configurations.clone();
     // Setup › Peripherals is an app preference, not part of a layout: a recall that replaced it
     // would leave the open surface link and its MIDI input reservation behind.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         st.hui = app.ui.hui.clone();
     }
