@@ -905,7 +905,17 @@ fn os_thread() -> usize {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "windows-dependency"))]
+#[link(name = "vst3_fixture_dependency", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn vst3_fixture_dependency_available() -> u32;
+}
+
 fn module_entry() -> bool {
+    #[cfg(all(target_os = "windows", feature = "windows-dependency"))]
+    if unsafe { vst3_fixture_dependency_available() } != 42 {
+        return false;
+    }
     if ENTERED.fetch_add(1, Ordering::SeqCst) == 0 {
         ENTRY_THREAD.store(os_thread(), Ordering::SeqCst);
     }
