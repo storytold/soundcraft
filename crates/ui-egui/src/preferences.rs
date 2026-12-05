@@ -1489,6 +1489,20 @@ mod tests {
         }
     }
 
+    /// A window configuration saved with another audio device choice leaves the current one: it
+    /// is a per-machine preference, and recalling a layout does not reopen the device.
+    #[test]
+    fn configuration_recall_keeps_the_audio_device_choice() {
+        let mut saved_ui = crate::UiState::default();
+        saved_ui.audio.system = Some("WASAPI".into());
+        let saved = serde_json::to_value(saved_ui).unwrap();
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.ui.audio = soundcraft_playback::AudioConfig { system: Some("ASIO".into()), output: Some("Driver".into()), ..Default::default() };
+        let before = app.ui.audio.clone();
+        crate::windows::recall_configuration(&mut app, &saved).unwrap();
+        assert_eq!(app.ui.audio, before);
+    }
+
     /// Enter belongs to the focused search field and must not apply its window.
     #[test]
     fn enter_in_search_does_not_apply_or_close_preferences() {
