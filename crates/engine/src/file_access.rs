@@ -35,13 +35,15 @@ pub enum Access {
 }
 
 /// The folders automation may read and write; a kind with no root grants no access of its kind.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AutomationRoots {
     read: Vec<Root>,
     write: Vec<Root>,
+    /// Folders nothing may be written in, even inside a write root ([`AutomationRoots::denying_writes_in`]).
+    no_write: Vec<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Root {
     /// The folder made absolute, links followed: what paths are compared with.
     resolved: PathBuf,
@@ -92,7 +94,33 @@ impl AutomationRoots {
             }
             Ok(roots)
         };
-        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)? })))
+        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, no_write: Vec::new() })))
+    }
+
+    /// Roots that grant nothing: every read and every write is refused. An agent whose folders
+    /// couldn't be opened gets these, never no roots at all (which would grant everything).
+    pub fn none() -> Arc<Self> {
+        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new() })
+    }
+
+    /// These roots, with nothing writable inside `dir` (the app's settings folder: the agent
+    /// settings that choose these roots, the agent token), even when a write root holds it. The
+    /// app's own writes there run [`unconfined`].
+    pub fn denying_writes_in(roots: &Arc<Self>, dir: &Path) -> Arc<Self> {
+        let mut next = Self::clone(roots);
+        // A folder that doesn't exist yet is compared as it would be once made.
+        next.no_write.push(resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        Arc::new(next)
+    }
+
+    /// The folders files may be read from, as people read them (absolute, links followed).
+    pub fn read_folders(&self) -> impl Iterator<Item = &Path> {
+        self.read.iter().map(|r| r.shown.as_path())
+    }
+
+    /// The folders files may be written to, as people read them (absolute, links followed).
+    pub fn write_folders(&self) -> impl Iterator<Item = &Path> {
+        self.write.iter().map(|r| r.shown.as_path())
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
@@ -122,6 +150,9 @@ impl AutomationRoots {
             };
         }
         let resolved = resolve(path)?;
+        if access == Access::Write && self.no_write.iter().any(|dir| inside(&resolved, dir)) {
+            return Err(format!("automation path rejected: inside the app's settings folder, which holds the agent settings: {shown_path}"));
+        }
         if roots.iter().any(|r| inside(&resolved, &r.resolved)) {
             return Ok(());
         }

@@ -14,6 +14,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 };
 
 pub mod aaf_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod appearance;
 pub mod bounce;
 pub mod channel_titles;
@@ -434,6 +436,12 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    agents: Option<agents::Agents>,
+    /// The folders of the agent whose queued input is still being applied: what that input runs is
+    /// the agent's, and stays inside them ([`SoundApp::ui`]).
+    agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,

@@ -8,13 +8,23 @@ use std::io::{BufRead, Write};
 
 pub use craft_mcp_server::PROTOCOL_VERSION;
 const MAX_BATCH_CALLS: usize = 1000;
+/// The tool that says which folders this session may open and save files in (the shared name and
+/// description of every Craft app's MCP server).
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_TOOL: &str = craft_control::agents::FOLDERS_TOOL;
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_DESCRIPTION: &str = craft_control::agents::FOLDERS_TOOL_DESCRIPTION;
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_TOOL: &str = "agent_folders";
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_DESCRIPTION: &str = "The folders this session may open and save files in.";
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the desktop app (`soundcraft --control 0` + `soundcraft-cli mcp --connect PORT`).";
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while the ArtCraft Launcher's Settings › AI agents switch lets agents in). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,
@@ -96,6 +106,7 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::Files,
         ),
         tool("parity", "Parity Report", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[], Effect::ReadOnly),
+        tool(AGENT_FOLDERS_TOOL, "Agent Folders", AGENT_FOLDERS_DESCRIPTION, json!({}), &[], Effect::ReadOnly),
         tool("screenshot", "Screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[], Effect::Files),
         tool(
             "ui_inspect",
@@ -212,6 +223,7 @@ impl<B: Backend> SoundcraftTools<B> {
             "import_audio" => self.exec("file.import_audio", args.clone()),
             "bounce_mix" => self.exec("file.bounce_mix", args.clone()),
             "parity" => self.backend.call("engine.parity", json!({})),
+            AGENT_FOLDERS_TOOL => self.backend.call("agent.folders", json!({})),
             "screenshot" => {
                 let r = self.backend.call("ui.screenshot", args.clone());
                 if let Ok(v) = &r
@@ -313,7 +325,7 @@ mod tests {
         let v: Value = serde_json::from_str(text.trim()).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), tool_definitions().len());
-        let lookers = ["list_commands", "inspect_session", "parity", "ui_inspect"];
+        let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke"];
         let file_readers = ["open_session", "import_audio"];
         for t in tools {

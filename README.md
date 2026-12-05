@@ -334,7 +334,7 @@ DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcom
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `soundcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `SoundCraft.app/Contents/MacOS/soundcraft-cli` |
 
 ### Linux
 
@@ -352,6 +352,8 @@ RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 (glibc 2.39+, e.g. Ubuntu 24.04).
 
 ### FreeBSD
+
+Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They are built using the shared FreeBSD 15.1-STABLE release target; older FreeBSD releases are not supported by these binaries.
 
 | Build | File |
 |---|---|
