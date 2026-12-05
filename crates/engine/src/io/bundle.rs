@@ -62,6 +62,7 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
     let mut missing = Vec::new();
     // Several sources may share one file (native sessions do): decode each path once and share the result.
     let mut decoded: std::collections::HashMap<String, Option<Arc<SourceAudio>>> = std::collections::HashMap::new();
+    let mut audio_use = crate::io::DecodedAudioUse::default();
     for src in &s.sources {
         if let Some(audio) = decoded.get(&src.path) {
             if let Some(audio) = audio {
@@ -70,13 +71,19 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
             continue;
         }
         let audio = match files.remove(&src.path) {
-            Some(bytes) => match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz()) {
-                Ok(audio) => Some(audio),
-                Err(err) => {
-                    missing.push(format!("{}: {err}", src.path));
-                    None
+            Some(bytes) => {
+                let remaining = audio_use.remaining(crate::io::MAX_SESSION_AUDIO_SAMPLES);
+                match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz(), remaining) {
+                    Ok(audio) => {
+                        audio_use.charge_source(&audio);
+                        Some(audio)
+                    }
+                    Err(err) => {
+                        missing.push(format!("{}: {err}", src.path));
+                        None
+                    }
                 }
-            },
+            }
             None => {
                 missing.push(src.path.clone());
                 None

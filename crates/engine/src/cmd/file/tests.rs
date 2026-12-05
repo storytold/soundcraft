@@ -25,7 +25,7 @@ fn import_audio_places_audio_offered_by_a_worker() {
     let rate = e.session().sample_rate.hz();
     let decoded = std::thread::spawn({
         let wav = wav.clone();
-        move || crate::io::decode_import(&wav, rate)
+        move || crate::io::decode_import(&wav, rate, crate::io::MAX_IMPORT_SAMPLES as u64)
     })
     .join()
     .unwrap()
@@ -44,7 +44,7 @@ fn import_audio_places_audio_offered_by_a_worker() {
 
     // Decoded for another rate: ignored, so the broken file is read and refused.
     let good = tone_wav(&dir, "good.wav");
-    let other = crate::io::decode_import(&good, rate / 2).unwrap();
+    let other = crate::io::decode_import(&good, rate / 2, crate::io::MAX_IMPORT_SAMPLES as u64).unwrap();
     std::fs::write(&good, b"not audio").unwrap();
     e.offer_import(other);
     assert!(e.execute("file.import_audio", &json!({"path": good})).is_err());
