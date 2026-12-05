@@ -513,7 +513,9 @@ impl SoundApp {
             self.wait_for_device(missing, at, stopped.is_none());
             // A device that stopped providing audio and is now not even listed: still waited for
             // as one that stopped, with its status.
-            if let Some((_, since, s)) = stopped {
+            if let Some((_, since, mut s)) = stopped {
+                // Not listed now: the next reopen waits for a lookup that finds it.
+                s.listed = false;
                 self.show_device_problem(s.shown(), Side::Output);
                 let now = self.clock_now();
                 if let Some(away) = &mut self.awaiting {
@@ -553,7 +555,7 @@ impl SoundApp {
                 let now = self.clock_now();
                 s.check = Some((now, callbacks));
                 self.show_device_problem(s.shown(), Side::Output);
-                self.awaiting = Some(AwaitDevice { name, next: now, since, probe: None, stopped: Some(s), cut: false });
+                self.awaiting = Some(AwaitDevice { name, next: now, since, probe: None, rerun: false, stopped: Some(s), cut: false });
             } else {
                 self.not_running_yet(name, since, s);
             }
@@ -612,7 +614,8 @@ impl SoundApp {
         let now = self.clock_now();
         let stopped = self.reset_stopped.take();
         let cut = stopped.is_some_and(|(recording, _)| recording);
-        self.awaiting = Some(AwaitDevice { name: missing.clone(), next: now + DEVICE_POLL, since: now, probe: None, stopped: None, cut });
+        self.awaiting =
+            Some(AwaitDevice { name: missing.clone(), next: now + DEVICE_POLL, since: now, probe: None, rerun: false, stopped: None, cut });
         self.show_device_problem(disconnected_status(&missing, stopped), Side::Output);
         // What left the endpoint list with it was its interface.
         self.learn_interface(&missing, false, now, LEARN_WINDOW);
@@ -664,7 +667,8 @@ impl SoundApp {
         self.signal.lost = Some(name.clone());
         let mut stopped = StoppedDevice::new(cause, status.clone());
         stopped.cut = cut;
-        self.awaiting = Some(AwaitDevice { name, next: now + DEVICE_POLL, since: now, probe: None, stopped: Some(stopped), cut: false });
+        self.awaiting =
+            Some(AwaitDevice { name, next: now + DEVICE_POLL, since: now, probe: None, rerun: false, stopped: Some(stopped), cut: false });
         self.show_device_problem(status, Side::Output);
     }
 
@@ -672,16 +676,25 @@ impl SoundApp {
     /// run, or its input delivered no signal; see [`reopened`]): close it again, run the silent
     /// clock, and try again, each time a little later ([`retry_delay`]).
     ///
-    /// After an audio endpoint arrived, the next reopens come soon ([`ARRIVAL_RETRIES`]) before
-    /// the backoff resumes: on Windows, ASIO4ALL did not yet drive the TASCAM Model 12 at the
-    /// reopen 1 s after its endpoints came back, and the device was back only at the next retry,
-    /// 7.9 s after the replug. A Record pressed for this reopen (see `reopen_before_record`) waits
-    /// through those quick reopens, and is dropped once the backoff resumes: the device is not back.
+    /// After an audio endpoint arrived, the next reopens come soon ([`ARRIVAL_RETRIES`]: at once,
+    /// then 1 s, then 2 s on) before the backoff resumes: on Windows, ASIO4ALL never drove the
+    /// TASCAM Model 12 at the first reopen after its endpoints came back (0.2 s, 2.3 s or 3.9 s
+    /// after them alike), and always at the next. A Record pressed for this reopen (see
+    /// `reopen_before_record`) waits through those quick reopens, and is dropped once the backoff
+    /// resumes: the device is not back.
+    ///
+    /// The device opened for this reopen: the next one needs no lookup (`listed`), so it comes
+    /// when it is said to.
     fn not_running_yet(&mut self, name: String, since: web_time::Instant, mut s: StoppedDevice) {
         s.check = None;
+        s.listed = true;
         let quick = s.quick > 0;
         let delay = s.next_delay();
-        log::info!("audio device “{name}” does not run yet after reopen {}; trying again in {delay:?}", s.reopens);
+        if delay.is_zero() {
+            log::info!("audio device “{name}” does not run yet after reopen {}; trying again at once", s.reopens);
+        } else {
+            log::info!("audio device “{name}” does not run yet after reopen {}; trying again in {delay:?}", s.reopens);
+        }
         if quick && s.record {
             log::info!("recording: “{name}” does not run yet; the record pass waits for the next reopen");
         } else if std::mem::take(&mut s.record) {
@@ -695,21 +708,24 @@ impl SoundApp {
         self.run_without_device(at);
         // A Record press still waiting keeps saying so.
         self.show_device_problem(s.shown(), Side::Output);
-        // Never before the interface just plugged in has had its moment (see `ARRIVAL_SETTLE`).
-        let now = self.clock_now();
-        let next = s.arrived.map_or(now + delay, |a| (now + delay).max(a + ARRIVAL_SETTLE));
-        self.awaiting = Some(AwaitDevice { name, next, since, probe: None, stopped: Some(s), cut: false });
+        let next = self.clock_now() + delay;
+        self.awaiting = Some(AwaitDevice { name, next, since, probe: None, rerun: false, stopped: Some(s), cut: false });
     }
 
     /// While a chosen device is away (`wait_for_device`, `stop_and_watch`), look for it every
     /// [`DEVICE_POLL`] on a thread of its own (a lookup lists the audio system's devices, and on
     /// ASIO loads drivers), and reopen it once it is listed and the transport is stopped. An audio
-    /// endpoint that arrived meanwhile (`arrival`, see `watch_interface`) has it looked for
-    /// [`ARRIVAL_SETTLE`] later. While the interface known to be behind it (see
-    /// `learn_interface`) has no endpoint listed, it is not reopened: it would open without it.
+    /// endpoint that arrived meanwhile (`arrival`, see `watch_interface`) has it looked for at
+    /// once: waiting does not help the first reopen after a replug (Windows, ASIO4ALL with a
+    /// TASCAM Model 12: it did not run 0.2 s, 2.3 s or 3.9 s after the arrival alike), the quick
+    /// reopen after it does ([`ARRIVAL_RETRIES`]). After a reopen that did not run, the next one
+    /// opens the device without a lookup: it was listed a moment ago, and a lookup (on ASIO it
+    /// loads drivers) only put off the reopen said to come "in 1s" to 2.2 s. While the interface
+    /// known to be behind it (see `learn_interface`) has no endpoint listed, it is not reopened:
+    /// it would open without it. `SoundApp::device_wake` has the frames come when this is due.
     ///
     /// A reopen is the device back only once it proves it ([`reopened`]): its input delivers a
-    /// signal, or its output calls back ([`callbacks_run`] within [`RUN_CHECK`]) and its input,
+    /// signal, or its output calls back ([`callbacks_run`] by [`RUN_EARLY`]) and its input,
     /// if it delivered a signal before the device went away, delivers one again. Otherwise it is
     /// closed again and tried again later ([`retry_delay`]), and the status line keeps naming the
     /// device that went away. Windows, ASIO4ALL with a TASCAM Model 12 unplugged while recording:
@@ -725,22 +741,21 @@ impl SoundApp {
         let check = away.stopped.as_ref().and_then(|s| s.check);
         let Some(away) = &mut self.awaiting else { return };
         if arrival {
-            log::info!("audio endpoint arrived while “{}” is away: looking for it in {ARRIVAL_SETTLE:?}", away.name);
+            log::info!("audio endpoint arrived while “{}” is away: looking for it now", away.name);
             if let Some(s) = &mut away.stopped {
                 s.quick = ARRIVAL_RETRIES.len();
-                s.arrived = Some(now);
             }
-            // Not before then, however the lookup stood: one due while the interface was away
-            // (no lookup runs then) would otherwise run now, find the driver listed, and reopen
-            // it at once (Windows hands-on: "is listed: reopening it" 0.2 s after the arrival,
-            // a reopen that never ran).
-            away.next = now + ARRIVAL_SETTLE;
+            away.next = now;
+            // A lookup running across it may not see the device just plugged in: one that does
+            // not find it is run again at once, not after the backoff.
+            away.rerun |= away.probe.is_some();
         }
         if let Some((since, base)) = check {
             let elapsed = now.saturating_duration_since(since);
             let open = self.player.as_ref().filter(|p| !p.silent);
             let callbacks = open.map_or(0, |p| p.health().callbacks.saturating_sub(base));
             let runs = open.is_some_and(|p| callbacks_run(callbacks, p.device_buffer_running.or(p.device_buffer), p.device_rate, elapsed));
+            let starting = open.is_some_and(|p| callbacks_start(callbacks, p.device_buffer_running.or(p.device_buffer), p.device_rate, elapsed));
             let input = self.recorder.as_ref().map(|r| r.signal());
             let system = self.ui.audio.system.clone();
             let heard_before =
@@ -749,7 +764,7 @@ impl SoundApp {
             // A reopen for a Record press needs no signal (the source may be digital silence),
             // unless the interface behind the device is known to be away.
             let expected = absent.is_some() || (heard_before && !record);
-            let verdict = reopened(elapsed, runs, input, expected);
+            let verdict = reopened(elapsed, runs, starting, input, expected);
             if verdict == Reopened::Checking {
                 return;
             }
@@ -790,27 +805,31 @@ impl SoundApp {
                     }
                     self.not_running_yet(name, since, s);
                 }
-                Reopened::NotRunning | Reopened::Checking => self.not_running_yet(name, since, s),
+                Reopened::NotRunning | Reopened::Checking => {
+                    log::info!("audio device “{name}” reopen {}: {callbacks} callbacks in {elapsed:?}, input {input:?}", s.reopens);
+                    self.not_running_yet(name, since, s);
+                }
             }
             return;
         }
         if let Some(probe) = away.probe.take_if(|p| p.is_finished()) {
             let listed = probe.join().unwrap_or(false);
-            // A lookup that ran across an arrival is not acted on: the device is looked for again
-            // once the interface just plugged in has had its moment (`away.next`).
-            if now < away.next {
-                return;
-            }
+            let rerun = std::mem::take(&mut away.rerun);
             if listed && !busy && absent.is_none() {
                 log::info!("audio device “{}” is listed: reopening it", away.name);
                 self.reopen_devices(true);
                 return;
             }
-            away.next = now + away.stopped.as_ref().map_or(DEVICE_POLL, |s| retry_delay(s.tries));
+            away.next = if rerun { now } else { now + away.stopped.as_ref().map_or(DEVICE_POLL, |s| retry_delay(s.tries)) };
         }
         // Its interface away: no lookup until an endpoint of it comes back (an arrival) or the
         // endpoint list cannot tell.
         if away.probe.is_none() && now >= away.next && !busy && absent.is_none() {
+            if away.stopped.as_ref().is_some_and(|s| s.listed) {
+                log::info!("audio device “{}” was listed at the last reopen: reopening it again", away.name);
+                self.reopen_devices(true);
+                return;
+            }
             let (cfg, find) = (self.ui.audio.clone(), self.find_missing);
             away.probe = std::thread::Builder::new().name("audio device probe".into()).spawn(move || find(&cfg).is_none()).ok();
         }
@@ -818,6 +837,24 @@ impl SoundApp {
 }
 
 impl SoundApp {
+    /// How soon the next frame is due for a device waited for (see `watch_device_return`), which
+    /// only acts on frames: every [`DEVICE_TICK`] while a reopen is checked or a lookup runs, else
+    /// when the next lookup or reopen is due. `None` when nothing is due: no device is waited
+    /// for, the transport runs, or the interface known to be behind it is away (an arrival, read
+    /// on the idle repaint, comes first). Windows, ASIO4ALL with a TASCAM Model 12: on the idle
+    /// repaint, once a second, a reopen that did not run was told 1.5 s after it, and the next
+    /// reopen, said to come "in 1s", came 2.2 s after that.
+    pub(super) fn device_wake(&self) -> Option<std::time::Duration> {
+        let away = self.awaiting.as_ref()?;
+        if away.probe.is_some() || away.stopped.as_ref().is_some_and(|s| s.check.is_some()) {
+            return Some(DEVICE_TICK);
+        }
+        if self.engine.transport.recording || self.is_playing() || self.interface_absent(&away.name).is_some() {
+            return None;
+        }
+        Some(away.next.saturating_duration_since(self.clock_now()).max(DEVICE_TICK))
+    }
+
     /// Whether the chosen audio system is ASIO, where a driver can wrap other interfaces and stay
     /// open while the one behind it is unplugged (ASIO4ALL).
     fn on_asio(&self) -> bool {
@@ -1019,7 +1056,7 @@ impl SoundApp {
         let busy = self.engine.transport.recording || self.is_playing();
         let ours = known.as_ref().is_none_or(|k| arrived.iter().any(|i| k.contains(i)));
         let nothing = self.recorder.as_ref().is_some_and(|_| quiet.is_none_or(|q| q >= soundcraft_playback::record::SILENT_AFTER));
-        let settled = self.opened_at.is_none_or(|t| now.saturating_duration_since(t) >= ARRIVAL_SETTLE);
+        let settled = self.opened_at.is_none_or(|t| now.saturating_duration_since(t) >= FRESH_OPEN);
         if !arrived.is_empty() && ours && nothing && settled && !busy {
             log::info!("audio endpoint arrived while the input of “{name}” delivers no signal: reopening the devices");
             self.reopen_devices(true);
@@ -1055,9 +1092,8 @@ impl SoundApp {
     ///
     /// - A device waited for whose interface is known to be away: the press says so and records
     ///   nothing.
-    /// - A device waited for as one that stopped: it is reopened now (or once [`ARRIVAL_SETTLE`]
-    ///   after an endpoint arrival has passed), and the pass starts once the reopen proves it
-    ///   (`watch_device_return`).
+    /// - A device waited for as one that stopped: it is reopened now, and the pass starts once
+    ///   the reopen proves it (`watch_device_return`).
     /// - An open output that has not called back for [`DEAD_AT_RECORD`], an input that went to
     ///   exact zeros after an endpoint left, or a device whose endpoint left and came back while
     ///   it stayed open with no signal since (`watch_interface`): closed, reopened, and the pass
@@ -1082,9 +1118,7 @@ impl SoundApp {
             let Some(s) = &mut away.stopped else { return false };
             s.record = true;
             if s.check.is_none() {
-                // Not before the interface just plugged in has had its moment (see
-                // `ARRIVAL_SETTLE`): a reopen before it does not run, and the press would be lost.
-                away.next = s.arrived.map(|a| a + ARRIVAL_SETTLE).filter(|t| *t > now).unwrap_or(now);
+                away.next = now;
             }
             let shown = s.shown();
             self.show_device_problem(shown, Side::Output);
@@ -1123,13 +1157,12 @@ impl SoundApp {
         // Only what was seen to stop tells what its interface is: a replug may be another device's.
         self.stop_and_watch(name, cause, status, false, dead.is_some() || went_silent);
         if let Some(away) = &mut self.awaiting {
-            // An interface just plugged in has its moment first (see `ARRIVAL_SETTLE`), and the
-            // quick reopens after it ([`ARRIVAL_RETRIES`]) keep the press waiting.
-            away.next = replugged.map(|a| a + ARRIVAL_SETTLE).filter(|t| *t > now).unwrap_or(now);
+            away.next = now;
             if let Some(s) = &mut away.stopped {
                 s.record = true;
+                // The first reopen after a replug does not run under ASIO4ALL: the quick reopens
+                // after it ([`ARRIVAL_RETRIES`]) keep the press waiting.
                 if replugged.is_some() {
-                    s.arrived = replugged;
                     s.quick = ARRIVAL_RETRIES.len();
                 }
             }
@@ -1187,24 +1220,32 @@ enum Reopened {
     SilentInput,
 }
 
-/// How a reopen shows `elapsed` after it: whether its output `runs` ([`callbacks_run`]), the
-/// signal of its input if one opened, and whether that input delivered a signal before the
-/// device went away (`expected`). A signal is the device back at once. Exact zeros from an input
-/// that delivered a signal before are a driver that opens with its interface away (ASIO4ALL),
-/// and so is such an input that calls back nothing for [`SIGNAL_CHECK`]. An input that never
-/// delivered a signal tells nothing either way: the output decides.
-fn reopened(elapsed: std::time::Duration, runs: bool, input: Option<soundcraft_playback::record::InputSignal>, expected: bool) -> Reopened {
+/// How a reopen shows `elapsed` after it: whether its output `runs` ([`callbacks_run`]) or is
+/// at least `starting` to ([`callbacks_start`]), the signal of its input if one opened, and
+/// whether that input delivered a signal before the device went away (`expected`). A signal is
+/// the device back at once. Exact zeros from an input that delivered a signal before are a
+/// driver that opens with its interface away (ASIO4ALL), and so is such an input that calls back
+/// nothing for [`SIGNAL_CHECK`]. An input that never delivered a signal tells nothing either way:
+/// the output decides, from [`RUN_EARLY`] on: an output that runs then is back, one not even
+/// starting to does not run; one in between has until [`RUN_CHECK`].
+fn reopened(
+    elapsed: std::time::Duration,
+    runs: bool,
+    starting: bool,
+    input: Option<soundcraft_playback::record::InputSignal>,
+    expected: bool,
+) -> Reopened {
     use soundcraft_playback::record::InputSignal;
     match input {
         Some(InputSignal::Heard) => return Reopened::Back,
         Some(InputSignal::Silent) if expected => return Reopened::SilentInput,
         _ => {}
     }
-    if elapsed < RUN_CHECK {
+    if elapsed < RUN_EARLY {
         return Reopened::Checking;
     }
     if !runs {
-        return Reopened::NotRunning;
+        return if starting && elapsed < RUN_CHECK { Reopened::Checking } else { Reopened::NotRunning };
     }
     match input {
         Some(InputSignal::Waiting) if expected && elapsed < SIGNAL_CHECK => Reopened::Checking,
@@ -1235,23 +1276,32 @@ const BACK_WHEN_BACK: &str = "SoundCraft reopens it when it is back.";
 /// How often a chosen device that went away is looked for (see `SoundApp::watch_device_return`).
 const DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long a reopen of a device that went away has to show that it calls back.
+/// How long a reopen of a device that went away has to show that it calls back, when it started
+/// to by [`RUN_EARLY`].
 const RUN_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How soon a reopen of a device that went away is told (see [`reopened`]): an output that runs
+/// by then is back, one that has not delivered a quarter of its frames ([`callbacks_start`]) does
+/// not run. Windows, ASIO4ALL with a TASCAM Model 12: a reopen that ran showed its callbacks and
+/// the input's signal 220 to 270 ms after the open; one that did not run was told only after
+/// 1.5 s (a whole [`RUN_CHECK`], then the next frame), before the reopen after it.
+const RUN_EARLY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How often the frames come while a reopen is checked or a lookup runs (see
+/// `SoundApp::device_wake`): the idle repaint, once a second, put a reopen said to come "in 1s"
+/// 2.2 s after the one before it.
+const DEVICE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long after the devices opened an audio endpoint that arrives does not reopen them (see
+/// `SoundApp::watch_interface`): the endpoints of an interface plugged in arrive over up to two
+/// reads of the list ([`soundcraft_playback::endpoints::POLL`]), and the devices just opened for
+/// the first are not reopened for the second.
+const FRESH_OPEN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the input of such a reopen has to call back at all, when it delivered a signal before
 /// the device went away: a second of exact zeros is told by the input itself
 /// ([`soundcraft_playback::record::SILENT_AFTER`]); this is for an input that does not call back.
 const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// How soon after an audio endpoint arrives the device waited for is looked for, and the earliest
-/// it is reopened however it is found listed: the driver of an interface just plugged in may need
-/// a moment before it opens. Windows hands-on, ASIO4ALL with a TASCAM Model 12 (an arrival is seen
-/// up to 1 s after the replug, the endpoint list being read every second): a first reopen 0.2 s,
-/// 1 s and 2.3 s after the arrival never ran; every reopen 3.5 s or more after it ran (back about
-/// 4 s after it). A first reopen that does not run costs over 2 s (its check, [`RUN_CHECK`], and
-/// the quick reopen after it, [`ARRIVAL_RETRIES`]); waiting longer costs only the extra wait. So
-/// 3.5 s, where every reopen ran; the quick reopens stay for a slower machine.
-const ARRIVAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(3_500);
 
 /// How long after the devices were reopened for an endpoint arrival a first signal of the input is
 /// still the device back (see `SoundApp::watch_interface`): after it, a signal is the user's
@@ -1259,8 +1309,10 @@ const ARRIVAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(3_5
 const ARRIVAL_BACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The waits before the next reopens after an audio endpoint arrived, before the backoff
-/// ([`retry_delay`]) resumes: ASIO4ALL may need a moment after the interface returns.
-const ARRIVAL_RETRIES: [std::time::Duration; 2] = [std::time::Duration::from_secs(1), std::time::Duration::from_secs(2)];
+/// ([`retry_delay`]) resumes: the first at once (on the next frame), since ASIO4ALL never drove a
+/// TASCAM Model 12 just plugged back in at the first reopen whenever it came, and always at the
+/// next; then 1 s and 2 s on, for a slower interface.
+const ARRIVAL_RETRIES: [std::time::Duration; 3] = [std::time::Duration::ZERO, std::time::Duration::from_secs(1), std::time::Duration::from_secs(2)];
 
 /// How close to a device's loss (or return) an endpoint has to leave (or arrive) to be taken for
 /// the interface behind it (see `SoundApp::learn_interface`): the endpoint list is read every
@@ -1300,6 +1352,17 @@ fn callbacks_run(callbacks: u64, buffer: Option<u32>, rate: u32, elapsed: std::t
     }
 }
 
+/// Whether an output that called back `callbacks` times within `elapsed` of its open is at least
+/// starting to run (see [`reopened`]): a quarter of the frames its `rate` asks for in that time
+/// (a stream that starts calling back up to three quarters of [`RUN_EARLY`] late still passes), or,
+/// when the stream reports no buffer, any callback.
+fn callbacks_start(callbacks: u64, buffer: Option<u32>, rate: u32, elapsed: std::time::Duration) -> bool {
+    match buffer.filter(|b| *b > 0) {
+        Some(b) => callbacks > 0 && callbacks as f64 * f64::from(b) >= f64::from(rate) * elapsed.as_secs_f64() * 0.25,
+        None => callbacks > 0,
+    }
+}
+
 /// A chosen device that went away (see `SoundApp::wait_for_device`) or stopped providing audio
 /// (`SoundApp::stop_and_watch`): its name, when to look for it next, the lookup running now, which
 /// says whether it is listed, and, once a reopen of it was tried or for one that stopped, how its
@@ -1310,6 +1373,9 @@ pub(crate) struct AwaitDevice {
     /// When it went away: what left the endpoint list around then was its interface.
     since: web_time::Instant,
     probe: Option<std::thread::JoinHandle<bool>>,
+    /// An audio endpoint arrived while the lookup ran: if it does not find the device, it is run
+    /// again at once.
+    rerun: bool,
     stopped: Option<StoppedDevice>,
     /// It went away while recording (see `SoundApp::wait_for_device`): said again when it is back.
     cut: bool,
@@ -1321,7 +1387,8 @@ pub(crate) struct AwaitDevice {
 /// (`tries`), the quick reopens still due after an endpoint arrived, and the reopen being checked
 /// now (when it opened, and the output's callbacks then); whether its silent input was logged as
 /// a WARN (once per away period), whether a Record press waits for it, whether it stopped a
-/// recording (`cut`), and when an audio endpoint last arrived while it was away.
+/// recording (`cut`), and whether it opened at the last reopen (`listed`: the next needs no
+/// lookup).
 pub(crate) struct StoppedDevice {
     cause: String,
     status: String,
@@ -1332,12 +1399,12 @@ pub(crate) struct StoppedDevice {
     warned: bool,
     record: bool,
     cut: bool,
-    arrived: Option<web_time::Instant>,
+    listed: bool,
 }
 
 impl StoppedDevice {
     fn new(cause: String, status: String) -> StoppedDevice {
-        StoppedDevice { cause, status, reopens: 0, tries: 0, quick: 0, check: None, warned: false, record: false, cut: false, arrived: None }
+        StoppedDevice { cause, status, reopens: 0, tries: 0, quick: 0, check: None, warned: false, record: false, cut: false, listed: false }
     }
 
     /// The wait before the next reopen: the quick ones after an arrival ([`ARRIVAL_RETRIES`]),
@@ -3043,7 +3110,7 @@ mod device_return_tests {
 
     /// Plugging the Model 12 back in reached neither ASIO4ALL's stream nor SoundCraft: the wait
     /// only tried again at its next retry, up to 8 s later. An audio endpoint that arrives has the
-    /// device looked for soon (after [`super::ARRIVAL_SETTLE`]), and the reopens after it come soon.
+    /// device looked for at once, and the reopens after it come soon.
     #[test]
     fn an_endpoint_arrival_has_the_device_looked_for_at_once() {
         static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
@@ -3057,10 +3124,8 @@ mod device_return_tests {
         look(&mut app);
         assert!(app.endpoints.is_some(), "the watch runs while the device is away");
         LIST.lock().unwrap().push("Line (Model 12)".into());
-        look_until(&mut app, "the arrival was not acted on", |app| app.awaiting.as_ref().is_some_and(|a| a.next <= now + super::ARRIVAL_SETTLE));
+        look_until(&mut app, "the arrival was not acted on", |app| app.awaiting.as_ref().is_some_and(|a| a.next <= now));
         assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.quick), Some(super::ARRIVAL_RETRIES.len()), "quick reopens due");
-        app.advance_test_clock(super::ARRIVAL_SETTLE);
-        look(&mut app);
         assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for now, not at the next retry");
         // Back (by Reconnect here): on ASIO the watch goes on, for the next time.
         app.reconnect_audio();
@@ -3071,9 +3136,10 @@ mod device_return_tests {
         }
     }
 
-    /// Windows hands-on: after the Model 12's endpoints came back, the first reopen 1 s later found
-    /// ASIO4ALL not driving it yet, and the next came only on the 8 s retry (back 7.9 s after the
-    /// replug). After an arrival the reopens come 1 s, then 2 s apart, then the backoff resumes.
+    /// Windows hands-on: after the Model 12's endpoints came back, the first reopen found ASIO4ALL
+    /// not driving it yet (0.2 s, 1 s, 2.3 s or 3.9 s after them alike), and the next came only on
+    /// the 8 s retry (back 7.9 s after the replug), later 1 s on. After an arrival the next reopen
+    /// comes at once, then 1 s, then 2 s apart, then the backoff resumes.
     #[test]
     fn after_an_arrival_the_reopens_come_soon_then_the_backoff_resumes() {
         let mut app = asio4all();
@@ -3084,20 +3150,77 @@ mod device_return_tests {
         look_arrival(&mut app);
         let s = app.awaiting.as_mut().and_then(|a| a.stopped.as_mut()).unwrap();
         let s_ = std::time::Duration::from_secs;
-        assert_eq!([s.next_delay(), s.next_delay(), s.next_delay()], [s_(1), s_(2), s_(8)]);
-        // Through a reopen that does not run yet: the next one 1 s on, not 4 s or 8 s.
+        assert_eq!([s.next_delay(), s.next_delay(), s.next_delay(), s.next_delay()], [s_(0), s_(1), s_(2), s_(8)]);
+        // Through a reopen that does not run yet: the next one at once, not 4 s or 8 s on.
         let mut app = asio4all();
         model12_unplugged(&mut app, true);
         app.awaiting.as_mut().unwrap().stopped.as_mut().unwrap().tries = 2;
         look_arrival(&mut app);
-        app.advance_test_clock(super::ARRIVAL_SETTLE);
         reopen_as_asio4all(&mut app, 15);
         feed(app.recorder.as_ref().unwrap(), false, 11);
         app.advance_test_clock(std::time::Duration::from_millis(1_200));
         app.watch_device_return(false);
         let now = app.clock_now();
         let away = app.awaiting.as_ref().expect("still waited for");
-        assert_eq!(away.next, now + s_(1), "the first quick reopen");
+        assert_eq!(away.next, now, "the first quick reopen: at once");
+        assert_eq!(app.device_wake(), Some(super::DEVICE_TICK), "on the next frame");
+    }
+
+    /// Windows hands-on (12-05, U learned): "trying again in 1s" after a reopen that did not run,
+    /// and the next reopen came 2.2 s later: the frame after the delay started a lookup (on ASIO
+    /// it loads drivers), and only the frame after that reopened. The device opened a moment
+    /// ago: the next reopen opens it without a lookup, on the frame it is due.
+    #[test]
+    fn a_reopen_after_one_that_did_not_run_needs_no_lookup() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        reopen_as_asio4all(&mut app, 0);
+        app.advance_test_clock(std::time::Duration::from_millis(1_200));
+        app.watch_device_return(false);
+        let s = app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).expect("still waited for");
+        assert!(s.listed && s.reopens == 1 && s.tries == 1);
+        app.awaiting.as_mut().unwrap().next = app.clock_now();
+        app.watch_device_return(false);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert!(away.probe.is_none(), "no lookup");
+        // The reopen (one that cannot open here) was tried: the backoff moved on.
+        assert_eq!(away.stopped.as_ref().map(|s| s.tries), Some(2), "reopened on the frame it was due");
+        // Not listed at a reopen: the next one waits for a lookup again.
+        app.find_missing = |_| Some(M12.to_string());
+        app.awaiting.as_mut().unwrap().next = app.clock_now();
+        app.watch_device_return(false);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert!(away.stopped.as_ref().is_some_and(|s| !s.listed));
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The frames come when the wait is due: every [`super::DEVICE_TICK`] while a reopen is
+    /// checked, at the next reopen or lookup otherwise; none while the interface known to be
+    /// behind the device is away, or no device is waited for. Windows hands-on: on the idle
+    /// repaint, once a second, a reopen said to come "in 1s" came 2.2 s on.
+    #[test]
+    fn the_frames_come_when_the_wait_is_due() {
+        static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
+        *LIST.lock().unwrap() = vec!["Speakers (Realtek(R) Audio)".into()];
+        let mut app = asio4all();
+        assert_eq!(app.device_wake(), None, "nothing waited for");
+        model12_unplugged(&mut app, true);
+        let now = app.clock_now();
+        app.awaiting.as_mut().unwrap().next = now + std::time::Duration::from_secs(1);
+        assert_eq!(app.device_wake(), Some(std::time::Duration::from_secs(1)));
+        reopen_as_asio4all(&mut app, 0);
+        assert_eq!(app.device_wake(), Some(super::DEVICE_TICK), "a reopen checked");
+        app.reconnect_audio();
+        model12_unplugged(&mut app, true);
+        app.watch_endpoints = || watching(&LIST);
+        knows_model12(&mut app);
+        look_until(&mut app, "the endpoints were not read", |app| app.endpoints.as_ref().is_some_and(|e| e.list().is_some()));
+        assert_eq!(app.device_wake(), None, "its interface away: an arrival comes first");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
     }
 
     /// An arrival, as `watch_interface` reports one.
@@ -3126,7 +3249,7 @@ mod device_return_tests {
     /// Windows hands-on (S): the Model 12 unplugged while stopped behind ASIO4ALL went unnoticed.
     /// With the interface known, its endpoints leaving the list is the device lost, whatever the
     /// transport does: kept, closed, said, and not reopened while none of its endpoints is listed.
-    /// Its endpoints back: looked for once they have settled.
+    /// Its endpoints back: looked for at once.
     #[test]
     fn the_known_interface_leaving_while_stopped_is_the_device_lost() {
         static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
@@ -3148,11 +3271,13 @@ mod device_return_tests {
         assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "no lookup while the interface is away");
         LIST.lock().unwrap().push("Line (Model 12)".into());
         look_until(&mut app, "the arrival was not acted on", |app| {
-            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.quick == super::ARRIVAL_RETRIES.len())
+            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.quick > 0)
         });
-        app.advance_test_clock(super::ARRIVAL_SETTLE);
-        look(&mut app);
-        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for once its interface is back");
+        // Looked for at once, or, when the endpoint list showed it a look before the arrival was
+        // told (the lookup due then found the device, whose reopen did not run here), reopened.
+        let away = app.awaiting.as_ref().expect("still waited for");
+        let reopened = away.stopped.as_ref().is_some_and(|s| s.quick < super::ARRIVAL_RETRIES.len());
+        assert!(away.probe.is_some() || reopened, "looked for once its interface is back");
         if let Some(p) = app.player.take() {
             p.stop();
         }
@@ -3332,8 +3457,8 @@ mod device_return_tests {
     /// 1.8 s while stopped. The endpoints left and arrived and nothing acted on it; Record pressed
     /// just after the arrival started on the dying stream with the status empty, and the output's
     /// clock check cut the take at 0.877 s of an 8 s pass. An endpoint that left and came back
-    /// while the device stayed open, with no signal since, has the next Record reopen it first,
-    /// once the interface just plugged in has had its moment; nothing is learned from it.
+    /// while the device stayed open, with no signal since, has the next Record reopen it first, at
+    /// once, waiting through the quick reopens after it; nothing is learned from it.
     #[test]
     fn an_endpoint_that_left_and_came_back_has_the_next_record_reopen_first() {
         static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
@@ -3353,7 +3478,6 @@ mod device_return_tests {
         assert!(app.iface.departure.is_some(), "an input that stopped calling back is no signal after it");
         LIST.lock().unwrap().extend(["Line (Model 12)".to_string(), "Speakers (Model 12)".to_string()]);
         look_until(&mut app, "the arrival was not seen", |app| app.iface.departure.is_some_and(|d| d.arrived.is_some()));
-        let arrived = app.iface.departure.and_then(|d| d.arrived).unwrap();
         // The output still calls back now and then.
         app.player.as_ref().unwrap().no_callbacks_for(app.clock_now());
         app.advance_test_clock(std::time::Duration::from_millis(100));
@@ -3367,7 +3491,7 @@ mod device_return_tests {
         let away = app.awaiting.as_ref().expect("reopened first");
         let s = away.stopped.as_ref().unwrap();
         assert!(s.record && s.quick == super::ARRIVAL_RETRIES.len(), "the press waits through the quick reopens");
-        assert_eq!(away.next, arrived + super::ARRIVAL_SETTLE, "not before the interface has had its moment");
+        assert_eq!(away.next, app.clock_now(), "at once");
         assert!(app.ui.audio_interface.is_none(), "a replug may be another device's: nothing learned");
         if let Some(p) = app.player.take() {
             p.stop();
@@ -3415,43 +3539,35 @@ mod device_return_tests {
         }
     }
 
-    /// Windows hands-on: after an arrival the reopen 1 s later never ran, and a Record pressed
-    /// then was dropped when it did not. The first reopen after an arrival comes
-    /// [`super::ARRIVAL_SETTLE`] after it, a Record pressed meanwhile does not move it
-    /// earlier, and the press waits through the quick reopens that follow.
+    /// Windows hands-on: after an arrival the first reopen never ran, and a Record pressed then was
+    /// dropped when it did not. A Record pressed after an arrival reopens at once, and the press
+    /// waits through the quick reopens that follow.
     #[test]
-    fn after_an_arrival_the_first_reopen_waits_and_a_record_press_waits_with_it() {
+    fn after_an_arrival_a_record_press_reopens_at_once_and_waits_through_the_quick_reopens() {
         let mut app = asio4all();
         model12_unplugged(&mut app, true);
         app.awaiting.as_mut().unwrap().stopped.as_mut().unwrap().tries = 2;
-        let arrived = app.clock_now();
         look_arrival(&mut app);
-        let early = super::ARRIVAL_SETTLE - std::time::Duration::from_millis(500);
-        app.advance_test_clock(early);
-        app.watch_device_return(false);
-        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_none()), "not yet {early:?} after the arrival");
         assert!(app.reopen_before_record());
-        assert_eq!(app.awaiting.as_ref().map(|a| a.next), Some(arrived + super::ARRIVAL_SETTLE), "a Record press does not reopen sooner");
-        app.advance_test_clock(std::time::Duration::from_millis(500));
-        app.watch_device_return(false);
-        assert!(app.awaiting.as_ref().is_some_and(|a| a.probe.is_some()), "looked for once the arrival has settled");
-        // That reopen does not run yet: the press waits for the next one.
+        assert_eq!(app.awaiting.as_ref().map(|a| a.next), Some(app.clock_now()), "a Record press reopens at once");
+        // That reopen does not run yet: the press waits for the next one, due at once.
         reopen_as_asio4all(&mut app, 0);
         app.advance_test_clock(std::time::Duration::from_millis(1_200));
         app.watch_device_return(false);
-        assert!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.record), "still waiting to record");
+        let away = app.awaiting.as_ref().expect("still waited for");
+        assert!(away.stopped.as_ref().is_some_and(|s| s.record), "still waiting to record");
+        assert_eq!(away.next, app.clock_now());
         if let Some(p) = app.player.take() {
             p.stop();
         }
     }
 
-    /// Windows hands-on (12-05; S2b learned, L2, U, S1): with the interface known and away no
-    /// lookup runs, so the one due stood in the past; its endpoints back, "is listed: reopening
-    /// it" came 0.2 s after the arrival, a reopen that never ran (back about 4.9 s after it). The
-    /// lookup, and the reopen, wait for [`super::ARRIVAL_SETTLE`] however long the interface was
-    /// away.
+    /// Windows hands-on (12-05; S2b learned, L2, U, S1, then U at a 3.5 s wait): with the
+    /// interface known and away no lookup runs; its endpoints back, the first reopen never ran
+    /// whether it came 0.2 s, 2.3 s or 3.9 s after the arrival. The lookup comes at once, however
+    /// long the interface was away, so the quick reopen after it comes soon.
     #[test]
-    fn the_known_interface_back_is_not_reopened_before_it_has_settled() {
+    fn the_known_interface_back_is_looked_for_at_once() {
         static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
         *LIST.lock().unwrap() = line_and_speakers();
         let mut app = asio4all();
@@ -3464,61 +3580,51 @@ mod device_return_tests {
         app.advance_test_clock(std::time::Duration::from_secs(60));
         look(&mut app);
         LIST.lock().unwrap().push("Line (Model 12)".into());
-        let arrived = app.clock_now();
         look_until(&mut app, "the arrival was not acted on", |app| {
-            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.arrived.is_some())
+            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.quick > 0)
         });
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            look(&mut app);
-        }
+        // Looked for at once (or, when the endpoint list showed it a look before the arrival was
+        // told, reopened at once: the reopen, which cannot open here, spent a quick one).
         let away = app.awaiting.as_ref().expect("still waited for");
-        assert!(away.probe.is_none(), "no lookup before the arrival has settled");
-        assert_eq!(away.next, arrived + super::ARRIVAL_SETTLE);
-        assert!(app.player.as_ref().is_some_and(|p| p.silent), "not reopened");
-        // A reopen tried (here one that cannot open) would have spent a quick reopen.
-        assert_eq!(away.stopped.as_ref().map(|s| s.quick), Some(super::ARRIVAL_RETRIES.len()), "no reopen tried");
+        let reopened = away.stopped.as_ref().is_some_and(|s| s.quick < super::ARRIVAL_RETRIES.len());
+        assert!(away.probe.is_some() || reopened, "looked for at once");
+        assert_eq!(away.next, app.clock_now(), "nothing put off");
         if let Some(p) = app.player.take() {
             p.stop();
         }
     }
 
-    /// A lookup that was running when an endpoint arrived and finds the device listed does not
-    /// reopen it then: it is looked for again once the arrival has settled.
+    /// A lookup that was running when an endpoint arrived: one that finds the device listed
+    /// reopens it at once; one that does not is run again at once, not after the backoff (it
+    /// may have looked before the interface was back).
     #[test]
-    fn a_lookup_across_an_arrival_does_not_reopen_before_it_has_settled() {
+    fn a_lookup_across_an_arrival_is_acted_on_at_once() {
+        let finished = |listed: bool| {
+            let probe = std::thread::spawn(move || listed);
+            while !probe.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            probe
+        };
         let mut app = asio4all();
         model12_unplugged(&mut app, true);
-        let now = app.clock_now();
         let away = app.awaiting.as_mut().unwrap();
-        away.next = now;
-        let probe = std::thread::spawn(|| true);
-        while !probe.is_finished() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        away.probe = Some(probe);
+        away.stopped.as_mut().unwrap().tries = 2;
+        away.probe = Some(finished(false));
         look_arrival(&mut app);
         let away = app.awaiting.as_ref().expect("still waited for");
-        assert!(away.probe.is_none(), "its finding is dropped");
-        assert_eq!(away.next, now + super::ARRIVAL_SETTLE, "looked for again once the arrival has settled");
-        assert!(app.player.as_ref().is_some_and(|p| p.silent), "not reopened");
-        // A reopen tried (here one that cannot open) would have spent a quick reopen.
-        assert_eq!(away.stopped.as_ref().map(|s| s.quick), Some(super::ARRIVAL_RETRIES.len()), "no reopen tried");
-    }
-
-    /// An endpoint that arrives while a reopen is checked: the reopen after it, if this one does
-    /// not run, does not come before the arrival has settled either.
-    #[test]
-    fn a_reopen_after_a_failed_one_waits_for_an_arrival_to_settle() {
+        assert!(away.probe.is_some() && !away.rerun, "looked for again at once");
+        assert_eq!(away.next, app.clock_now());
+        // Listed: reopened (one that cannot open here, which spends a quick reopen).
         let mut app = asio4all();
         model12_unplugged(&mut app, true);
-        reopen_as_asio4all(&mut app, 0);
-        let arrived = app.clock_now();
+        app.awaiting.as_mut().unwrap().probe = Some(finished(true));
         look_arrival(&mut app);
-        app.advance_test_clock(std::time::Duration::from_millis(1_200));
-        app.watch_device_return(false);
-        let away = app.awaiting.as_ref().expect("still waited for");
-        assert_eq!(away.next, arrived + super::ARRIVAL_SETTLE, "not 1 s after the failed reopen");
+        let s = app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).expect("still waited for");
+        assert_eq!(s.quick, super::ARRIVAL_RETRIES.len() - 1, "reopened at once");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
     }
 
     /// Windows hands-on (12-05, S2b fresh and learned): while a Record press waited for a reopen,
@@ -3532,7 +3638,6 @@ mod device_return_tests {
         assert!(app.reopen_before_record());
         let waiting = "Audio output: “ASIO4ALL v2” stopped providing audio at its configured rate. SoundCraft reopens it, then starts recording.";
         assert_eq!(app.ui.status, waiting);
-        app.advance_test_clock(super::ARRIVAL_SETTLE);
         reopen_as_asio4all(&mut app, 0);
         app.advance_test_clock(std::time::Duration::from_millis(1_200));
         app.watch_device_return(false);
@@ -3668,14 +3773,50 @@ mod device_return_tests {
         use soundcraft_playback::record::InputSignal::{Heard, Silent, Waiting};
         let soon = std::time::Duration::from_millis(200);
         let later = RUN_CHECK + soon;
-        assert_eq!(reopened(soon, false, Some(Heard), true), Reopened::Back, "a signal at once");
-        assert_eq!(reopened(soon, false, Some(Silent), true), Reopened::SilentInput);
-        assert_eq!(reopened(soon, true, Some(Silent), false), Reopened::Checking, "never heard: the output decides");
-        assert_eq!(reopened(later, false, Some(Silent), false), Reopened::NotRunning);
-        assert_eq!(reopened(later, true, Some(Silent), false), Reopened::Back);
-        assert_eq!(reopened(later, true, None, true), Reopened::Back, "no input open: the output decides");
-        assert_eq!(reopened(later, true, Some(Waiting), true), Reopened::Checking);
-        assert_eq!(reopened(SIGNAL_CHECK, true, Some(Waiting), true), Reopened::SilentInput, "an input that does not call back");
-        assert_eq!(reopened(later, false, Some(Waiting), true), Reopened::NotRunning);
+        assert_eq!(reopened(soon, false, false, Some(Heard), true), Reopened::Back, "a signal at once");
+        assert_eq!(reopened(soon, false, false, Some(Silent), true), Reopened::SilentInput);
+        assert_eq!(reopened(soon, true, true, Some(Silent), false), Reopened::Checking, "never heard: the output decides");
+        assert_eq!(reopened(later, false, true, Some(Silent), false), Reopened::NotRunning);
+        assert_eq!(reopened(later, true, true, Some(Silent), false), Reopened::Back);
+        assert_eq!(reopened(later, true, true, None, true), Reopened::Back, "no input open: the output decides");
+        assert_eq!(reopened(later, true, true, Some(Waiting), true), Reopened::Checking);
+        assert_eq!(reopened(SIGNAL_CHECK, true, true, Some(Waiting), true), Reopened::SilentInput, "an input that does not call back");
+        assert_eq!(reopened(later, false, true, Some(Waiting), true), Reopened::NotRunning);
+    }
+
+    /// Windows hands-on (12-05, ASIO4ALL with the Model 12): a reopen that did not run was told
+    /// "does not run yet" about 1.5 s after it, while one that ran delivered within 220 to 270 ms.
+    /// The output decides from [`super::RUN_EARLY`] on: one that runs then is back, one that has
+    /// not even started is not; one that started slowly has until [`super::RUN_CHECK`].
+    #[test]
+    fn a_reopen_is_told_by_its_output_from_half_a_second_on() {
+        use super::{RUN_CHECK, RUN_EARLY, Reopened, callbacks_start, reopened};
+        let ms = std::time::Duration::from_millis;
+        let early = RUN_EARLY + ms(10);
+        assert_eq!(reopened(RUN_EARLY - ms(10), false, false, None, false), Reopened::Checking);
+        assert_eq!(reopened(early, false, false, None, false), Reopened::NotRunning, "not even starting: told at once");
+        assert_eq!(reopened(early, true, true, None, false), Reopened::Back, "runs: back at once");
+        assert_eq!(reopened(early, false, true, None, false), Reopened::Checking, "starting: has until RUN_CHECK");
+        assert_eq!(reopened(RUN_CHECK, false, true, None, false), Reopened::NotRunning);
+        // 100 frames at 1 kHz a callback: 2 of 5 due by 500 ms is starting, 1 is not.
+        assert!(callbacks_start(2, Some(100), 1_000, ms(500)));
+        assert!(!callbacks_start(1, Some(100), 1_000, ms(500)));
+        assert!(!callbacks_start(0, None, 1_000, ms(500)) && callbacks_start(1, None, 1_000, ms(500)));
+    }
+
+    /// A reopen with no callbacks after half a second is closed then, and, after an arrival, the
+    /// next one is due at once.
+    #[test]
+    fn a_reopen_that_does_not_start_is_told_after_half_a_second() {
+        let mut app = asio4all();
+        model12_unplugged(&mut app, false);
+        look_arrival(&mut app);
+        reopen_as_asio4all(&mut app, 0);
+        app.advance_test_clock(super::RUN_EARLY + std::time::Duration::from_millis(10));
+        app.watch_device_return(false);
+        let away = app.awaiting.as_ref().expect("still waited for");
+        let s = away.stopped.as_ref().unwrap();
+        assert_eq!((s.reopens, s.check.is_none()), (1, true), "told, not checked until RUN_CHECK");
+        assert_eq!(away.next, app.clock_now(), "the next reopen at once");
     }
 }

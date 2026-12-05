@@ -237,6 +237,11 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         self.watch_output();
+        // A device waited for is acted on only on frames: they come when it is due, not at the
+        // idle repaint up to a second later.
+        if let Some(left) = self.device_wake() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_input();
         self.watch_signal();
         // An input not yet heard is looked at again soon, so its silence is said within a frame of
