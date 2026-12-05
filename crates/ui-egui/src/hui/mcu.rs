@@ -33,6 +33,11 @@ pub(crate) fn decode(packet: [u8; 3]) -> Option<Event> {
     }
 }
 
+/// A V-Pot or jog delta: `0 s v v v v v v`, where `s` is the direction (0 = clockwise) and
+/// the low six bits are the number of ticks (Logic Control MIDI implementation, Logic 7 User
+/// Manual appendix: `B0 17 47` turns V-Pot 8 counter-clockwise by 7 ticks). The Model 12 pan
+/// knob has end stops and sends 63 (`3F`) or 127 (`7F`) when it reaches one. That is more than
+/// the 50 pan steps from the centre to either end, so the pan catches up with the knob there.
 fn relative(value: u8) -> Option<i8> {
     match value {
         1..=0x3f => Some(value as i8),
@@ -114,6 +119,9 @@ mod tests {
         assert_eq!(decode([0xb0, 0x17, 0x47]), Some(Event::Pan(7, -7)));
         assert_eq!(decode([0xb0, 0x3c, 0x41]), Some(Event::Jog(-1)));
         assert_eq!(decode([0xb0, 0x3c, 0x40]), None);
+        for (value, steps) in [(2, 2), (4, 4), (0x42, -2), (0x43, -3), (0x3f, 63), (0x7f, -63)] {
+            assert_eq!(decode([0xb0, 0x10, value]), Some(Event::Pan(0, steps)));
+        }
         assert_eq!(decode([0x90, 0x6f, 127]), Some(Event::Touch(7, true)));
         assert_eq!(decode([0x90, 0x6f, 0]), Some(Event::Touch(7, false)));
         assert_eq!(decode([0x80, 0x6f, 64]), Some(Event::Touch(7, false)));
