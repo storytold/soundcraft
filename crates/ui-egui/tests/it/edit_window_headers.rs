@@ -122,6 +122,43 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
 }
 
+/// On an instrument track an insert slot's menu also lists instruments; picking one assigns the
+/// track's instrument through `mix.instrument`, leaving the insert slot empty (#372).
+#[test]
+fn instrument_tracks_list_instruments_in_the_insert_menu() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
+    let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
+
+    click(&mut h, slot(0));
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+
+    let t = h.state().engine.session().track(id).unwrap();
+    assert_eq!(t.instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert!(t.mixer.inserts.first().is_none_or(Option::is_none));
+}
+
+/// An audio track's insert menu has no Instruments section.
+#[test]
+fn audio_tracks_do_not_list_instruments_in_the_insert_menu() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
+    click(&mut h, slot(4));
+    assert!(h.query_by_label("Instruments").is_none());
+}
+
 /// Short tracks draw insert slots as squares that still open, bypass and open the add-plugin menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
