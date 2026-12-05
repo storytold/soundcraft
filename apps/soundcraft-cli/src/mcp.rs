@@ -1,33 +1,57 @@
 use super::args::McpArgs;
 use super::error::CliError;
+use soundcraft_automation::agents::{self, LiveConfig};
 use soundcraft_automation::{ControlTarget, Headless, Remote, mcp::Server};
 use soundcraft_engine::Engine;
 use soundcraft_engine::file_access::{self, AutomationRoots};
 use std::io::Write;
+use std::path::PathBuf;
 
 /// What `mcp` serves.
 struct Setup {
     connect: Option<ControlTarget>,
     demo: bool,
     roots: Option<std::sync::Arc<AutomationRoots>>,
+    /// The app's settings folder plain `mcp` finds the open window through; `None` with
+    /// --headless (or --demo or automation roots, which imply it), without the suite's `AI-MCP`
+    /// flag, or when there is no settings folder.
+    live: Option<PathBuf>,
 }
 
 /// Open the roots before the server starts: a folder that can't be opened must not leave the
 /// server running unconfined.
 fn setup(args: &McpArgs) -> Result<Setup, CliError> {
-    let read: Vec<&std::path::Path> = args.automation.automation_read_root.iter().map(std::path::PathBuf::as_path).collect();
-    let write: Vec<&std::path::Path> = args.automation.automation_write_root.iter().map(std::path::PathBuf::as_path).collect();
+    let read: Vec<&std::path::Path> = args.automation.automation_read_root.iter().map(PathBuf::as_path).collect();
+    let write: Vec<&std::path::Path> = args.automation.automation_write_root.iter().map(PathBuf::as_path).collect();
     let roots = AutomationRoots::new(&read, &write)?;
-    Ok(Setup { connect: args.connect.clone(), demo: args.demo, roots })
+    // Without the suite's `AI-MCP` flag there is no launcher switch to follow: headless, as `mcp`
+    // always was. Explicit automation roots keep every call inside them, so they imply headless
+    // too: the open window keeps agents to its own agent folders, not to the command's roots.
+    let headless = args.headless || args.demo || args.connect.is_some() || roots.is_some() || !agents::mcp_flag();
+    let live = if headless { None } else { soundcraft_automation::profile::config_dir() };
+    Ok(Setup { connect: args.connect.clone(), demo: args.demo, roots, live })
 }
+
+/// The note `--connect` prints: it still works for one release.
+pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprecated and will be removed in a later release: \
+plain `soundcraft-cli mcp` works in the open SoundCraft window while the ArtCraft Launcher's Settings › AI agents switch lets agents in";
 
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
-    let Setup { connect, demo, roots } = setup(args)?;
+    let Setup { connect, demo, roots, live } = setup(args)?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let served = if let Some(target) = connect {
+        outln!(err, "{CONNECT_DEPRECATED}");
         let mut s = Server::new(Remote::new(&target));
+        s.serve(stdin.lock(), stdout.lock())
+    } else if let Some(config_dir) = live {
+        // Every call looks for the open window first; a headless session on the way is confined
+        // per call (to the agent folders while agents are let in), never the whole process.
+        let mut cfg = LiveConfig::new(config_dir, Box::new(|| Ok(Headless::new(Engine::default()))));
+        cfg.when_closed = args.when_closed;
+        cfg.launch = agents::launcher();
+        let mut s = Server::new(agents::live(cfg));
         s.serve(stdin.lock(), stdout.lock())
     } else {
         // `--demo` is the operator's own choice, made before the roots come into force.
