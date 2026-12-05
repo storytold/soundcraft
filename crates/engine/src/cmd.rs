@@ -30,6 +30,7 @@ pub use muz::MAX_MUZ_SOURCE_BYTES;
 mod options;
 mod plugin_state;
 mod query;
+mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
 mod strip_silence;
@@ -65,6 +66,7 @@ mod panic_probe {
     }
 }
 
+pub use clip_more::is_looped;
 pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;
@@ -169,6 +171,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
+        v.extend(room_tone::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
         v
