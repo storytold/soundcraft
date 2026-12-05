@@ -48,12 +48,11 @@ The conductor edits tempo and meter; the timeline supports named tracks, playlis
 
 Type `@` for this editor’s context choices or `/help` for references. Use the arrow keys to select a suggestion, Tab to accept it, or Escape to dismiss it. In the composer, Ctrl+O toggles tool detail and Ctrl+T toggles reasoning. Use `/compact` to summarize earlier exchanges. **New chat** archives the current conversation for this session.
 
-## Updating the bundled crates
+## Updating Wingman and the session format
 
-`vendor/craft-wingman/src` matches `crates/wingman/src` at the revision in
-[the bundled NOTICE](../vendor/craft-wingman/NOTICE). Refresh it from the shared crate;
-the SoundCraft-specific tools belong in `crates/ui-egui/src/wingman`, not in
-the vendor copy. `vendor/craft-scraft-format` starts from
+The workspace pins the shared `craft-wingman` crate in `Cargo.toml`.
+SoundCraft-specific tools belong in `crates/ui-egui/src/wingman`.
+`vendor/craft-scraft-format` starts from
 `storytold/craft-libs@8fa4db64a` (`crates/scraft-format`). When updating it,
 retain the optional `Clip::muz_source` field, its validation in `clip.rs`,
 and the `MuzSource` export in `lib.rs`. Ordinary clips omit the field.
