@@ -38,6 +38,15 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
 }
 
+/// `file.bounce_mix` takes its bit depth as a number (16, 24, 32) or a string ("16", "24", "32",
+/// "32f"). Several types are an `anyOf`, as `craft_mcp_server::check_arguments` reads them.
+fn bit_depth_schema() -> Value {
+    json!({
+        "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["16", "24", "32", "32f"]}],
+        "description": "16, 24 (default) or 32 (32-bit float, also \"32f\")",
+    })
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -86,7 +95,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "bounce_mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
-            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
+            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": bit_depth_schema(), "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
             &["path"],
         ),
         tool("parity", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[]),
