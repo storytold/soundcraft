@@ -3,27 +3,10 @@ use super::{
     with_pending_offset,
 };
 
-/// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in.
-fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, dropped: bool) {
-    let s = app.engine.session();
-    let (Some(from), Some(p)) = (s.track_index(soundcraft_model::TrackId(id)), ui.ctx().pointer_latest_pos()) else { return };
-    let spacing = ui.spacing().item_spacing.y;
-    let pitch = row.height() + spacing;
-    let gap = (from as f32 + ((p.y - row.center().y) / pitch).floor() + 1.0).clamp(0.0, s.tracks.len() as f32);
-    if dropped {
-        let to = gap as usize;
-        let to = if to > from { to - 1 } else { to };
-        if to != from {
-            let _ = app.run("track.move", json!({"track": id, "to": to}));
-        }
-    } else {
-        let y = row.min.y + (gap - from as f32) * pitch - spacing / 2.0;
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("track_list_reorder")))
-            .line_segment([pos2(row.min.x, y), pos2(row.max.x, y)], Stroke::new(2.0, Tokens::current().accent));
-    }
-}
+use crate::track_reorder::{self, View};
+use soundcraft_model::TrackId;
+
+const TRACK_ROW_HEIGHT: f32 = 17.0;
 
 /// The strip down the Tracks panel's right edge: the lists' scroll bars, and a clear line between
 /// the panel and the window beside it.
@@ -75,8 +58,10 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         .auto_shrink([false, false])
         .scroll_bar_visibility(hidden);
     let out = lists.show(ui, |ui| {
+        let top = ui.cursor().min.y;
+        let pitch = TRACK_ROW_HEIGHT + ui.spacing().item_spacing.y;
         for (id, name, shown, color, sel, depth) in tracks {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click_and_drag());
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_ROW_HEIGHT), Sense::click_and_drag());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
             if sel {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
@@ -99,12 +84,22 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
             if resp.clicked() {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |_, _| true);
             }
-            if resp.dragged() || resp.drag_stopped() {
-                drag_track(app, ui, r, id, resp.drag_stopped());
-            }
+            track_reorder::begin(app, &resp, TrackId(id), View::Tracks);
         }
+        (top, pitch)
     });
     gutter_scroll(ui, gutter, &out);
+    let (top, pitch) = out.inner;
+    let viewport = out.inner_rect;
+    let scroll = (out.state.clamped_offset().y, (out.content_size.y - viewport.height()).max(0.0));
+    let session = app.engine.session_arc();
+    let rows = session.tracks.iter().enumerate().map(|(i, track)| {
+        let y = top + i as f32 * pitch;
+        (track.id, y, y + TRACK_ROW_HEIGHT)
+    });
+    if let Some(offset) = track_reorder::update(app, ui.ctx(), View::Tracks, viewport, rows, scroll) {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(out.id.with("gutter_target"), offset));
+    }
     ui.add_space(4.0);
     panel_header(ui, "GROUPS");
     let groups: Vec<(u64, char, String, bool, [u8; 3])> =

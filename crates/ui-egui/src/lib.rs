@@ -68,6 +68,7 @@ mod app;
 mod capture;
 mod services;
 mod state;
+mod track_reorder;
 
 #[cfg(test)]
 mod exit_hook_tests;
