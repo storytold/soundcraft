@@ -404,16 +404,27 @@ impl Instance {
     }
 
     /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
-    /// touching its parameters: `setProcessing(false)`, `setActive(false)`, `setActive(true)`,
-    /// `setProcessing(true)`, in that order. Errors when there is no audio processor, or when the
-    /// plugin refuses `setActive(true)` (it is then left inactive; the next [`Instance::configure`]
-    /// starts it again). A plugin may answer `setProcessing` with "not implemented"; that is fine.
+    /// touching its parameters. Follows the same lifecycle rules as [`Instance::shutdown`]:
+    /// `setProcessing(false)` only if processing had started, then `setActive(false)`,
+    /// `setActive(true)`, then `setProcessing(true)` again only if it had been on before (otherwise
+    /// the next `process` call starts it, as after `configure`).
+    ///
+    /// Errors, without calling the plugin at all, when the instance is not active (never
+    /// configured, or an earlier reactivation failed: call [`Instance::configure`] again), or when
+    /// there is no audio processor. When the plugin refuses `setActive(true)` it is left inactive.
+    /// A plugin may answer `setProcessing` with "not implemented"; that is fine.
     pub fn reactivate(&mut self) -> Result<(), Vst3Error> {
+        if !self.active {
+            return Err(Vst3Error::Process("not active".into()));
+        }
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
-        // SAFETY: valid processor; `setProcessing(false)` outside the processing state is harmless.
-        unsafe { p.setProcessing(0) };
-        self.processing = false;
-        // SAFETY: valid component.
+        let was_processing = self.processing;
+        if was_processing {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+            self.processing = false;
+        }
+        // SAFETY: valid, active component.
         unsafe { self.component.setActive(0) };
         self.active = false;
         // SAFETY: valid component, deactivated just above; the plugin keeps its setup.
@@ -421,9 +432,11 @@ impl Instance {
             return Err(Vst3Error::Process("setActive failed".into()));
         }
         self.active = true;
-        // SAFETY: valid, active processor. Many plugins return kNotImplemented here; that is not an error.
-        unsafe { p.setProcessing(1) };
-        self.processing = true;
+        if was_processing {
+            // SAFETY: valid, active processor. Many plugins return kNotImplemented here; that is not an error.
+            unsafe { p.setProcessing(1) };
+            self.processing = true;
+        }
         Ok(())
     }
 

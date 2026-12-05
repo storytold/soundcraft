@@ -79,6 +79,22 @@ thread_local! {
     static CALLS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Test switches for the Fixture Gain component on this thread: refuse the next
+    /// `setActive(true)`, and forget the gain on every `setActive(true)` (as a plugin that resets
+    /// its parameters while activating).
+    static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
+/// `forget_gain` makes every `setActive(true)` on this thread reset the gain to its start value.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain: bool) {
+    FAIL_NEXT_ACTIVATE.with(|c| c.set(fail_next_activate));
+    FORGET_GAIN_ON_ACTIVATE.with(|c| c.set(forget_gain));
+}
+
 fn log_call(call: &'static str) {
     let _ = CALLS.try_with(|c| c.borrow_mut().push(call));
 }
@@ -154,6 +170,14 @@ impl IComponentTrait for GainProcessor {
     }
     unsafe fn setActive(&self, state: TBool) -> tresult {
         log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
+        if state != 0 {
+            if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
+                return kInternalError;
+            }
+            if FORGET_GAIN_ON_ACTIVATE.with(|c| c.get()) {
+                self.gain.store(0.25f64.to_bits(), Ordering::Relaxed);
+            }
+        }
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {

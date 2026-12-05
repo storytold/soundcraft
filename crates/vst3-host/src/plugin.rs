@@ -120,22 +120,27 @@ impl Vst3Plugin {
     }
 
     /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) so the next
-    /// block starts as if no audio had passed through it. Runs `setProcessing(false)`,
-    /// `setActive(false)`, `setActive(true)` and `setProcessing(true)` in that order. Parameter
-    /// values, the bus layout and the setup from `prepare` are kept.
+    /// block starts as if no audio had passed through it. Stops processing (only if it had
+    /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
+    /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
+    /// kept, and every parameter value is sent again with the next block, because a plugin may
+    /// reset its parameters while activating.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
     /// Call it from the control thread while the plugin is not being processed, never from the
     /// audio callback.
     ///
     /// # Errors
-    /// [`Vst3Error::Process`] when the plugin was never prepared successfully, has no audio
-    /// processor, or refuses to become active again. It never panics.
+    /// [`Vst3Error::Process`] when the plugin was never prepared successfully, is not active (an
+    /// earlier `reactivate` failed: call `prepare` again), has no audio processor, or refuses to
+    /// become active again. The plugin is not called in the first two cases. It never panics.
     pub fn reactivate(&mut self) -> Result<(), Vst3Error> {
         if self.max_block == 0 {
             return Err(Vst3Error::Process("not prepared".into()));
         }
-        self.inst.reactivate()
+        self.inst.reactivate()?;
+        self.requeue_all_values();
+        Ok(())
     }
 
     fn plain_from_normalized(&self, i: usize, n: f64) -> Option<f32> {
@@ -183,6 +188,17 @@ impl Vst3Plugin {
         self.pending.clear();
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
+        }
+    }
+
+    /// Queues every parameter value for the next block, so a re-activated plugin matches the
+    /// session even when it reset its parameters while activating.
+    fn requeue_all_values(&mut self) {
+        self.pending.clear();
+        for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
+            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
+                self.pending.push((id, n));
+            }
         }
     }
 
@@ -270,13 +286,7 @@ impl Plugin for Vst3Plugin {
                 self.latency = 0;
             }
         }
-        // Re-send every value so a re-activated plugin matches the session.
-        self.pending.clear();
-        for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
-            }
-        }
+        self.requeue_all_values();
     }
 
     fn reset(&mut self) {

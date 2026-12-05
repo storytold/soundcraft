@@ -54,6 +54,16 @@ fn fixture_library() -> PathBuf {
     }
 }
 
+/// Sets how the fixture's gain component behaves on this thread (see `fixture_set_activation_mode`
+/// in the fixture): refuse the next `setActive(true)`, and/or reset its gain on every one.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_activation_mode(fail_next_activate: bool, forget_gain: bool) {
+    type SetMode = unsafe extern "C" fn(bool, bool);
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let set: libloading::Symbol<SetMode> = unsafe { lib.get(b"fixture_set_activation_mode\0") }.expect("fixture_set_activation_mode symbol");
+    unsafe { set(fail_next_activate, forget_gain) };
+}
+
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
 /// call, oldest first. The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
