@@ -27,6 +27,64 @@ pub(crate) struct Opened {
     pub(crate) fault: Arc<Fault>,
 }
 
+/// How long [`settle_rate_switch`] waits, at most, for the device to report its own rate switch.
+/// The reports seen came 0.2–0.8 s after the stream opened (Fireface UFX, BlackHole, built-in
+/// speakers on macOS 26).
+pub(crate) const RATE_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Let a device that runs at another rate switch to `target` before the stream that plays is
+/// built, on Core Audio only (`os` is a `std::env::consts::OS` value; see the #1749 review). cpal
+/// switches the rate while it builds a Core Audio stream, and the device can report the switch only
+/// once that stream listens for rate changes; the stream then ends ("Device sample rate changed")
+/// right after it opened. So `build` opens a throwaway stream at `target` whose error callback
+/// signals on the sender it is given, and this waits for that late report (or `wait`) before
+/// dropping it. WASAPI shared mode and ALSA send no such report, so on any `os` but `"macos"` this
+/// returns at once without reading the device's rate (`current`) or building anything: a settle
+/// there would only wait out `wait` on the UI thread. `build(device_buffer, report)` builds the
+/// throwaway with the chosen buffer size, or the device's own when `device_buffer`: cpal sets the
+/// rate before the buffer size, so a throwaway refused for the chosen buffer can still have
+/// switched the device, and one at the device's buffer then takes the report (#1749 review).
+/// Returns whether a throwaway switched the device. Nothing is built when the device already runs
+/// at `target` or its rate cannot be read.
+pub(crate) fn settle_rate_switch<S>(
+    os: &str,
+    current: impl FnOnce() -> Option<u32>,
+    target: u32,
+    mut build: impl FnMut(bool, std::sync::mpsc::Sender<()>) -> Option<S>,
+    wait: std::time::Duration,
+) -> bool {
+    if os != "macos" || current().is_none_or(|rate| rate == target) {
+        return false;
+    }
+    let (report, reported) = std::sync::mpsc::channel();
+    let Some(stream) = build(false, report.clone()).or_else(|| build(true, report)) else { return false };
+    let _ = reported.recv_timeout(wait);
+    drop(stream);
+    true
+}
+
+/// An output stream that is built and never started: it only switches the device to `config`'s
+/// rate, and signals `report` on any stream error (the device's report of that switch).
+pub(crate) fn throwaway_output(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    report: std::sync::mpsc::Sender<()>,
+) -> Option<cpal::Stream> {
+    use cpal::traits::DeviceTrait;
+    device
+        .build_output_stream_raw(
+            config,
+            format,
+            |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {},
+            move |_| {
+                let _ = report.send(());
+            },
+            None,
+        )
+        .ok()
+}
+
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
 /// a stream that will not start is logged, and the next attempt is tried. `None` when none works.
 pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
@@ -96,57 +154,109 @@ where
     )
 }
 
-/// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
-/// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
-/// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it.
-pub(crate) fn open_device(
-    want_rate: u32,
-    want_ch: u16,
-    cfg: &AudioConfig,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
+/// One way to open the output: a stream configuration, the sample format it carries, whether it
+/// is the device's default configuration rather than one picked for the chosen rate, and the
+/// buffer range the driver reports for that configuration, when it reports one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OutputAttempt {
+    pub(crate) config: cpal::StreamConfig,
+    pub(crate) format: cpal::SampleFormat,
+    pub(crate) default: bool,
+    pub(crate) buffer_range: Option<(u32, u32)>,
+}
+
+/// A stream configuration, its sample format and the driver's buffer range for it.
+pub(crate) type OutputConfig = (cpal::StreamConfig, cpal::SampleFormat, Option<(u32, u32)>);
+
+/// The configurations to try, in order: the one picked for the chosen rate, with the chosen
+/// buffer size and then the device's buffer size; then the device's default configuration the
+/// same two ways. The default comes last so a device that refuses the picked rate (or does not
+/// settle at it in time) still plays, resampled, instead of leaving the player on its silent
+/// clock. A configuration already in the list is not tried twice.
+pub(crate) fn output_attempts(picked: Option<OutputConfig>, default: Option<OutputConfig>) -> Vec<OutputAttempt> {
+    let mut attempts: Vec<OutputAttempt> = Vec::new();
+    let candidates = picked.map(|p| (p, false)).into_iter().chain(default.map(|d| (d, true)));
+    for ((config, format, buffer_range), default) in candidates {
+        for config in [config, cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config }] {
+            if !attempts.iter().any(|a| a.config == config && a.format == format) {
+                attempts.push(OutputAttempt { config, format, default, buffer_range });
+            }
+        }
+    }
+    attempts
+}
+
+/// Open the output device `cfg` chooses (else the default) and list the configurations to try
+/// ([`output_attempts`]). The first is at the chosen rate (else the session rate) if the device
+/// offers it, in the best sample format it offers (f32, else 32- or 16-bit integers), with as
+/// many channels as it offers up to `want_ch` (at least stereo), or else the fewest channels
+/// above it (the extra channels stay silent), and the chosen buffer size when the device allows
+/// it. The device's default configuration (the mix resamples to it) follows, and is the only
+/// one when the device offers none of the requested rates. Each carries the buffer range the
+/// driver reports for it.
+pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<(cpal::Device, Vec<OutputAttempt>, String), String> {
     use cpal::traits::DeviceTrait;
     let host = devices::host(cfg);
     let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
-    // Prefer a config at the chosen (else session) rate; else the device default (we resample).
+    // Prefer a config at the chosen (else session) rate: up to the mix's width, else wider; then
+    // the device default (we resample).
     let want_ch = want_ch.max(2);
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
-        Some((mut c, buffers, format)) => {
+    let picked =
+        pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)).map(|(mut c, buffers, format)| {
             c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
             (c, format, devices::buffer_range(&buffers))
-        }
-        None => {
-            let d = device.default_output_config().map_err(|e| e.to_string())?;
-            let format = d.sample_format();
-            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
-            // open the same rate and channels in a format they do, rather than lose output.
-            let c = if devices::format_rank(format).is_some() {
-                d
-            } else {
-                // Same rate and channels first; else any usable channel count at the default
-                // rate; else the session rate (the mix resamples and folds channels). A device
-                // whose only decoded format is wider or at another rate would otherwise open no
-                // stream at all.
-                devices::supported_format_config(&configs, d.sample_rate(), d.channels())
-                    .or_else(|| devices::supported_format_config(&configs, want_rate, want_ch))
-                    .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
-            };
-            let mut stream_config = c.config();
-            stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
-            (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
+        });
+    let default = match default_output_config(&device, &configs, want_rate, want_ch, cfg) {
+        Ok(d) => Some(d),
+        // Without a picked config the default is all there is, so its error is the device's.
+        Err(e) if picked.is_none() => return Err(e),
+        Err(e) => {
+            log::debug!("no default output configuration to fall back to: {e}");
+            None
         }
     };
-    Ok((device, config, format, name, range))
+    Ok((device, output_attempts(picked, default), name))
+}
+
+/// The device's default output configuration with the chosen buffer size, in a sample format the
+/// callbacks decode, and the driver's buffer range for it.
+fn default_output_config(
+    device: &cpal::Device,
+    configs: &[cpal::SupportedStreamConfigRange],
+    want_rate: u32,
+    want_ch: u16,
+    cfg: &AudioConfig,
+) -> Result<OutputConfig, String> {
+    use cpal::traits::DeviceTrait;
+    let d = device.default_output_config().map_err(|e| e.to_string())?;
+    let format = d.sample_format();
+    // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
+    // open the same rate and channels in a format they do, rather than lose output.
+    let c = if devices::format_rank(format).is_some() {
+        d
+    } else {
+        // Same rate and channels first; else any usable channel count at the default
+        // rate; else the session rate (the mix resamples and folds channels). A device
+        // whose only decoded format is wider or at another rate would otherwise open no
+        // stream at all.
+        devices::supported_format_config(configs, d.sample_rate(), d.channels())
+            .or_else(|| devices::supported_format_config(configs, want_rate, want_ch))
+            .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
+    };
+    let mut stream_config = c.config();
+    stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
+    Ok((stream_config, c.sample_format(), devices::buffer_range(c.buffer_size())))
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured
 /// rate first, then the session rate), preferring the best sample format and then the most
 /// channels from stereo up to `want_ch`. `None` when the device offers none of the requested
-/// rates in a usable format; the caller then uses the device's default output configuration,
-/// which the mix resamples to the session rate.
+/// rates in a usable format within that width; the caller then tries a wider configuration
+/// ([`pick_wider_output_config`]), and else the device's default output configuration, which
+/// the mix resamples to the session rate.
 pub(crate) fn pick_output_config(
     configs: &[cpal::SupportedStreamConfigRange],
     rates: &[u32],
@@ -171,4 +281,24 @@ pub(crate) fn pick_output_config(
         }
     }
     None
+}
+
+/// The output configuration for the first requested rate the device offers with more channels
+/// than the mix, when [`pick_output_config`] finds none within the mix's width: the fewest such
+/// channels, then the best sample format. Some multichannel interfaces offer only their full
+/// width (an RME Fireface UFX on Core Audio lists one 30-channel configuration). Their default
+/// configuration is the rate they happen to run at, so falling back to it ignores the chosen
+/// rate, and an input opened at the chosen rate then switches the device and ends the output.
+pub(crate) fn pick_wider_output_config(
+    configs: &[cpal::SupportedStreamConfigRange],
+    rates: &[u32],
+) -> Option<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> {
+    rates.iter().find_map(|&rate| {
+        configs
+            .iter()
+            .filter(|c| c.channels() >= 2 && c.contains_rate(rate))
+            .filter_map(|c| Some((devices::format_rank(c.sample_format())?, c)))
+            .min_by_key(|(rank, c)| (c.channels(), *rank))
+            .and_then(|(_, c)| c.try_with_sample_rate(rate).map(|config| (config.config(), *c.buffer_size(), c.sample_format())))
+    })
 }
