@@ -2,13 +2,15 @@
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
-use soundcraft_ui_egui::{SoundApp, menus};
+use soundcraft_ui_egui::{SoundApp, localization, menus};
 use std::sync::mpsc::{Receiver, channel};
 
 struct Entry {
     item: CheckMenuItem,
     command: Option<String>,
     path: String,
+    /// English source label, the catalog key the item is relabelled from on a language switch.
+    label: String,
     enabled: bool,
     checked: bool,
 }
@@ -16,6 +18,12 @@ struct Entry {
 pub struct NativeMenu {
     menu: Menu,
     entries: Vec<Entry>,
+    /// Submenus and their English source titles, relabelled on a language switch.
+    submenus: Vec<(Submenu, String)>,
+    /// The custom Hide items (plain `MenuItem`s, not check entries) and their English source labels.
+    plain_items: Vec<(MenuItem, String)>,
+    /// The interface language the menu bar is currently labelled in.
+    labelled_in: localization::Language,
     events: Receiver<MenuEvent>,
     /// When `sync` last walked the entries; see `SYNC_EVERY`.
     last_sync: Option<std::time::Instant>,
@@ -28,9 +36,13 @@ const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 impl NativeMenu {
     /// Called on the UI thread after eframe has created NSApplication.
     pub fn new(app: &SoundApp, ctx: &egui::Context) -> muda::Result<Self> {
+        // Label in the interface language: `text` reads the thread-local language, and the menu bar
+        // is built outside the per-frame scope `logic` enters.
+        let _language = localization::enter(app.ui.language);
         let menu = Menu::new();
         let (tx, events) = channel();
-        let mut native = Self { menu, entries: Vec::new(), events, last_sync: None };
+        let mut native =
+            Self { menu, entries: Vec::new(), submenus: Vec::new(), plain_items: Vec::new(), labelled_in: app.ui.language, events, last_sync: None };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
         native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
@@ -40,8 +52,11 @@ impl NativeMenu {
         app_menu.append(&PredefinedMenuItem::services(None))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
         // muda's own Hide items take ⌘H and ⌥⌘H, which are Heal Separation and Copy to Send.
-        app_menu.append(&MenuItem::with_id("hide", "Hide SoundCraft", true, None))?;
-        app_menu.append(&MenuItem::with_id("hide_others", "Hide Others", true, None))?;
+        for (id, label) in [("hide", "Hide SoundCraft"), ("hide_others", "Hide Others")] {
+            let item = MenuItem::with_id(id, localization::text(label), true, None);
+            app_menu.append(&item)?;
+            native.plain_items.push((item, label.into()));
+        }
         app_menu.append(&PredefinedMenuItem::show_all(None))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
@@ -62,7 +77,8 @@ impl NativeMenu {
     }
 
     fn add_branch(&mut self, app: &SoundApp, node: &menus::MenuNode, aliases: &[(&str, &str)]) -> muda::Result<Submenu> {
-        let submenu = Submenu::new(&node.label, true);
+        let submenu = Submenu::new(localization::text(&node.label), true);
+        self.submenus.push((submenu.clone(), node.label.clone()));
         for child in &node.children {
             if child.children.is_empty() {
                 self.add_item(app, &submenu, &child.label, &child.path, menus::command_for_path(&child.path, aliases))?;
@@ -76,9 +92,9 @@ impl NativeMenu {
     fn add_item(&mut self, app: &SoundApp, parent: &Submenu, label: &str, path: &str, command: Option<String>) -> muda::Result<()> {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // egui owns keyboard shortcuts, so a key press is dispatched only once.
-        let item = CheckMenuItem::new(label, enabled, checked, None);
+        let item = CheckMenuItem::new(localization::text(label), enabled, checked, None);
         parent.append(&item)?;
-        self.entries.push(Entry { item, command, path: path.into(), enabled, checked });
+        self.entries.push(Entry { item, command, path: path.into(), label: label.into(), enabled, checked });
         Ok(())
     }
 
@@ -112,12 +128,27 @@ impl NativeMenu {
             return;
         }
         self.last_sync = Some(now);
+        // `text` and `live_label` read the thread-local language; sync runs outside `logic`'s scope.
+        let _language = localization::enter(app.ui.language);
+        // A language switch relabels the whole bar in place, keeping every item's event handler.
+        let relabel = self.labelled_in != app.ui.language;
+        if relabel {
+            self.labelled_in = app.ui.language;
+            for (submenu, key) in &self.submenus {
+                submenu.set_text(localization::text(key));
+            }
+            for (item, key) in &self.plain_items {
+                item.set_text(localization::text(key));
+            }
+        }
         for entry in &mut self.entries {
             let (enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
             if let Some(label) = menus::live_label(app, entry.command.as_deref())
                 && entry.item.text() != label
             {
                 entry.item.set_text(label);
+            } else if relabel {
+                entry.item.set_text(localization::text(&entry.label));
             }
             if enabled != entry.enabled {
                 entry.item.set_enabled(enabled);
