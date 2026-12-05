@@ -141,6 +141,7 @@ impl SoundApp {
             "midi_inputs": self.midi_inputs.as_ref().map(|m| m.ports().iter().map(|p| json!({"name": p.name, "enabled": p.enabled, "open": p.open})).collect::<Vec<_>>()),
             "midi_events": self.midi_inputs.as_ref().map(|m| m.feed().activity().0),
             "midi_events_dropped": self.midi_inputs.as_ref().map(|m| m.feed().dropped()),
+            "midi_events_unplayed": self.midi_inputs.as_ref().map(|m| m.feed().unplayed()),
             "status": self.ui.status,
         })
     }
