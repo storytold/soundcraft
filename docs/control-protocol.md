@@ -125,7 +125,9 @@ Call `ui.hui {}` to read `online`, the one-based `first_track`, eight `tracks` s
 
 Port names are the ones the system gives, and they differ between the two systems: CoreMIDI may
 localize a name to the system language (an IAC bus reads `IAC驅動程式匯流排1` on a Traditional
-Chinese Mac), and one device can have other names on Windows. The surface is kept in the app
+Chinese Mac), and one device can have other names on Windows. On macOS the list shows CoreMIDI's
+display name, which joins the device and port names without a space (`Model 12DAW Control IN`);
+some other macOS MIDI apps add one (`Model 12 DAW Control IN`). The surface is kept in the app
 preferences by its exact port names, so on another computer or system choose the ports again.
 If two ports share a name, the first one is used.
 

@@ -182,8 +182,8 @@ native-speaker review.
 ### G-10. Control surfaces
 
 Windows and macOS have eight-strip HUI and Mackie Control support for core mixer and transport
-controls. Remaining work includes Linux and the other platforms, hardware verification on macOS
-(checked with a simulated surface so far) and with more devices, display and meter feedback,
+controls. Remaining work includes Linux and the other platforms, hardware verification with more
+devices (the Model 12 is checked on Windows and macOS), display and meter feedback,
 full protocol coverage and generic MIDI controller mapping. EUCON requires Avid's SDK and an owner
 decision.
 

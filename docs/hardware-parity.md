@@ -42,7 +42,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Feature | Pro Tools | SoundCraft |
 |---|---|---|
 | EUCON (S1/S3/S4/S6, Dock, Control app) | ✅ | ❌ Avid-proprietary SDK; owner decision |
-| HUI | ✅ | 🟡 Windows (WinMM) and macOS (CoreMIDI) through `midir`; not on Linux. Eight mixer strips, banks, transport and lamp feedback. Motorized fader feedback is optional. Model 12 hardware acceptance on Windows covers banked mixing and transport; on macOS it was checked with a simulated surface, hardware not yet. Protocol tests cover SELECT input and lamp feedback. |
+| HUI | ✅ | 🟡 Windows (WinMM) and macOS (CoreMIDI) through `midir`; not on Linux. Eight mixer strips, banks, transport and lamp feedback. Motorized fader feedback is optional. Model 12 hardware acceptance covers banked mixing and transport on Windows and macOS. On macOS, the first quick double press of a MUTE key toggled once; slow presses and a simulated surface toggle on every press. Protocol tests cover SELECT input and lamp feedback. |
 | Mackie Control Universal | ✅ (via HUI emulation and personalities) | 🟡 Windows (WinMM) and macOS (CoreMIDI) through `midir`; not on Linux. Hardware and simulator checks as for HUI. Eight mixer strips, banks, transport and lamp feedback. Protocol tests cover SELECT input and lamp feedback. The dedicated MCU master fader stays on the single active Master Fader track when changing banks. On the Model 12 in MCU - Reaper mode, this is the FX fader. Motorized fader feedback is optional. Meter, screen and timecode feedback remain open. |
 | Generic MIDI controller personalities | ✅ | ❌ |
 
@@ -71,7 +71,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-05 | minor | HUI and MCU control surfaces on macOS (CoreMIDI), checked with a simulated surface; Linux not built. |
+| 2026-12-05 | minor | HUI and MCU control surfaces on macOS (CoreMIDI), checked with the Model 12 and a simulated surface; Linux not built. |
 | 2026-11-20 | minor | Dedicated MCU master fader and bidirectional HUI/MCU track selection on Windows. |
 | 2026-11-19 | minor | Windows HUI and MCU support for eight mixer strips and transport. |
 | 2026-11-18 | minor | MIDI input devices (`midir`): live play-through to record-enabled MIDI and instrument tracks (notes, pedal, controllers, pitch bend, aftertouch), MIDI recording into clips, per-track device and channel, device switches in Playback Engine; guide in `midi-input.md` |
