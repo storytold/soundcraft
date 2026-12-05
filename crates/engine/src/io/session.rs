@@ -15,10 +15,23 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let target = crate::io::session_file(path);
+    let dir = target.parent().unwrap_or(Path::new(""));
+    let existing = read_file(&target).is_ok();
+    // A new session, or one saved to a new path, starts in `Session File Backups/`; a session
+    // opened before those folders keep its own choice, so a neighbour cannot move its backups.
+    let backup = if !existing || !e.path.as_deref().is_some_and(|old| Path::new(old) == target) {
+        if existing { crate::io::backup_folder_for(dir) } else { dir.join("Session File Backups") }
+    } else {
+        e.backup_folder.clone().unwrap_or_else(|| crate::io::backup_folder_for(dir))
+    };
+    let session_file_backups = backup == dir.join("Session File Backups");
+    let (fresh, written, p) = write_session(e.session(), path, false, Some(&backup))?;
+    crate::io::create_default_session_folders(&p, session_file_backups);
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     e.path = Some(p.to_string_lossy().into_owned());
+    e.backup_folder = Some(crate::io::backup_folder_for(p.parent().unwrap_or(Path::new(""))));
     e.mark_clean();
     Ok(written)
 }
@@ -26,13 +39,17 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, None).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    let target = crate::io::session_file(path);
+    let backup = target.parent().unwrap_or(Path::new("")).join("Session File Backups");
+    let (_, written, p) = write_session(e.session(), path, false, Some(&backup))?;
+    crate::io::create_default_session_folders(&p, true);
+    Ok(written)
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
@@ -63,6 +80,7 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
     e.path = path.to_str().map(str::to_owned);
+    e.backup_folder = path.parent().map(crate::io::backup_folder_for);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
@@ -328,6 +346,40 @@ mod save_tests {
     }
 
     #[test]
+    fn a_new_session_beside_a_legacy_one_keeps_its_own_backup_folder() {
+        let dir = Scratch::new("backup-routing");
+        let legacy = dir.0.join("Legacy.scraft");
+        save_session(&mut Engine::default(), &legacy.to_string_lossy()).unwrap();
+        // The session file stays, but its folder is the older layout.
+        std::fs::remove_dir_all(dir.0.join("Session File Backups")).unwrap();
+        std::fs::create_dir_all(dir.0.join("Backups")).unwrap();
+        let mut old = Engine::default();
+        open_session(&mut old, &legacy).unwrap();
+        let new = dir.0.join("New.scraft");
+        let mut fresh = Engine::default();
+        save_session(&mut fresh, &new.to_string_lossy()).unwrap();
+
+        old.execute("track.new", &json!({"name": "Old change"})).unwrap();
+        save_session(&mut old, &legacy.to_string_lossy()).unwrap();
+        fresh.execute("track.new", &json!({"name": "New change"})).unwrap();
+        save_session(&mut fresh, &new.to_string_lossy()).unwrap();
+
+        assert!(dir.0.join("Backups/Legacy backup 1.scraft").is_file(), "the legacy session keeps Backups/");
+        assert!(dir.0.join("Session File Backups/New backup 1.scraft").is_file(), "the new session uses Session File Backups/");
+        assert!(!dir.0.join("Backups/New backup 1.scraft").exists(), "the new session does not share the legacy folder");
+    }
+
+    #[test]
+    fn a_new_session_save_creates_the_default_folders() {
+        let dir = Scratch::new("default-folders");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        save_session(&mut Engine::default(), &path).unwrap();
+        for folder in ["Audio Files", "Bounced Files", "Session File Backups"] {
+            assert!(dir.0.join(folder).is_dir(), "{folder} was not created");
+        }
+    }
+
+    #[test]
     fn saving_keeps_the_last_ten_versions_as_backups() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -341,8 +393,8 @@ mod save_tests {
             save_session(&mut e, &path.to_string_lossy()).unwrap();
             versions.push(std::fs::read(&path).unwrap());
         }
-        let backup = |n: usize| std::fs::read(dir.join(format!("Backups/Song backup {n}.scraft"))).ok();
-        assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 10);
+        let backup = |n: usize| std::fs::read(dir.join(format!("Session File Backups/Song backup {n}.scraft"))).ok();
+        assert_eq!(std::fs::read_dir(dir.join("Session File Backups")).unwrap().count(), 10);
         assert_eq!((backup(1), backup(2), backup(11)), (None, Some(versions[1].clone()), Some(versions[10].clone())));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -356,7 +408,7 @@ mod save_tests {
         std::fs::write(&path, b"session").unwrap();
         let last = dir.join(format!("Backups/Song backup {}.scraft", u32::MAX));
         std::fs::write(&last, b"sentinel").unwrap();
-        back_up(&path);
+        back_up(&path, None);
         assert_eq!(std::fs::read(&last).unwrap(), b"sentinel");
         let dest = dir.join("Backups/Song backup 1.scraft");
         std::fs::write(&dest, b"taken").unwrap();
@@ -376,7 +428,7 @@ mod save_tests {
         let path = dir.join("Project/Song.scraft");
         std::fs::write(&path, b"session").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join(format!("Project/Backups/Song backup {}.scraft", u32::MAX))).unwrap();
-        back_up(&path);
+        back_up(&path, None);
         let link = dir.join("Project/Backups/Song backup 1.scraft");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert!(copy_new(&path, &link).is_err());

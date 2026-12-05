@@ -706,7 +706,7 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool, backup_folder: Option<&Path>) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -824,7 +824,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     // Atomic-ish write: temp file then rename.
     let tmp = p.with_extension("scraft.tmp");
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
-        back_up(&p);
+        back_up(&p, backup_folder);
     }
     replace_file(&tmp, &p, text.as_bytes())?;
     Ok((s, written, p))
@@ -885,14 +885,47 @@ fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copy the session file about to be replaced to `Backups/<name> backup <n>.<ext>`, keeping the
+/// The folders a new session folder holds: recorded/imported audio, bounces and automatic
+/// backups. A save that wrote the session must not fail because a convenience folder could
+/// not be made, so failures are only logged.
+pub(crate) fn create_default_session_folders(file: &Path, session_file_backups: bool) {
+    let Some(dir) = file.parent() else {
+        return;
+    };
+    for name in ["Audio Files", "Bounced Files"] {
+        let folder = dir.join(name);
+        if let Err(err) = make_dir(&folder) {
+            log::warn!("no {name} in {}: {err}", dir.display());
+        }
+    }
+    // A session saved before the new folders keeps its `Backups/` folder; creating this one would
+    // split its backups between two folders that each rotate separately.
+    if session_file_backups {
+        let folder = dir.join("Session File Backups");
+        if let Err(err) = make_dir(&folder) {
+            log::warn!("no Session File Backups in {}: {err}", dir.display());
+        }
+    }
+}
+
+/// The backup folder a session in `dir` uses: `Session File Backups/` for a session created with
+/// the default folders, or the older `Backups/` when that is the only one present on open. The
+/// choice belongs to the session (the engine remembers it), so another session in the same folder
+/// cannot change it.
+pub(crate) fn backup_folder_for(dir: &Path) -> PathBuf {
+    let preferred = dir.join("Session File Backups");
+    if preferred.is_dir() || !dir.join("Backups").is_dir() { preferred } else { dir.join("Backups") }
+}
+
+/// Copy the session file about to be replaced to `Session File Backups/<name> backup <n>.<ext>`
+/// (or `Backups/` where a session saved before those folders keeps its old ones), keeping the
 /// newest ten.
-fn back_up(file: &Path) {
+fn back_up(file: &Path, backup_folder: Option<&Path>) {
     let (Some(dir), Some(stem), Some(ext)) = (file.parent(), file.file_stem().and_then(OsStr::to_str), file.extension().and_then(OsStr::to_str))
     else {
         return;
     };
-    let backups = dir.join("Backups");
+    let backups = backup_folder.map_or_else(|| backup_folder_for(dir), Path::to_path_buf);
     if let Err(err) = crate::file_access::check_write(&backups) {
         log::warn!("no backup of {}: {err}", file.display());
         return;
