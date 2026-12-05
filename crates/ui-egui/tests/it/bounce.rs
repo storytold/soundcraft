@@ -183,7 +183,7 @@ fn bounce_with(h: &mut Harness<'_, SoundApp>, file: &Path, bit_depth: &str, dith
     }
     h.get_by_label("Bounce").click();
     h.run_steps(3);
-    h.run();
+    finish_bounce(h);
     assert!(h.state().bounce.is_none());
     assert!(file.exists(), "{}", h.state().ui.status);
 }
