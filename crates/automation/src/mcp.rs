@@ -122,7 +122,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.",
             json!({"state": {"type": "object"}}),
             &["state"],
-            Effect::Edits,
+            // `undo_levels` can drop undo history for good.
+            Effect::Replaces,
         ),
         tool(
             "menu_invoke",
@@ -326,7 +327,7 @@ mod tests {
         let tools = v["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), tool_definitions().len());
         let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
-        let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke"];
+        let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
         let file_readers = ["open_session", "import_audio"];
         for t in tools {
             let name = t["name"].as_str().unwrap();
