@@ -88,6 +88,7 @@ Weights and evidence per row: [target-app-parity.md](docs/target-app-parity.md#f
 | English | en | full | 100 % |
 | Simplified Chinese | zh-Hans | full — 100 % of fixed UI strings; CJK fallback, web Han font, tests pass | 100 % (native-speaker review pending) |
 | Spanish | es | full — 100 % of fixed UI strings and engine errors; tests pass | 100 % (native-speaker review done) |
+| Italian | it | full — 100 % of fixed UI strings and engine errors; tests pass | 100 % (native-speaker review pending) |
 | Hindi | hi | none | 0 % |
 | Arabic | ar | none | 0 % |
 | French | fr | partial — catalog of 1,368 strings, the rest in English | ≈ 62 % |
