@@ -2,6 +2,8 @@
 
 #[path = "../locales/es/mod.rs"]
 mod es;
+#[path = "../locales/fi/mod.rs"]
+mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "fi")]
+    Finnish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Finnish => "fi",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Finnish => "Finnish",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Finnish => fi::translate(source).unwrap_or(source),
         }
     }
 }
@@ -114,6 +121,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Finnish => fi::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -531,10 +539,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("fi", include_str!("../locales/fi/mod.rs"), super::fi::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.
@@ -639,5 +648,41 @@ mod tests {
     #[test]
     fn every_localized_source_string_has_a_zh_hans_entry() {
         assert_catalog_covers_the_source(super::zh_hans::translate, "zh-Hans");
+    }
+
+    #[test]
+    fn every_localized_source_string_has_a_fi_entry() {
+        assert_catalog_covers_the_source(super::fi::translate, "fi");
+    }
+
+    #[test]
+    fn finnish_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::fi::translate(label).is_some(), "missing fi menu label: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn finnish_is_selectable_and_translates_errors_with_their_values() {
+        assert_eq!(Language::parse(" FI "), Some(Language::Finnish));
+        assert_ne!(Language::Finnish.text("Appearance"), "Appearance");
+        assert_eq!(Language::Finnish.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        let _scope = enter(Language::Finnish);
+        assert_ne!(error_text("no track"), "no track");
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
+        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+        assert!(ratio.contains("12,500"), "{ratio}");
+        // One clip and several clips both read as Finnish, with no English plural ending.
+        for n in [1, 3] {
+            let s = if n == 1 { "" } else { "s" };
+            let used = error_text(&format!("`a.wav` is used by {n} clip{s} on the timeline; pass `with_clips: true` to remove them too"));
+            assert!(used.contains(&format!("{n} aikajanan klipissä;")), "{used}");
+        }
+        // A value that is just "s" (a track named `s`, say) stays as it is.
+        assert!(error_text("bad parameters for `track.rename`: s").contains(": s"));
     }
 }

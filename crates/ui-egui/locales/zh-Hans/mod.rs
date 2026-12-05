@@ -403,6 +403,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Fills the selection on the selected tracks with a new clip." => "用新片段填充所选轨道上的选区。",
         "Find Talent" => "寻找人员",
         "Finish or cancel the bounce first" => "请先完成或取消当前导出",
+        "Finnish" => "芬兰语",
         "First clip: {name}" => "首个片段：{name}",
         "First clip: {}" => "首个片段：{}",
         "Flatten" => "展平",

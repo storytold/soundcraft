@@ -2,8 +2,8 @@
 
 > **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
-Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
+SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
+Simplified Chinese and Finnish. The Spanish and Finnish catalogs cover the same fixed UI strings and engine errors as pt-BR;
 the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
@@ -39,7 +39,9 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
-Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
+Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.) Outside the key languages,
+SoundCraft also ships **Finnish** (`fi`), covering the same fixed UI strings and engine error templates as pt-BR
+(native review pending).
 
 Per-language hours exclude the shared catalog and script work above. A Han face now ships for the
 desktop (system font, never redistributed) and the web (an OFL subset); Traditional Chinese and
@@ -48,14 +50,14 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English, and the tests check placeholder parity,
-  duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR and a
-  zh-Hans entry.
-- How a catalog is edited depends on how it is kept. pt-BR, fr and es are hand-written: add a
+  duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR, a
+  zh-Hans and a fi entry.
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es and fi are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See
@@ -65,6 +67,7 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-29 | minor | Added a Finnish (`fi`) catalog for every fixed UI string and engine error template; it joins the catalog tests (parse, unique keys, placeholders), with its own source-coverage and menu-label tests |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |
