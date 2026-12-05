@@ -99,7 +99,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     for (key, physical, mods, repeat) in events {
         if repeat {
-            if let Some((id, params)) = repeating_command(key, mods, mac) {
+            if let Some((id, params)) = repeating_command(app, key, mods, mac) {
                 let _ = app.run(id, params);
             }
             continue;
@@ -162,8 +162,8 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
 /// resolves its chord the way a press falls through to these zooms ([`zoom_key`], then the
 /// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
 /// these chords must keep the two paths in agreement.
-fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).map(|id| (id, json!({})))).filter(|(id, _)| REPEATING.contains(id))
+fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -316,7 +316,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         {
             true
         }
-        _ => match zoom_key(key, m, mac) {
+        _ => match zoom_key(app, key, m, mac) {
             Some((id, params)) => {
                 let _ = app.run(id, params);
                 true
@@ -328,10 +328,16 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 
 /// The zoom keys [`fixed`] handles, shared with [`repeating_command`]: T / R zoom the timeline in / out
 /// (Commands Focus style) and the registry's "Cmd+Alt+[ / ]", which `parse` can't read, steps the waveform zoom.
-fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
+        Key::R | Key::T if plain => {
+            if let Some(x) = centred_selection_end_x(app) {
+                let factor = if key == Key::T { 2.0 } else { 0.5 };
+                return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
+            }
+            Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
+        }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -504,11 +510,29 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
     if sel.start >= sel.end {
         return false;
     }
-    let [x0, _, x1, _] = app.edit_layout.timeline;
-    let half = f64::from((x1 - x0).max(0.0)) / 2.0 * s.edit.zoom.samples_per_px.max(0.01);
+    let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     let at = if end { sel.end } else { sel.start };
     let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
     true
+}
+
+fn timeline_half_width(app: &SoundApp) -> f64 {
+    let [x0, _, x1, _] = app.edit_layout.timeline;
+    f64::from((x1 - x0).max(0.0)) / 2.0
+}
+
+/// Hold the end when Right Arrow has brought it to the centre and the start is past the left edge.
+fn centred_selection_end_x(app: &SoundApp) -> Option<f64> {
+    let edit = &app.engine.session().edit;
+    let (selection, zoom) = (edit.selection, edit.zoom);
+    let half = timeline_half_width(app);
+    if app.ui.window != MainWindow::Edit || half <= 0.0 || selection.is_empty() || selection.start >= zoom.scroll {
+        return None;
+    }
+    let offset = selection.end - zoom.scroll;
+    let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
+    // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
+    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| offset as f64 / zoom.samples_per_px)
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
