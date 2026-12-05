@@ -30,7 +30,7 @@ mod switch;
 
 use env::Env;
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
+use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, localization, os_window};
 use std::sync::Arc;
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
@@ -128,14 +128,29 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
     env.config_dir.as_ref().map(|b| b.join("ui.json"))
 }
 
+/// A run with no saved profile starts in the language the desktop session asks for, so a Chinese
+/// desktop opens in Chinese instead of English; the choice is then saved with the rest of the UI
+/// state and changes only through the menu or `ui.language`.
+fn fresh_state(lookup: impl Fn(&str) -> Option<String>) -> UiState {
+    let language = localization::language_from_locale_env(lookup);
+    log::info!("no saved settings: interface language `{}` from the desktop locale", language.id());
+    UiState { language, ..UiState::default() }
+}
+
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
 fn load_prefs(env: &Env) -> Option<UiState> {
+    load_prefs_from(env, |name| std::env::var(name).ok())
+}
+
+/// [`load_prefs`] with the locale lookup passed in, so a test can stand in for the desktop.
+fn load_prefs_from(env: &Env, lookup: impl Fn(&str) -> Option<String>) -> Option<UiState> {
     if !env.prefs_enabled() {
         return None;
     }
     let path = prefs_path(env)?;
     match config::load_ui(&path) {
-        Ok(state) => state,
+        Ok(Some(state)) => Some(state),
+        Ok(None) => Some(fresh_state(lookup)),
         Err(error) => {
             log::warn!("{error}");
             None
@@ -492,7 +507,32 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::set_title;
+    use super::{fresh_state, set_title};
+    use soundcraft_ui_egui::UiState;
+    use soundcraft_ui_egui::localization::Language;
+
+    #[test]
+    fn a_profile_without_saved_settings_starts_in_the_desktop_language() {
+        let state = fresh_state(|name| (name == "LANG").then(|| "zh_CN.UTF-8".to_owned()));
+        assert_eq!(state.language, Language::SimplifiedChinese);
+        // Only the language follows the locale; the rest is the ordinary default.
+        assert_eq!(state.show_tracks_list, UiState::default().show_tracks_list);
+    }
+
+    #[test]
+    fn a_saved_profile_keeps_its_language_over_the_desktop_locale() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-language-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let env = super::Env { config_dir: Some(directory.clone()), ..Default::default() };
+        let chinese_desktop = |name: &str| (name == "LANG").then(|| "zh_CN.UTF-8".to_owned());
+        // A profile with no ui.json yet follows the desktop...
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|ui| ui.language), Some(Language::SimplifiedChinese));
+        // ...and once settings exist their saved choice wins, including English on a Chinese desktop.
+        std::fs::write(directory.join("ui.json"), br#"{"language":"en"}"#).unwrap();
+        assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|ui| ui.language), Some(Language::English));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn the_title_is_sent_only_when_it_changes() {
