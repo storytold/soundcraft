@@ -21,6 +21,7 @@ mod session_inspect;
 mod session_transport;
 mod split_into_mono;
 mod sysex_import;
+mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod trim_to_selection;
