@@ -66,7 +66,9 @@ mod panic_probe {
 pub use clip_more::is_looped;
 pub use file::bounce_job;
 
+pub use edit::locators;
 pub(crate) use edit::remember_selection;
+pub(crate) use edit::{locator_values, set_locator_values};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 

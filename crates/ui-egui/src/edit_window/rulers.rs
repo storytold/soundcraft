@@ -131,6 +131,42 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
+/// Where the "L" and "R" boxes go in the ruler `row` for locators at `l` and `r`: each beside its
+/// own line, in the top part of the row, 5 px clear of the selection arrow's shaft. L sits on the
+/// side away from R and R on the side away from L, so inverted locators (L after R) keep their boxes
+/// apart; meeting locators sit back to back. A box that would leave the row flips to the other side
+/// of its line, and R's box then steps past L's, on the side with room, if the two would overlap.
+pub(super) fn locator_boxes(l: f32, r: f32, row: Rect) -> [Rect; 2] {
+    let size = vec2(LOCATOR_FLAG, LOCATOR_FLAG);
+    let place = |x: f32, left: bool| {
+        let fits = |left: bool| if left { x - 5.0 - LOCATOR_FLAG >= row.min.x } else { x + 5.0 + LOCATOR_FLAG <= row.max.x };
+        let left = if fits(left) || !fits(!left) { left } else { !left };
+        Rect::from_min_size(pos2(if left { x - 5.0 - LOCATOR_FLAG } else { x + 5.0 }, row.min.y + 1.0), size)
+    };
+    let inverted = l > r;
+    let lb = place(l, !inverted);
+    let mut rb = place(r, inverted);
+    if rb.intersects(lb) {
+        let after = lb.max.x + 1.0;
+        let x = if after + LOCATOR_FLAG <= row.max.x { after } else { lb.min.x - 1.0 - LOCATOR_FLAG };
+        rb = Rect::from_min_size(pos2(x, rb.min.y), size);
+    }
+    [lb, rb]
+}
+
+/// Draws the left and right locators' boxes ([`locator_boxes`]), each tied to its own line.
+pub(super) fn draw_locator_flags(painter: &egui::Painter, l: f32, r: f32, row: Rect, t: &Tokens) {
+    for ((label, x), rect) in [("L", l), ("R", r)].into_iter().zip(locator_boxes(l, r, row)) {
+        painter.rect_filled(rect, 1.0, t.text);
+        // A short tie from the box to the locator's own line.
+        painter.line_segment([pos2(rect.min.x.min(x), rect.center().y), pos2(rect.max.x.max(x), rect.center().y)], Stroke::new(1.0, t.text));
+        painter.text(rect.center(), Align2::CENTER_CENTER, crate::localization::text(label), bold(9.0), t.window_bg);
+    }
+}
+
+/// The side of a locator's box, in px.
+const LOCATOR_FLAG: f32 = 11.0;
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -304,6 +340,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
         }
         if i == main {
+            let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+            draw_locator_flags(&painter, x_of(&s, tl, l), x_of(&s, tl, r), row, &t);
             let sel = s.edit.selection;
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
