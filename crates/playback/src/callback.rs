@@ -146,6 +146,8 @@ pub(crate) struct AudioState {
     fold: [(f32, f32); MAX_CHANNELS],
     pub(crate) pending_len: usize,
     read: f64,
+    /// A `Cmd::StopOutput` was seen: keep the output silent even for monitored inputs until the next play.
+    shutting_down: bool,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
@@ -243,6 +245,7 @@ impl AudioState {
             device_rate,
             input: None,
             recording: false,
+            shutting_down: false,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -326,6 +329,7 @@ impl AudioState {
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Play { from, end, looped } => {
+                    self.shutting_down = false;
                     self.pos = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
@@ -342,6 +346,15 @@ impl AudioState {
                     self.end = None;
                     self.looped = None;
                     self.mix.reset();
+                }
+                Cmd::StopOutput => {
+                    // As `Cmd::Stop`: a MIDI record pass that was running ends at this point.
+                    self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.playing = false;
+                    self.end = None;
+                    self.looped = None;
+                    self.mix.reset();
+                    self.shutting_down = true;
                 }
                 Cmd::Locate(at) => {
                     self.midi_stopped = None;
@@ -748,7 +761,9 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // After `Cmd::StopOutput` nothing is monitored, live MIDI included, until the next play.
+        let monitoring = !self.shutting_down
+            && (midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)));
         if !self.playing && !monitoring {
             self.drop_midi();
             out.iter_mut().for_each(|x| *x = 0.0);
