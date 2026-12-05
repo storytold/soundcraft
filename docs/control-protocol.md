@@ -95,7 +95,11 @@ System to Dark, or on Linux to the desktop's portal setting when one is availabl
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown.
 
-## MIDI control surfaces (Windows)
+## MIDI control surfaces (Windows and macOS)
+
+HUI and Mackie Control surfaces work on Windows (WinMM) and macOS (CoreMIDI), both through
+`midir`. They are not built on Linux, FreeBSD or the web. In the desktop app the surface is set up
+in Setup › Peripherals.
 
 `ui.hui {"list":true}` lists MIDI input and output port names. Configure the surface with
 `ui.hui {"protocol":"mcu","input":"Controller MIDI In","output":"Controller MIDI Out"}`.
@@ -118,6 +122,12 @@ Call `ui.hui {}` to read `online`, the one-based `first_track`, eight `tracks` s
 (track IDs or null), `ports` and `record_ready`. A `navigate` value of `bank_left`,
 `bank_right`, `channel_left` or `channel_right` shifts the mapping. Use
 `ui.hui {"enabled":false}` to disconnect.
+
+Port names are the ones the system gives, and they differ between the two systems: CoreMIDI may
+localize a name to the system language (an IAC bus reads `IAC驅動程式匯流排1` on a Traditional
+Chinese Mac), and one device can have other names on Windows. The surface is kept in the app
+preferences by its exact port names, so on another computer or system choose the ports again.
+If two ports share a name, the first one is used.
 
 ## Panel docking
 
