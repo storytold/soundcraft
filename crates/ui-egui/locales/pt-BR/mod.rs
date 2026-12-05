@@ -196,6 +196,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
         "Pre-roll" => "Pré-roll",
+        "Pre-roll flag" => "Bandeira de pré-roll",
+        "Post-roll flag" => "Bandeira de pós-roll",
+        "Drag to set the length. Alt-drag sets pre- and post-roll to the same length." => {
+            "Arraste para definir a duração. Arraste com Alt para dar ao pré-roll e ao pós-roll a mesma duração."
+        }
+        "“{text}” is not a length in {format}" => "“{text}” não é uma duração em {format}",
         "Presets v" => "Predefinições v",
         "Processes selected clips offline" => "Processa os clipes selecionados offline",
         "Quantize" => "Quantizar",
