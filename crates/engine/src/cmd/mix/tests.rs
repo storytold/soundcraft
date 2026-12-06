@@ -589,6 +589,9 @@ fn a_send_targets_an_output_path() {
     assert_eq!((send.target, send.level_db), (Route::Hardware("Cue".into()), -6.0));
     assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "output": "Nowhere"})).is_err());
     assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2})).is_err(), "a bus or an output is required");
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "bus": "Verb", "output": "CUE"})).is_err(), "a bus or an output, not both");
+    assert!(sends(&e)[2].is_none());
 
     e.execute("setup.io", &json!({"action": "rename_output", "name": "Cue", "new_name": "Phones"})).unwrap();
     assert_eq!(sends(&e)[0].as_ref().map(|send| send.target.clone()), Some(Route::Hardware("Phones".into())));
