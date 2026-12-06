@@ -494,7 +494,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Assign a send to a bus (`bus`) or, as Pro Tools sends can, to an output path (`output`: the main
-/// path or a path in I/O Setup, see [`output_path_route`]).
+/// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
@@ -506,7 +506,8 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
         explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?
     };
     let target = match (&bus, &output) {
-        (Some(bus), _) => Route::Bus(s.bus_by_name(bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?),
+        (Some(_), Some(_)) => return Err(bad("mix.send", "give `bus` or `output`, not both")),
+        (Some(bus), None) => Route::Bus(s.bus_by_name(bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?),
         (None, Some(output)) => output_path_route(s, output).ok_or_else(|| bad("mix.send", format!("no output path named \"{output}\"")))?,
         (None, None) => return Err(bad("mix.send", "`bus` or `output` required")),
     };

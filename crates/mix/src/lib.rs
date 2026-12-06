@@ -885,13 +885,13 @@ pub(crate) struct Overlaps {
 
 impl Overlaps {
     /// Add to `paths` every one of the `n` paths whose `range` overlaps one of them, directly or
-    /// through a chain of overlapping paths; a path without a range links none. Paths that
-    /// overlap that way are the runs of the ranges sorted by start in which each starts before
-    /// the run so far ends, so one sort and two sweeps find them.
+    /// through a chain of overlapping paths; a path without a range, or with an empty one, links
+    /// none. Paths that overlap that way are the runs of the ranges sorted by start in which each
+    /// starts before the run so far ends, so one sort and two sweeps find them.
     pub(crate) fn close(&mut self, n: usize, range: impl Fn(usize) -> Option<std::ops::Range<usize>>, paths: &mut Vec<usize>) {
         self.spans.clear();
-        self.spans.extend((0..n).filter_map(|i| range(i).map(|r| (r.start, r.end, i))));
-        // An empty range before a longer one at the same start, which it does not overlap.
+        // An empty range shares no channel, so it links none, as a path without a range.
+        self.spans.extend((0..n).filter_map(|i| range(i).filter(|r| !r.is_empty()).map(|r| (r.start, r.end, i))));
         self.spans.sort_unstable();
         self.member.clear();
         self.member.resize(n, false);
