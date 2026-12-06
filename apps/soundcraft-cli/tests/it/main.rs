@@ -1,6 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
-craft_wingman::host! {
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 #[path = "../common.rs"]
 mod common;
 
@@ -14,4 +14,4 @@ mod man_and_completions;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod run;
 mod script_status;
-} // wingman:host
+}} // wingman:host

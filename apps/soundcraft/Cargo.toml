@@ -15,7 +15,7 @@ workspace = true
 asio = ["soundcraft-playback/asio"]
 
 [dependencies]
-craft-wingman.workspace = true
+craft-ai-agents.workspace = true
 soundcraft-engine.workspace = true
 craft-audio.workspace = true
 craft-nightly.workspace = true

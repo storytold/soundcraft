@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-craft-wingman.workspace = true
+craft-ai-agents.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true

@@ -2,7 +2,7 @@
 //! in-process as well as through the binary. `soundcraft-cli --help` lists the subcommands.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-craft_wingman::host! {
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 #[macro_use]
 mod output;
 
@@ -134,4 +134,4 @@ mod launcher_protocol_tests {
         assert_eq!(launcher_protocol_flag(&[OsString::from("--profile-root"), OsString::from("/p")]), Some("--profile-root"));
     }
 }
-} // wingman:host
+}} // wingman:host

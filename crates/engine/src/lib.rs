@@ -5,7 +5,7 @@
 //! The engine owns the [`Session`] behind an `Arc` (copy-on-write), so undo snapshots are cheap.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)] // wingman:macro-exports
-craft_wingman::host! {
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 
 pub mod aaf;
 pub mod autosave;
@@ -883,4 +883,4 @@ mod panic_tests {
         assert_eq!(e.last_selection, selection);
     }
 }
-} // wingman:host
+}} // wingman:host
