@@ -48,7 +48,11 @@ fn bypassed(h: &Harness<'_, SoundApp>, slot: usize) -> bool {
 }
 
 fn harness(track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    header_harness(app, track, height, view)
+}
+
+fn header_harness(mut app: SoundApp, track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
     app.run(view, json!({})).unwrap();
     app.run("track.height", json!({"tracks": [track], "height": height})).unwrap();
     let id = app.engine.session().track_by_name(track).unwrap().id;
@@ -233,11 +237,13 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
 
 #[test]
 fn edit_io_preserves_small_master_and_mini_audio_controls() {
-    let (mut h, master, _) = harness("Master", "small", "view.edit_io");
-    assert!(h.query_by_label("Input for Master").is_none());
-    let output = h.get_by_label("Output for Master").rect();
-    let window = h.get_by_label("Output window for Master").rect();
-    let volume = h.get_by_label_contains("Master volume").rect();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "master", "name": "Main"})).unwrap();
+    let (mut h, master, _) = header_harness(app, "Main", "small", "view.edit_io");
+    assert!(h.query_by_label("Input for Main").is_none());
+    let output = h.get_by_label("Output for Main").rect();
+    let window = h.get_by_label("Output window for Main").rect();
+    let volume = h.get_by_label_contains("Main volume").rect();
     assert!(output.max.x <= window.min.x && output.max.y < volume.min.y);
     click(&mut h, window.center());
     assert_eq!(h.state().ui.output_window, Some(master));
