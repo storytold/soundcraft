@@ -58,6 +58,116 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
+type FolderSpans = std::collections::HashMap<TrackId, Vec<Range>>;
+
+/// Only the outermost collapsed ancestor can show a clip's span. Walk each track's parent
+/// chain once, regardless of order or disclosure inside that folder.
+fn folder_spans(s: &Session) -> FolderSpans {
+    let folders: std::collections::HashMap<_, _> = s.tracks.iter().filter(|t| t.is_folder()).map(|t| (t.id, t)).collect();
+    let mut spans = FolderSpans::new();
+    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.clips().is_empty()) {
+        let mut parent = track.folder;
+        let mut collapsed = None;
+        // Bound malformed parent chains just as the session's visibility check does.
+        for _ in 0..64 {
+            let Some(folder) = parent.and_then(|id| folders.get(&id)) else {
+                parent = None;
+                break;
+            };
+            if !folder.folder_open {
+                collapsed = Some(folder.id);
+            }
+            parent = folder.folder;
+        }
+        if parent.is_none()
+            && let Some(folder) = collapsed
+        {
+            spans.entry(folder).or_default().extend(track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()));
+        }
+    }
+    for ranges in spans.values_mut() {
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start < prev.end {
+                prev.end = prev.end.max(next.end);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    spans
+}
+
+fn cached_folder_spans(app: &SoundApp, ctx: &egui::Context, s: &Session) -> std::sync::Arc<FolderSpans> {
+    use std::sync::Arc;
+
+    let key = egui::Id::unique("folder_clip_spans");
+    let revision = app.engine.revision;
+    let cached = ctx.data(|d| d.get_temp::<(u64, Arc<FolderSpans>)>(key));
+    if let Some((_, spans)) = cached.filter(|(at, _)| *at == revision) {
+        spans
+    } else {
+        let spans = Arc::new(folder_spans(s));
+        ctx.data_mut(|d| d.insert_temp(key, (revision, Arc::clone(&spans))));
+        spans
+    }
+}
+
+fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
+    let first = ranges.partition_point(|r| r.end <= view.start);
+    let remaining = &ranges[first..];
+    &remaining[..remaining.partition_point(|r| r.start < view.end)]
+}
+
+fn draw_folder_preview(painter: &egui::Painter, s: &Session, spans: &[Range], tl: Rect, lane: Rect) {
+    let band = lane.shrink2(vec2(0.0, lane.height() * 0.3));
+    let color = Tokens::current().accent;
+    for span in spans {
+        let x0 = x_of(s, tl, span.start).max(lane.min.x);
+        let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(lane.max.x);
+        if x0 < x1 {
+            painter.rect_filled(Rect::from_min_max(pos2(x0, band.min.y), pos2(x1, band.max.y)), 1.0, color);
+        }
+    }
+}
+
+/// Expose one read-only graphic per folder lane without registering a pointer widget.
+fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range], tl: Rect, bounds: Rect) {
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    let id = ui.scope_id().with(("folder_clip_preview", track.id.0));
+    let ctx = ui.ctx();
+    ctx.register_accesskit_parent(id, ui.unique_id());
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let view = Range::new(sample_at(s, tl, bounds.left()), sample_at(s, tl, bounds.right()));
+        let visible = visible_folder_spans(ranges, view);
+        let description = if track.folder_open {
+            crate::localization::text("Expanded folder. Clips are shown on their tracks.").to_owned()
+        } else if ranges.is_empty() {
+            crate::localization::text("Collapsed folder. No clips on the active playlists.").to_owned()
+        } else if visible.is_empty() {
+            crate::localization::text("Collapsed folder. No clips in view.").to_owned()
+        } else {
+            let times = visible
+                .iter()
+                .map(|span| {
+                    let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
+                    let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
+                    crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+        };
+        node.set_role(egui::accesskit::Role::Image);
+        node.set_label(crate::localized_format!("{name} clip preview", name = track.name));
+        node.set_description(description);
+        node.set_bounds(egui::accesskit::Rect::new(bounds.min.x as f64, bounds.min.y as f64, bounds.max.x as f64, bounds.max.y as f64));
+    });
+}
+
 /// Draw one track: its header, optional columns and lane, with grid positions shared by all lanes
 /// in the current frame. The header is the same width for every track (the widest meter shown):
 /// what the row leaves of the header column `tl` starts after, once the columns take theirs.
@@ -91,6 +201,12 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+    if track.is_folder() {
+        let spans = (!track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
+        let ranges = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
+        draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
+        describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
+    }
     let auto_view = AutoParam::parse(&track.view);
     let sorted = track.clips().is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(track.clips());
