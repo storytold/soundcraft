@@ -12,6 +12,12 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let id = track.id;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
+    let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
+    let describe_pre_fader = |response: &egui::Response| {
+        if pre_fader {
+            let _ = response.ctx.accesskit_node_builder(response.id, |node| node.set_description(crate::localization::text("Pre-fader")));
+        }
+    };
     // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
     // destination. A short track's square has no icon, so all of it is the level.
     let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
@@ -20,7 +26,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     route_resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
     });
-    let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
+    describe_pre_fader(&route_resp);
+    let mark = Mark::Send { letter: (!compact).then_some((b'a' + slot as u8) as char), pre_fader };
     match &snd {
         Some(s) => {
             let name = route_name(app, &s.target);
@@ -37,6 +44,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name),
                 )
             });
+            describe_pre_fader(&level_resp);
             if shown {
                 ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
@@ -517,6 +525,89 @@ mod tests {
     use crate::preferences::SendsDefault;
     use egui_kittest::{Harness, kittest::Queryable};
     use soundcraft_model::ChannelFormat;
+
+    #[test]
+    fn pre_fader_send_marker_preserves_mute_and_targets_in_mix_and_edit() {
+        use crate::{MainWindow, theme::ThemeMode};
+        use egui::{Event, PointerButton, Shape};
+
+        let _palette = crate::theme::lock_test_palette();
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for (window, height, compact) in
+                [(MainWindow::Mix, "medium", false), (MainWindow::Edit, "medium", false), (MainWindow::Edit, "small", true)]
+            {
+                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+                app.ui.theme = theme;
+                app.ui.window = window;
+                app.run("track.new", json!({"name": "Vox"})).unwrap();
+                let track = app.engine.session().tracks[0].id;
+                app.run("track.height", json!({"tracks": [track.0], "height": height})).unwrap();
+                app.run("view.edit_sends_ae", json!({})).unwrap();
+                app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
+                app.run("mix.send", json!({"track": track.0, "slot": 0, "bus": "Verb", "level_db": -12.0})).unwrap();
+
+                let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    },
+                    app,
+                );
+                h.run_steps(4);
+                let t = Tokens::current();
+                let route_label = "Send A for Vox";
+                let level_label = "Send A level for Vox";
+                let level = h.get_by_label(level_label).rect();
+                let route = (!compact).then(|| h.get_by_label(route_label).rect());
+                let mark_area = route.unwrap_or(level);
+                let mark = |h: &Harness<'_, SoundApp>| {
+                    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Rect(rect) if rect.fill == t.slot_pre_fader && mark_area.contains_rect(rect.rect) => Some(rect.rect),
+                        _ => None,
+                    })
+                };
+                assert!(mark(&h).is_none());
+                assert!(h.get_by_label(level_label).accesskit_node().description().is_none());
+
+                h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
+                h.run_steps(3);
+                let pre_mark = mark(&h).expect("the used pre-fader send has a visible mark inside its existing control");
+                assert_eq!(pre_mark.height() < 5.0, compact);
+                assert_eq!(h.get_by_label(level_label).rect(), level);
+                assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some("Pre-fader"));
+                if let Some(route) = route {
+                    assert_eq!(h.get_by_label(route_label).rect(), route);
+                    assert_eq!(h.get_by_label(route_label).accesskit_node().description().as_deref(), Some("Pre-fader"));
+                }
+
+                h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "mute": true})).unwrap();
+                h.run_steps(3);
+                assert_eq!(mark(&h), Some(pre_mark), "mute keeps the pre-fader mark");
+                assert!(
+                    h.output().shapes.iter().any(|shape| match &shape.shape {
+                        Shape::Path(path) if compact && path.fill == t.mute => level.contains_rect(Rect::from_points(&path.points)),
+                        Shape::Text(text) if !compact && text.galley.text() == "Verb" => {
+                            mark_area.contains(text.visual_bounding_rect().center())
+                                && text.override_text_color.unwrap_or(text.galley.job.sections[0].format.color) == t.mute
+                        }
+                        _ => false,
+                    }),
+                    "the compact arrow or the destination still shows mute"
+                );
+
+                h.hover_at(level.center());
+                for pressed in [true, false] {
+                    h.event(Event::PointerButton { pos: level.center(), button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    h.step();
+                }
+                h.run_steps(3);
+                assert_eq!(h.state().ui.send_window, Some((track, 0)));
+                let send = h.state().engine.session().tracks[0].mixer.sends[0].as_ref().unwrap();
+                assert!(send.pre_fader && send.mute);
+                assert_eq!(send.level_db, -12.0);
+            }
+        }
+    }
 
     /// Filtering the destination list to nothing shrinks the menu; clearing the filter grows it
     /// back, with the search field in the same place and the footer under the list.

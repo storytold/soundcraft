@@ -1,5 +1,5 @@
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: click opens a hosted instrument's plugin window,
 /// right-click (or click, when none is set) picks another instrument. A built-in's parameters
@@ -32,8 +32,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
-    Letter(char),
-    Arrow,
+    Send { letter: Option<char>, pre_fader: bool },
 }
 
 /// Slots narrower than this are a short track's squares: a mark, no name.
@@ -47,13 +46,25 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
         }
-        Mark::Letter(l) => {
-            p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, l, bold(NAME_SIZE), color);
-        }
-        Mark::Arrow => {
-            let at = at + vec2(0.0, 0.5);
-            p.rect_filled(Rect::from_min_max(at + vec2(-2.5, -1.5), at + vec2(0.0, 1.5)), 0.0, color);
-            p.add(egui::Shape::convex_polygon(vec![at + vec2(-0.5, -3.5), at + vec2(2.75, 0.0), at + vec2(-0.5, 3.5)], color, Stroke::NONE));
+        Mark::Send { letter, pre_fader } => {
+            let t = Tokens::current();
+            if pre_fader {
+                // The compact arrow keeps its mute colour above a separate pre-fader stripe.
+                let field = if letter.is_some() {
+                    r.with_max_x(r.min.x + 10.0)
+                } else {
+                    Rect::from_min_max(r.left_bottom() + vec2(1.0, -5.0), r.right_bottom() + vec2(-1.0, -1.5))
+                };
+                p.rect(field, 1.0, t.slot_pre_fader, Stroke::new(1.0, t.accent_dark), StrokeKind::Inside);
+            }
+            if let Some(letter) = letter {
+                let ink = if pre_fader { t.text_dark } else { color };
+                p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
+            } else {
+                let at = at + vec2(0.0, 0.5);
+                p.rect_filled(Rect::from_min_max(at + vec2(-2.5, -1.5), at + vec2(0.0, 1.5)), 0.0, color);
+                p.add(egui::Shape::convex_polygon(vec![at + vec2(-0.5, -3.5), at + vec2(2.75, 0.0), at + vec2(-0.5, 3.5)], color, Stroke::NONE));
+            }
         }
     }
 }
@@ -61,7 +72,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
 pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
     let t = Tokens::current();
     p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Letter(_)) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
+    let color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
     draw_mark(p, r, mark, color);
 }
 
