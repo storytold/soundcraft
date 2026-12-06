@@ -137,6 +137,8 @@ fi
 # --runtime-repo lets `flatpak install` fetch the freedesktop runtime from Flathub if missing.
 # --repo-url sets the installed origin's update source: the ArtCraft OCI repository, or for a
 # prerelease an explicitly empty one, so installing it over a stable bundle clears that source.
+# build-bundle can't set the origin's signature lookaside; docs/releasing.md has the one-time
+# `flatpak remote-modify --signature-lookaside` step for a stable bundle installed by hand.
 flatpak build-bundle --runtime-repo="$FLATHUB" --repo-url="$OCI_REPO" "${GPG_KEYS[@]}" "$WORK/repo" "$OUT" "$FLATPAK_ID" "$FLATPAK_BRANCH"
 echo "wrote $OUT"
 if [[ "$OCI" = 1 ]]; then
