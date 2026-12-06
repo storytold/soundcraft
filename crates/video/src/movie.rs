@@ -406,10 +406,8 @@ impl Movie {
                     return Err(VideoError::Decode(format!("{w}x{h} frame in a {}x{} track", self.info.width, self.info.height)));
                 }
                 let opts = crate::prores::DecodeOptions { bit_depth: Some(8), threads: false };
-                let f = crate::prores::decode_frame_with(&data, &opts).map_err(|e| VideoError::Decode(e.to_string()))?;
-                if u64::from(f.width) * u64::from(f.height) > MAX_PIXELS {
-                    return Err(VideoError::Decode("picture too large".into()));
-                }
+                let limits = crate::prores::DecodeLimits { max_pixels: MAX_PIXELS, max_frame_bytes: 512 * 1024 * 1024 };
+                let f = crate::prores::decode_frame_with_limits(&data, &opts, &limits).map_err(|e| VideoError::Decode(e.to_string()))?;
                 let (w, h) = (f.width as usize, f.height as usize);
                 let cw = f.chroma_width() as usize;
                 let narrow = |p: &[u16]| p.iter().map(|&v| v.min(255) as u8).collect::<Vec<u8>>();
@@ -420,20 +418,14 @@ impl Movie {
                 Ok(Frame { width: f.width, height: f.height, rgba, index, time })
             }
             Codec::Jpeg => {
-                // The frame's own size, from its header, before a pixel is decoded: a frame may differ from
-                // the track's size (as before), but not exceed `MAX_PIXELS`.
-                let reader = image::ImageReader::with_format(std::io::Cursor::new(&data), image::ImageFormat::Jpeg);
-                let (w, h) = reader.into_dimensions().map_err(|e| VideoError::Decode(e.to_string()))?;
-                if u64::from(w) * u64::from(h) > MAX_PIXELS {
-                    return Err(VideoError::Decode("picture too large".into()));
-                }
-                let img = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).map_err(|e| VideoError::Decode(e.to_string()))?;
-                let rgba = img.to_rgba8();
-                let (width, height) = rgba.dimensions();
-                if u64::from(width) * u64::from(height) > MAX_PIXELS {
-                    return Err(VideoError::Decode("picture too large".into()));
-                }
-                Ok(Frame { width, height, rgba: rgba.into_raw(), index, time })
+                // The frame's own size is checked from its header before a pixel is decoded: a frame may
+                // differ from the track's size (as before), but not exceed `MAX_PIXELS`.
+                let decoded = craft_video::mjpeg::Decoder::new().max_pixels(MAX_PIXELS).decode(&data).map_err(|e| match e {
+                    craft_video::mjpeg::Error::Limit(_) => VideoError::Decode("picture too large".into()),
+                    e => VideoError::Decode(e.to_string()),
+                })?;
+                let rgba = mjpeg_rgba(&decoded)?;
+                Ok(Frame { width: decoded.width, height: decoded.height, rgba, index, time })
             }
             _ => Err(VideoError::Unsupported("not an intra-frame codec".into())),
         }
@@ -461,6 +453,7 @@ impl Movie {
     /// Decode one sample with a fresh decoder (keyframe thumbnails).
     fn decode_h264_single(&mut self, avcc: &[u8], sample: usize, index: usize) -> Result<Frame> {
         let mut dec = crate::h264::Decoder::from_avcc(avcc).map_err(|e| VideoError::Decode(e.to_string()))?;
+        dec.set_max_picture_luma_samples(MAX_PIXELS);
         let data = self.read(sample)?;
         let mut pics = dec.decode(&data, index as i64).map_err(|e| VideoError::Decode(e.to_string()))?;
         pics.extend(dec.flush());
@@ -486,7 +479,8 @@ impl Movie {
             .as_ref()
             .is_some_and(|st| st.ready.contains_key(&index) || (key < st.next && st.next != usize::MAX && st.last_out.is_none_or(|lo| lo < index)));
         if !resume {
-            let dec = crate::h264::Decoder::from_avcc(avcc).map_err(|e| VideoError::Decode(e.to_string()))?;
+            let mut dec = crate::h264::Decoder::from_avcc(avcc).map_err(|e| VideoError::Decode(e.to_string()))?;
+            dec.set_max_picture_luma_samples(MAX_PIXELS);
             self.h264 = Some(H264State { dec, next: key, last_out: None, ready: std::collections::BTreeMap::new() });
         }
         let total = self.order.len();
@@ -562,4 +556,25 @@ impl Movie {
         }
         Err(VideoError::Decode(last_err.unwrap_or_else(|| format!("frame {index} was not produced"))))
     }
+}
+
+/// A decoded Motion JPEG picture as RGBA8: grey is spread over R, G and B, and 12-bit samples
+/// (scaled to 16 bits by the decoder) keep their top 8 bits.
+pub(crate) fn mjpeg_rgba(frame: &craft_video::mjpeg::Frame) -> Result<Vec<u8>> {
+    let channels = usize::from(frame.channels);
+    if channels != 1 && channels != 3 {
+        return Err(VideoError::Decode(format!("{channels}-channel Motion JPEG picture")));
+    }
+    let samples: Vec<u8> = match &frame.samples {
+        craft_video::mjpeg::Samples::U8(p) => p.clone(),
+        craft_video::mjpeg::Samples::U16(p) => p.iter().map(|&v| (v >> 8) as u8).collect(),
+    };
+    Ok(samples
+        .chunks_exact(channels)
+        .flat_map(|px| match *px {
+            [g] => [g, g, g, 255],
+            [r, g, b] => [r, g, b, 255],
+            _ => [0, 0, 0, 255],
+        })
+        .collect())
 }

@@ -263,6 +263,18 @@ fn retargeting_a_send_keeps_its_settings() {
     assert_eq!((sl.level_db, sl.pan, sl.mute, sl.pre_fader), (-9.0, 0.5, true, true));
 }
 
+#[test]
+fn a_new_send_starts_at_the_documented_level() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Rev"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Vox", "bus": "Rev"})).unwrap();
+    let level = e.session().tracks[0].mixer.sends[0].as_ref().unwrap().level_db;
+    assert_eq!(level, -144.0);
+    let doc = crate::cmd::command_specs().iter().find(|c| c.id == "mix.send").unwrap().params;
+    assert!(doc.contains("level_db?: -144..12, default -144 (silent;"), "{doc}");
+}
+
 fn grouped_demo() -> Engine {
     let mut e = crate::demo::demo_engine();
     e.execute("mix.volume", &json!({"tracks": [3], "db": 0.0})).unwrap();
@@ -292,6 +304,28 @@ fn volume_absolute_on_a_whole_group_keeps_offsets() {
     e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
     e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
     assert_eq!(volumes(&e), [-10.0, -12.0]);
+}
+
+/// The fader stops at +12 dB; the reply says what each track got, and when a value was held at a stop.
+#[test]
+fn volume_held_at_the_fader_stop_is_reported() {
+    let mut e = grouped_demo();
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": -6.0})).unwrap();
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0}]), json!(false)));
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 15.0})).unwrap();
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0}]), json!(true)));
+    assert_eq!(volumes(&e), [12.0, 12.0]);
+    // A group member held at the stop counts too.
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = 6.0;
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 10.0})).unwrap();
+    assert_eq!(r["clamped"], json!(true));
+    assert_eq!(volumes(&e), [10.0, 12.0]);
+    // Both grouped targets are listed, each at the value it ended with.
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
+    let r = e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
+    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0}, {"track": 6, "db": -12.0}]));
 }
 
 #[test]
@@ -377,6 +411,38 @@ fn clip_gain_to_volume_with_a_large_envelope_stays_fast() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     let lane = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
     assert!(lane.points.len() as i64 >= n);
+}
+
+/// A stereo track has a panner per channel. `mix.pan` without `index` used to move only the left
+/// one, which folded the left channel into the right.
+#[test]
+fn panning_a_stereo_track_names_the_channel() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Pad", "format": "stereo"})).unwrap();
+    e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+    let pans = |e: &Engine, name: &str| e.session().tracks.iter().find(|t| t.name == name).map(|t| t.mixer.pan.clone());
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 1.0]), "a refused pan leaves the track alone");
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3, "index": 1})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    // A whole number written as a float counts; a fraction is an error (1.4 used to round to 1).
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.4})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.0})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 0.9]));
+    // `null` means no index, as with `slot`, so a stereo track still needs one.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.0, "index": null})).is_err());
+    // A mono track has one panner: no index needed, and any other index is an error, not a no-op.
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.25, "index": null})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.25]));
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.5})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
+    for index in [json!(1), json!(2), json!(-1), json!("1"), json!(0.4)] {
+        assert!(e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.0, "index": index})).is_err(), "index {index}");
+    }
+    // One stereo track without an index stops the whole command.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Vox", "Pad"], "pan": 0.2})).is_err());
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
 }
 
 /// Live input toggles stay outside document history in both enabled and disabled states.

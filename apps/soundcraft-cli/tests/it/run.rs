@@ -53,12 +53,16 @@ fn not_found() -> std::io::Error {
     std::io::Error::from_raw_os_error(2)
 }
 
-/// Exit 1 with the refused-connection message for `port`; the OS's text for the refusal differs by platform.
+/// Exit 1 with the unreachable message for `port`. The reason is either the OS's refusal, whose text
+/// differs by platform, or the client's connect timeout, which on Windows can expire before a
+/// closed loopback port is refused.
 #[track_caller]
 fn assert_refused(got: &Invoke, port: u16) {
     assert_eq!((got.code, got.stdout.as_str()), (1, ""));
     let prefix = format!("error: cannot reach SoundCraft at 127.0.0.1:{port}: ");
-    assert!(got.stderr.starts_with(&prefix) && got.stderr.contains(" (os error ") && got.stderr.ends_with(")\n"), "{}", got.stderr);
+    let reason = got.stderr.strip_prefix(&prefix).unwrap_or_else(|| panic!("{}", got.stderr));
+    let refused = reason.contains(" (os error ") && reason.ends_with(")\n");
+    assert!(refused || reason == "connection timed out\n", "{}", got.stderr);
 }
 
 #[test]
@@ -82,6 +86,19 @@ fn version_flags_print_the_long_version_to_stdout() {
     for spelling in ["--version", "-V"] {
         let got = invoke(&[spelling]);
         assert_eq!((got.code, got.stdout, got.stderr), (0, expected.clone(), String::new()), "{spelling}");
+    }
+}
+
+/// RFC-0018 rule 1.1: `--version` and `-V` work on every subcommand, print one line on stdout and
+/// return without running it (`mcp` and `app` would otherwise wait on something).
+#[test]
+fn every_subcommand_prints_the_version() {
+    let release = format!("{} ({} {})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins"] {
+        for spelling in ["--version", "-V"] {
+            let got = invoke(&[sub, spelling]);
+            assert_eq!((got.code, got.stdout, got.stderr), (0, format!("soundcraft-cli-{sub} {release}"), String::new()), "{sub} {spelling}");
+        }
     }
 }
 
@@ -160,7 +177,15 @@ fn every_subcommand_has_help_listing_its_arguments() {
         (
             "mcp",
             "mcp [OPTIONS]",
-            &["--connect <PORT>", "--demo", "--automation-read-root <DIR>", "--automation-write-root <DIR>", "conflict with --connect"],
+            &[
+                "--connect <PORT>",
+                "--demo",
+                "--headless",
+                "--when-closed <WHAT>",
+                "--automation-read-root <DIR>",
+                "--automation-write-root <DIR>",
+                "conflict with --connect",
+            ],
         ),
         ("parity", "parity [OPTIONS]", &["--write <PATH>"]),
         ("plugins", "plugins", &[]),
