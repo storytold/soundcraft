@@ -53,7 +53,9 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings.
+folder. An agent can't change the agent settings. Unlike the separate read and write roots, the
+write folder is readable too: an agent may open files already in it even when they lie outside the
+read folder.
 
 While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
 closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
