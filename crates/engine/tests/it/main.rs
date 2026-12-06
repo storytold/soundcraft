@@ -13,7 +13,7 @@ mod long_renders;
 mod midi_offset;
 mod min_secs_with_timecode_counter;
 mod mix_required_params;
-mod muz;
+craft_wingman::bind!(soundcraft_muz_tests);
 mod new_track_rows;
 mod processing_keeps_crossfades;
 mod random_edits;

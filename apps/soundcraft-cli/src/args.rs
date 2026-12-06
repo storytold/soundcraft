@@ -66,27 +66,7 @@ pub(crate) enum Command {
     Plugins,
 }
 
-#[derive(Subcommand)]
-pub(crate) enum MuzAction {
-    /// Compile a score and print its voice, note and duration summary as JSON
-    Check {
-        /// A UTF-8 .muz file, or - to read standard input
-        file: PathBuf,
-        /// Print the score summary on one JSON line
-        #[arg(long)]
-        compact: bool,
-    },
-    /// Create instrument tracks from a score; use --save to keep the session or --bounce to write audio
-    Apply {
-        /// A UTF-8 .muz file, or - to read standard input
-        file: PathBuf,
-        /// Absolute start in musical ticks (960 per quarter note)
-        #[arg(long, default_value_t = 0)]
-        at_tick: u64,
-        #[command(flatten)]
-        engine: EngineArgs,
-    },
-}
+pub(crate) use crate::session::MuzAction;
 
 /// Print an audio file's format as JSON, or a .scraft session's summary
 #[derive(Args)]
