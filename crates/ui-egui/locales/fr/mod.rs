@@ -951,7 +951,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Redo {l}" => "Rétablir {l}",
         "Reduce motion" => "Réduire les animations",
         "Reduce Visual Effects" => "Réduire les effets visuels",
-        "Show Wingman pane" => "Afficher le panneau Wingman",
         "Reduce visual effects" => "Réduire les effets visuels",
         "Refresh devices" => "Actualiser les périphériques",
         "Refresh Report" => "Actualiser le rapport",

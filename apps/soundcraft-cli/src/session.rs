@@ -5,9 +5,6 @@ use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use std::io::Write;
 
-craft_wingman::bind!(soundcraft_cli_score);
-pub(crate) use score_cli::{MuzAction, run as muz};
-
 /// One stderr line per media file a session refers to but could not load (the exit code is unchanged).
 pub(crate) fn warn_missing(err: &mut dyn Write, missing: &[String]) {
     for m in missing {

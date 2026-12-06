@@ -67,18 +67,7 @@ use universe::universe;
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
-    egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
-        #[cfg(not(target_arch = "wasm32"))]
-        if app.ui.show_wingman_pane {
-            let band = crate::wingman::ribbon(app, ui, false);
-            let mut tools = ui.new_child(egui::UiBuilder::new().id_salt("edit-toolbar-tools").max_rect(band));
-            tools.shrink_clip_rect(band);
-            return toolbar::show(app, &mut tools);
-        }
-        toolbar::show(app, ui);
-    });
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::wingman::show(app, ui);
+    egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
     egui::Panel::bottom("edit_status").exact_size(22.0).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| status_bar(app, ui));
     egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
     if app.ui.show_universe {

@@ -8,6 +8,7 @@ rust-version = "1.95"
 repository.workspace = true
 
 [dependencies]
+craft-wingman.workspace = true
 craft-mime.workspace = true
 craft-ui.workspace = true
 craft-behavior.workspace = true

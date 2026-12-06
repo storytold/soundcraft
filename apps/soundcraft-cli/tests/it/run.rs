@@ -70,7 +70,7 @@ fn top_level_help_lists_every_subcommand_on_stdout() {
     let long = invoke(&["--help"]);
     let help = assert_help(&long);
     assert!(help.starts_with("soundcraft-cli: SoundCraft without a window\n\nUsage: soundcraft-cli <COMMAND>\n"), "{help}");
-    for sub in ["info", "convert", "run", "script", "muz", "commands", "describe", "app", "mcp", "parity", "plugins", "help"] {
+    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins", "help"] {
         assert!(help.contains(&format!("\n  {sub} ")), "{sub}: {help}");
     }
     assert!(help.contains("-V, --version") && !help.contains("\n  version "), "{help}");
@@ -94,7 +94,7 @@ fn version_flags_print_the_long_version_to_stdout() {
 #[test]
 fn every_subcommand_prints_the_version() {
     let release = format!("{} ({} {})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
-    for sub in ["info", "convert", "run", "script", "muz", "commands", "describe", "app", "mcp", "parity", "plugins"] {
+    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins"] {
         for spelling in ["--version", "-V"] {
             let got = invoke(&[sub, spelling]);
             assert_eq!((got.code, got.stdout, got.stderr), (0, format!("soundcraft-cli-{sub} {release}"), String::new()), "{sub} {spelling}");

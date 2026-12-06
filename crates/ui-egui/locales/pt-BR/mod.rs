@@ -133,7 +133,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Only During Playback" => "Apenas durante a reprodução",
         "Always" => "Sempre",
         "Reduce visual effects" => "Reduzir efeitos visuais",
-        "Show Wingman pane" => "Mostrar painel Wingman",
         "Legato" => "Legato",
         "Length ratio" => "Proporção de duração",
         "Level" => "Nível",

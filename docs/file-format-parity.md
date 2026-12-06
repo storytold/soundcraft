@@ -38,8 +38,8 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | WAV `WAVE_FORMAT_EXTENSIBLE` multichannel with channel mask | read/write | ✅ | ✅ | `EncodeOptions::with_layout`; default 5.1 import creates a stereo track (#89, PR #128) |
 | AIFF / AIFF-C | native | ✅ | ✅ (`fl32`) | Native; `fl32` retains finite headroom (#791) |
 | FLAC | import | ✅ (symphonia) | ✅ | craft-audio's encoder |
-| MP3 | import, bounce | ✅ | ✅ | Native MP3 encoder; mono/stereo at 16, 22.05, 24, 32, 44.1 or 48 kHz. |
-| AAC / M4A / MP4 audio | import, bounce | ✅ | ✅ (M4A) | AAC-LC in an M4A container. HE-AAC import decodes its AAC-LC core only. MP4 and Matroska tracks import at their presentation length (edit list applied). |
+| MP3 | import, bounce | ✅ (symphonia) | ❌ | G-21 |
+| AAC / M4A / MP4 audio | import, bounce | ✅ | ❌ | craft-audio's AAC-LC decoder; HE-AAC decodes its AAC-LC core only. MP4 and Matroska tracks import at their presentation length (edit list applied). G-21 |
 | ALAC | import | ✅ | ❌ | |
 | Ogg Vorbis | — | ✅ (symphonia) | ❌ | Beyond Pro Tools |
 | Opus (Ogg, WebM, MP4), AC-3 / E-AC-3, MP1 / MP2 | — | ✅ | ❌ | craft-audio's decoders; E-AC-3 7.1 imports as its 5.1 downmix |

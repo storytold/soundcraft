@@ -52,11 +52,6 @@ pub(crate) enum Command {
     Convert(ConvertArgs),
     Run(RunArgs),
     Script(ScriptArgs),
-    /// Check or apply a .muz score without starting the audio device
-    Muz {
-        #[command(subcommand)]
-        action: MuzAction,
-    },
     Commands(CommandsArgs),
     Describe(DescribeArgs),
     App(AppArgs),
@@ -65,8 +60,6 @@ pub(crate) enum Command {
     /// List the built-in plugins
     Plugins,
 }
-
-pub(crate) use crate::session::MuzAction;
 
 /// Print an audio file's format as JSON, or a .scraft session's summary
 #[derive(Args)]
@@ -275,9 +268,7 @@ impl Command {
                 Err(OutputError::ReplacesInput { output: "<OUT>", input: "<IN> file", path: a.output.clone() })
             }
             Self::Run(a) => a.engine.check_outputs(None),
-            Self::Script(a) => a.engine.check_outputs(Some((&a.file, "script"))),
-            Self::Muz { action: MuzAction::Apply { file, engine, .. } } => engine.check_outputs(Some((file, "score"))),
-            Self::Muz { action: MuzAction::Check { .. } } => Ok(()),
+            Self::Script(a) => a.engine.check_outputs(Some(&a.file)),
             Self::Info(_)
             | Self::Convert(_)
             | Self::Commands(_)
@@ -303,15 +294,13 @@ impl EngineArgs {
         self.save.as_deref().map(|save| in_place_target(self.in_place, self.input.as_deref(), save))
     }
 
-    /// No output may replace the input script or score. --in-place
+    /// `script` is the script file `script` runs, which no flag lets an output replace. --in-place
     /// lets only --save replace the --in session: a bounce would turn it into audio.
-    fn check_outputs(&self, source: Option<(&Path, &'static str)>) -> Result<(), OutputError> {
+    fn check_outputs(&self, script: Option<&Path>) -> Result<(), OutputError> {
         for (flag, path) in [("--bounce", &self.bounce), ("--save", &self.save)] {
             let Some(path) = path else { continue };
-            if let Some((file, kind)) = source
-                && same_file(file, path)
-            {
-                return Err(OutputError::ReplacesSource { output: flag, path: path.clone(), kind });
+            if script.is_some_and(|script| same_file(script, path)) {
+                return Err(OutputError::ReplacesScript { output: flag, path: path.clone() });
             }
         }
         let replaces_input = |path: &Path| self.input.as_ref().is_some_and(|input| same_file(input, path));
@@ -372,8 +361,8 @@ pub(crate) enum OutputError {
     ReplacesInput { output: &'static str, input: &'static str, path: PathBuf },
     #[error("--bounce {} is the --in session, which it would replace with audio: choose another file", .0.display())]
     BounceReplacesInput(PathBuf),
-    #[error("{output} {} is the {kind} file, which it would replace: choose another file", .path.display())]
-    ReplacesSource { output: &'static str, path: PathBuf, kind: &'static str },
+    #[error("{output} {} is the script file, which it would replace: choose another file", .path.display())]
+    ReplacesScript { output: &'static str, path: PathBuf },
     #[error("--bounce and --save both name {}, so the save would replace the bounce: choose another file for one of them", .0.display())]
     SameOutputs(PathBuf),
 }

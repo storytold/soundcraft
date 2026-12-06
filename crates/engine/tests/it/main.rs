@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+craft_wingman::host! {
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;
@@ -13,7 +14,6 @@ mod long_renders;
 mod midi_offset;
 mod min_secs_with_timecode_counter;
 mod mix_required_params;
-craft_wingman::bind!(soundcraft_muz_tests);
 mod new_track_rows;
 mod processing_keeps_crossfades;
 mod random_edits;
@@ -25,3 +25,4 @@ mod sysex_import;
 mod time_key_signatures;
 mod track_name_collisions;
 mod trim_to_selection;
+} // wingman:host

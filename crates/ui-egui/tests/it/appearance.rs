@@ -41,11 +41,11 @@ fn interface_scale_slider_follows_the_pointer() {
     let mut scales = vec![];
     for i in 1..=20 {
         frame(&mut h, start.lerp(end, i as f32 / 20.0), None);
-        scales.push(h.state().ui.ui_scale);
+        scales.push(h.state().extra.ui_scale);
     }
     assert!(scales.windows(2).all(|w| w[0] <= w[1]), "{scales:?}");
     frame(&mut h, end, Some(false));
     frame(&mut h, end, None);
-    assert_eq!(h.state().ui.ui_scale, 3.0);
-    assert_eq!(h.ctx.zoom_factor(), 3.0);
+    assert_eq!(h.state().extra.ui_scale, 1.5);
+    assert_eq!(h.ctx.zoom_factor(), 1.5);
 }

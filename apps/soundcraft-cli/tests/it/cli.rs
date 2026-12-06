@@ -19,8 +19,6 @@ fn run(args: &[&str]) -> Output {
     bin().args(args).output().unwrap()
 }
 
-craft_wingman::bind!(soundcraft_cli_score_test);
-
 fn tmpdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-cli-roots-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

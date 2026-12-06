@@ -19,15 +19,6 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             new_clip
         ),
-        cmd!(
-            "midi.add_phrase",
-            "Write MIDI Phrase",
-            [],
-            None,
-            "{clip, notes: [{pitch, start_ticks, length_ticks, velocity?, channel?}]} (clip-relative ticks)",
-            always,
-            add_phrase
-        ),
         cmd!("midi.note_add", "Add Note", [], None, "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0}", always, note_add),
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
@@ -69,8 +60,6 @@ fn new_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     crate::edit::place_clip(s, t, Clip::midi(id, name, r.start, r.len(), Sequence::default()));
     Ok(json!({"clip": id, "start": r.start, "end": r.end}))
 }
-
-craft_wingman::bind!(soundcraft_midi_phrase);
 
 fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "midi.note_add")?;
@@ -185,7 +174,6 @@ mod tests {
         assert!(e.execute("midi.note_edit", &json!({"clip": clip, "index": 99})).is_err());
     }
 
-    craft_wingman::bind!(soundcraft_midi_phrase_test);
     #[test]
     fn notes_move_left_past_zero_keeps_spacing() {
         let mut e = Engine::default();

@@ -67,23 +67,6 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
-fn mixdown_extensions_select_the_actual_codec() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
-    let dir = scratch("mixdown-codecs");
-    for (extension, codec) in [("wav", craft_audio::CodecId::Pcm), ("mp3", craft_audio::CodecId::Mp3), ("m4a", craft_audio::CodecId::Aac)] {
-        let path = dir.join(format!("Mix.{extension}"));
-        let result = engine.execute("file.bounce_mix", &serde_json::json!({"path": path, "start": 0, "end": 16_384})).unwrap();
-        let bytes = std::fs::read(path).unwrap();
-        assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
-        let (info, audio) = craft_audio::decode(&bytes, None).unwrap();
-        assert_eq!(info.codec, codec, "{extension}");
-        assert_eq!(info.sample_rate, engine.session().sample_rate.hz());
-        assert!(audio.frames() >= 16_384 && audio.peak() > 0.0, "{extension}: silent or truncated");
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
     let mut e = soundcraft_engine::Engine::default();
     let sr = e.session().sample_rate.hz();

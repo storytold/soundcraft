@@ -1563,7 +1563,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Redo {l}" => "Rehacer {l}",
         "Reduce motion" => "Reducir el movimiento",
         "Reduce Visual Effects" => "Reducir los efectos visuales",
-        "Show Wingman pane" => "Mostrar el panel de Wingman",
         "Reduce visual effects" => "Reducir los efectos visuales",
         "Refresh devices" => "Actualizar dispositivos",
         "Refresh Report" => "Actualizar informe",

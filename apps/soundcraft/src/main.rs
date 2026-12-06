@@ -11,6 +11,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+craft_wingman::host! {
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -77,6 +78,7 @@ impl eframe::App for App {
         if let Some(r) = inner.filter(|_| !maximized) {
             self.0.ui.window_size = (r.size() * ctx.zoom_factor()).round().into();
         }
+        self.0.ui.ui_scale = self.0.extra.ui_scale;
         // Saved now rather than at exit: the recent list matters most after a crash.
         if self.0.take_recent_changed() {
             save_prefs(&self.2, &self.0.ui);
@@ -426,12 +428,10 @@ fn main() -> eframe::Result {
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
             app.set_system_fonts(env.system_fonts());
-            if let Some(dir) = env.config_dir.as_ref() {
-                app.set_wingman_config_dir(dir.clone());
-            }
             app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
+            app.extra.ui_scale = prefs.ui_scale;
             app.ui = prefs;
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
@@ -522,3 +522,4 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
 }
+} // wingman:host

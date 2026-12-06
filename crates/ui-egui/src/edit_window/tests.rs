@@ -298,23 +298,6 @@ fn harness_with(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp>
     h
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn wingman_tile_opens_chat_in_edit_and_mix() {
-    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
-    h.state_mut().ui.show_wingman_pane = true;
-    for window in [crate::MainWindow::Edit, crate::MainWindow::Mix] {
-        h.state_mut().ui.window = window;
-        h.run_steps(4);
-        h.get_by_label("Wingman").click();
-        h.run_steps(4);
-        h.get_by_label("Close Wingman").click();
-        h.run_steps(4);
-        assert!(h.query_by_label("Close Wingman").is_none());
-        assert!(h.get_by_label("Wingman").is_focused());
-    }
-}
-
 #[test]
 fn a_file_time_stamp_at_the_end_of_the_range_draws() {
     let mut engine = soundcraft_engine::demo::demo_engine();

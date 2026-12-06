@@ -3,6 +3,8 @@
 //! The UI is a thin shell over [`soundcraft_engine::Engine`]: it draws engine state and acts by
 //! executing commands. It can be replaced without touching anything below it.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)] // wingman:macro-exports
+craft_wingman::host! {
 
 /// SoundCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
@@ -42,8 +44,6 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
-#[cfg(not(target_arch = "wasm32"))]
-craft_wingman::bind!(soundcraft);
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -148,7 +148,6 @@ pub struct UiState {
     pub show_playback_engine: bool,
     /// Setup › Preferences. The selected page is kept per machine; the search and staged values
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
-    pub show_wingman_pane: bool,
     pub show_preferences: bool,
     pub preferences_page: preferences::PreferencesPage,
     pub preferences_window_pos: Option<[f32; 2]>,
@@ -229,7 +228,6 @@ impl Default for UiState {
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
-            show_wingman_pane: false,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
             preferences_window_pos: None,
@@ -450,8 +448,6 @@ pub struct SoundApp {
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
-    #[cfg(not(target_arch = "wasm32"))]
-    wingman: wingman::Pane,
     doc_epoch: u64,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
@@ -531,3 +527,4 @@ type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<sound
 
 #[cfg(test)]
 mod tests;
+} // wingman:host

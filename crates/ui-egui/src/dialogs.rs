@@ -351,13 +351,7 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
 fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, format: &mut EncodeFormat) {
     ui.horizontal(|ui| {
         ui.label(crate::localization::text("File"));
-        let field = ui.add(egui::TextEdit::singleline(path).desired_width(420.0));
-        if field.changed()
-            && let Some(picked) = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).and_then(craft_audio::encode_format_for)
-        {
-            *format = picked;
-        }
-        crate::widgets::named_text_field(field, crate::localization::text("File"));
+        crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), crate::localization::text("File"));
         if let Some(pick) = &app.services.pick_save
             && ui.button(crate::localization::text("Browse…")).clicked()
             && let Some(p) = pick("file.bounce_mix", std::path::Path::new(path.as_str()))
@@ -590,35 +584,21 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
-                    let label = |f: EncodeFormat| match f {
-                        EncodeFormat::Aac => "M4A (AAC)",
-                        EncodeFormat::Mp3 => "MP3",
-                        _ => f.container().name(),
-                    };
-                    let before = *format;
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(label(*format)).show_ui(ui, |ui| {
-                            for f in [EncodeFormat::Wav, EncodeFormat::Aiff, EncodeFormat::Flac, EncodeFormat::Mp3, EncodeFormat::Aac] {
-                                if f.is_built() {
-                                    ui.selectable_value(format, f, label(f));
-                                }
+                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+                            for &f in EncodeFormat::ALL {
+                                ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        if *format != before {
-                            *path = bounce_path(path, *format).to_string_lossy().into_owned();
-                        }
-                        if !matches!(format, EncodeFormat::Mp3 | EncodeFormat::Aac) {
-                            egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                                for b in ["16", "24", "32f"] {
-                                    ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                                }
-                            });
-                        }
+                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+                            for b in ["16", "24", "32f"] {
+                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+                            }
+                        });
                     });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither.
-                    let pcm = !matches!(format, EncodeFormat::Mp3 | EncodeFormat::Aac);
-                    ui.add_enabled_ui(pcm && bit_depth.as_str() != "32f", |ui| {
+                    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
                         crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
                             .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
                     });
@@ -629,12 +609,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     );
                     if buttons(ui, "Bounce", enter) {
                         let p = bounce_path(path, *format);
-                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "normalize": normalize});
-                        if pcm {
-                            params["bit_depth"] = json!(bit_depth);
-                            params["dither"] = json!(*dither && bit_depth.as_str() != "32f");
-                        }
-                        bounce_params = Some(params);
+                        bounce_params = Some(
+                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+                        );
                     }
                 }
                 Dialog::RenameTrack { id, name } => {

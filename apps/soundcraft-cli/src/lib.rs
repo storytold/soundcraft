@@ -2,6 +2,7 @@
 //! in-process as well as through the binary. `soundcraft-cli --help` lists the subcommands.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+craft_wingman::host! {
 #[macro_use]
 mod output;
 
@@ -92,7 +93,6 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
         Command::Convert(a) => convert(&a, out)?,
         Command::Run(a) => run_cmds(&a, out, err)?,
         Command::Script(a) => script(&a, out, err)?,
-        Command::Muz { action } => session::muz(&action, out, err)?,
         Command::Commands(a) => commands(&a, out),
         Command::Describe(a) => describe(&a, out)?,
         Command::App(a) => app(&a, out)?,
@@ -134,3 +134,4 @@ mod launcher_protocol_tests {
         assert_eq!(launcher_protocol_flag(&[OsString::from("--profile-root"), OsString::from("/p")]), Some("--profile-root"));
     }
 }
+} // wingman:host
