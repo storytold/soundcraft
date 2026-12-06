@@ -423,6 +423,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn georgian_candidates_cover_every_desktop_platform() {
         for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
             assert!(GEORGIAN.iter().any(|(p, _)| p.starts_with(prefix)), "no Georgian candidate under {prefix}");
