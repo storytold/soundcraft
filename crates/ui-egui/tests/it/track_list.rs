@@ -164,9 +164,12 @@ fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
             let (view, before) = r.visible_rows(surface);
             assert!(before.len() >= 5, "{surface:?}: {before:?}");
             let (track, grab) = before[if down { 0 } else { before.len() - 1 }];
-            let selected = [track, before[before.len() / 2].0];
-            r.app.run("edit.select", json!({"tracks": selected})).unwrap();
+            let selection = [track, before[before.len() / 2].0];
+            r.app.run("edit.select", json!({"tracks": selection})).unwrap();
             r.frame(vec![]);
+            let selected = r.app.engine.session().edit.selected_tracks.clone();
+            assert_eq!(selected.len(), selection.len());
+            assert!(selection.iter().all(|id| selected.contains(id)));
             let undo_before = r.app.engine.undo_history().len();
             let y = if down { view.max.y + 8.0 } else { view.min.y - 8.0 };
             let drop = pos2(grab.x, y);
