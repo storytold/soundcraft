@@ -9,7 +9,7 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP (open window) | Turn on *Let AI agents use this window* on *Preferences › AI Agents*, then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folder ([mcp.md](mcp.md)) |
+| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
 | MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |

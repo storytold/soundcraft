@@ -35,7 +35,8 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
 
 /// The note `--connect` prints: it still works for one release.
 pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprecated and will be removed in a later release: \
-plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (Preferences › AI Agents › Let AI agents use this window)";
+plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (without the suite's AI-MCP flag, \
+Preferences › AI Agents › Let AI agents use this window; with it, the ArtCraft Launcher's Settings › AI agents switch)";
 
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {

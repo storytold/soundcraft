@@ -47,13 +47,13 @@ pub struct Headless {
 }
 
 /// What a `ui.*` method answers headless.
-const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (Let AI agents use this window on \
-Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on), then run plain \
-`soundcraft-cli mcp`";
+const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (without the suite's AI-MCP \
+flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's \
+Settings › AI agents switch), then run plain `soundcraft-cli mcp`";
 /// The same for plain `mcp`'s headless session, which looked for the window and found none.
 const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has none: open SoundCraft and let agents \
-in (Let AI agents use this window on Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on), \
-or start `soundcraft-cli mcp --when-closed launch`";
+in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
+with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
 
 impl Headless {
     pub fn new(engine: Engine) -> Self {
