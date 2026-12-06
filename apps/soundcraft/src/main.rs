@@ -201,8 +201,8 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
         let ctx = ctx.clone();
         move || ctx.request_repaint()
     });
-    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
-    let connect_agents = dir.as_deref().is_some_and(cli::read_connect_agents);
+    // One read of the file, so the settings and the consent come from the same save.
+    let (settings, connect_agents) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
     let save_dir = dir.clone();
     let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
         Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),

@@ -1068,6 +1068,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Sync Point" => "同步点",
         "Synchronization" => "同步",
         "AI Agents" => "AI 代理",
+        "Let AI agents use this window" => "允许 AI 代理使用此窗口",
         "These settings are saved as you change them; Cancel doesn't undo them." => "这些设置在更改时即被保存；“取消”不会撤销它们。",
         "Browse… isn't available on this page yet: type the folder's path." => "此页面暂不支持“浏览…”：请输入文件夹路径。",
         "System" => "跟随系统",

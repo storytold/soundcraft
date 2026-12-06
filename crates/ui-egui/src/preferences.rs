@@ -966,6 +966,16 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         return;
     }
     let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
+    // The shared page says where the link stands only with the flag; without it, a link that can't
+    // serve (a Control Port another program holds, a token file that can't be written) is named
+    // here, in the shared page's words, rather than leaving agents refused without a word.
+    if !mcp_flag
+        && !status.launch_flags
+        && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
+    {
+        let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
+        ui.label(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
+    }
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
         app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();

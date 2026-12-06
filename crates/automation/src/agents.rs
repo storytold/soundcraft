@@ -3,7 +3,7 @@
 //! While agents may use SoundCraft, the desktop app serves them on loopback and publishes where in
 //! its settings folder (`craft_automation::agents::AgentLink`). Who lets them in: with the suite's
 //! `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents* switch; without it *Let AI agents use this window*
-//! on SoundCraft's *Preferences › AI Agents* ([`read_connect_agents`]). Plain `soundcraft-cli mcp`
+//! on SoundCraft's *Preferences › AI Agents* ([`read_agents`]). Plain `soundcraft-cli mcp`
 //! reads that file before every tool call ([`live`], over the shared `craft_control::agents::Live`),
 //! so an MCP client's configuration holds no port and no token, and the app may start, quit or
 //! move to another port while the client stays connected. SoundCraft writes no MCP client
@@ -44,7 +44,7 @@ pub const FOLDERS_METHOD: &str = "agent.folders";
 const MAX_SETTINGS_FILE: u64 = 64 * 1024;
 
 /// SoundCraft's own consent in [`SETTINGS_FILE`], beside the shared settings: without the suite's
-/// `AI-MCP` flag, agents may use the open window ([`read_connect_agents`]).
+/// `AI-MCP` flag, agents may use the open window ([`read_agents`]).
 pub const CONNECT_AGENTS: &str = "connectAgents";
 
 /// The saved settings file as a JSON object; `None` when nothing is saved or it can't be read.
@@ -65,7 +65,17 @@ fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
 /// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be
 /// read, so neither the app nor the CLI fails over them. One bad value resets only itself.
 pub fn read_settings(dir: &Path) -> AgentSettings {
-    let Some(saved) = read_saved(dir) else { return AgentSettings::default() };
+    read_agents(dir).0
+}
+
+/// The agent settings ([`read_settings`]) and SoundCraft's own consent ([`CONNECT_AGENTS`], as
+/// PhotoCraft's `integrations.connectAgents`) saved in `dir`, both from one read of the file, so a
+/// save that lands between two reads can't pair one file's settings with another's consent. The
+/// consent is off by default: off when the key is missing (also in a file saved before it
+/// existed, whatever Control Port it names) and off for a value that isn't `true`/`false`.
+pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
+    let Some(saved) = read_saved(dir) else { return (AgentSettings::default(), false) };
+    let connect_agents = saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false);
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
         let mut one = serde_json::to_value(&settings).unwrap_or_default();
@@ -78,19 +88,7 @@ pub fn read_settings(dir: &Path) -> AgentSettings {
             }
         }
     }
-    settings
-}
-
-/// SoundCraft's own consent saved in `dir` ([`CONNECT_AGENTS`], as PhotoCraft's
-/// `integrations.connectAgents`): off by default, and off for a value that isn't `true`/`false`.
-/// A file without the key but with a usable Control Port (1 to 65535) loads it on, so a port
-/// chosen before the key existed keeps letting agents in; an explicit value wins.
-pub fn read_connect_agents(dir: &Path) -> bool {
-    let Some(saved) = read_saved(dir) else { return false };
-    match saved.get(CONNECT_AGENTS) {
-        Some(value) => value.as_bool().unwrap_or(false),
-        None => saved.get("controlPort").and_then(Value::as_u64).is_some_and(|p| (1..=u64::from(u16::MAX)).contains(&p)),
-    }
+    (settings, connect_agents)
 }
 
 /// Saves `settings` and the consent `connect_agents` ([`CONNECT_AGENTS`]) in `dir` (created when
@@ -112,7 +110,7 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings, connect_agents: bool
 
 /// Whether the person lets agents use SoundCraft now: with the suite's `AI-MCP` flag only the
 /// ArtCraft Launcher's switch decides; without it SoundCraft's own consent `connect_agents`
-/// ([`read_connect_agents`]). Allow Agent Control off still refuses agents either way.
+/// ([`read_agents`]). Allow Agent Control off still refuses agents either way.
 pub fn allowed_now(connect_agents: bool) -> bool {
     shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connect_agents)
 }
@@ -233,7 +231,10 @@ pub struct Live {
 pub fn live(cfg: LiveConfig) -> Live {
     let LiveConfig { config_dir, when_closed, read_roots, write_root, command_roots, launch, launch_timeout, allowed, default_folder, headless } =
         cfg;
-    let consent = move |dir: &Path| Consent::new(allowed(read_connect_agents(dir)), read_settings(dir));
+    let consent = move |dir: &Path| {
+        let (settings, connect_agents) = read_agents(dir);
+        Consent::new(allowed(connect_agents), settings)
+    };
     let connect = |w: &shared::Window| -> Result<Shared, String> {
         // Signs in now, so a listener that can't prove it holds the token is never used.
         let remote = Remote::agents(w.port, w.token.clone()).map_err(|e| e.to_string())?;
@@ -251,7 +252,10 @@ pub fn live(cfg: LiveConfig) -> Live {
             Some(roots) => Some(roots.clone()),
             None => AutomationRoots::new(&read, &write).map_err(|e| e.to_string())?,
         };
-        let let_in = || allowed(read_connect_agents(&settings_dir)) && read_settings(&settings_dir).allow_agent_control;
+        let let_in = || {
+            let (settings, connect_agents) = read_agents(&settings_dir);
+            allowed(connect_agents) && settings.allow_agent_control
+        };
         let roots = match opened {
             Some(roots) => Some(roots),
             // No folder at all. With agents let in, that is an agent folder that couldn't be made:

@@ -285,9 +285,9 @@ fn plain_mcp_follows_the_launchers_switch() {
 /// Without the suite's `AI-MCP` flag, plain `mcp` follows SoundCraft's own consent: Let AI agents use this window
 /// on Preferences › AI Agents (`connectAgents`, off by default) lets agents into the open window,
 /// so with SoundCraft closed (set to say so) a call answers that it isn't running instead of
-/// working headless; with it off, the call works headless as `mcp` always did. A file from before
-/// the setting with a usable Control Port loads it on; an explicit choice wins. With the flag the
-/// setting alone lets nothing in.
+/// working headless; with it off, the call works headless as `mcp` always did. A file without the
+/// setting is off too, whatever Control Port it names. With the flag the setting alone lets
+/// nothing in.
 #[test]
 fn plain_mcp_follows_the_apps_consent_without_the_flag() {
     let base = tmpdir("consent");
@@ -311,9 +311,7 @@ fn plain_mcp_follows_the_apps_consent_without_the_flag() {
     assert!(reached_for_the_window("-AI-MCP"), "Let AI agents use this window lets agents in without the flag, on any port");
     assert!(!reached_for_the_window("AI-MCP"), "with the flag only the launcher's switch lets agents in");
     save(serde_json::json!({"controlPort": 47_391, "whenAppClosed": "error"}));
-    assert!(reached_for_the_window("-AI-MCP"), "a Control Port saved before the setting keeps letting agents in");
-    save(serde_json::json!({"connectAgents": false, "controlPort": 47_391, "whenAppClosed": "error"}));
-    assert!(!reached_for_the_window("-AI-MCP"), "an explicit choice wins over the saved port");
+    assert!(!reached_for_the_window("-AI-MCP"), "a saved Control Port without the setting lets nothing in");
     let _ = std::fs::remove_dir_all(base);
 }
 
