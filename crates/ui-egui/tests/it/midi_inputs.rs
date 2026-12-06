@@ -229,3 +229,216 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
 }
+
+/// The MIDI Keyboard window plays what is clicked through the live MIDI path, as a keyboard
+/// would: note on while a key is held, note off when it is let go (#1752).
+#[test]
+fn the_midi_keyboard_window_plays_the_key_held_down() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let keys = h.get_by_label("MIDI Keyboard keys").rect();
+    // The first white key (C3, note 48): half a key in from the left, low enough to miss the black keys.
+    let at = egui::pos2(keys.min.x + keys.width() / 28.0 / 2.0, keys.max.y - 5.0);
+    let pointer = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.event(pointer(true));
+    h.run_steps(2);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.expect("a note on arrived");
+    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x90, 48), "note on for C3");
+    assert!(last.data2 > 0, "with a velocity");
+    h.event(pointer(false));
+    h.run_steps(2);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note off when the key is let go");
+}
+
+/// The MIDI inputs opened while the MIDI Keyboard window is open play the window's keys from the
+/// start: the audio thread gets a feed that already knows the window is open (#1752).
+#[test]
+fn midi_inputs_opened_with_the_window_open_play_its_keys_at_once() {
+    let engine = soundcraft_engine::Engine::default();
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    app.midi_inputs = None;
+    app.ui.show_midi_keyboard = true;
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    // One pass opens the inputs: the window's state is on the feed before any key is played.
+    app.logic(&ctx);
+    let feed = app.midi_inputs.as_ref().expect("the inputs are open").feed();
+    assert!(feed.keyboard_open(), "the new feed plays the open window's keys");
+}
+
+/// With no MIDI device at all, the MIDI Keyboard window is a source: a MIDI pass starts while it
+/// is open, and is refused, as before, once it is closed (#1752).
+#[test]
+fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
+    let (mut h, synth, _) = recording_harness();
+    h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
+    h.state_mut().midi_inputs.as_mut().unwrap().rescan();
+    arm(&mut h, synth, true);
+    let live = |h: &Harness<'_, SoundApp>| h.state().midi_inputs.as_ref().unwrap().feed().live();
+    assert!(!live(&h), "no device, window closed: no live MIDI");
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
+    assert!(live(&h), "the audio engine plays what the open window sends");
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    h.get_by_label("transport.stop").click();
+    h.run_steps(3);
+    h.state_mut().ui.show_midi_keyboard = false;
+    h.run_steps(3);
+    assert!(!live(&h));
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
+}
+
+/// Where C3, the first white key of the MIDI Keyboard window, is drawn.
+fn keyboard_c3(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
+    let keys = h.get_by_label("MIDI Keyboard keys").rect();
+    egui::pos2(keys.min.x + keys.width() / 28.0 / 2.0, keys.max.y - 5.0)
+}
+
+fn pointer(at: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+/// A key pressed and let go before the next pass (a quick click on a slow frame) still plays:
+/// note on, then note off on the following pass.
+#[test]
+fn a_click_within_one_pass_still_plays_the_key() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    // `event` runs a pass per event: put both into the same pass.
+    h.input_mut().events.extend([pointer(at, true), pointer(at, false)]);
+    h.run_steps(1);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    assert_eq!((count, last.map(|m| m.status & 0xF0)), (1, Some(0x90)), "the click played");
+    h.run_steps(2);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note on, then note off for C3");
+}
+
+/// Quick clicks on a key, one on each pass, each sound: a click replaces (plays again) the note a
+/// quick click before it kept, rather than only letting it go.
+#[test]
+fn quick_clicks_on_consecutive_passes_each_play() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for _ in 0..4 {
+        h.input_mut().events.extend([pointer(at, true), pointer(at, false)]);
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "four notes on and off for C3");
+}
+
+/// A press held down on the pass after a quick click on the same key sounds a new note: it does
+/// not carry on the note the quick click kept.
+#[test]
+fn a_held_press_after_a_quick_click_plays_again() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    // Three clicks: the first plays one note (on, off); the next two, each within one pass, are
+    // quick clicks, the second replacing the note the first kept (off, on).
+    for _ in 0..3 {
+        h.input_mut().events.extend([pointer(at, true), pointer(at, false)]);
+        h.run_steps(1);
+    }
+    // Then press and hold on the pass after the last quick click: the kept note ends and the
+    // press sounds a new one.
+    h.input_mut().events.push(pointer(at, true));
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (7, 0x90, 48), "the held press is a new note on for C3");
+    h.event(pointer(at, false));
+    h.run_steps(3);
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.unwrap();
+    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "note off when the press is let go");
+}
+
+/// During a record pass a key click is recorded as played: it does not also step-enter the note
+/// into the selected clip, nor move the transport to the next step.
+#[test]
+fn a_key_click_during_a_record_pass_does_not_step_enter() {
+    let (mut h, synth, _) = recording_harness();
+    let clip = h.state_mut().run("midi.new_clip", serde_json::json!({"track": synth, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    h.state_mut().run("edit.select", serde_json::json!({"clips": [clip]})).unwrap();
+    arm(&mut h, synth, true);
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.event(pointer(at, true));
+    h.run_steps(2);
+    h.event(pointer(at, false));
+    h.run_steps(2);
+    let (count, _) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    assert!(count >= 2, "the click played");
+    let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
+    assert_eq!(notes["notes"].as_array().map_or(0, Vec::len), 0, "no step-entered note: {notes}");
+    h.get_by_label("transport.stop").click();
+    h.run_steps(3);
+}
