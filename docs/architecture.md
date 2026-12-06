@@ -1,6 +1,6 @@
 # Architecture
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-11 · **Change:** trivial (recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-03 · **Change:** minor (winmm-midi joins L1: MIDI input on Windows; previously trivial: recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
@@ -14,8 +14,9 @@ requires Rust 1.95 or later, as does the workspace: the craft-libs crates the mo
 
 ```
 L0  time        midi        video               (standalone: no workspace deps)
-L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts are the only crates
-                                                     allowed `unsafe`, confined to their FFI modules)
+L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts and winmm-midi, the
+    winmm-midi                                       Windows MIDI input, are the only crates allowed
+                                                     `unsafe`, confined to their FFI modules)
 L2  model                                       (the session document)
 L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
@@ -82,6 +83,7 @@ app as an MCP server. See `control-protocol.md` and `mcp.md`.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-03 | minor | `winmm-midi` joins L1: MIDI input on Windows, with WinMM calls of its own (#1890) |
 | 2026-11-11 | minor | `audio-io` left the layer diagram: audio file formats come from `craft-audio` in craft-libs |
 | 2026-10-30 | trivial | Device I/O: recordings are written to disk as they record (#84), long takes in several files (#888) |
 | 2026-10-13 | trivial | delay compensation includes the master faders' inserts (#351) |
