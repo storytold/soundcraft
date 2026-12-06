@@ -164,10 +164,13 @@ mod tests {
 
         let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
         app.ui.show_transport = true;
-        let mut h = Harness::builder()
-            .with_context_setup(crate::framework::install_headless)
-            .with_size(vec2(1200.0, 850.0))
-            .build_ui_state(|ui, app: &mut SoundApp| transport_window(app, ui.ctx()), app);
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 850.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
         h.run_steps(4);
 
         assert_readout(&h, "Start", "72000");
