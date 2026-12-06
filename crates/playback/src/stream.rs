@@ -74,7 +74,13 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             guard.output_latency.observe(crate::latency::output_report(info));
-            state.callback_at = Some(std::time::Instant::now());
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
             state.playback_clock = crate::latency::playback_clock(info, device_latency, shared_clock);
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 state.chunk_offset = index * (chunk / frame);

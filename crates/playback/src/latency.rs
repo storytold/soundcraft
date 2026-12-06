@@ -241,6 +241,25 @@ impl HeardStamps {
         Some((begun.when.shifted(ahead / (rate * begun.speed).max(1.0))?, begun.speed))
     }
 
+    /// When `sample`, the record start of the latest record pass, was heard, to place the take
+    /// whose first sample was `captured`: as latched when the pass began
+    /// ([`HeardStamps::record_start_heard`]), so a later pass does not move it (a PlayFrom while
+    /// recording starts one, from its own position) and neither does a Locate or a later loop
+    /// round. Only while the record pass has no stamp yet is it projected from the latest pass
+    /// or callback ([`HeardStamps::heard_at`]); in a loop of `round` samples, then, the round
+    /// nearest `captured` counts ([`nearest_round`]).
+    pub fn take_start_heard(&self, sample: f64, rate: f64, round: Option<f64>, captured: Option<Moment>) -> Option<Moment> {
+        if let Some((heard, _)) = self.record_start_heard(sample, rate, round) {
+            return Some(heard);
+        }
+        let (heard, speed) = self.heard_at(sample, rate)?;
+        Some(match round.zip(captured) {
+            // A round lasts longer at half speed: the session samples go by at the speed played.
+            Some((len, captured)) => nearest_round(heard, captured, len / (rate * speed)),
+            None => heard,
+        })
+    }
+
     /// When `sample` was (or will be) heard at the session `rate`, and the transport speed of the
     /// stamp that tells it (see [`Heard::speed`]): from the start of the latest pass when that is
     /// the sample, else projected from the latest callback at the speed it rendered.
@@ -471,6 +490,28 @@ mod tests {
         // A later record pass whose stamp is not published yet has none: the earlier one's does not answer.
         stamps.begin_record();
         assert_eq!(stamps.record_start_heard(start, rate, Some(4_800.0)), None);
+    }
+
+    /// A record pass with no stamp yet (nothing played since it began, or a busy lock held it
+    /// back) is timed as before the stamps: projected from the latest output, in a loop to the
+    /// round nearest the capture.
+    #[test]
+    fn a_take_start_without_a_record_stamp_is_projected_from_the_latest_output() {
+        let rate = 48_000.0;
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: Some(100.0 + s) };
+        let stamps = HeardStamps::default();
+        assert_eq!(stamps.take_start_heard(0.0, rate, None, None), None, "nothing heard yet");
+        stamps.record(Heard { sample: 0.0, when: moment(10.0), speed: 1.0 }, true, &mut None);
+        stamps.record(Heard { sample: 4_800.0, when: moment(10.1), speed: 1.0 }, false, &mut None);
+        stamps.begin_record();
+        assert_eq!(stamps.take_start_heard(0.0, rate, None, None), Some(moment(10.0)), "the pass start");
+        let later = stamps.take_start_heard(9_600.0, rate, None, None).unwrap();
+        assert!(later.clock.is_some_and(|c| (c - 110.2).abs() < 1e-9), "projected from the latest callback: {later:?}");
+        // A loop of 4_800 (0.1 s): sample 0 projected from the latest callback is heard at 10.0 s;
+        // the round nearest a capture at 10.31 s is the one at 10.3 s.
+        let got = stamps.take_start_heard(4_800.0, rate, Some(4_800.0), Some(moment(10.31))).unwrap();
+        assert!(got.clock.is_some_and(|c| (c - 110.3).abs() < 1e-9), "{got:?}");
     }
 
     #[test]

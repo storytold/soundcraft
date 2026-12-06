@@ -134,7 +134,8 @@ impl SoundApp {
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
-                self.settle_take_tail();
+                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))

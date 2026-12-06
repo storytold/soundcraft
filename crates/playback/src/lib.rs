@@ -625,6 +625,15 @@ impl Player {
         self.shared.heard.record_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64))
     }
 
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// to place the take whose first sample was `captured`: the moment latched as the pass began
+    /// ([`Player::record_start_heard`], in the round of `looped` it began in), which a PlayFrom,
+    /// a Locate or a loop round since does not move; projected only while there is none yet (see
+    /// [`latency::HeardStamps::take_start_heard`]).
+    pub fn take_start_heard(&self, sample: Samples, rate: f64, looped: Option<Range>, captured: Option<latency::Moment>) -> Option<latency::Moment> {
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
+    }
+
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
     /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {
