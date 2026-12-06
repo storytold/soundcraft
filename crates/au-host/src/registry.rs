@@ -221,7 +221,13 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         }
     }
     // Instantiate once to learn the parameters.
-    instantiate_raw(id).ok().map(|(_, info, _)| info)
+    match instantiate_raw(id) {
+        Ok((_, info, _)) => Some(info),
+        Err(e) => {
+            log::warn!("{id}: cannot read plugin info ({e})");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
