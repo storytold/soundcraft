@@ -17,7 +17,45 @@ Or build it with `cargo build --release -p soundcraft-cli` and use the absolute 
 on its `PATH`.
 
 You don't run the server in a terminal: your agent tool's MCP client starts it and talks to it
-over stdio. Add it to the client's config, with a folder it may read and a folder it may write:
+over stdio. There are two setups.
+
+### In the open SoundCraft window
+
+The agent works in the SoundCraft window you have open: it sees and changes the session you are
+working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
+
+1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, leave *Allow Agent Control* on and
+   set a *Control Port* (1 to 65535, for example 47391). The window starts serving agents at once,
+   on that loopback port only, with a token readable only by your user account, and writes where in
+   its settings folder (`agent-connection.json`). Control Port 0, the default, keeps agents out;
+   setting it back to 0 or turning Allow Agent Control off stops serving at once.
+2. Register plain `soundcraft-cli mcp`, by absolute path, with no other arguments:
+
+   ```json
+   {"mcpServers": {"soundcraft": {"command": "/absolute/path/to/soundcraft-cli", "args": ["mcp"]}}}
+   ```
+
+   For Claude Code: `claude mcp add soundcraft -- /absolute/path/to/soundcraft-cli mcp`.
+
+The server reads `agent-connection.json` before every tool call and signs in with the token, so the
+client configuration holds no port and no token, and SoundCraft may be restarted while the client
+stays connected. In the window an agent's files stay inside the agent folder,
+`Documents/ArtCraft/Agents/SoundCraft`: every file a command reads or writes, what its queued input
+runs and a screenshot path go through the same checks as the automation roots
+[below](#confining-file-access), and nothing is written in SoundCraft's settings folder. An agent
+can't change the agent settings. While SoundCraft is closed, a call starts it (from beside the CLI)
+and waits for it; `soundcraft-cli mcp --when-closed headless` works without a window in the agent
+folder instead, and `--when-closed error` answers that SoundCraft isn't running. Without a Control
+Port, plain `mcp` works headless and unconfined, as it always did.
+
+Where the suite's `AI-MCP` flag is on, the ArtCraft Launcher's *Settings › AI agents* switch lets
+agents in instead of the Control Port, and *Preferences › AI Agents* also shows the agent folders
+and what to do while SoundCraft is closed.
+
+### Headless, confined to folders
+
+The server runs the SoundCraft engine in its own process (no window, no audio device). Add it to
+the client's config with a folder it may read and a folder it may write:
 
 ```json
 {"mcpServers": {"soundcraft": {"command": "soundcraft-cli",
@@ -25,12 +63,11 @@ over stdio. Add it to the client's config, with a folder it may read and a folde
 ```
 
 The client then starts
-`soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out`.
-
-The server runs the SoundCraft engine in its own process (no window, no audio device) and keeps
-the agent's files to those folders: every file a command opens or imports must lie inside a read
-root, every file it saves or bounces inside a write root ([below](#confining-file-access)). Add
-`--demo` to start from the demo session.
+`soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out`,
+which keeps the agent's files to those folders: every file a command opens or imports must lie
+inside a read root, every file it saves or bounces inside a write root
+([below](#confining-file-access)). The root flags always mean headless, even while a SoundCraft
+window lets agents in. Add `--demo` to start from the demo session.
 
 Other forms the client can start:
 
@@ -40,9 +77,8 @@ soundcraft-cli mcp --demo             # headless, starting from the demo session
 ```
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined. Plain `mcp` with none of
-these flags may serve an open SoundCraft window instead (behind the suite's `AI-MCP` flag); give
-the root flags or `--headless` to stay on the headless engine.
+`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+above instead.
 
 ## Confining file access
 
@@ -127,7 +163,7 @@ files it was given rather than guarding against other software on the computer.
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. |
 | `parity` | Feature-parity report. |
 | `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |
-| `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | The open window only; the headless server has none. A screenshot without `path` comes back in the reply. |
+| `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | The open window only (plain `mcp` while SoundCraft lets agents in); the headless server has none. A screenshot without `path` comes back in the reply. |
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 

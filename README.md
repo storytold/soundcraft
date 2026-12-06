@@ -234,9 +234,10 @@ soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 
 # MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
 # server; the client starts it as below (use the absolute path if it isn't on PATH).
-# The agent's files stay in the two folders (reads and writes are separate roots).
 cargo install --path apps/soundcraft-cli --locked
-# client command and args:
+# In the open window: set a Control Port on Preferences > AI Agents, then register
+#   /absolute/path/to/soundcraft-cli mcp
+# Headless, the agent's files kept to two folders (reads and writes are separate roots):
 #   soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
