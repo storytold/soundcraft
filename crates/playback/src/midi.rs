@@ -759,8 +759,8 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
 /// A port that was listed before and failed to open is not new: nothing is closed for it, so a
 /// port that cannot be opened does not make the others reopen at every scan.
 ///
-/// `seen` holds the identities the last scan listed; `wanted` says whether a listed port is to
-/// be opened (switched on, and usable). The connections closed lose their input like any other
+/// `seen` holds the identities the last scan listed and [`settled`] kept; `wanted` says whether
+/// a listed port is to be opened (switched on, and usable). The connections closed lose their input like any other
 /// ([`MidiFeed::close_port`]): what they hold is released. Returns whether any was closed.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn close_all_for_new<C>(
@@ -781,6 +781,17 @@ fn close_all_for_new<C>(
     // new port is opened.
     open.clear();
     true
+}
+
+/// The identities the next scan does not treat as new ([`close_all_for_new`]'s `seen`), after a
+/// scan that listed `listed` and kept the connections in `open`. A port counts as seen once no
+/// connection opened before it appeared is open any more: it was listed before (`seen`), it is
+/// open, or nothing is open. A port that appears while switched off (or unusable) and while other
+/// connections stay open is left out, so that switching it on later still closes those first; on
+/// Windows its new connection would otherwise hear nothing (#1890).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn settled<C>(seen: &[String], listed: &[(String, String)], open: &[(String, String, Gate, C)]) -> Vec<String> {
+    listed.iter().map(|(id, _)| id).filter(|id| open.is_empty() || seen.contains(id) || open.iter().any(|(o, ..)| o == *id)).cloned().collect()
 }
 
 /// Whether a connection still delivers: its callback asks under the feed's lock
@@ -852,7 +863,7 @@ mod backend {
         open: Vec<(String, String, Gate, sys::Connection)>,
         /// The identities of the ports already reported as unusable until a restart.
         told: Vec<String>,
-        /// The identities the last scan listed.
+        /// The identities the last scan listed that the next one does not treat as new (`settled`).
         seen: Vec<String>,
     }
 
@@ -898,7 +909,7 @@ mod backend {
                     log::info!("MIDI input: a port was added; every input is opened again so that it is heard");
                 }
             }
-            self.seen = listed.iter().map(|(id, _)| id.clone()).collect();
+            self.seen = super::settled(&self.seen, &listed, &self.open);
             self.told.retain(|t| listed.iter().any(|(id, _)| id == t));
             let mut out = Vec::with_capacity(names.len());
             for (name, port) in names.into_iter().zip(found.iter()) {
@@ -1254,6 +1265,35 @@ mod tests {
         // Nothing open: nothing to close (the first scan).
         let mut none: Vec<(String, String, Gate, ())> = Vec::new();
         assert!(!close_all_for_new(&mut none, &[], &listed, |_| true, &feed));
+    }
+
+    #[test]
+    fn a_port_that_comes_back_switched_off_still_reopens_the_others_when_switched_on() {
+        let feed = MidiFeed::default();
+        let id = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let gate = || Arc::new(AtomicBool::new(true));
+        // SYN stays open; KB was removed and is back, switched off: nothing is opened for it.
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
+        let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
+        let seen = ["syn-path".to_string()];
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, &feed));
+        let seen = settled(&seen, &listed, &open);
+        assert_eq!(seen, ["syn-path"], "KB came back while SYN's older connection stayed open");
+        // A later scan, KB still off: it stays out.
+        let seen = settled(&seen, &listed, &open);
+        assert_eq!(seen, ["syn-path"]);
+        // KB is switched on: SYN's connection is closed before KB is opened.
+        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, &feed));
+        assert!(open.is_empty());
+        // Every connection opened from here on is newer than KB: both are seen.
+        assert_eq!(settled(&seen, &listed, &open), ["syn-path", "kb-path"]);
+        // A port that appears switched off while nothing is open is seen at once: whatever opens
+        // later is newer than it.
+        let none: Vec<(String, String, Gate, ())> = Vec::new();
+        assert_eq!(settled(&[], &listed, &none), ["syn-path", "kb-path"]);
+        // An open port is seen.
+        let open = vec![("kb-path".to_string(), "KB".to_string(), gate(), ())];
+        assert_eq!(settled(&[], &listed, &open), ["kb-path"]);
     }
 
     #[test]
