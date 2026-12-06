@@ -232,11 +232,14 @@ soundcraft --demo --control 7801 &
 soundcraft-cli app --port 7801 transport.play
 soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 
-# Give Claude a DAW.
-claude mcp add soundcraft -- soundcraft-cli mcp --demo
-
-# Or keep the agent to some folders (reads and writes are separate roots).
-soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
+# MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
+# server; the client starts it as below (use the absolute path if it isn't on PATH).
+cargo install --path apps/soundcraft-cli --locked
+# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
+#   /absolute/path/to/soundcraft-cli mcp
+# Headless, the agent's files kept to two folders (reads and writes are separate roots):
+#   soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
 See [`docs/cli.md`](docs/cli.md) for the command-line tool (subcommands, exit codes, environment

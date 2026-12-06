@@ -9,20 +9,19 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP | `soundcraft-cli mcp`: the open window while the ArtCraft Launcher lets agents in, otherwise headless ([mcp.md](mcp.md)) |
+| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
+| MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
 ## The agents channel
 
-While the ArtCraft Launcher's *Settings › AI agents* switch names SoundCraft, the window serves a
-second control channel for agents (the shared Craft agents server): loopback only, on the Control
-Port of *Preferences › AI Agents*, published in the settings folder as `agent-connection.json`. Each
-connection signs in first with the challenge handshake (`auth.challenge` with a client nonce; the
-window proves it holds the token in the settings folder, then the client sends its proof with
-`auth`); requests are limited to 1 MiB. The methods are the ones below. Every request runs inside
-the agent folders (see [mcp.md](mcp.md)); `agent.folders` returns them, and `ui.agent_settings` is
-refused. `soundcraft-cli mcp` is the client; nothing else needs to speak it.
+While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
+`AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
+(loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
+token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
+agent folders; `agent.folders` returns them, and `ui.agent_settings` is refused. `soundcraft-cli
+mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 
