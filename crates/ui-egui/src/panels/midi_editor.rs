@@ -340,7 +340,8 @@ fn view_command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String
                 v.scroll = scroll;
             }
             if let Some(top) = top {
-                v.scroll = (127.0 - top.round()) * v.row_h;
+                // Clamped to the 128 rows first: far past either end, the product would overflow to infinity.
+                v.scroll = (127.0 - top.round().clamp(0.0, 127.0)) * v.row_h;
             }
             if scroll.is_some() || top.is_some() {
                 // An explicit scroll wins over centring the rows on the first draw.

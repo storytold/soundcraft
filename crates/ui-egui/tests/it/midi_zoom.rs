@@ -99,7 +99,7 @@ fn the_pencil_adds_the_note_under_the_pointer_on_a_zoomed_and_scrolled_roll() {
         note.start,
         left + visible
     );
-    let rows = i64::from((body(&ctx).height() / app.midi.view.row_h) as i32);
+    let rows = i64::from((app.midi.view.roll.y / app.midi.view.row_h) as i32);
     let pitch = i64::from(note.pitch);
     assert!(pitch <= top && pitch > top - rows, "pitch {pitch} is not on screen (top row {top})");
 }
@@ -122,6 +122,18 @@ fn view_commands_refuse_bad_numbers_and_keep_the_view() {
     app.run("edit.select", json!({"clips": [other["clip"]]})).unwrap();
     assert!(app.run("ui.midi_zoom", json!({"x": -1.0})).is_err());
     assert_eq!((app.midi.clip, app.midi.view), (shown, before), "a refused request switched clips");
+}
+
+#[test]
+fn a_top_pitch_past_either_end_scrolls_to_that_end() {
+    let (_ctx, mut app, _) = editor();
+    let bottom = app.run("ui.midi_view", json!({"scroll": 1e38})).unwrap();
+    let top = app.run("ui.midi_view", json!({"scroll": 0})).unwrap();
+    assert!(bottom["scroll"].as_f64().unwrap() > top["scroll"].as_f64().unwrap(), "the roll has rows to scroll: {bottom}");
+    for (pitch, end) in [(-1e38, &bottom), (1e38, &top)] {
+        let view = app.run("ui.midi_view", json!({"top_pitch": pitch})).unwrap();
+        assert_eq!(view["scroll"], end["scroll"], "top_pitch {pitch:e} lands on the same end as a scroll that far: {view}");
+    }
 }
 
 #[test]
@@ -180,8 +192,10 @@ fn the_focused_time_scroll_bar_moves_along_the_clip_by_keyboard() {
         h.run_steps(2);
         h.state().midi.view
     };
+    let zoomed = h.state().midi.view;
     let end = press(&mut h, Key::End);
-    assert!(end.left_tick > 0.0, "End goes to the clip's end: {end:?}");
+    let right_edge = end.left_tick + end.len_ticks as f64 / f64::from(end.x_zoom);
+    assert!(end.left_tick > zoomed.left_tick && right_edge > end.len_ticks as f64 - 1.0, "End shows the clip's end: {end:?}");
     let back = press(&mut h, Key::ArrowLeft);
     assert!(back.left_tick < end.left_tick, "Left steps back");
     let start = press(&mut h, Key::Home);
