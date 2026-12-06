@@ -133,15 +133,16 @@ impl SoundApp {
     }
 
     /// Leave Record Ready without recording: nothing is recorded and no undo step is made. Its
-    /// status line message goes with it; a later message stays. The log names the caller, so an
-    /// unexpected end can be traced.
+    /// status line message goes with it (either one: with Wait for Note on and only audio tracks
+    /// armed it says Wait for Note waits only for MIDI); a later message stays. The log names the
+    /// caller, so an unexpected end can be traced.
     #[track_caller]
     pub(crate) fn leave_record_ready(&mut self) {
         if !std::mem::take(&mut self.engine.transport.record_ready) {
             return;
         }
         log::info!("Record Ready off ({})", std::panic::Location::caller());
-        if self.ui.status == crate::localization::text(RECORD_READY) {
+        if [RECORD_READY, super::wait_note::AUDIO_ONLY].iter().any(|m| self.ui.status == crate::localization::text(m)) {
             self.ui.status.clear();
         }
     }

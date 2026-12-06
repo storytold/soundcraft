@@ -173,6 +173,18 @@ fn with_only_audio_tracks_record_does_not_wait_and_says_why() {
     click(&mut h, "transport.record_ready");
     assert_eq!(state(&mut h), (true, false, false), "Record Ready, not waiting");
     assert!(h.state().ui.status.contains("Wait for Note waits only for MIDI"), "{}", h.state().ui.status);
+    // Play starts the pass at once, and the Record Ready message goes with Record Ready. The
+    // session is saved first, so the take goes beside it, into a folder the test removes.
+    let dir = std::env::temp_dir().join(format!("soundcraft-wait-audio-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::without_device("Mic", 48_000, 1));
+    click(&mut h, "transport.play");
+    assert_eq!(state(&mut h), (false, false, true), "recording: {}", h.state().ui.status);
+    assert!(!h.state().ui.status.contains("Record Ready"), "{}", h.state().ui.status);
+    click(&mut h, "transport.stop");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A wait that ends while the transport stays in Record Ready (Wait for Note or Count Off

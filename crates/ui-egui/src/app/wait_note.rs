@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// The status line while waiting.
 const WAITING: &str = "Wait for Note: recording starts with the first MIDI event you play. Stop or Record again cancels.";
 /// Record Ready with Wait for Note on, and nothing it could wait for.
-const AUDIO_ONLY: &str =
+pub(super) const AUDIO_ONLY: &str =
     "Record Ready: Wait for Note waits only for MIDI, and no MIDI or instrument track is record-enabled. Press Play or Space to record.";
 
 impl SoundApp {
