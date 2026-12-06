@@ -48,7 +48,8 @@ const HANGUL: &[(&str, u32)] = &[
     ("/usr/share/fonts/naver-nanum/NanumGothic.ttf", 0),
 ];
 /// Georgian fallback, appended after every family so Georgian session, track and clip names draw
-/// whatever the interface language. Noto Sans Georgian first, DejaVu Sans (which covers Georgian) last.
+/// whatever the interface language. Noto Sans Georgian first, DejaVu Sans last: it draws
+/// Mkhedruli, the everyday letters, but not the Mtavruli capitals (U+1C90–U+1CBF).
 #[cfg(not(target_arch = "wasm32"))]
 const GEORGIAN: &[(&str, u32)] = &[
     ("/System/Library/Fonts/SFGeorgian.ttf", 0),
