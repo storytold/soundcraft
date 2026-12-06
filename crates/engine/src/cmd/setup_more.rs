@@ -940,6 +940,18 @@ mod tests {
         assert!(e.session().busses.is_empty());
     }
 
+    /// Nor does a track input by an output path's name make a bus; it is refused.
+    #[test]
+    fn a_track_input_cannot_make_a_bus_with_an_output_path_name() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones"})).is_err());
+        assert!(e.session().busses.is_empty());
+        e.execute("track.input", &json!({"track": "Vox", "input": "Drums"})).unwrap();
+        assert!(e.session().bus_by_name("Drums").is_some(), "any other name still makes a bus");
+    }
+
     /// Import Session Data brings a donor track's output path along, as it does its busses: a
     /// path missing here is copied, the same path here is used, and a different one, or a name
     /// the donor has no path for, is reported and left with no output, never routed silently.
