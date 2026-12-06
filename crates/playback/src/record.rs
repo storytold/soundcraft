@@ -270,7 +270,8 @@ fn start_capture<S, E: std::fmt::Display>(
         result => result,
     };
     // CPAL 0.18 may remove the output buffers before a duplex build fails. Retrying here
-    // could succeed with capture only. Let the player restore output before another attempt.
+    // could succeed with capture only. Let the player restore output; the input is tried again
+    // on Reconnect audio device.
     stream
         .and_then(|stream| {
             play(&stream)?;
