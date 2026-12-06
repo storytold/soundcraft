@@ -29,7 +29,7 @@ pub enum PreferencesPage {
     Synchronization,
     /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
     /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
-    /// decides; without it the page's Connect Agents lets agents in. Not in [`Self::ALL`]: it has
+    /// decides; without it the page's *Let AI agents use this window* lets agents in. Not in [`Self::ALL`]: it has
     /// no page shortcut.
     Agents,
 }
@@ -920,7 +920,7 @@ fn preferences_window_height(screen_height: f32) -> f32 {
 }
 
 /// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
-/// `AI-MCP` flag the page names the launcher's switch; without it, it has Connect Agents (the
+/// `AI-MCP` flag the page names the launcher's switch; without it, it has *Let AI agents use this window* (the
 /// consent), Allow Agent Control and the Control Port.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &SoundApp) -> bool {
@@ -953,7 +953,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
         // lets agents into this window, on the Control Port below (0 picks a free one).
         let mut on = connect_agents;
-        if ui.checkbox(&mut on, crate::localization::text("Connect Agents")).changed()
+        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
             && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
         {
             app.ui.status = e;

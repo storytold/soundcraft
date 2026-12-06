@@ -2,7 +2,7 @@
 //!
 //! While agents may use SoundCraft, the desktop app serves them on loopback and publishes where in
 //! its settings folder (`craft_automation::agents::AgentLink`). Who lets them in: with the suite's
-//! `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents* switch; without it *Connect Agents*
+//! `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents* switch; without it *Let AI agents use this window*
 //! on SoundCraft's *Preferences › AI Agents* ([`read_connect_agents`]). Plain `soundcraft-cli mcp`
 //! reads that file before every tool call ([`live`], over the shared `craft_control::agents::Live`),
 //! so an MCP client's configuration holds no port and no token, and the app may start, quit or

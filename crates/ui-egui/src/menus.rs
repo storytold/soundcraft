@@ -548,7 +548,10 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // token, so any local program could send it) nor the input one queued (a click on the page).
     let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
     if consent && (app.remote_request || crate::control::gesture_pending(app)) {
-        return Err("Connect Agents and Allow Agent Control let agents in; only the person can change them, in Preferences › AI Agents".into());
+        return Err(
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+                .into(),
+        );
     }
     match app.agents_mut() {
         Some(agents) => agents.command(p),

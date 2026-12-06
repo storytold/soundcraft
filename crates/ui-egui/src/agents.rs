@@ -1,7 +1,7 @@
 //! Agents in the open window: the shared agent link lets agents into this window.
 //!
 //! Who lets them in: with the suite's `AI-MCP` flag the ArtCraft Launcher's switch; without it
-//! SoundCraft's own consent, *Connect Agents* on the AI Agents page of Preferences (saved as
+//! SoundCraft's own consent, *Let AI agents use this window* on the AI Agents page of Preferences (saved as
 //! `connectAgents` beside the agent settings, off by default). The switch, the control
 //! server, its token and the connection file `soundcraft-cli mcp` finds the window by are the
 //! framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`). SoundCraft supplies its
@@ -99,7 +99,7 @@ impl Agents {
         &self.settings
     }
 
-    /// SoundCraft's own saved consent (*Connect Agents*), which counts only without the `AI-MCP`
+    /// SoundCraft's own saved consent (*Let AI agents use this window*), which counts only without the `AI-MCP`
     /// flag.
     pub fn connect_agents(&self) -> bool {
         self.connect_agents
@@ -116,7 +116,7 @@ impl Agents {
     }
 
     /// Whether agents may use SoundCraft now: with the `AI-MCP` flag the launcher's switch,
-    /// without it SoundCraft's own consent (*Connect Agents*).
+    /// without it SoundCraft's own consent (*Let AI agents use this window*).
     pub fn allowed(&self) -> bool {
         self.switch.allows(self.connect_agents)
     }
@@ -384,7 +384,7 @@ mod tests {
         assert!(!app.agents().unwrap().connect_agents() && !app.agents().unwrap().allowed(), "a request let agents in");
         // The person's own change, from the page, is taken.
         app.run(SETTINGS_COMMAND, json!({"connectAgents": true})).unwrap();
-        assert!(app.agents().unwrap().allowed(), "the person's Connect Agents was not taken");
+        assert!(app.agents().unwrap().allowed(), "the person's Let AI agents use this window was not taken");
         let _ = std::fs::remove_dir_all(dir);
     }
 

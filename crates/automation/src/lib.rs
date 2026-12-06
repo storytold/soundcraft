@@ -4,7 +4,7 @@
 //!   `session.inspect`, `ui.*`…). [`Headless`] runs an in-process engine; [`Remote`] talks to a
 //!   running app's `--control` port, or the agents channel of the open window ([`Remote::agents`]).
 //! - [`agents::Live`]: plain `soundcraft-cli mcp`. Before every call it looks for the open window
-//!   that lets agents in (its own Connect Agents setting, or the ArtCraft Launcher's switch with the suite's
+//!   that lets agents in (its own Let AI agents use this window setting, or the ArtCraft Launcher's switch with the suite's
 //!   `AI-MCP` flag), and otherwise uses a [`Headless`] engine.
 //! - [`mcp::Server`]: a Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0)
 //!   exposing SoundCraft as tools and resources.
@@ -47,12 +47,12 @@ pub struct Headless {
 }
 
 /// What a `ui.*` method answers headless.
-const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (Connect Agents on \
+const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (Let AI agents use this window on \
 Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on), then run plain \
 `soundcraft-cli mcp`";
 /// The same for plain `mcp`'s headless session, which looked for the window and found none.
 const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has none: open SoundCraft and let agents \
-in (Connect Agents on Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on), \
+in (Let AI agents use this window on Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on), \
 or start `soundcraft-cli mcp --when-closed launch`";
 
 impl Headless {

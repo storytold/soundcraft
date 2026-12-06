@@ -208,7 +208,7 @@ pub(crate) struct AppArgs {
 
 /// Serve MCP on stdin and stdout
 ///
-/// Plain `mcp` works in the open SoundCraft window while it lets agents in (Connect Agents on
+/// Plain `mcp` works in the open SoundCraft window while it lets agents in (Let AI agents use this window on
 /// Preferences › AI Agents; with the suite's AI-MCP flag, the ArtCraft Launcher's Settings › AI
 /// agents switch instead), and otherwise in an in-process engine (headless). While SoundCraft is
 /// closed and agents are let in, a call follows the choice on Preferences › AI Agents (start SoundCraft, work headless

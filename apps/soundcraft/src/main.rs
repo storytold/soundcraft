@@ -439,7 +439,7 @@ fn main() -> eframe::Result {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while agents may use SoundCraft (Connect Agents on
+            // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
             // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
             // window serves agents and publishes where. Not in a Nightly
             // session, which the launcher doesn't list, nor in a run without preferences.
