@@ -205,12 +205,18 @@ fn bundled_han() -> FontData {
     FontData::from_static(BUNDLED_HAN)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hebrew_font_data(system_fonts: bool) -> Option<Arc<FontData>> {
     if !system_fonts {
         return None;
     }
     static HEBREW_FONT: std::sync::OnceLock<Option<Arc<FontData>>> = std::sync::OnceLock::new();
     HEBREW_FONT.get_or_init(|| load(HEBREW, "sans-serif:lang=he", Some("he"), true).map(Arc::new)).clone()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hebrew_font_data(_system_fonts: bool) -> Option<Arc<FontData>> {
+    None
 }
 
 /// Appends `name` as the lowest-priority fallback of every family. Only appends, so the order the
@@ -368,6 +374,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hebrew_candidates_cover_every_desktop_platform() {
         for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
