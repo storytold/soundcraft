@@ -231,7 +231,15 @@ impl Remote {
     /// A client for the app at `target`, authenticating with [`control_token`]; it connects on the
     /// first request.
     pub fn new(target: &ControlTarget) -> Self {
-        Remote { addr: target.to_string(), control_token: control_token(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT, token: None, max_request: None }
+        Remote {
+            addr: target.to_string(),
+            control_token: control_token(),
+            conn: None,
+            next_id: 1,
+            read_timeout: READ_TIMEOUT,
+            token: None,
+            max_request: None,
+        }
     }
 
     /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
