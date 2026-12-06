@@ -13,11 +13,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
     let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
-    let describe_pre_fader = |response: &egui::Response| {
-        if pre_fader {
-            let _ = response.ctx.accesskit_node_builder(response.id, |node| node.set_description(crate::localization::text("Pre-fader")));
-        }
-    };
+    let pre_fader_description = pre_fader.then(|| crate::localization::text("Pre-fader"));
     // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
     // destination. A short track's square has no icon, so all of it is the level.
     let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
@@ -26,7 +22,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     route_resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
     });
-    describe_pre_fader(&route_resp);
+    if let Some(description) = pre_fader_description {
+        route_resp.describe_for_accessibility(description);
+    }
     let mark = Mark::Send { letter: (!compact).then_some((b'a' + slot as u8) as char), pre_fader };
     match &snd {
         Some(s) => {
@@ -44,7 +42,6 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name),
                 )
             });
-            describe_pre_fader(&level_resp);
             if shown {
                 ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
@@ -66,13 +63,18 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
             let fine_drag = if ui.ctx().os().is_mac() { "⌘-drag" } else { "Ctrl-drag" };
-            let _ = level_resp.clone().on_hover_text(crate::localized_format!(
+            let tip = crate::localized_format!(
                 "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
                 which = which,
                 name = name,
                 db = db_text(s.level_db),
                 fine_drag = fine_drag
-            ));
+            );
+            let tip = match pre_fader_description {
+                Some(description) => format!("{description}\n{tip}"),
+                None => tip,
+            };
+            let _ = level_resp.clone().on_hover_text(tip);
             level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
@@ -568,14 +570,17 @@ mod tests {
                     })
                 };
                 assert!(mark(&h).is_none());
-                assert!(h.get_by_label(level_label).accesskit_node().description().is_none());
+                let post_description = h.get_by_label(level_label).accesskit_node().description().unwrap().to_owned();
+                assert!(post_description.contains("Click for the send fader"));
+                assert!(!post_description.starts_with("Pre-fader"));
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
                 h.run_steps(3);
                 let pre_mark = mark(&h).expect("the used pre-fader send has a visible mark inside its existing control");
                 assert_eq!(pre_mark.height() < 5.0, compact);
                 assert_eq!(h.get_by_label(level_label).rect(), level);
-                assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some("Pre-fader"));
+                let expected = format!("Pre-fader\n{post_description}");
+                assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
                 if let Some(route) = route {
                     assert_eq!(h.get_by_label(route_label).rect(), route);
                     assert_eq!(h.get_by_label(route_label).accesskit_node().description().as_deref(), Some("Pre-fader"));
