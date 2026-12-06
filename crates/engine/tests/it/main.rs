@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+craft_wingman::host! {
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;
@@ -24,3 +25,4 @@ mod sysex_import;
 mod time_key_signatures;
 mod track_name_collisions;
 mod trim_to_selection;
+} // wingman:host

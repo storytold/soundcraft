@@ -11,6 +11,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+craft_wingman::host! {
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -521,3 +522,4 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
 }
+} // wingman:host

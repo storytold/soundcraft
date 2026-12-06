@@ -18,6 +18,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+craft-wingman.workspace = true
 soundcraft-engine.workspace = true
 soundcraft-automation.workspace = true
 craft-audio.workspace = true

@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+craft_wingman::host! {
 #[path = "../common.rs"]
 mod common;
 
@@ -13,3 +14,4 @@ mod man_and_completions;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod run;
 mod script_status;
+} // wingman:host

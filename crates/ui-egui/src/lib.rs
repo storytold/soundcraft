@@ -3,6 +3,8 @@
 //! The UI is a thin shell over [`soundcraft_engine::Engine`]: it draws engine state and acts by
 //! executing commands. It can be replaced without touching anything below it.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)] // wingman:macro-exports
+craft_wingman::host! {
 
 /// SoundCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
@@ -525,3 +527,4 @@ type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<sound
 
 #[cfg(test)]
 mod tests;
+} // wingman:host
