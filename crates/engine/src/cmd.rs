@@ -25,7 +25,7 @@ mod midi;
 pub use midi::note_fits_clip;
 mod mix;
 mod more_util;
-mod muz;
+craft_wingman::bind!(soundcraft_muz);
 pub use muz::MAX_MUZ_SOURCE_BYTES;
 mod options;
 mod plugin_state;

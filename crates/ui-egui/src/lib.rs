@@ -43,7 +43,7 @@ pub mod video_track;
 pub mod waveform;
 pub mod widgets;
 #[cfg(not(target_arch = "wasm32"))]
-mod wingman;
+craft_wingman::bind!(soundcraft);
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
