@@ -40,14 +40,19 @@ const MAX_QUEUED_REQUESTS: usize = MAX_CONNECTIONS;
 pub fn start(port: u16, token: Option<String>, ctx: egui::Context) -> Receiver<ControlRequest> {
     let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
     let (token, made) = match token {
-        Some(t) => (t, false),
-        None => match new_token() {
-            Ok(t) => (t, true),
-            Err(e) => {
-                log::error!("control server not started: no {CONTROL_TOKEN_VAR} and no random token: {e}");
-                return rx;
+        Some(t) if t.len() >= MIN_TOKEN_LEN => (t, false),
+        weak => {
+            if weak.is_some() {
+                log::warn!("{CONTROL_TOKEN_VAR} is shorter than {MIN_TOKEN_LEN} characters; using a random token for this launch instead");
             }
-        },
+            match new_token() {
+                Ok(t) => (t, true),
+                Err(e) => {
+                    log::error!("control server not started: no usable {CONTROL_TOKEN_VAR} and no random token: {e}");
+                    return rx;
+                }
+            }
+        }
     };
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -68,6 +73,10 @@ pub fn start(port: u16, token: Option<String>, ctx: egui::Context) -> Receiver<C
     }
     rx
 }
+
+/// Shortest configured token accepted: a shorter one could be guessed by retrying connections, so
+/// a random one (printed) is used instead.
+const MIN_TOKEN_LEN: usize = 32;
 
 /// 32 random bytes as hex, from the OS.
 fn new_token() -> Result<String, getrandom::Error> {
@@ -179,8 +188,12 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
             }
             // Control clients send one request object per line. A peer that sends anything else isn't
             // one: answer once and close, so nothing it sends after that line runs.
-            Err(e) => {
-                let _ = writeln!(out, "{}", json!({"ok": false, "error": format!("{e}; closing the connection")}));
+            Err((id, e)) => {
+                let mut r = json!({"ok": false, "error": format!("{e}; closing the connection")});
+                if !id.is_null() {
+                    r["id"] = id;
+                }
+                let _ = writeln!(out, "{r}");
                 break;
             }
         };
@@ -191,15 +204,15 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
 }
 
 /// A request line's `(id, method, params)`. The line must be a JSON object with a string `method`;
-/// otherwise the error says what it is instead.
-fn parse_request(line: &str, token: &str) -> Result<(Value, String, Value), String> {
-    let msg = serde_json::from_str::<Value>(line).map_err(|e| format!("bad JSON: {e}"))?;
-    let Some(msg) = msg.as_object() else { return Err("not a request: expected a JSON object".into()) };
+/// otherwise the error says what it is instead, with the request's `id` when it has one.
+fn parse_request(line: &str, token: &str) -> Result<(Value, String, Value), (Value, String)> {
+    let msg = serde_json::from_str::<Value>(line).map_err(|e| (Value::Null, format!("bad JSON: {e}")))?;
+    let Some(msg) = msg.as_object() else { return Err((Value::Null, "not a request: expected a JSON object".into())) };
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
     if !token_matches(msg.get("token").and_then(Value::as_str), token) {
-        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        return Err(format!("unauthorized: the request's `token` is not this app's {CONTROL_TOKEN_VAR} (id {id})"));
+        return Err((id, format!("unauthorized: the request's `token` is not this app's {CONTROL_TOKEN_VAR}")));
     }
-    let Some(method) = msg.get("method").and_then(Value::as_str) else { return Err("not a request: no string `method`".into()) };
+    let Some(method) = msg.get("method").and_then(Value::as_str) else { return Err((id, "not a request: no string `method`".into())) };
     Ok((msg.get("id").cloned().unwrap_or(Value::Null), method.to_string(), msg.get("params").cloned().unwrap_or(json!({}))))
 }
 
