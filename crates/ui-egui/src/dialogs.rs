@@ -38,6 +38,8 @@ pub enum Dialog {
     RenameClip { id: ClipId, name: String },
     RenameMarker { id: soundcraft_model::MarkerId, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
+    Unloop { clips: Vec<ClipId> },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -97,6 +99,7 @@ impl Dialogs {
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::RenameMarker { .. } => "rename_marker",
             Dialog::ClearClips { .. } => "clear_clips",
+            Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -123,6 +126,26 @@ impl Dialogs {
         #[cfg(target_arch = "wasm32")]
         {
             false
+        }
+    }
+
+    /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
+    /// session can reuse those ids for other objects.
+    pub(crate) fn session_replaced(&mut self) {
+        if matches!(
+            self.open,
+            Some(
+                Dialog::RenameTrack { .. }
+                    | Dialog::RenameClip { .. }
+                    | Dialog::RenameMarker { .. }
+                    | Dialog::ClearClips { .. }
+                    | Dialog::Unloop { .. }
+                    | Dialog::AutoRename { .. }
+                    | Dialog::Spot(_)
+                    | Dialog::Group { .. }
+            )
+        ) {
+            self.open = None;
         }
     }
 
@@ -174,6 +197,11 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
+        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
+            return false;
+        }
         self.after_save = None;
         let home = default_dir();
         let name = e.session().name.clone();
@@ -182,6 +210,7 @@ impl Dialogs {
                 let ed = &e.session().edit;
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
+            "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -342,7 +371,8 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
 
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
-    crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), crate::localization::text("Path"));
+    let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
+    crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), label);
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
     let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
@@ -444,7 +474,9 @@ fn strip_silence_form(
             mode = Some("separate");
         }
         // Enter on a focused Extract or Separate clicks that button, so Enter presses Strip only when neither was clicked.
-        if buttons(ui, "Strip", enter) && mode.is_none() {
+        // The button is its own string ("Strip Silence"), not the Channel Strip plug-in's
+        // short name "Strip", so translations can give them different words (#1610).
+        if buttons(ui, "Strip Silence", enter) && mode.is_none() {
             mode = Some("strip");
         }
         // Enter on a focused Rename… also presses Strip, so Rename… goes first.
@@ -493,6 +525,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::RenameMarker { .. } => "Rename Marker",
         Dialog::ClearClips { .. } => "Clear",
+        Dialog::Unloop { .. } => "Unloop",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(_) => "Spot",
@@ -512,8 +545,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame && ctx.input(fresh_enter) && (ctx.memory(|m| m.focused().is_none()) || ctx.text_edit_focused());
-    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
+    let esc = crate::framework::escape_pressed(ctx);
     egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
         .collapsible(false)
@@ -536,7 +569,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(crate::localization::text("Name"));
                         crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
                     });
-                    craft_ui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
                         for r in soundcraft_time::SampleRate::COMMON {
                             ui.selectable_value(sample_rate, r, format!("{r} Hz"));
                         }
@@ -552,12 +585,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
-                        craft_ui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
                             for &f in EncodeFormat::ALL {
                                 ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        craft_ui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
                             for b in ["16", "24", "32f"] {
                                 ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
                             }
@@ -605,6 +638,22 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if buttons(ui, "Remove", enter) {
                         action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                     }
+                }
+                Dialog::Unloop { clips } => {
+                    ui.set_max_width(340.0);
+                    ui.label(crate::localization::text(
+                        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
+                    ));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::localization::text("Flatten")).clicked() {
+                            action = Some(unloop_action(clips, false));
+                        }
+                        // A Flatten click in the same frame as Enter wins.
+                        if buttons(ui, "Remove", enter && action.is_none()) {
+                            action = Some(unloop_action(clips, true));
+                        }
+                    });
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
@@ -701,12 +750,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::Session { frame_rate, bit_depth } => {
-                    craft_ui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
+                    egui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
                         for r in soundcraft_time::FrameRate::ALL {
                             ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
                         }
                     });
-                    craft_ui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
+                    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
                         for b in ["16", "24", "32f"] {
                             ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
                         }
@@ -719,7 +768,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
                         let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=512)).labelled_by(count_label.id);
+                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
                     });
                     ui.horizontal(|ui| {
                         let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
@@ -906,6 +955,11 @@ fn name_field(ui: &mut egui::Ui, name: &mut String) {
         out.state.cursor.set_char_range(Some(all));
         out.state.store(ui.ctx(), out.response.id);
     }
+}
+
+/// The command the Unloop dialog runs: Remove (`remove`) or Flatten.
+fn unloop_action(clips: &[ClipId], remove: bool) -> (String, Value) {
+    ("clip.unloop".into(), json!({"clips": clips, "mode": if remove { "remove" } else { "flatten" }}))
 }
 
 /// The command the tempo-change dialog runs on OK.
@@ -1221,6 +1275,64 @@ mod tests {
         assert!(!takes_path("edit.copy"));
         assert!(d.open_for_command(&e, "file.score_setup"));
         assert!(matches!(d.open, Some(Dialog::ScoreSetup { bars_per_system: 4, .. })));
+    }
+
+    #[test]
+    fn clip_unloop_opens_unloop_and_sends_the_chosen_mode() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs::default();
+        e.execute("edit.select_none", &json!({})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"));
+        let track = e.session().track_by_name("Snare").unwrap().id;
+        let clip = e.session().track(track).unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"), "a clip that is not looped opens no dialog");
+        assert!(d.open.is_none());
+        e.execute("clip.loop", &json!({"clip": clip.0, "count": 3})).unwrap();
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(d.open_for_command(&e, "clip.unloop"));
+        assert_eq!(d.open_name(), Some("unloop"));
+        let Some(Dialog::Unloop { clips }) = d.open.take() else { panic!("Unloop… did not open the Unloop dialog") };
+        assert_eq!(clips, vec![clip]);
+        let count = |e: &Engine| e.session().track(track).map_or(0, |t| t.clips().len());
+        let before = count(&e);
+        let (cmd, params) = unloop_action(&clips, false);
+        assert_eq!(params["mode"], "flatten");
+        e.execute(&cmd, &params).unwrap();
+        assert_eq!(count(&e), before, "Flatten keeps every iteration");
+        assert!(e.session().track(track).unwrap().clips().iter().all(|c| c.loop_id.is_none()));
+        e.execute("edit.undo", &json!({})).unwrap();
+        let (cmd, params) = unloop_action(&clips, true);
+        assert_eq!(params["mode"], "remove");
+        e.execute(&cmd, &params).unwrap();
+        assert_eq!(count(&e), before - 2, "Remove keeps only the source clip");
+    }
+
+    #[test]
+    fn unloop_without_a_looped_clip_keeps_the_pending_save_action() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
+        let clip = e.session().track_by_name("Snare").unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"));
+        assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    #[test]
+    fn replacing_the_session_closes_dialogs_that_hold_its_ids() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");
+        app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none());
+        app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
+        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });
+        app.document_replaced();
+        assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }
 
     #[test]

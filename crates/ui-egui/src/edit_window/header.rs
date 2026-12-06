@@ -1,8 +1,8 @@
-use super::layout::STRIP_W;
+use super::layout::{HEADER_W, METER_W, STRIP_W, meter_channels, meter_width};
 use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, track_context_menu, view_label, view_menu};
 use super::{
-    Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
-    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
+    bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, folder/options control, automation-lane toggle,
@@ -25,7 +25,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     voice_row(app, ui, track, head);
     field_row(app, ui, track, head, head_bg);
     let md = app.meters.get(&id).copied().unwrap_or_default();
-    header_meter(ui, Rect::from_min_max(pos2(head.max.x - 8.0, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5)), &md, track.channels() >= 2);
+    let channels = meter_channels(app.engine.session(), track);
+    // Every track's meter starts where a stereo meter would; wider ones run on into the space the
+    // header widened by (`track_header_width`).
+    let x = head.min.x + HEADER_W - METER_W;
+    header_meter(ui, Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5)), &md, channels);
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -227,7 +231,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let is_master = track.kind == TrackKind::Master;
     if h >= 37.0 && !is_master {
         let (records, mixes) = (track.kind.has_playlist(), true);
-        let implied = !m.solo && app.engine.session().tracks.iter().any(|t| t.mixer.solo);
+        let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
             (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
@@ -524,8 +528,9 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     resp.on_hover_text(label)
 }
 
-/// The header's level meter: black-rimmed bars, dim where unlit, with a clip light on top.
-fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
+/// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with
+/// one), dim where unlit, with a clip light on top.
+fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(r, 0.0, Color32::BLACK);
@@ -533,20 +538,20 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
     let clip = inner.with_max_y(inner.min.y + 4.0);
     p.rect_filled(clip, 0.0, if md.clip { t.meter_red } else { t.meter_red.gamma_multiply(0.18) });
     let body = inner.with_min_y(clip.max.y + 1.0);
-    let n = if stereo { 2 } else { 1 };
-    let w = (body.width() - (n - 1) as f32) / n as f32;
+    let n = channels.clamp(1, md.level.len());
+    let w = ((body.width() - (n - 1) as f32) / n as f32).max(1.0);
     let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
     for ch in 0..n {
         let bar = Rect::from_min_size(pos2(body.min.x + ch as f32 * (w + 1.0), body.min.y), vec2(w, body.height()));
         let y = |f: f32| bar.max.y - bar.height() * f;
-        let lv = level_pos(md.level[ch]);
+        let lv = level_pos(md.level.get(ch).copied().unwrap_or(0.0));
         for (lo, hi, col) in [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)] {
             p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(hi)..=y(lo)), 0.0, col.gamma_multiply(0.18));
             if lv > lo {
                 p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(lv.min(hi))..=y(lo)), 0.0, col);
             }
         }
-        let hv = level_pos(md.hold[ch]);
+        let hv = level_pos(md.hold.get(ch).copied().unwrap_or(0.0));
         if hv > 0.01 {
             p.hline(bar.x_range(), y(hv), Stroke::new(1.0, if hv > red { t.meter_red } else { t.meter_yellow }));
         }
@@ -603,16 +608,23 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             info
         });
         let fresp = ui.interact(fader, ui.scope_id().with(("out_fader", id.0)), Sense::click());
+        let shown = app.ui.output_window == Some(id);
+        fresp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), shown, format!("Output window for {}", track.name))
+        });
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
         ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), t.text);
         let c = fader.center() + vec2(0.5, 0.0);
         ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, t.text));
         ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
+        if shown {
+            ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        }
         crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Output")), id, false);
-        if fresp.on_hover_text(crate::localization::text("Show in the Mix window")).clicked() {
-            let _ = app.run("edit.select", json!({"tracks": [id.0]}));
-            let _ = app.run("window.mix", json!({}));
+        // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
+        if fresp.on_hover_text(crate::localization::text("Output window")).clicked() {
+            crate::mix_window::toggle_output_window(app, id);
         }
     }
     if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
