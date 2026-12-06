@@ -205,6 +205,8 @@ fn place_take(
         .into_iter()
         .map(|(index, offset, clip_start, clip_len)| (index, Range::new(offset, offset.saturating_add(clip_len)), clip_start))
         .collect();
+    // Loop takes are named after the take's first file, even one that holds only pre-roll.
+    let stem = files.first().and_then(|(f, _)| f.path.file_stem()).and_then(OsStr::to_str).unwrap_or("Take").to_string();
     // A loop take stopped before the middle of its first pass keeps nothing: Pro Tools discards
     // it (Reference Guide p.800), and its file is not registered.
     let mut decoded = Vec::new();
@@ -228,7 +230,7 @@ fn place_take(
         decoded.push((file.path, file.resampled, buf, span));
     }
     if pass.is_some() {
-        let clips = place_loop_takes(s, tid, &decoded, &kept_passes, new_playlists, &mut problems);
+        let clips = place_loop_takes(s, tid, &stem, &decoded, &kept_passes, new_playlists, &mut problems);
         return (clips, problems);
     }
     let mut sources = Vec::new();
@@ -255,7 +257,7 @@ fn place_take(
 
 /// Place a loop recording's passes (`kept`: pass index, span of the take, timeline start) from the
 /// take's decoded files, as takes (Pro Tools Reference Guide p.800–801). Each pass becomes a take
-/// of its own in the Clip List, named after the take's first file and numbered in order
+/// of its own in the Clip List, named after the take's first file (`stem`) and numbered in order
 /// (`Vox_01-01`, `Vox_01-02`, …), holding that pass's audio; the take's files on disk keep all of
 /// it, pre-roll included. The last take goes on the track's active playlist, over the loop range,
 /// among the rest of the track's material, and that playlist stays active. With `new_playlists`,
@@ -264,13 +266,13 @@ fn place_take(
 fn place_loop_takes(
     s: &mut Session,
     tid: TrackId,
+    stem: &str,
     decoded: &[(PathBuf, bool, AudioBuffer, Range)],
     kept: &[(Samples, Range, Samples)],
     new_playlists: bool,
     problems: &mut Vec<String>,
 ) -> Vec<soundcraft_model::ClipId> {
     let hz = s.sample_rate.hz();
-    let stem = decoded.first().and_then(|(path, ..)| path.file_stem()).and_then(OsStr::to_str).unwrap_or("Take").to_string();
     let channels = decoded.first().map_or(0, |(_, _, buf, _)| usize::from(buf.num_channels()));
     let dir = decoded.first().and_then(|(path, ..)| path.parent());
     let mut takes = Vec::new();
@@ -645,6 +647,28 @@ mod record_tests {
         // The last 100 of an 800-sample pass are not past its midpoint: no fourth take, and the
         // take's last file still holds them.
         assert_eq!(e.session().sources.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop take whose first file holds only pre-roll: nothing is placed from that file, and
+    /// the takes are still named after the take's first file.
+    #[test]
+    fn loop_takes_are_named_after_the_takes_first_file_when_it_holds_only_preroll() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-preroll-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = dir.join("Audio Files/Vox_01.wav");
+        let files = [first.clone(), take_part(&first, 2)];
+        for (f, frames) in files.iter().zip([300, 1_250]) {
+            write_take(f, frames);
+        }
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan =
+            Recording { start: 700, pass: Some(400), punch: Some(Range::new(1_000, 1_400)), rate: 48_000, takes: vec![], new_playlists: false };
+        place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
+        assert_eq!(passes(&e, vox), [vec![("Vox_01-03".to_string(), 1_000, 400, 0)]]);
+        let takes: Vec<_> = loop_takes(&e, "Vox_01").into_iter().map(|(n, a)| (n, a.len())).collect();
+        assert_eq!(takes, [("Vox_01-01".to_string(), 400), ("Vox_01-02".to_string(), 400), ("Vox_01-03".to_string(), 400)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
