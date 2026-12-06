@@ -301,7 +301,9 @@ fn place_loop_takes(
         // The take is written beside the take's files, so the session (and its autosaves) use it in
         // place; should that fail, it is written into Audio Files on the next save instead.
         let stored = dir.and_then(|dir| write_take_audio(dir, &name, &buf).inspect_err(|err| problems.push(err.to_string())).ok());
-        let src = add_source(s, &name, buf, stored.as_deref(), FileFormat::Wav);
+        // Registered by its file name: `add_source` keeps the name's stem, which for a bare name
+        // would end at a period in the track's name (`Vox.Main_01-01` would become `Vox`).
+        let src = add_source(s, &format!("{name}.wav"), buf, stored.as_deref(), FileFormat::Wav);
         if stored.is_some()
             && let Some(x) = s.sources.last_mut()
         {
@@ -673,6 +675,23 @@ mod record_tests {
         assert_eq!(passes(&e, vox), [vec![("Vox_01-03".to_string(), 1_000, 400, 0)]]);
         let takes: Vec<_> = loop_takes(&e, "Vox_01").into_iter().map(|(n, a)| (n, a.len())).collect();
         assert_eq!(takes, [("Vox_01-01".to_string(), 400), ("Vox_01-02".to_string(), 400), ("Vox_01-03".to_string(), 400)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A track whose name holds a period keeps the whole numbered name for each take in the Clip
+    /// List, not just what comes before the period.
+    #[test]
+    fn loop_takes_keep_their_numbered_names_when_the_track_name_has_a_period() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-period-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Audio Files/Vox.Main_01.wav");
+        write_take(&path, 1_050);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox.Main", "mono", "In 1");
+        add_recording(&mut e, 1_000, vec![(vox, path)], Some(400));
+        let names: Vec<_> = e.session().sources.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Vox.Main_01-01", "Vox.Main_01-02", "Vox.Main_01-03"]);
+        assert_eq!(passes(&e, vox), [vec![("Vox.Main_01-03".to_string(), 1_000, 250, 0)]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
