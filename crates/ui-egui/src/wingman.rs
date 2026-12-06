@@ -6,7 +6,11 @@ mod studio;
 mod parity;
 
 use crate::SoundApp;
-use craft_wingman::{Host, Tool, Wingman};
+use craft_wingman::{
+    Host, Tool, Wingman,
+    arguments::{id, integer, name_arg, offset, schema, short, title},
+    dock,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -38,21 +42,16 @@ impl SoundApp {
 
 pub(crate) fn ribbon(app: &mut SoundApp, ui: &mut egui::Ui, compact: bool) -> egui::Rect {
     let band = ui.available_rect_before_wrap();
-    if !app.ui.show_wingman_pane || band.width() < 128.0 {
+    if !app.ui.show_wingman_pane {
         return band;
     }
-    let mut tile = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("wingman-ribbon")
-            .max_rect(band.shrink2(egui::vec2(2., 1.)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    let response = craft_wingman::commands::ribbon_tile(&mut tile, &mut app.wingman.open, crate::localization::text("Wingman"), compact);
+    let Some((response, remaining)) =
+        dock::trailing_tile(ui, band, &mut app.wingman.open, &mut app.wingman.chat, crate::localization::text("Wingman"), compact)
+    else {
+        return band;
+    };
     app.wingman.launcher = Some(response.id);
-    if response.clicked() && !app.wingman.open {
-        app.wingman.chat.close();
-    }
-    egui::Rect::from_min_max(band.min, egui::pos2(response.rect.left() - 6., band.bottom()))
+    remaining
 }
 
 pub(crate) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -61,50 +60,15 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         return;
     }
     let mut chat = std::mem::take(&mut app.wingman.chat);
-    let max = (ui.available_width() * 0.65).max(1.);
-    let panel = egui::Panel::right("wingman")
-        .resizable(true)
-        .default_size(330.0_f32.min(max))
-        .size_range(195.0_f32.min(max)..=max)
-        .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill).inner_margin(8))
-        .show(ui, |ui| chat.show(ui, app));
+    let fill = ui.visuals().panel_fill;
+    let closed = dock::right(ui, "wingman", 1.0, fill, app.wingman.launcher, |ui| chat.show(ui, app));
     app.wingman.chat = chat;
-    if panel.inner {
+    if closed {
         app.wingman.open = false;
-        if let Some(id) = app.wingman.launcher {
-            ui.memory_mut(|m| m.request_focus(id));
-        }
     }
 }
 
 const PAGE: usize = 40;
-
-fn schema(fields: &[(&str, Value)], required: &[&str]) -> Value {
-    let props: serde_json::Map<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-    json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
-}
-
-fn integer() -> Value {
-    json!({"type":"integer","minimum":0})
-}
-fn title() -> Value {
-    json!({"type":"string","minLength":1,"maxLength":255})
-}
-fn id(v: &Value, key: &str) -> Result<u64, String> {
-    v[key].as_u64().ok_or_else(|| format!("Expected a nonnegative integer for {key}"))
-}
-fn name_arg(v: &Value) -> Result<&str, String> {
-    v["name"].as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 255).ok_or_else(|| "Expected a name of 1–255 characters".into())
-}
-fn offset(v: &Value) -> Result<usize, String> {
-    if v.get("offset").is_none() {
-        return Ok(0);
-    }
-    usize::try_from(id(v, "offset")?).map_err(|_| "Offset out of range".into())
-}
-fn short(s: &str) -> String {
-    s.chars().take(255).collect()
-}
 
 impl Host for SoundApp {
     fn app_name(&self) -> &'static str {
