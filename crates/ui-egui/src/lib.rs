@@ -442,6 +442,9 @@ pub struct SoundApp {
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
     agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
+    /// agents in (`ui.agent_settings`).
+    remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,

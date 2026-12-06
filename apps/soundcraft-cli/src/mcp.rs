@@ -27,7 +27,7 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
     // Explicit automation roots keep every call inside them, so they imply headless: the open
     // window keeps agents to its own agent folders, not to the command's roots. Who lets agents
     // into the window (the launcher's switch with the suite's `AI-MCP` flag, SoundCraft's own
-    // Control Port without it) is read before every call (`agents::allowed_now`).
+    // Connect Agents without it) is read before every call (`agents::allowed_now`).
     let headless = args.headless || args.demo || args.connect.is_some() || roots.is_some();
     let live = if headless { None } else { soundcraft_automation::profile::config_dir() };
     Ok(Setup { connect: args.connect.clone(), demo: args.demo, roots, live })
@@ -35,7 +35,7 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
 
 /// The note `--connect` prints: it still works for one release.
 pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprecated and will be removed in a later release: \
-plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (Preferences › AI Agents › Control Port)";
+plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (Preferences › AI Agents › Connect Agents)";
 
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {

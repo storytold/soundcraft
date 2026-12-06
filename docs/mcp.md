@@ -24,11 +24,13 @@ over stdio. There are two setups.
 The agent works in the SoundCraft window you have open: it sees and changes the session you are
 working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
 
-1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, leave *Allow Agent Control* on and
-   set a *Control Port* (1 to 65535, for example 47391). The window starts serving agents at once,
-   on that loopback port only, with a token readable only by your user account, and writes where in
-   its settings folder (`agent-connection.json`). Control Port 0, the default, keeps agents out;
-   setting it back to 0 or turning Allow Agent Control off stops serving at once.
+1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, turn on *Connect Agents* (off by
+   default) and leave *Allow Agent Control* on. The window starts serving agents at once, on a
+   loopback port only (the *Control Port*; 0, the default, picks a free one), with a token readable
+   only by your user account, and writes where in its settings folder (`agent-connection.json`).
+   Turning Connect Agents or Allow Agent Control off stops serving at once. The choice is saved as
+   `connectAgents` in `agents.json`; a file from before it that names a Control Port (1 to 65535)
+   loads with Connect Agents on.
 2. Register plain `soundcraft-cli mcp`, by absolute path, with no other arguments:
 
    ```json
@@ -45,11 +47,11 @@ runs and a screenshot path go through the same checks as the automation roots
 [below](#confining-file-access), and nothing is written in SoundCraft's settings folder. An agent
 can't change the agent settings. While SoundCraft is closed, a call starts it (from beside the CLI)
 and waits for it; `soundcraft-cli mcp --when-closed headless` works without a window in the agent
-folder instead, and `--when-closed error` answers that SoundCraft isn't running. Without a Control
-Port, plain `mcp` works headless and unconfined, as it always did.
+folder instead, and `--when-closed error` answers that SoundCraft isn't running. With Connect
+Agents off, plain `mcp` works headless and unconfined, as it always did.
 
 Where the suite's `AI-MCP` flag is on, the ArtCraft Launcher's *Settings › AI agents* switch lets
-agents in instead of the Control Port, and *Preferences › AI Agents* also shows the agent folders
+agents in instead of Connect Agents, and *Preferences › AI Agents* also shows the agent folders
 and what to do while SoundCraft is closed.
 
 ### Headless, confined to folders

@@ -29,8 +29,8 @@ pub enum PreferencesPage {
     Synchronization,
     /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
     /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
-    /// decides; without it the page's Control Port lets agents in. Not in [`Self::ALL`]: it has no
-    /// page shortcut.
+    /// decides; without it the page's Connect Agents lets agents in. Not in [`Self::ALL`]: it has
+    /// no page shortcut.
     Agents,
 }
 
@@ -920,8 +920,8 @@ fn preferences_window_height(screen_height: f32) -> f32 {
 }
 
 /// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
-/// `AI-MCP` flag the page names the launcher's switch; without it, it has Allow Agent Control and
-/// the Control Port that lets agents in.
+/// `AI-MCP` flag the page names the launcher's switch; without it, it has Connect Agents (the
+/// consent), Allow Agent Control and the Control Port.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &SoundApp) -> bool {
     app.agents().is_some()
@@ -943,11 +943,24 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     const KEY: &str = "agents";
     let Some(agents) = app.agents() else { return };
     let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
+    let connect_agents = agents.connect_agents();
     ui.label(
         RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
             .color(Tokens::current().text_dim),
     );
     ui.add_space(4.0);
+    if !mcp_flag {
+        // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
+        // lets agents into this window, on the Control Port below (0 picks a free one).
+        let mut on = connect_agents;
+        if ui.checkbox(&mut on, crate::localization::text("Connect Agents")).changed()
+            && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
+        {
+            app.ui.status = e;
+            return;
+        }
+        ui.add_space(4.0);
+    }
     let mut draft = SettingsDraft::default();
     if draft.replace(&json!({ KEY: &settings })).is_err() {
         return;

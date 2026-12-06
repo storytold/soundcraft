@@ -534,15 +534,21 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
-/// `ui.agent_settings`: the agent settings of Preferences › AI Agents
-/// (`{controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`); without params,
-/// the settings and where the agents link stands.
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
+/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
+/// without params, the settings and where the agents link stands.
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
     // The agent settings choose those folders, so only the person changes them.
     if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
         return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+    }
+    // Who lets agents in is the person's own choice: never a control request (`--control` has no
+    // token, so any local program could send it) nor the input one queued (a click on the page).
+    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
+    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
+        return Err("Connect Agents and Allow Agent Control let agents in; only the person can change them, in Preferences › AI Agents".into());
     }
     match app.agents_mut() {
         Some(agents) => agents.command(p),

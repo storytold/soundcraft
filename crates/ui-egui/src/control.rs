@@ -500,7 +500,9 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
+    app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    app.remote_request = false;
     if roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = roots;
     }

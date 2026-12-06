@@ -202,15 +202,16 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
         move || ctx.request_repaint()
     });
     let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let connect_agents = dir.as_deref().is_some_and(cli::read_connect_agents);
     let save_dir = dir.clone();
-    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
-        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
         None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
     });
     let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
     let scope_dir = dir.clone();
     let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
-    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, cli::own_consent, settings, save, scope);
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
     match control_port {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -438,7 +439,7 @@ fn main() -> eframe::Result {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while agents may use SoundCraft (a Control Port on
+            // Agents in the open window: while agents may use SoundCraft (Connect Agents on
             // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
             // window serves agents and publishes where. Not in a Nightly
             // session, which the launcher doesn't list, nor in a run without preferences.

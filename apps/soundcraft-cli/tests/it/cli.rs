@@ -282,10 +282,12 @@ fn plain_mcp_follows_the_launchers_switch() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// Without the suite's `AI-MCP` flag, plain `mcp` follows SoundCraft's own consent: a Control Port
-/// set on Preferences › AI Agents lets agents into the open window, so with SoundCraft closed (set
-/// to say so) a call answers that it isn't running instead of working headless; without one, the
-/// call works headless as `mcp` always did. With the flag the Control Port alone lets nothing in.
+/// Without the suite's `AI-MCP` flag, plain `mcp` follows SoundCraft's own consent: Connect Agents
+/// on Preferences › AI Agents (`connectAgents`, off by default) lets agents into the open window,
+/// so with SoundCraft closed (set to say so) a call answers that it isn't running instead of
+/// working headless; with it off, the call works headless as `mcp` always did. A file from before
+/// the setting with a usable Control Port loads it on; an explicit choice wins. With the flag the
+/// setting alone lets nothing in.
 #[test]
 fn plain_mcp_follows_the_apps_consent_without_the_flag() {
     let base = tmpdir("consent");
@@ -295,9 +297,7 @@ fn plain_mcp_follows_the_apps_consent_without_the_flag() {
     }
     let (settings_s, launcher_s) = (settings.to_str().unwrap(), launcher.to_str().unwrap());
     let env = |flags: &'static str| [("SOUNDCRAFT_CONFIG_DIR", settings_s), ("CRAFT_FLAGS", flags), ("CRAFT_MCP_DIR", launcher_s)];
-    let save = |port: u32| {
-        std::fs::write(settings.join("agents.json"), serde_json::json!({"controlPort": port, "whenAppClosed": "error"}).to_string()).unwrap()
-    };
+    let save = |saved: Value| std::fs::write(settings.join("agents.json"), saved.to_string()).unwrap();
     let call = [("inspect_session", serde_json::json!({}))];
     let reached_for_the_window = |flags: &'static str| {
         let (success, stderr, replies) = mcp_session_with(None, &env(flags), &[], &call);
@@ -305,11 +305,15 @@ fn plain_mcp_follows_the_apps_consent_without_the_flag() {
         replies[0]["result"]["isError"] == true && text(&replies[0]).contains("isn't running")
     };
 
-    save(0);
-    assert!(!reached_for_the_window("-AI-MCP"), "no consent: headless");
-    save(47_391);
-    assert!(reached_for_the_window("-AI-MCP"), "a Control Port lets agents in without the flag");
+    save(serde_json::json!({"whenAppClosed": "error"}));
+    assert!(!reached_for_the_window("-AI-MCP"), "off by default: headless");
+    save(serde_json::json!({"connectAgents": true, "controlPort": 0, "whenAppClosed": "error"}));
+    assert!(reached_for_the_window("-AI-MCP"), "Connect Agents lets agents in without the flag, on any port");
     assert!(!reached_for_the_window("AI-MCP"), "with the flag only the launcher's switch lets agents in");
+    save(serde_json::json!({"controlPort": 47_391, "whenAppClosed": "error"}));
+    assert!(reached_for_the_window("-AI-MCP"), "a Control Port saved before the setting keeps letting agents in");
+    save(serde_json::json!({"connectAgents": false, "controlPort": 47_391, "whenAppClosed": "error"}));
+    assert!(!reached_for_the_window("-AI-MCP"), "an explicit choice wins over the saved port");
     let _ = std::fs::remove_dir_all(base);
 }
 
