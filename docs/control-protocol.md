@@ -9,7 +9,7 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP | `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`: headless, files confined to those folders ([mcp.md](mcp.md)) |
+| MCP | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 

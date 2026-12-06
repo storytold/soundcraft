@@ -6,31 +6,33 @@ agents can make music with it. The server is the `mcp` subcommand of
 
 ## Setting it up
 
-Build the CLI (the binary is `target/release/soundcraft-cli`; put it on your `PATH` or use its
-full path):
+Install the CLI, so `soundcraft-cli` is on your `PATH` (Cargo puts it in `~/.cargo/bin`):
 
 ```sh
-cargo build --release -p soundcraft-cli
+cargo install --path apps/soundcraft-cli --locked
 ```
 
-Then register it with your agent tool as a stdio MCP server, with a folder it may read and a
-folder it may write:
+Or build it with `cargo build --release -p soundcraft-cli` and use the absolute path of
+`target/release/soundcraft-cli` as the command below; a client can't find a bare name that isn't
+on its `PATH`.
 
-```sh
-soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
-```
+You don't run the server in a terminal: your agent tool's MCP client starts it and talks to it
+over stdio. Add it to the client's config, with a folder it may read and a folder it may write:
 
 ```json
 {"mcpServers": {"soundcraft": {"command": "soundcraft-cli",
   "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
+The client then starts
+`soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out`.
+
 The server runs the SoundCraft engine in its own process (no window, no audio device) and keeps
 the agent's files to those folders: every file a command opens or imports must lie inside a read
 root, every file it saves or bounces inside a write root ([below](#confining-file-access)). Add
 `--demo` to start from the demo session.
 
-Other forms:
+Other forms the client can start:
 
 ```sh
 soundcraft-cli mcp --headless         # the headless engine, files not confined
@@ -43,6 +45,8 @@ these flags may serve an open SoundCraft window instead (behind the suite's `AI-
 the root flags or `--headless` to stay on the headless engine.
 
 ## Confining file access
+
+For example, with several roots (the arguments the client starts the server with):
 
 ```sh
 soundcraft-cli mcp --automation-read-root /work/project --automation-read-root /work/shared-samples \
