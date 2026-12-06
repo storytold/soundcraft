@@ -592,13 +592,28 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     ui.painter().rect_filled(r, 0.0, t.slot_well);
     let ui = column_ui(ui, "io", r);
     let row = |y: f32, h: f32| (r.height() >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
-    if let Some(input) = row(4.0, 15.0).filter(|_| crate::mix_window::has_input_selector(track.kind)) {
+    let has_input = crate::mix_window::has_input_selector(track.kind);
+    let stacked_readouts = row(45.0, 30.0);
+    let compact_readouts = row(17.0, 28.0);
+    // Small tracks fit both routes above the readouts if the selectors share one row.
+    let (input, output) = match row(1.0, 15.0) {
+        Some(routes) if stacked_readouts.is_none() && compact_readouts.is_some() => {
+            if has_input {
+                let split = routes.center().x - 4.0;
+                (Some(routes.with_max_x(split - 1.0)), Some(routes.with_min_x(split + 1.0)))
+            } else {
+                (None, Some(routes))
+            }
+        }
+        _ => (row(4.0, 15.0).filter(|_| has_input), row(21.0, 17.0)),
+    };
+    if let Some(input) = input {
         let input_name = crate::mix_window::input_name(app, track);
         let name = crate::localized_format!("Input for {}", track.name);
         let resp = header_selector(&ui, input, ui.scope_id().with(("in", id.0)), &input_name, t.text, true, &name);
         crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Input")), id, true);
     }
-    if let Some(out) = row(21.0, 17.0) {
+    if let Some(out) = output {
         let (sel, fader) = (out.with_max_x(out.max.x - 11.0), out.with_min_x(out.max.x - 11.0));
         let resp = ui.interact(sel, ui.scope_id().with(("out", id.0)), Sense::click());
         let output_name = crate::mix_window::route_name(app, &track.mixer.output);
@@ -627,7 +642,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             crate::mix_window::toggle_output_window(app, id);
         }
     }
-    if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
+    if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
