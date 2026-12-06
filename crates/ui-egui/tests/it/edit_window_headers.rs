@@ -231,7 +231,8 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
         click(&mut h, window.center());
         assert_eq!(h.state().ui.output_window, Some(id));
         assert_eq!(h.state().ui.window, MainWindow::Edit);
-        assert!(h.query_by_label("no output").is_none());
+        assert!(h.query_by_label("Kick output level").is_some());
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "no output").is_none());
     }
 }
 
