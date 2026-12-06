@@ -175,6 +175,48 @@ fn with_only_audio_tracks_record_does_not_wait_and_says_why() {
     assert!(h.state().ui.status.contains("Wait for Note waits only for MIDI"), "{}", h.state().ui.status);
 }
 
+/// A wait that ends while the transport stays in Record Ready (Wait for Note or Count Off
+/// switched, or the last MIDI track disarmed) gives the status line back to Record Ready's
+/// message, never a blank one; with Wait for Note still on and only audio tracks armed, the
+/// message says it waits only for MIDI.
+#[test]
+fn a_wait_that_ends_while_still_armed_says_record_ready_again() {
+    const READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
+    let ends: [(&str, fn(&mut Harness<'_, SoundApp>, u64)); 3] = [
+        ("Wait for Note off", |h, _| {
+            h.state_mut().run("options.wait_for_note", json!({"value": false})).unwrap();
+        }),
+        ("Count Off on", |h, _| {
+            h.state_mut().run("options.countoff", json!({"value": true})).unwrap();
+        }),
+        ("the MIDI track disarmed", |h, synth| {
+            h.state_mut().run("mix.record_arm", json!({"tracks": [synth], "value": false})).unwrap();
+        }),
+    ];
+    for (what, end) in ends {
+        let (mut h, synth) = armed();
+        let vox = h.state_mut().run("track.new", json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        h.state_mut().run("mix.record_arm", json!({"tracks": [vox], "value": true})).unwrap();
+        h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+        h.run_steps(2);
+        click(&mut h, "transport.record_ready");
+        assert_eq!(state(&mut h), (true, true, false), "{what}: waiting");
+        end(&mut h, synth);
+        h.run_steps(3);
+        assert_eq!(state(&mut h), (true, false, false), "{what}: still Record Ready, not waiting");
+        let status = h.state().ui.status.clone();
+        if wait_for_note(&h) {
+            assert!(status.contains("Wait for Note waits only for MIDI"), "{what}: {status}");
+        } else {
+            assert_eq!(status, READY, "{what}");
+        }
+        // Wait for Note switched off after that: plain Record Ready again.
+        h.state_mut().run("options.wait_for_note", json!({"value": false})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.status, READY, "{what}, then Wait for Note off");
+    }
+}
+
 #[test]
 fn no_device_to_wait_for_says_so_and_a_device_unplugged_while_waiting_cancels_the_wait() {
     let (mut h, synth) = armed();

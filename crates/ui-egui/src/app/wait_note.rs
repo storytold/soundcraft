@@ -56,12 +56,22 @@ impl SoundApp {
                 if let Some(feed) = &feed {
                     feed.stop_waiting();
                 }
+                // The wait ended (the pass started, Stop, Record again, Wait for Note or the last
+                // MIDI track switched off): its message goes, and Record Ready's comes back while
+                // the transport is still armed.
                 if self.ui.status == crate::localization::text(WAITING) {
-                    self.ui.status.clear();
+                    self.ui.status =
+                        if self.record_ready() { crate::localization::text(super::playback::RECORD_READY).into() } else { String::new() };
                 }
             }
-            if self.record_ready() && self.wait_for_note() && self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
-                self.ui.status = crate::localization::text(AUDIO_ONLY).into();
+            // Still armed: say whether Wait for Note waits, as the pass will start.
+            if self.record_ready() {
+                let (ready, audio_only) = (crate::localization::text(super::playback::RECORD_READY), crate::localization::text(AUDIO_ONLY));
+                if self.wait_for_note() && self.ui.status == ready {
+                    self.ui.status = audio_only.into();
+                } else if !self.wait_for_note() && self.ui.status == audio_only {
+                    self.ui.status = ready.into();
+                }
             }
             return;
         }
