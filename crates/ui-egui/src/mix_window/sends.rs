@@ -530,6 +530,7 @@ mod tests {
     fn pre_fader_send_marker_preserves_mute_and_targets_in_mix_and_edit() {
         use crate::{MainWindow, theme::ThemeMode};
         use egui::{Event, PointerButton, Shape};
+        use egui_kittest::kittest::NodeT;
 
         let _palette = crate::theme::lock_test_palette();
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
