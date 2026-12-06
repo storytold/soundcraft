@@ -1107,6 +1107,13 @@ fn the_overlap_closure_looks_at_each_path_once() {
     let mut paths = vec![1];
     crate::Overlaps::default().close(2, range, &mut paths);
     assert_eq!(paths, [1], "touching is not sharing");
+    // An empty range inside a longer one shares no channel with it either way.
+    let range = |i: usize| [Some(0..4), Some(2..2)][i].clone();
+    for start in [0, 1] {
+        let mut paths = vec![start];
+        crate::Overlaps::default().close(2, range, &mut paths);
+        assert_eq!(paths, [start], "an empty range links none");
+    }
 }
 
 /// A track routed to a path that shares a physical channel with an aux-fed path waits for the aux
