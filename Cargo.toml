@@ -119,8 +119,11 @@ debug = false
 opt-level = 0
 debug = "line-tables-only"
 
-# Keep hot DSP code at opt-level = 1 so audio processing tests stay fast.
+# Keep hot DSP and realtime mix code at opt-level = 1 so audio processing tests stay fast.
 [profile.dev.package.soundcraft-dsp]
+opt-level = 1
+
+[profile.dev.package.soundcraft-mix]
 opt-level = 1
 
 # symphonia's FLAC decoder overflows an i32 add on 32-bit LPC FLAC; the wrapped value is correct
