@@ -232,10 +232,8 @@ soundcraft --demo --control 7801 &
 soundcraft-cli app --port 7801 transport.play
 soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 
-# Give Claude a DAW.
-claude mcp add soundcraft -- soundcraft-cli mcp --demo
-
-# Or keep the agent to some folders (reads and writes are separate roots).
+# MCP: register this with your agent tool as a stdio server; the agent's files stay in
+# the two folders (reads and writes are separate roots).
 soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
