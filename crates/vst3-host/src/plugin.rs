@@ -259,6 +259,11 @@ impl Plugin for Vst3Plugin {
         }
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        // `processMode`, set up by the next `prepare`.
+        self.inst.set_offline(offline);
+    }
+
     fn reset(&mut self) {
         // Keep pending releases and release whatever is still held, so the processor's voices stop
         // on the next block instead of sounding on while the host forgets them.
@@ -352,6 +357,15 @@ impl Plugin for Vst3Plugin {
 
     fn latency(&self) -> usize {
         self.latency
+    }
+
+    fn idle(&mut self) {
+        // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
+        // send from a timer of their own, long after they started using it (LSP): ask instead.
+        if self.inst.is_active() {
+            self.inst.host().latency_changed.store(false, Ordering::Relaxed);
+            self.latency = self.inst.latency() as usize;
+        }
     }
 
     fn set_transport(&mut self, transport: &Transport) {
