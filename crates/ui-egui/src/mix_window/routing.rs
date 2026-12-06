@@ -36,6 +36,12 @@ fn midi_input_devices(app: &SoundApp, current: Option<&str>) -> Vec<(String, boo
     devices
 }
 
+/// Whether the MIDI input menu says no device was found: nothing is listed but the MIDI Keyboard
+/// window, and the window is closed. While it is open it is a connected device (#1752).
+fn no_device_found(devices: &[(String, bool)]) -> bool {
+    devices.iter().all(|(n, open)| n == crate::panels::windows::KEYBOARD_PORT && !open)
+}
+
 /// The MIDI input menu of a MIDI or instrument track: a device (or all) and a channel (or all).
 pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let Some(route) = app.engine.session().track(id).map(|t| t.mixer.input.clone()) else { return };
@@ -53,8 +59,7 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             pick = Some((Some(name.clone()), channel));
         }
     }
-    // The MIDI Keyboard window alone is no device found.
-    if devices.iter().all(|(n, _)| n == crate::panels::windows::KEYBOARD_PORT) {
+    if no_device_found(&devices) {
         ui.weak(crate::localization::text("No MIDI input device found"));
     }
     ui.separator();
@@ -203,6 +208,20 @@ mod midi_input_tests {
         assert_eq!(midi_input_devices(&app, None), vec![("MIDI Keyboard".to_string(), false)]);
         app.ui.show_midi_keyboard = true;
         assert_eq!(midi_input_devices(&app, Some("Keys")), vec![("MIDI Keyboard".to_string(), true), ("Keys".to_string(), false)]);
+    }
+
+    /// With no hardware, the open MIDI Keyboard window is listed as connected, so the menu does
+    /// not also say that no device was found; with the window closed it does.
+    #[test]
+    fn the_open_midi_keyboard_window_is_a_device_found() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(no_device_found(&midi_input_devices(&app, None)), "no MIDI system");
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
+        assert!(no_device_found(&midi_input_devices(&app, None)), "the window is closed");
+        app.ui.show_midi_keyboard = true;
+        assert!(!no_device_found(&midi_input_devices(&app, None)), "the open window is listed as connected");
+        app.ui.show_midi_keyboard = false;
+        assert!(!no_device_found(&midi_input_devices(&app, Some("Keys"))), "an unplugged device the track listens to is listed");
     }
 }
 
