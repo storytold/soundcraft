@@ -83,6 +83,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -158,6 +159,7 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.unloop",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -254,6 +256,14 @@ pub fn tree() -> Vec<MenuNode> {
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
+    }
+    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+    // recorded silence, so it sits right under Strip Silence.
+    if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
+        let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
+        edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
@@ -524,6 +534,27 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents
+/// (`{controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`); without params,
+/// the settings and where the agents link stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
+    // The agent settings choose those folders, so only the person changes them.
+    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+    }
+    match app.agents_mut() {
+        Some(agents) => agents.command(p),
+        None => Err("this window doesn't take agents: the ArtCraft Launcher lets agents into a Stable SoundCraft window".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
+    Err("agents work in the desktop app, not in the browser".into())
+}
+
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
@@ -616,6 +647,9 @@ fn wants_dialog(id: &str) -> bool {
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
+    }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
     }

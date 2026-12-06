@@ -783,9 +783,20 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Start to Insertion" => "Do início até o ponto de inserção",
         "Step Input..." => "Entrada passo a passo...",
         "Stretch..." => "Alongar...",
+        "Room Tone" => "Som ambiente",
+        "Set Room Tone" => "Definir som ambiente",
+        "Fill Gaps with Room Tone" => "Preencher lacunas com som ambiente",
+        "Clear Room Tone" => "Limpar som ambiente",
         "Strip Silence" => "Remover silêncio",
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
+        "AI Agents" => "Agentes de IA",
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
+        }
+        "Browse… isn't available on this page yet: type the folder's path." => {
+            "Procurar… ainda não está disponível nesta página: digite o caminho da pasta."
+        }
         "System Usage" => "Uso do sistema",
         "TCE Edit to Timeline Selection" => "Edição TCE para seleção da linha do tempo",
         "Tab to Transient" => "Tabulação até o transiente",
@@ -2072,8 +2083,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} canais",
         "{b}-bit" => "{b} bits",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}s",
@@ -2089,6 +2100,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " {n} dos arquivos são usados por {users}",
         " The file stays on disk." => " O arquivo permanece no disco.",
         " The files stay on disk." => " Os arquivos permanecem no disco.",
+        "Unloop" => "Desativar loop",
+        "Flatten" => "Consolidar",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "Remover exclui as iterações do loop e mantém o clipe de origem. Consolidar mantém cada iteração do loop como um clipe próprio."
+        }
         _ => return error_translation(source),
     })
 }
@@ -2117,6 +2133,7 @@ error_templates! {
     "internal error in `{c}`: {why}" => "erro interno em `{c}`: {why}",
     "stop recording first" => "pare a gravação primeiro",
     "journal entry cap" => "limite de entradas do diário atingido",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "O arquivo MIDI excede um dos limites: {events} eventos, {tracks} pistas ou {bytes} bytes de dados SysEx",
     "MIDI file: more than {n} meter changes" => "arquivo MIDI: mais de {n} mudanças de compasso",
     "MIDI file: more than {n} tempo changes" => "arquivo MIDI: mais de {n} mudanças de andamento",
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",
