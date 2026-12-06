@@ -436,7 +436,7 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
-    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    /// Agents in the open window through the shared agent link ([`agents::Agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     agents: Option<agents::Agents>,
     /// The folders of the agent whose queued input is still being applied: what that input runs is

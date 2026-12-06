@@ -24,7 +24,7 @@ const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while the ArtCraft Launcher's Settings › AI agents switch lets agents in). `agent_folders` says where files may be opened and saved.";
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: a Control Port on Preferences › AI Agents, or the ArtCraft Launcher's Settings › AI agents switch where it is on). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,

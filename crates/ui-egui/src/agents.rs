@@ -1,12 +1,15 @@
-//! Agents in the open window: the ArtCraft Launcher's switch lets agents into this window.
+//! Agents in the open window: the shared agent link lets agents into this window.
 //!
-//! The switch, the control server, its token and the connection file `soundcraft-cli mcp` finds
-//! the window by are the framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`).
-//! SoundCraft supplies its agent settings (saved by the desktop app, [`SETTINGS_COMMAND`]), runs
-//! the requests that arrive through its own control methods ([`crate::control`]), and keeps them
-//! inside the agent folders: the folders set on the AI Agents page of Preferences, or
-//! `Documents/ArtCraft/Agents/SoundCraft` for an empty one ([`AgentScope`], made by the desktop
-//! app with the same folder checks a headless agent session runs under).
+//! Who lets them in: with the suite's `AI-MCP` flag the ArtCraft Launcher's switch; without it
+//! SoundCraft's own consent, a Control Port set on the AI Agents page of Preferences (the rule is
+//! `soundcraft_automation::agents::own_consent`, given to [`Agents::new`]). The switch, the control
+//! server, its token and the connection file `soundcraft-cli mcp` finds the window by are the
+//! framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`). SoundCraft supplies its
+//! agent settings (saved by the desktop app, [`SETTINGS_COMMAND`]), runs the requests that arrive
+//! through its own control methods ([`crate::control`]), and keeps them inside the agent folders:
+//! the folders set on the AI Agents page of Preferences, or `Documents/ArtCraft/Agents/SoundCraft`
+//! for an empty one ([`AgentScope`], made by the desktop app with the same folder checks a
+//! headless agent session runs under).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +30,8 @@ pub const SETTINGS_COMMAND: &str = "ui.agent_settings";
 pub type SaveFn = Box<dyn Fn(&AgentSettings) -> Result<(), String>>;
 /// The scope agent requests run in for these folders; `Err` when they can't be used.
 pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, RootError>>;
+/// SoundCraft's own consent in these settings, which counts only without the `AI-MCP` flag.
+pub type ConsentFn = fn(&AgentSettings) -> bool;
 
 /// The agents link of the open window.
 pub struct Agents {
@@ -35,6 +40,7 @@ pub struct Agents {
     /// The status shown while the launch options manage the control channel.
     launch: AgentLinkStatus,
     switch: AgentSwitch,
+    consent: ConsentFn,
     settings: AgentSettings,
     save: SaveFn,
     scope_for: ScopeFn,
@@ -46,14 +52,24 @@ pub struct Agents {
 
 impl Agents {
     /// The link for the window, keeping its token and connection file in `settings_dir`, naming
-    /// `app` (the version string) in the connection file, following `switch` with the saved
-    /// `settings`; `save` stores the settings when the AI Agents page changes them, `scope_for`
-    /// makes what agent requests may do with the agent folders.
-    pub fn new(settings_dir: Option<PathBuf>, app: String, switch: AgentSwitch, settings: AgentSettings, save: SaveFn, scope_for: ScopeFn) -> Self {
+    /// `app` (the version string) in the connection file, following `switch` (with the `AI-MCP`
+    /// flag) or SoundCraft's own `consent` (without it) with the saved `settings`; `save` stores
+    /// the settings when the AI Agents page changes them, `scope_for` makes what agent requests may
+    /// do with the agent folders.
+    pub fn new(
+        settings_dir: Option<PathBuf>,
+        app: String,
+        switch: AgentSwitch,
+        consent: ConsentFn,
+        settings: AgentSettings,
+        save: SaveFn,
+        scope_for: ScopeFn,
+    ) -> Self {
         Self {
             link: Some(AgentLink::new(settings_dir, app)),
             launch: AgentLinkStatus::default(),
             switch,
+            consent,
             settings,
             save,
             scope_for,
@@ -93,10 +109,10 @@ impl Agents {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use SoundCraft now.
+    /// Whether agents may use SoundCraft now: with the `AI-MCP` flag the launcher's switch,
+    /// without it SoundCraft's own consent in the saved settings.
     pub fn allowed(&self) -> bool {
-        // SoundCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+        self.switch.allows((self.consent)(&self.settings))
     }
 
     /// Saves `settings` and applies them on the next [`Self::sync`].
@@ -146,14 +162,17 @@ impl Agents {
     }
 
     /// `ui.agent_settings`: without params, the settings and where the link stands; with params,
-    /// saves those settings (`controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`).
+    /// saves those settings (`allowAgentControl`, `controlPort`, `readRoot`, `writeRoot`,
+    /// `whenAppClosed`).
     pub fn command(&mut self, params: &Value) -> Result<Value, String> {
         let given = params.as_object().filter(|p| !p.is_empty());
         if let Some(given) = given {
             let mut next = serde_json::to_value(&self.settings).map_err(|e| e.to_string())?;
             for (key, value) in given {
-                if !matches!(key.as_str(), "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed") {
-                    return Err(format!("`{SETTINGS_COMMAND}`: unknown setting `{key}` (controlPort, readRoot, writeRoot, whenAppClosed)"));
+                if !matches!(key.as_str(), "allowAgentControl" | "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed") {
+                    return Err(format!(
+                        "`{SETTINGS_COMMAND}`: unknown setting `{key}` (allowAgentControl, controlPort, readRoot, writeRoot, whenAppClosed)"
+                    ));
                 }
                 next[key] = value.clone();
             }
@@ -189,10 +208,15 @@ mod tests {
         Ok(AgentScope { roots: AutomationRoots::none(), folders: json!({}) })
     }
 
+    /// The consent rule `soundcraft_automation::agents::own_consent` gives the desktop app.
+    fn control_port_set(settings: &AgentSettings) -> bool {
+        settings.control_port != 0
+    }
+
     fn agents(dir: &Path, switch: AgentSwitch, scope_for: ScopeFn) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, settings, Box::new(|_| Ok(())), scope_for)
+        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, control_port_set, settings, Box::new(|_| Ok(())), scope_for)
             .with_default_folder(Some(dir.join("Agents")))
     }
 

@@ -28,8 +28,9 @@ pub enum PreferencesPage {
     Collaboration,
     Synchronization,
     /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
-    /// this window takes agents and the suite's `AI-MCP` flag is on (the ArtCraft Launcher's switch
-    /// decides; the page has no switch of its own). Not in [`Self::ALL`]: it has no page shortcut.
+    /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
+    /// decides; without it the page's Control Port lets agents in. Not in [`Self::ALL`]: it has no
+    /// page shortcut.
     Agents,
 }
 
@@ -918,11 +919,12 @@ fn preferences_window_height(screen_height: f32) -> f32 {
     (screen_height - PREFERENCES_SCREEN_MARGIN).clamp(PREFERENCES_MIN_HEIGHT, PREFERENCES_WINDOW_HEIGHT)
 }
 
-/// Whether Preferences lists the AI Agents page: this window takes agents and the suite's `AI-MCP`
-/// flag is on.
+/// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
+/// `AI-MCP` flag the page names the launcher's switch; without it, it has Allow Agent Control and
+/// the Control Port that lets agents in.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &SoundApp) -> bool {
-    app.agents().is_some_and(crate::agents::Agents::mcp_flag)
+    app.agents().is_some()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -940,7 +942,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     use craft_ui::patterns::preferences::SettingsDraft;
     const KEY: &str = "agents";
     let Some(agents) = app.agents() else { return };
-    let (settings, status) = (agents.settings().clone(), agents.status().clone());
+    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
     ui.label(
         RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
             .color(Tokens::current().text_dim),
@@ -950,7 +952,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     if draft.replace(&json!({ KEY: &settings })).is_err() {
         return;
     }
-    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
         app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
@@ -959,8 +961,13 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         return;
     }
     let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
-    let params =
-        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed});
+    let params = json!({
+        "allowAgentControl": next.allow_agent_control,
+        "controlPort": next.control_port,
+        "readRoot": next.read_root,
+        "writeRoot": next.write_root,
+        "whenAppClosed": next.when_app_closed,
+    });
     if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
         app.ui.status = e;
     }

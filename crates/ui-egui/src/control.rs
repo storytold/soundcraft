@@ -13,7 +13,7 @@
 //! - `app.quit`
 //! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //!
-//! An agent's request (through the ArtCraft Launcher's switch, `crate::agents`) runs inside its
+//! An agent's request (through the shared agent link, `crate::agents`) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
 //! has applied it. A screenshot path is checked before the capture, which writes it later.
@@ -35,7 +35,7 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
-    /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
+    /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
 }

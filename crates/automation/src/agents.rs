@@ -1,16 +1,17 @@
-//! Agents in the open window: SoundCraft's side of the ArtCraft Launcher's switch.
+//! Agents in the open window: SoundCraft's side of the shared agent link.
 //!
-//! While the launcher's *Settings › AI agents* switch names SoundCraft (behind the suite's
-//! `AI-MCP` flag), the desktop app serves agents on loopback and publishes where in its settings
-//! folder (`craft_automation::agents::AgentLink`). Plain `soundcraft-cli mcp` reads that file
-//! before every tool call ([`live`], over the shared `craft_control::agents::Live`), so an MCP
-//! client's configuration holds no port and no token, and the app may start, quit or move to
-//! another port while the client stays connected. Adding SoundCraft to MCP clients is the
-//! launcher's job (one entry for every Craft app); SoundCraft writes no client configuration.
+//! While agents may use SoundCraft, the desktop app serves them on loopback and publishes where in
+//! its settings folder (`craft_automation::agents::AgentLink`). Who lets them in: with the suite's
+//! `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents* switch; without it a Control Port
+//! set on SoundCraft's *Preferences › AI Agents* ([`own_consent`]). Plain `soundcraft-cli mcp`
+//! reads that file before every tool call ([`live`], over the shared `craft_control::agents::Live`),
+//! so an MCP client's configuration holds no port and no token, and the app may start, quit or
+//! move to another port while the client stays connected. SoundCraft writes no MCP client
+//! configuration; the launcher adds it to clients, or the person registers `soundcraft-cli mcp`.
 //!
-//! What is SoundCraft's here: its launcher id, its agent settings file ([`SETTINGS_FILE`], which
-//! the app writes and the CLI reads), the folders a session is confined to ([`roots_for`]) and
-//! the `agent_folders` answer ([`folders_answer`]).
+//! What is SoundCraft's here: its launcher id, its consent, its agent settings file
+//! ([`SETTINGS_FILE`], which the app writes and the CLI reads), the folders a session is confined
+//! to ([`roots_for`]) and the `agent_folders` answer ([`folders_answer`]).
 
 use std::cell::{RefCell, RefMut};
 use std::io::Read;
@@ -80,11 +81,24 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings) -> Result<(), String
     })
 }
 
-/// Whether the person lets agents use SoundCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch. SoundCraft had no agent consent of its own before the switch, so without
-/// the flag agents get a session without a window, as `mcp` always gave them.
-pub fn allowed_now() -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+/// SoundCraft's own consent, which counts only without the suite's `AI-MCP` flag: a Control Port
+/// set on *Preferences › AI Agents* (1 to 65535) lets agents into the open window, as a saved
+/// Control Port does in PhotoCraft. Off by default (port 0); Allow Agent Control off still refuses.
+pub fn own_consent(settings: &AgentSettings) -> bool {
+    (1..=u32::from(u16::MAX)).contains(&settings.control_port)
+}
+
+/// Whether agents may use SoundCraft with these `settings`: with the suite's `AI-MCP` flag
+/// (`mcp_flag`) only the ArtCraft Launcher's switch (`launcher`) decides; without it SoundCraft's
+/// own consent ([`own_consent`]).
+pub fn allowed(mcp_flag: bool, launcher: bool, settings: &AgentSettings) -> bool {
+    shared::agents_allowed(mcp_flag, launcher, own_consent(settings))
+}
+
+/// Whether the person lets agents use SoundCraft now ([`allowed`] with the flag and the
+/// launcher's switch as they are now).
+pub fn allowed_now(settings: &AgentSettings) -> bool {
+    allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), settings)
 }
 
 /// What a session with these folders may read and write: the read folder, and the write folder,
@@ -163,8 +177,8 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether agents may use the app now ([`allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Whether agents may use the app now with its saved settings ([`allowed_now`]); tests replace it.
+    pub allowed: fn(&AgentSettings) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
@@ -203,7 +217,10 @@ pub struct Live {
 pub fn live(cfg: LiveConfig) -> Live {
     let LiveConfig { config_dir, when_closed, read_roots, write_root, command_roots, launch, launch_timeout, allowed, default_folder, headless } =
         cfg;
-    let consent = move |dir: &Path| Consent::new(allowed(), read_settings(dir));
+    let consent = move |dir: &Path| {
+        let settings = read_settings(dir);
+        Consent::new(allowed(&settings), settings)
+    };
     let connect = |w: &shared::Window| -> Result<Shared, String> {
         // Signs in now, so a listener that can't prove it holds the token is never used.
         let remote = Remote::agents(w.port, w.token.clone()).map_err(|e| e.to_string())?;
@@ -221,12 +238,16 @@ pub fn live(cfg: LiveConfig) -> Live {
             Some(roots) => Some(roots.clone()),
             None => AutomationRoots::new(&read, &write).map_err(|e| e.to_string())?,
         };
+        let let_in = || {
+            let settings = read_settings(&settings_dir);
+            allowed(&settings) && settings.allow_agent_control
+        };
         let roots = match opened {
             Some(roots) => Some(roots),
             // No folder at all. With agents let in, that is an agent folder that couldn't be made:
             // nothing may be opened or saved. Only with agents not let in does the session keep
             // `mcp`'s old unconfined behaviour without automation roots.
-            None if allowed() && read_settings(&settings_dir).allow_agent_control => Some(AutomationRoots::none()),
+            None if let_in() => Some(AutomationRoots::none()),
             None => None,
         };
         let roots = roots.map(|roots| guarded(roots, Some(&settings_dir)));
@@ -272,7 +293,7 @@ impl Backend for Live {
         match self.live.current() {
             Some(Route::Window(w)) => lock(&w).describe(),
             Some(Route::Headless(h)) => lock(&h).describe(),
-            None => format!("the open {APP_NAME} window while the ArtCraft Launcher's switch lets agents in, otherwise headless"),
+            None => format!("the open {APP_NAME} window while it lets agents in, otherwise headless"),
         }
     }
 }

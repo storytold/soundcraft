@@ -103,16 +103,16 @@ fn a_request_too_large_for_the_agents_channel_is_not_sent() {
     assert!(seen.try_recv().is_err(), "the oversized request went out");
 }
 
-fn yes() -> bool {
+fn yes(_: &AgentSettings) -> bool {
     true
 }
 
-fn no() -> bool {
+fn no(_: &AgentSettings) -> bool {
     false
 }
 
 /// The live backend for the settings folder `dir`, with the switch `allowed`.
-fn live(dir: &Path, allowed: fn() -> bool, default: Option<PathBuf>) -> Server<agents::Live> {
+fn live(dir: &Path, allowed: fn(&AgentSettings) -> bool, default: Option<PathBuf>) -> Server<agents::Live> {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), Box::new(|| Ok(Headless::new(Engine::default()))));
     cfg.allowed = allowed;
     cfg.default_folder = default;

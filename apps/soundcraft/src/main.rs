@@ -187,7 +187,8 @@ fn services() -> Services {
     }
 }
 
-/// The window's agents link: the ArtCraft Launcher's switch, the agent settings saved in the
+/// The window's agents link: the ArtCraft Launcher's switch (with the suite's `AI-MCP` flag) or
+/// SoundCraft's own consent (without it), the agent settings saved in the
 /// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
 /// in. With `--control` the launch options manage the control channel for the whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
@@ -209,7 +210,7 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
     let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
     let scope_dir = dir.clone();
     let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
-    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, settings, save, scope);
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, cli::own_consent, settings, save, scope);
     match control_port {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -437,8 +438,9 @@ fn main() -> eframe::Result {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
-            // names SoundCraft, the window serves agents and publishes where. Not in a Nightly
+            // Agents in the open window: while agents may use SoundCraft (a Control Port on
+            // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
+            // window serves agents and publishes where. Not in a Nightly
             // session, which the launcher doesn't list, nor in a run without preferences.
             if !launch_profile::current().is_nightly() && env.prefs_enabled() {
                 app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
