@@ -483,9 +483,13 @@ fn check_own_private_folder(dir: &Path) -> std::io::Result<()> {
     if meta.mode() & 0o077 != 0 {
         return refuse("it exists and is open to other accounts");
     }
-    // This account's id, from a file it creates (std has no direct call for it).
-    let probe = dir.parent().unwrap_or(dir).join(format!(".soundcraft-owner-{}", std::process::id()));
-    let own = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).and_then(|f| f.metadata());
+    // This account's id, from a file it creates (std has no direct call for it). Made inside the
+    // folder, which only its owner can write, under a name no one can guess, so no other account can
+    // hold the name to make this fail; removed only once this call has made it.
+    use std::hash::{BuildHasher, Hasher};
+    let tag = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let probe = dir.join(format!(".soundcraft-owner-{}-{tag:016x}", std::process::id()));
+    let own = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)?.metadata();
     let _ = std::fs::remove_file(&probe);
     if own?.uid() != meta.uid() {
         return refuse("it exists and belongs to another account");
