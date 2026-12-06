@@ -16,13 +16,19 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     .clear();
 }
 
-/// The demo session with a new four-bar MIDI clip on Keys open in the MIDI Editor, laid out.
-fn editor() -> (egui::Context, SoundApp, ClipId) {
+/// The demo session with a new four-bar MIDI clip on Keys selected for the MIDI Editor, not drawn yet.
+fn undrawn_editor() -> (SoundApp, ClipId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let created = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 384_000})).unwrap();
     let clip = ClipId(created["clip"].as_u64().unwrap());
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    (app, clip)
+}
+
+/// The demo session with a new four-bar MIDI clip on Keys open in the MIDI Editor, laid out.
+fn editor() -> (egui::Context, SoundApp, ClipId) {
+    let (mut app, clip) = undrawn_editor();
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
@@ -126,13 +132,17 @@ fn view_commands_refuse_bad_numbers_and_keep_the_view() {
 
 #[test]
 fn a_top_pitch_past_either_end_scrolls_to_that_end() {
-    let (_ctx, mut app, _) = editor();
-    let bottom = app.run("ui.midi_view", json!({"scroll": 1e38})).unwrap();
-    let top = app.run("ui.midi_view", json!({"scroll": 0})).unwrap();
-    assert!(bottom["scroll"].as_f64().unwrap() > top["scroll"].as_f64().unwrap(), "the roll has rows to scroll: {bottom}");
-    for (pitch, end) in [(-1e38, &bottom), (1e38, &top)] {
-        let view = app.run("ui.midi_view", json!({"top_pitch": pitch})).unwrap();
-        assert_eq!(view["scroll"], end["scroll"], "top_pitch {pitch:e} lands on the same end as a scroll that far: {view}");
+    // A roll that was never drawn has no height, so it scrolls a row further than a drawn one.
+    let (_ctx, drawn, _) = editor();
+    let (undrawn, _) = undrawn_editor();
+    for (roll, mut app) in [("drawn", drawn), ("never drawn", undrawn)] {
+        let bottom = app.run("ui.midi_view", json!({"scroll": 1e38})).unwrap();
+        let top = app.run("ui.midi_view", json!({"scroll": 0})).unwrap();
+        assert!(bottom["scroll"].as_f64().unwrap() > top["scroll"].as_f64().unwrap(), "{roll}: the roll has rows to scroll: {bottom}");
+        for (pitch, end) in [(-1e38, &bottom), (1e38, &top)] {
+            let view = app.run("ui.midi_view", json!({"top_pitch": pitch})).unwrap();
+            assert_eq!(view["scroll"], end["scroll"], "{roll}: top_pitch {pitch:e} lands on the same end as a scroll that far: {view}");
+        }
     }
 }
 
