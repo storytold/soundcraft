@@ -336,3 +336,35 @@ fn a_pitch_held_by_a_computer_key_and_a_click_sounds_until_both_let_go() {
     pointer(&mut h, at, false);
     assert_eq!((last(&h).1, last(&h).2), (0x80, a), "letting go of the click ends it");
 }
+
+/// A pitch held by both a computer key and a click ends once when the app is hidden: the hidden
+/// tick lets go of both with one note-off. As in the app, a hidden tick runs no UI pass.
+#[test]
+fn hiding_the_app_ends_a_pitch_held_by_a_computer_key_and_a_click_once() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                if ui.ctx().input(|i| i.viewport().visible()) != Some(false) {
+                    app.ui(ui);
+                }
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = white_key(&h, 7.0);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    down(&mut h, Key::A);
+    let (_, _, a, _) = last(&h);
+    pointer(&mut h, at, true);
+    let (before, ..) = last(&h);
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.run_steps(2);
+    let (after, status, note, _) = last(&h);
+    assert_eq!((status, note), (0x80, a), "hiding ends the note");
+    assert_eq!(after - before, 1, "with one note-off");
+}

@@ -382,12 +382,13 @@ pub(crate) fn clicked_note(ctx: &egui::Context) -> Option<u8> {
 
 /// Let go of the keys held down in the MIDI Keyboard window, clicked or typed. A tick while the
 /// window is hidden runs no UI pass that would see the button or key come up, so the notes end here
-/// instead.
+/// instead. The computer keys go first, while the clicked key is still known, so a pitch both hold
+/// ends once.
 pub(crate) fn release_midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
+    crate::panels::midi_keyboard_keys::release(app, ctx);
     if let Some(n) = ctx.data_mut(|d| d.remove_temp::<Option<u8>>(keyboard_held_id())).flatten() {
         keyboard_send(app, [0x80, n, 0]);
     }
-    crate::panels::midi_keyboard_keys::release(app, ctx);
 }
 
 fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
