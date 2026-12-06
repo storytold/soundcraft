@@ -47,6 +47,26 @@ const HANGUL: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", 0),
     ("/usr/share/fonts/naver-nanum/NanumGothic.ttf", 0),
 ];
+/// Hebrew fallback, appended after every family so Hebrew menus and labels draw on desktop OSes.
+#[cfg(not(target_arch = "wasm32"))]
+const HEBREW: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/SFHebrew.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/ArialHB.ttc", 0),
+    ("/System/Library/Fonts/Supplemental/Raanana.ttc", 0),
+    ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
+    ("C:\\Windows\\Fonts\\tahoma.ttf", 0),
+    ("C:\\Windows\\Fonts\\arial.ttf", 0),
+    ("C:\\Windows\\Fonts\\david.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansHebrew[wdth,wght].ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansHebrew[wdth,wght].ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansHebrew[wdth,wght].ttf", 0),
+    ("/usr/share/fonts/truetype/culmus/NachlieliCLM-Regular.otf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/dejavu/DejaVuSans.ttf", 0),
+];
 /// Han fallback (Simplified Chinese first), placed before [`HANGUL`] for every interface language
 /// except Korean, so a Chinese interface and Chinese session, track and clip names draw in Chinese
 /// shapes instead of boxes. On Linux the first resolvable CJK face is often Noto Sans CJK's Korean
@@ -82,6 +102,44 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 #[cfg(any(target_arch = "wasm32", test))]
 const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
 
+#[cfg(not(target_arch = "wasm32"))]
+const HEBREW_REQUIRED_GLYPHS: &str = "אבגדהוזחטיכלמנסעפצקרשתךםןףץ";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_sfnt(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn required_sample(lang: Option<&str>) -> &'static str {
+    match lang {
+        Some("he") => HEBREW_REQUIRED_GLYPHS,
+        Some("ko") => "가한국어",
+        _ => "A",
+    }
+}
+
+/// Validates that `font` has a supported SFNT header, parses cleanly in `epaint`, and covers every
+/// glyph in `sample`.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_valid_font(font: &FontData, sample: &str) -> bool {
+    if !is_sfnt(font.font.as_ref().as_ref()) {
+        return false;
+    }
+    let font = Arc::new(font.clone());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut defs = FontDefinitions::empty();
+        defs.font_data.insert("candidate".into(), font);
+        defs.families.insert(FontFamily::Proportional, vec!["candidate".into()]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let font_id = egui::FontId::proportional(13.0);
+        ctx.fonts_mut(|f| f.has_glyphs(&font_id, sample))
+    }))
+    .unwrap_or(false)
+}
+
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
 /// used: egui cannot read Type 1 or bitmap fonts, which `fc-match` may return on minimal systems.
 /// With `lang`, the match must support that language (`fc-match` always returns its best match,
@@ -106,8 +164,7 @@ fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let sfnt = matches!(bytes.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"));
-    if !sfnt {
+    if !is_sfnt(&bytes) {
         return None;
     }
     let mut font = FontData::from_owned(bytes);
@@ -120,8 +177,9 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
     if !system_fonts {
         return None;
     }
+    let sample = required_sample(lang);
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(font) = load_from_fontconfig(pattern, lang) {
+    if let Some(font) = load_from_fontconfig(pattern, lang).filter(|f| is_valid_font(f, sample)) {
         return Some(font);
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -133,7 +191,9 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
         if let Ok(bytes) = std::fs::read(p) {
             let mut fd = FontData::from_owned(bytes);
             fd.index = *idx;
-            return Some(fd);
+            if is_valid_font(&fd, sample) {
+                return Some(fd);
+            }
         }
     }
     None
@@ -143,6 +203,20 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
 #[cfg(target_arch = "wasm32")]
 fn bundled_han() -> FontData {
     FontData::from_static(BUNDLED_HAN)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hebrew_font_data(system_fonts: bool) -> Option<Arc<FontData>> {
+    if !system_fonts {
+        return None;
+    }
+    static HEBREW_FONT: std::sync::OnceLock<Option<Arc<FontData>>> = std::sync::OnceLock::new();
+    HEBREW_FONT.get_or_init(|| load(HEBREW, "sans-serif:lang=he", Some("he"), true).map(Arc::new)).clone()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hebrew_font_data(_system_fonts: bool) -> Option<Arc<FontData>> {
+    None
 }
 
 /// Appends `name` as the lowest-priority fallback of every family. Only appends, so the order the
@@ -213,7 +287,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         fonts.families.insert(FontFamily::Name("bold".into()), base);
         add_fallback(&mut fonts, "web-han", bundled_han());
     }
+    if let Some(font) = hebrew_font_data(system_fonts) {
+        fonts.font_data.insert("system-hebrew".into(), font);
+        for family in fonts.families.values_mut() {
+            family.push("system-hebrew".into());
+        }
+    }
     fonts
+}
+
+/// Whether a Hebrew-capable system font can be loaded on this target when `system_fonts` is true.
+pub fn has_hebrew_font(system_fonts: bool) -> bool {
+    hebrew_font_data(system_fonts).is_some()
 }
 
 /// Gives the context [`definitions`] through the framework runtime, which keeps its font providers and layout memory in
@@ -289,12 +374,18 @@ mod tests {
         }
     }
 
-    /// Korean names draw in every family, not as boxes; skipped when the system has no Korean font.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn every_family_draws_hangul_with_a_system_korean_font() {
+    fn hebrew_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(HEBREW.iter().any(|(p, _)| p.starts_with(prefix)), "no Hebrew candidate under {prefix}");
+        }
+    }
+
+    fn assert_family_draws_script(font_key: &str, script: &str, sample: &str) {
         let defs = definitions(true);
-        if !defs.font_data.contains_key("system-hangul") {
-            eprintln!("skipping: no Korean system font");
+        if !defs.font_data.contains_key(font_key) {
+            eprintln!("skipping: no {script} system font");
             return;
         }
         let families: Vec<FontFamily> = defs.families.keys().cloned().collect();
@@ -304,8 +395,35 @@ mod tests {
         output.textures_delta.clear();
         for family in families {
             let font = egui::FontId::new(13.0, family.clone());
-            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "가한국어세션")), "{family:?} has no Hangul");
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, sample)), "{family:?} has no {script}");
         }
+    }
+
+    /// Korean names draw in every family, not as boxes; skipped when the system has no Korean font.
+    #[test]
+    fn every_family_draws_hangul_with_a_system_korean_font() {
+        assert_family_draws_script("system-hangul", "Hangul", "가한국어세션");
+    }
+
+    /// Hebrew labels draw in every family, not as boxes; skipped when the system has no Hebrew font.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_family_draws_hebrew_with_a_system_hebrew_font() {
+        assert_family_draws_script("system-hebrew", "Hebrew", HEBREW_REQUIRED_GLYPHS);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn invalid_or_non_hebrew_fonts_are_rejected_before_enabling_hebrew() {
+        assert!(!is_valid_font(&FontData::from_static(b"not a font"), HEBREW_REQUIRED_GLYPHS));
+        assert!(!is_valid_font(&FontData::from_static(b"\0\x01\0\0truncated"), HEBREW_REQUIRED_GLYPHS));
+        let defs = FontDefinitions::default();
+        if let Some((_, latin_only)) = defs.font_data.iter().find(|(name, _)| name.as_str() == "Ubuntu-Light") {
+            assert!(!is_valid_font(latin_only, HEBREW_REQUIRED_GLYPHS));
+            assert!(is_valid_font(latin_only, "A"));
+        }
+        assert_eq!(has_hebrew_font(true), definitions(true).font_data.contains_key("system-hebrew"));
+        assert!(!has_hebrew_font(false));
     }
 
     /// The interface language orders the two CJK fallbacks: a Chinese interface draws Han glyphs
