@@ -63,8 +63,9 @@ impl SoundApp {
     }
 
     /// The input device did not open (`e` says why): it is not tried again until the audio
-    /// devices are reopened or the input comes back. An input that came back and fails here
-    /// keeps the Reconnect offer (`input_by_hand`); one that never opened offers nothing, which
+    /// devices are reopened or the input comes back. An input that came back, or that was working
+    /// and was closed to follow the system default, and fails here keeps the Reconnect offer
+    /// (`input_by_hand`); one that never opened offers nothing, which
     /// would also stop following the system default (`watch_default`).
     pub(super) fn input_failed(&mut self, e: &str) {
         self.recorder_failed = true;

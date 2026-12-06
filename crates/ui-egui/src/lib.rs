@@ -312,8 +312,9 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
-    /// An input that went away is back and opens on its next use (`watch_replug`): if it fails
-    /// to open then, the status line offers Reconnect, as for an output that fails to reopen.
+    /// An input that went away is back (`watch_replug`), or a working input was closed to follow
+    /// the system default (`watch_default`), and opens on its next use: if it fails to open then,
+    /// the status line offers Reconnect, as for an output that fails to reopen.
     input_returned: bool,
     /// The audio devices need reopening, and those that went away are waited for.
     lost_audio: Option<app::LostAudio>,

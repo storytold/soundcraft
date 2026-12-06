@@ -128,6 +128,19 @@ impl LostAudio {
         self.watch();
     }
 
+    /// Reconnect opened the output `name`: what needed Reconnect is settled, and the output is
+    /// no longer waited for if it is the one lost or, with the system default chosen, any
+    /// default device was waited for (the default may have moved to another device). Returns
+    /// whether a device is still waited for.
+    fn reconnected(&mut self, name: &str) -> bool {
+        self.by_hand = false;
+        self.input_by_hand = false;
+        if self.output.as_deref().is_some_and(|away| self.follows_default.0 || away == name) {
+            self.output_done();
+        }
+        self.waiting()
+    }
+
     /// Whether a device is waited for (one that went away, or an output that stopped).
     fn waiting(&self) -> bool {
         self.list.is_some()
@@ -395,18 +408,28 @@ impl SoundApp {
             };
         } else if let Some(name) = input {
             self.default_watch.stop();
-            self.recorder = None;
-            self.recorder_failed = false;
-            self.ui.status = crate::localized_format!("SoundCraft follows the system default input, now “{name}”.", name = name);
+            self.follow_default_input(&name);
         }
     }
 
-    /// The input device `name` opened: stop waiting for it.
+    /// Close the input open on the pinned default so that it opens on the new default input
+    /// `name` on its next use. It was working: if the new default then fails to open, the
+    /// status line offers Reconnect (`input_returned`), as for an input that came back.
+    fn follow_default_input(&mut self, name: &str) {
+        self.recorder = None;
+        self.recorder_failed = false;
+        self.input_returned = true;
+        self.ui.status = crate::localized_format!("SoundCraft follows the system default input, now “{name}”.", name = name);
+    }
+
+    /// The input device `name` opened: stop waiting for it. With the system default chosen for
+    /// the input, any default device was waited for, so whichever opened settles the wait (the
+    /// default may have moved to another device).
     pub(super) fn input_opened(&mut self, name: &str) {
         let Some(l) = &mut self.lost_audio else { return };
         // An input that stopped working without going away is settled by any input opening.
         l.input_by_hand = false;
-        if l.input.as_deref() == Some(name) {
+        if l.input.is_some() && (l.follows_default.1 || l.input.as_deref() == Some(name)) {
             l.input_done();
         }
         if l.settled() {
@@ -449,14 +472,7 @@ impl SoundApp {
         let Some(name) = opened else { return };
         // A device that went away and is still not back is still waited for; an input that is
         // back stops being waited for when it opens (`input_opened`).
-        let still_away = self.lost_audio.as_mut().is_some_and(|l| {
-            l.by_hand = false;
-            l.input_by_hand = false;
-            if l.output.as_ref().is_some_and(|away| *away == name) {
-                l.output_done();
-            }
-            l.waiting()
-        });
+        let still_away = self.lost_audio.as_mut().is_some_and(|l| l.reconnected(&name));
         if !still_away {
             self.lost_audio = None;
         }
@@ -970,6 +986,69 @@ mod tests {
         }
         assert!(!app.recorder_failed, "the input that came back may open again");
         assert!(app.lost_audio.as_ref().is_none_or(|l| l.input.is_none()));
+    }
+
+    /// With the system default chosen for the input, a lost input waits for any default input:
+    /// once the input opens on a default that moved to another device (after Reconnect, say), the
+    /// wait for the old one ends, so it is not closed and reopened later.
+    #[test]
+    fn an_input_opened_on_a_moved_default_ends_the_wait_for_the_old_default() {
+        let devices = Devices::default();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.lost_audio = Some(lost(&devices));
+        app.audio_lost().away("Mic A".into(), false);
+        assert!(app.offers_reconnect(), "the old default input is waited for");
+        app.input_opened("Mic B");
+        assert!(app.lost_audio.as_ref().is_none_or(|l| l.input.is_none()), "no longer waiting for “Mic A”");
+        devices.set(&["Mic B"]);
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            app.watch_replug();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.input_returned, "the working input is not closed to reopen it");
+    }
+
+    /// An input chosen by name is still waited for by its name: another input opening does not
+    /// end the wait.
+    #[test]
+    fn an_input_chosen_by_name_is_still_waited_for_when_another_opens() {
+        let devices = Devices::default();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.audio.input = Some("Mic A".into());
+        app.lost_audio = Some(lost(&devices));
+        app.audio_lost().away("Mic A".into(), false);
+        app.input_opened("Mic B");
+        assert_eq!(app.lost_audio.as_ref().and_then(|l| l.input.as_deref()), Some("Mic A"));
+    }
+
+    /// With the system default chosen for the output, Reconnect after the default moved to
+    /// another device opens that one and ends the wait for the old default, so it is not
+    /// reopened again later. An output chosen by name is still waited for by its name.
+    #[test]
+    fn reconnect_on_a_moved_default_output_ends_the_wait_for_the_old_default() {
+        let devices = Devices::default();
+        let mut l = lost(&devices);
+        l.follows_default = (true, true);
+        l.away("Speakers A".into(), true);
+        assert!(!l.reconnected("Speakers B"), "no longer waiting for “Speakers A”");
+        assert_eq!(l.output, None);
+        let mut l = lost(&devices);
+        l.away("UFX".into(), true);
+        assert!(l.reconnected("Speakers B"), "“UFX”, chosen by name, is still waited for");
+        assert_eq!(l.output.as_deref(), Some("UFX"));
+    }
+
+    /// A working input on a pinned default that is closed to follow the default, and then fails
+    /// to open on the new default, leaves Reconnect on the status line.
+    #[test]
+    fn an_input_that_follows_the_default_and_fails_to_open_offers_reconnect() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.follow_default_input("Mic B");
+        assert!(!app.recorder_failed, "it opens on the new default on its next use");
+        app.input_failed("the device is busy");
+        assert!(app.offers_reconnect(), "{}", app.ui.status);
+        assert!(app.lost_audio.as_ref().is_some_and(|l| l.input_by_hand));
     }
 
     /// System defaults the test moves, and how often they were read.
