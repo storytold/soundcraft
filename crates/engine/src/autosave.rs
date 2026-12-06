@@ -256,14 +256,14 @@ impl Autosave {
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
             if !self.copies.values().any(|(_, kept)| *kept == name) {
-                let _ = std::fs::remove_file(audio_dir.join(name));
+                remove_file_logged(audio_dir.join(name));
             }
         }
         if let Some(r) = recording {
             let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;
             write_atomically(&self.dir.join(RECORDING), plan.as_bytes())?;
         } else if self.recording {
-            let _ = std::fs::remove_file(self.dir.join(RECORDING));
+            remove_file_logged(self.dir.join(RECORDING));
         }
         self.recording = recording.is_some();
         Ok(())
@@ -272,7 +272,7 @@ impl Autosave {
     /// Delete the folder: the session closed with nothing left to recover.
     fn discard(mut self) {
         self.lock = None;
-        let _ = std::fs::remove_dir_all(&self.dir);
+        remove_dir_logged(&self.dir);
     }
 }
 
@@ -294,12 +294,14 @@ pub struct Leftover {
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
-        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)) else { continue };
+        let lock_path = dir.join(LOCK);
+        let Some(lock) = present(std::fs::OpenOptions::new().write(true).open(&lock_path), &lock_path) else { continue };
         if lock.try_lock().is_err() {
             continue;
         }
-        let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty());
-        let origin_saved = origin.as_ref().and_then(|o| std::fs::metadata(o).and_then(|m| m.modified()).ok());
+        let origin_path = dir.join(ORIGIN);
+        let origin = present(std::fs::read_to_string(&origin_path), &origin_path).filter(|o| !o.is_empty());
+        let origin_saved = origin.as_ref().and_then(|o| present(std::fs::metadata(o).and_then(|m| m.modified()), Path::new(o)));
         let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified());
         let recording = dir.join(RECORDING).is_file();
         #[cfg(not(target_arch = "wasm32"))]
@@ -310,7 +312,7 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
                 out.push(Leftover { dir, name, origin, saved, recording });
             }
             _ => {
-                let _ = std::fs::remove_dir_all(&dir);
+                remove_dir_logged(&dir);
             }
         }
     }
@@ -326,10 +328,10 @@ fn saved_name(file: &Path) -> Option<String> {
     struct Named {
         name: String,
     }
-    if std::fs::metadata(file).ok()?.len() > crate::io::session_limit() {
+    if present(std::fs::metadata(file), file)?.len() > crate::io::session_limit() {
         return None;
     }
-    let read = std::fs::File::open(file).ok()?.take(crate::io::session_limit());
+    let read = present(std::fs::File::open(file), file)?.take(crate::io::session_limit());
     serde_json::from_reader::<_, Named>(std::io::BufReader::new(read)).ok().map(|n| n.name)
 }
 
@@ -365,9 +367,14 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
 /// take SoundCraft recorded, in a folder it records into, is left untouched and added to
 /// `skipped`, and ends its take there.
 fn unfinished_takes(left: &Leftover, s: &Session, skipped: &mut Vec<String>) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>)> {
-    let plan: Recording = serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()?;
-    let known: Vec<PathBuf> =
-        s.sources.iter().filter(|src| s.pool.get(src.id).is_some()).filter_map(|src| std::fs::canonicalize(&src.path).ok()).collect();
+    let plan_path = left.dir.join(RECORDING);
+    let plan: Recording = serde_json::from_str(&present(std::fs::read_to_string(&plan_path), &plan_path)?).ok()?;
+    let known: Vec<PathBuf> = s
+        .sources
+        .iter()
+        .filter(|src| s.pool.get(src.id).is_some())
+        .filter_map(|src| present(std::fs::canonicalize(&src.path), Path::new(&src.path)))
+        .collect();
     let folders = take_folders(left);
     let mut takes = Vec::new();
     for t in &plan.takes {
@@ -395,7 +402,7 @@ fn unfinished_takes(left: &Leftover, s: &Session, skipped: &mut Vec<String>) -> 
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
     let saved = left.origin.as_deref().and_then(|o| Path::new(o).parent()).map(|d| d.join("Audio Files"));
     let unsaved = left.dir.parent().map(|root| root.join(sanitize_name(&left.name)).join("Audio Files"));
-    saved.into_iter().chain(unsaved).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+    saved.into_iter().chain(unsaved).filter_map(|d| present(std::fs::canonicalize(&d), &d)).collect()
 }
 
 /// Make a take file's header cover all the audio in it; returns its frames. The recorder
@@ -406,7 +413,7 @@ fn repair_take(path: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> 
     if !std::fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
     }
-    let folder = path.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    let folder = path.parent().and_then(|d| present(std::fs::canonicalize(d), d));
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
@@ -444,12 +451,47 @@ fn is_take_header(head: &[u8], channels: usize, rate: u32) -> bool {
         _ => None,
     };
     let block = channels as u64 * 4;
-    data_len.filter(|n| block > 0 && n % block == 0).and_then(|n| take_header(channels, rate, n / block).ok()).is_some_and(|written| written == head)
+    data_len.filter(|n| block > 0 && n % block == 0).is_some_and(|n| match take_header(channels, rate, n / block) {
+        Ok(written) => written == head,
+        Err(err) => {
+            log::warn!("take header: {err}");
+            false
+        }
+    })
+}
+
+fn present<T>(result: std::io::Result<T>, path: &Path) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            log::warn!("autosave: {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+fn remove_file_logged(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("autosave: removing {}: {err}", path.display());
+    }
+}
+
+fn remove_dir_logged(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    if let Err(err) = std::fs::remove_dir_all(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("autosave: removing {}: {err}", path.display());
+    }
 }
 
 /// Delete a leftover autosave.
 pub fn discard(left: &Leftover) {
-    let _ = std::fs::remove_dir_all(&left.dir);
+    remove_dir_logged(&left.dir);
 }
 
 /// Create `dir` and its missing parents under the autosave root. On Unix every folder made here is
@@ -501,7 +543,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
+        remove_file_logged(&tmp);
         io_error(path, err)
     })
 }
@@ -519,7 +561,7 @@ mod tests {
     #[test]
     fn unique_folders_are_new_and_owner_only() {
         let parent = std::env::temp_dir().join(format!("soundcraft-unique-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&parent);
+        remove_dir_logged(&parent);
         std::fs::create_dir_all(&parent).unwrap();
         let (a, b) = (create_unique_folder(&parent, "T").unwrap(), create_unique_folder(&parent, "T").unwrap());
         assert_ne!(a, b);
@@ -531,7 +573,7 @@ mod tests {
         for bad in ["../outside", "a/b", "a\\b", "..", ".", "", "/abs"] {
             assert!(create_unique_folder(&parent, bad).is_err(), "{bad:?} is not a single name");
         }
-        let _ = std::fs::remove_dir_all(&parent);
+        remove_dir_logged(&parent);
     }
 
     use serde_json::json;
@@ -560,7 +602,7 @@ mod tests {
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
         dir
     }
 
@@ -611,7 +653,7 @@ mod tests {
         let paths: Vec<_> = r.session().sources.iter().map(|s| (s.path.starts_with("Audio Files/"), s.unsaved)).collect();
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     #[test]
@@ -630,7 +672,7 @@ mod tests {
         let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
         a.write(e.session(), None, None).unwrap();
         assert_eq!(std::fs::read_dir(a.dir.join("Audio Files")).unwrap().count(), 1, "one file for the ten ids");
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     #[test]
@@ -647,7 +689,7 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&dir)[0]).unwrap();
         assert_eq!(levels(&r), [-0.25]);
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     #[test]
@@ -673,7 +715,7 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         assert_eq!(r.session().sources.len(), 6);
-        let _ = std::fs::remove_dir_all(&root);
+        remove_dir_logged(&root);
     }
 
     /// Autosaves are unsaved work: on Unix the folders the autosaver makes are owner-only, and an
@@ -717,7 +759,7 @@ mod tests {
         assert_eq!((mode(&earlier), mode(&earlier.join("Audio Files"))), (0o755, 0o700));
         w.close(false);
         w.flush().unwrap();
-        let _ = std::fs::remove_dir_all(&base);
+        remove_dir_logged(&base);
     }
 
     #[test]
@@ -749,7 +791,7 @@ mod tests {
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     /// A take that went on in more files before the crash is placed whole: the full files as they
@@ -776,7 +818,7 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, [("Vox_01".into(), 48_000, 300), ("Vox_01-2".into(), 48_300, 300), ("Vox_01-3".into(), 48_600, 250)]);
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     /// A take's parts after an empty one, or one that isn't a take, are not recovered: the take
@@ -804,7 +846,7 @@ mod tests {
             recover(&mut r, &leftovers(&root)[0]).unwrap();
             let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| c.name.clone()).collect();
             assert_eq!(clips, ["Vox_01"], "part 2 {case}: part 3 isn't placed");
-            let _ = std::fs::remove_dir_all(&dir);
+            remove_dir_logged(&dir);
         }
     }
 
@@ -859,7 +901,7 @@ mod tests {
         for (path, bytes) in &files {
             assert_eq!(&std::fs::read(path).unwrap(), bytes, "{} untouched", path.display());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     /// A test folder, removed when the test ends, passed or not.
@@ -867,7 +909,7 @@ mod tests {
 
     impl Drop for Gone {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            remove_dir_logged(&self.0);
         }
     }
 
@@ -957,7 +999,7 @@ mod tests {
         dirs.dedup();
         assert_eq!(dirs.len(), made.len());
         drop(made);
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 
     #[test]
@@ -987,6 +1029,6 @@ mod tests {
         assert_eq!(levels(&reopened), [0.5]);
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_dir_logged(&dir);
     }
 }
