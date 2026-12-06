@@ -91,6 +91,19 @@ fn a_slash_enters_the_pre_roll_and_moves_on_to_the_post_roll() {
     assert_eq!(roll(&h), (SEC, SEC / 4));
 }
 
+/// Pressing `/` with nothing typed only moves on, as `/` moves between counter fields in Pro Tools
+/// (Reference Guide p.912): clicking selects the whole value, so the `/` replaces it.
+#[test]
+fn a_slash_alone_keeps_the_pre_roll_and_moves_on_to_the_post_roll() {
+    let mut h = harness("min_secs");
+    type_into(&mut h, "Pre-roll", "/");
+    assert_eq!(roll(&h), (2 * SEC, 2 * SEC));
+    let status = h.state().ui.status.clone();
+    assert!(!status.contains("not a length"), "{status}");
+    assert_eq!(field_text(&h, "Pre-roll"), "0:02.000");
+    assert!(h.get_by_role_and_label(Role::TextInput, "Post-roll").is_focused());
+}
+
 #[test]
 fn switching_to_another_app_mid_entry_keeps_the_typed_text() {
     let mut h = harness("min_secs");

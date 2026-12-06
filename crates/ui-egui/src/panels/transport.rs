@@ -148,7 +148,7 @@ fn roll_text(s: &Session, roll: Roll) -> String {
 /// The Transport window's Pre-roll or Post-roll field. Clicking it selects the whole value; the
 /// typed length is entered with Enter or by leaving the field, and `/` enters the pre-roll and moves
 /// on to the post-roll (Pro Tools Reference Guide, "Setting Pre- and Post-Roll in the Transport
-/// Window"). Escape puts the old value back. Text that is no length in the main counter format
+/// Window"); `/` with nothing typed keeps the value and only moves on. Escape puts the old value back. Text that is no length in the main counter format
 /// changes nothing and says so in the status line. Typed text is read in the format the field
 /// showed when the entry began, even if the main counter changes before it is entered, and text
 /// left as it was then enters nothing.
@@ -179,7 +179,9 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     let escaped = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if slash || (resp.lost_focus() && !escaped) {
         ui.ctx().memory_mut(|m| m.data.remove::<RollDraft>(draft));
-        if text.trim() != entry.shown {
+        // `/` with nothing typed only moves on, as it moves between counter fields in Pro Tools.
+        let nothing_typed = slash && text.trim().is_empty();
+        if text.trim() != entry.shown && !nothing_typed {
             enter_roll(app, roll, &text, entry.format);
         }
         if slash {
