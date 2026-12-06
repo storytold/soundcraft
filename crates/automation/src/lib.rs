@@ -196,15 +196,28 @@ impl RemoteError {
 
 type Connection = (TcpStream, BufReader<TcpStream>);
 
+/// The variable carrying the control channel's secret: the app refuses every request whose
+/// `token` differs from it, so another local account can't drive the app through the loopback
+/// port. The app makes one per launch when the variable is unset (printed after the port line).
+pub const CONTROL_TOKEN_VAR: &str = "SOUNDCRAFT_CONTROL_TOKEN";
+
+/// [`CONTROL_TOKEN_VAR`] from the environment; a blank value counts as unset.
+pub fn control_token() -> Option<String> {
+    std::env::var(CONTROL_TOKEN_VAR).ok().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
 /// A TCP client for a running app's control channel.
 pub struct Remote {
     /// The target as `host:port`, for connecting and for messages.
     addr: String,
+    /// The `--control` channel's secret ([`control_token`]), sent with every request; without one
+    /// that channel refuses, naming the variable. `None` on the agents channel, which signs in.
+    control_token: Option<String>,
     conn: Option<Connection>,
     next_id: u64,
     /// How long a request waits for its reply.
     read_timeout: Duration,
-    /// The agent token of the window's agents channel; `None` for `--control`, which has none.
+    /// The agent token of the window's agents channel; `None` for `--control`, which sends `control_token`.
     token: Option<String>,
     /// The longest request line the app accepts; `None`: the app's own limit decides.
     max_request: Option<usize>,
@@ -215,9 +228,18 @@ pub struct Remote {
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Remote {
-    /// A client for the app at `target`; it connects on the first request.
+    /// A client for the app at `target`, authenticating with [`control_token`]; it connects on the
+    /// first request.
     pub fn new(target: &ControlTarget) -> Self {
-        Remote { addr: target.to_string(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT, token: None, max_request: None }
+        Remote {
+            addr: target.to_string(),
+            control_token: control_token(),
+            conn: None,
+            next_id: 1,
+            read_timeout: READ_TIMEOUT,
+            token: None,
+            max_request: None,
+        }
     }
 
     /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
@@ -226,6 +248,7 @@ impl Remote {
     pub fn agents(port: u16, token: String) -> Result<Self, RemoteError> {
         let mut r = Remote {
             addr: format!("127.0.0.1:{port}"),
+            control_token: None,
             conn: None,
             next_id: 1,
             read_timeout: READ_TIMEOUT,
@@ -256,7 +279,11 @@ impl Remote {
     fn roundtrip(&mut self, method: &str, params: &Value) -> Result<Value, (RemoteError, bool)> {
         let id = self.next_id;
         self.next_id += 1;
-        let line = json!({"id": id, "method": method, "params": params}).to_string();
+        let mut line = json!({"id": id, "method": method, "params": params});
+        if let Some(token) = &self.control_token {
+            line["token"] = json!(token);
+        }
+        let line = line.to_string();
         if let Some(max) = self.max_request.filter(|max| line.len() > *max) {
             return Err((RemoteError::TooLarge { max }, false));
         }

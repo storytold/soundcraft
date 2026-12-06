@@ -58,7 +58,8 @@ A window started with `--control` keeps that channel for the whole run and doesn
 through the switch.
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined.
+`soundcraft --control` channel, which isn't confined; it sends `SOUNDCRAFT_CONTROL_TOKEN`, the
+channel's secret (see [control-protocol.md](control-protocol.md)).
 
 ## Confining file access
 
