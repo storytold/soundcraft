@@ -469,9 +469,12 @@ mod record_tests {
     }
 
     /// A track with material around the loop, three passes after a pre-roll and a fourth stopped
-    /// before its middle.
+    /// before its middle. Each call has a directory of its own, so tests running at once don't
+    /// remove each other's files.
     fn loop_over_material(new_playlists: bool) -> (Engine, TrackId, Vec<f32>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("soundcraft-loop-main-{new_playlists}-{}", std::process::id()));
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-main-{new_playlists}-{}-{call}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -513,7 +516,7 @@ mod record_tests {
     #[test]
     fn loop_takes_are_also_copied_to_new_playlists_when_asked() {
         let (mut e, vox, _, dir) = loop_over_material(true);
-        let (main, _, _, _) = loop_over_material(false);
+        let (main, _, _, main_dir) = loop_over_material(false);
         let t = e.session().track(vox).unwrap();
         assert_eq!(t.active_playlist, 0, "the main playlist stays active");
         let all = passes(&e, vox);
@@ -525,6 +528,7 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.session().track(vox).unwrap().playlists.len(), 1, "one undo removes the new playlists");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&main_dir);
     }
 
     #[test]
