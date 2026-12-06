@@ -2004,7 +2004,7 @@ dependencies = [
 [[package]]
 name = "craft-wingman"
 version = "0.1.0"
-source = "git+https://github.com/CommanderTurtle/craft-libs?rev=9764175cb92c881cb5b06205a04370f961723b7d#9764175cb92c881cb5b06205a04370f961723b7d"
+source = "git+https://github.com/CommanderTurtle/craft-libs?rev=801ed94f9c04631303983005c97edab4988c2c39#801ed94f9c04631303983005c97edab4988c2c39"
 dependencies = [
  "base64 0.22.1",
  "craft-wingman-hosts",
@@ -2029,7 +2029,7 @@ dependencies = [
 [[package]]
 name = "craft-wingman-hosts"
 version = "0.1.0"
-source = "git+https://github.com/CommanderTurtle/craft-libs?rev=9764175cb92c881cb5b06205a04370f961723b7d#9764175cb92c881cb5b06205a04370f961723b7d"
+source = "git+https://github.com/CommanderTurtle/craft-libs?rev=801ed94f9c04631303983005c97edab4988c2c39#801ed94f9c04631303983005c97edab4988c2c39"
 
 [[package]]
 name = "craft-xml"
@@ -6763,6 +6763,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "craft-audio",
+ "craft-wingman",
  "log",
  "same-file",
  "serde",
