@@ -2155,3 +2155,27 @@ fn midi_played_during_the_count_off_is_heard_and_written_just_before_the_start()
     assert_eq!((got[3].0, got[3].1), (0x90, 64));
     assert!(got[3].2 >= 48_000, "{got:?}");
 }
+
+/// Once the count-off is over its start bounds nothing: after a locate back past it while
+/// recording, what is played is written where it was played, not just before the old start.
+#[test]
+fn midi_played_after_a_locate_back_past_the_count_off_start_is_in_place() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // Past the count-off (94 callbacks) and on.
+    (0..100).for_each(|_| st.fill(&mut out, 2));
+    assert!(st.shared.position.load(Ordering::Relaxed) > 48_000);
+    tx.send(Cmd::Locate(10_000)).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let got: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!((10_000..12_000).contains(&got[0]), "written where it was played: {got:?}");
+}

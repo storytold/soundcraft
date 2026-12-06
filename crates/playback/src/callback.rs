@@ -144,10 +144,10 @@ pub(crate) struct AudioState {
     /// transport counts as playing meanwhile (the UI sees it started) but stands still: only the
     /// count-off's clicks and the monitored inputs sound, and nothing is recorded.
     countoff: Option<(CountOff, Samples)>,
-    /// Where the transport starts after a count-off (`Samples::MIN`: no count-off). MIDI played
-    /// before it, during the count-off, is written down just before it: the UI keeps a note
-    /// still held there from that point and drops the rest, as for a punch-in (Pro Tools
-    /// Reference Guide p. 822).
+    /// Where the transport starts after a count-off (`Samples::MIN`: no count-off, or a locate
+    /// since it ended). MIDI played before it, during the count-off, is written down just before
+    /// it: the UI keeps a note still held there from that point and drops the rest, as for a
+    /// punch-in (Pro Tools Reference Guide p. 822).
     record_floor: Samples,
     /// Rendered frames waiting to be consumed (planar, main channels) and the fractional read index.
     pending: Vec<Vec<f32>>,
@@ -367,10 +367,9 @@ impl AudioState {
                 }
                 Cmd::Locate(at) => {
                     self.midi_stopped = None;
-                    // During a count-off the transport is to start at the new place.
-                    if self.countoff.is_some() {
-                        self.record_floor = at;
-                    }
+                    // During a count-off the transport is to start at the new place; after it, the
+                    // count-off's start no longer bounds what is played.
+                    self.record_floor = if self.countoff.is_some() { at } else { Samples::MIN };
                     self.pos = at;
                     self.pending_len = 0;
                     self.read = 0.0;
