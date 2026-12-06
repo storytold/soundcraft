@@ -13,8 +13,12 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Self::with_tracks(6)
+    }
+
+    fn with_tracks(count: usize) -> Self {
         let mut engine = soundcraft_engine::Engine::default();
-        engine.execute("track.new", &json!({"count": 6})).unwrap();
+        engine.execute("track.new", &json!({"count": count})).unwrap();
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new() };
         soundcraft_ui_egui::framework::install_headless(&r.ctx);
         for _ in 0..4 {
@@ -91,6 +95,112 @@ fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
     let (from, own_lower_half) = (r.row(2), r.row(2) + vec2(0.0, 8.0));
     r.drag(from, own_lower_half);
     assert_eq!(r.order(), vec![ids[1], ids[5], ids[2], ids[3], ids[4], ids[0]]);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    List,
+    Nameplate,
+}
+
+impl Rig {
+    fn visible_rows(&self, surface: Surface) -> (Rect, Vec<(TrackId, Pos2)>) {
+        match surface {
+            Surface::List => {
+                let mut view = Rect::NOTHING;
+                let mut rows = Vec::new();
+                let tracks = &self.app.engine.session().tracks;
+                for c in &self.shapes {
+                    let Shape::Text(t) = &c.shape else { continue };
+                    if t.pos.x >= 150.0 || !c.clip_rect.is_positive() {
+                        continue;
+                    }
+                    let Some(track) = tracks.iter().find(|track| t.galley.text() == track.name) else { continue };
+                    let p = pos2(t.pos.x + 20.0, t.galley.rect.translate(t.pos.to_vec2()).center().y);
+                    view = view.union(c.clip_rect);
+                    if c.clip_rect.contains(p) {
+                        rows.push((track.id, p));
+                    }
+                }
+                rows.sort_unstable_by(|a, b| a.1.y.total_cmp(&b.1.y));
+                (view, rows)
+            }
+            Surface::Nameplate => {
+                let [_, top, right, bottom] = self.app.edit_layout.timeline;
+                let rows = &self.app.edit_layout.rows;
+                let view = Rect::from_min_max(pos2(rows[0].1[0], top), pos2(right, bottom));
+                let visible =
+                    rows.iter().map(|(id, r)| (TrackId(*id), pos2(r[0] + 40.0, r[1] + 8.0))).filter(|(_, point)| view.contains(*point)).collect();
+                (view, visible)
+            }
+        }
+    }
+
+    fn assert_drop_marker_inside(&self, view: Rect) {
+        let accent = soundcraft_ui_egui::theme::Tokens::current().accent;
+        assert!(
+            self.shapes.iter().any(|c| match &c.shape {
+                Shape::LineSegment { points: [a, b], stroke } => {
+                    stroke.color == accent
+                        && stroke.width == 2.0
+                        && b.x - a.x > 100.0
+                        && (a.x - view.min.x).abs() < 2.0
+                        && view.y_range().contains(a.y)
+                        && c.clip_rect.y_range().contains(a.y)
+                }
+                _ => false,
+            }),
+            "no reorder marker inside {view:?}"
+        );
+    }
+}
+
+#[test]
+fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
+    for surface in [Surface::List, Surface::Nameplate] {
+        let mut r = Rig::with_tracks(54);
+        let order = r.order();
+        for down in [true, false] {
+            let (view, before) = r.visible_rows(surface);
+            assert!(before.len() >= 5, "{surface:?}: {before:?}");
+            let (track, grab) = before[if down { 0 } else { before.len() - 1 }];
+            let selection = [track, before[before.len() / 2].0];
+            r.app.run("edit.select", json!({"tracks": selection})).unwrap();
+            r.frame(vec![]);
+            let selected = r.app.engine.session().edit.selected_tracks.clone();
+            assert_eq!(selected.len(), selection.len());
+            assert!(selection.iter().all(|id| selected.contains(id)));
+            let undo_before = r.app.engine.undo_history().len();
+            let y = if down { view.max.y + 8.0 } else { view.min.y - 8.0 };
+            let drop = pos2(grab.x, y);
+            r.press(grab, true);
+            r.frame(vec![Event::PointerMoved(drop)]);
+            for _ in 0..70 {
+                r.frame(vec![]);
+            }
+
+            let (view, after_scroll) = r.visible_rows(surface);
+            assert_ne!(after_scroll.first().map(|row| row.0), before.first().map(|row| row.0), "{surface:?}, down={down}");
+            assert!(!after_scroll.iter().any(|row| row.0 == track), "{surface:?}, down={down}: source still in view");
+            assert_eq!(r.order(), order, "holding does not reorder tracks");
+            assert_eq!(r.app.engine.session().edit.selected_tracks, selected);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before);
+            r.assert_drop_marker_inside(view);
+
+            r.press(drop, false);
+            r.frame(vec![]);
+            let reordered = r.order();
+            let moved = reordered.iter().position(|id| *id == track).unwrap();
+            let old_edge = if down { before.last().unwrap().0 } else { before[0].0 };
+            let edge = reordered.iter().position(|id| *id == old_edge).unwrap();
+            assert!(if down { moved > edge } else { moved < edge }, "{surface:?}, down={down}: drop did not reach newly exposed tracks");
+            assert_eq!(r.app.engine.session().edit.selected_tracks, selected);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+            assert!(r.app.engine.undo());
+            assert_eq!(r.order(), order);
+            r.frame(vec![]);
+        }
+    }
 }
 
 #[test]
