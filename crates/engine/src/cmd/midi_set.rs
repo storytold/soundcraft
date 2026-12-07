@@ -157,7 +157,6 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         let end = n.start.saturating_add(n.length);
         let start = start_add.map_or(n.start, |d| n.start.saturating_add(d).min(end.saturating_sub(1)).max(back.min(n.start)));
         *n = Note {
-            start,
             pitch: pitch.map_or(n.pitch, |x| x as u8),
             // A relative change never shrinks a note away.
             length: length
@@ -169,6 +168,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
             channel: channel.map_or(n.channel, |x| x as u8),
             ..*n
         };
+        n.start = start;
         changed += 1;
     }
     let mut indices = sort_marked(&mut sequence, marked);
