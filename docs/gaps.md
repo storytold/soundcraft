@@ -104,8 +104,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
-- **Missing:** original transition curves, plugin and pan automation,
-  mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+- **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
+  (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
+  more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
+  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn

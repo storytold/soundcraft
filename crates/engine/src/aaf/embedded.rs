@@ -54,9 +54,34 @@ fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Compositio
     Err(bad(format!("Choose exactly one composition by MobID: {choices:?}")))
 }
 
-fn session(c: &Composition) -> Result<Session> {
+/// Whether the composition's sound tracks use embedded essence, directly or through nested
+/// compositions. One that uses only external files goes to the external reader, even when another
+/// composition in the same file embeds its media.
+fn uses_embedded(preview: &Preview, c: &Composition) -> bool {
+    fn reaches(preview: &Preview, clip: &CClip, depth: u8) -> bool {
+        let doc = preview.document();
+        preview.is_embedded(clip.source)
+            || depth < 16
+                && doc.sources.get(clip.source).and_then(|s| s.nested).and_then(|n| doc.nested.get(n)).is_some_and(|nested| {
+                    nested.tracks.iter().flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(inner) if reaches(preview, inner, depth + 1)))
+                })
+    }
+    c.tracks.iter().filter(|t| t.kind == CKind::Sound).flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(clip) if reaches(preview, clip, 0)))
+}
+
+fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
     let sr = SampleRate::new(c.sample_rate).map_err(|e| bad(e.to_string()))?;
     let mut s = Session::new(&c.name, sr);
+    // With no picture or timecode slot the reader takes a sound slot's edit rate, the sample rate,
+    // as the composition's. That is no frame clock: keep the session's default one, as the external
+    // reader does for a composition without timecode.
+    let audio_clock = c.start_tc == 0
+        && !c.tracks.iter().any(|t| t.kind == CKind::Picture)
+        && i128::from(c.rate.num) == i128::from(c.sample_rate) * i128::from(c.rate.den);
+    if audio_clock {
+        warnings.push(format!("No composition timecode: start=0, frame rate defaults to {}", s.frame_rate.label()));
+        return Ok(s);
+    }
     s.frame_rate = FrameRate::ALL
         .into_iter()
         .find(|r| {
@@ -74,7 +99,10 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Option<
     let Some(mut opened) = open(path, dir)? else { return Ok(None) };
     let doc = opened.preview.document();
     let c = composition(doc, id)?;
-    let s = session(c)?;
+    if !uses_embedded(&opened.preview, c) {
+        return Ok(None);
+    }
+    let s = session(c, &mut opened.warnings)?;
     opened.token["composition"] = json!(c.aaf_mob_id);
     let tracks: Vec<_> = c
         .tracks
@@ -134,7 +162,8 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
     }
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
     let selected = selection(params, tracks.len())?;
-    let mut builder = Builder { reader: &opened.preview, session: session(c)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
+    let mut builder =
+        Builder { reader: &opened.preview, session: session(c, &mut opened.warnings)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
     }
@@ -196,6 +225,10 @@ impl Builder<'_> {
                 clip.fade_out.len = fade(t.items.get(i + 1));
                 if clip.fade_in.len > len || clip.fade_out.len > len {
                     return Err(bad("transition exceeds clip duration"));
+                }
+                // The edit model has only pairwise crossfades: a clip's two fades may not overlap.
+                if clip.fade_in.len + clip.fade_out.len > len {
+                    return Err(bad("overlapping transitions on one clip"));
                 }
                 clips.push(clip);
             }

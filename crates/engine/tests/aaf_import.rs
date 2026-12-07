@@ -582,3 +582,166 @@ fn embedded_selection_copies_the_complete_source_and_retains_each_edit_offset() 
         assert_eq!(*sample, f32::from((i as i16).wrapping_add(1)) / 32768.0);
     }
 }
+
+/// A folder holding one AAF written by the shared `craft-aaf` writer from a document built here.
+struct DocAaf {
+    dir: PathBuf,
+}
+impl DocAaf {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("soundcraft-aaf-doc-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&dir).unwrap();
+        Self { dir }
+    }
+    fn path(&self) -> PathBuf {
+        self.dir.join("Doc.aaf")
+    }
+    /// A mono 48 kHz 16-bit sound source of `frames`: embedded, or as a WAV written into the folder.
+    fn source(&self, name: &str, frames: usize, embedded: bool) -> craft_aaf::model::Source {
+        use craft_aaf::time::{FrameRate, Tick};
+        let path = self.dir.join(name);
+        if !embedded {
+            let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; frames]] };
+            let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+            std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+        }
+        craft_aaf::model::Source {
+            key: format!("item:{name}"),
+            name: name.into(),
+            kind: craft_aaf::model::CKind::Sound,
+            path: (!embedded).then(|| path.display().to_string()),
+            channel: None,
+            channels: 1,
+            file_channels: 1,
+            width: 0,
+            height: 0,
+            frame_rate: FrameRate::FPS_25,
+            sample_rate: 48000,
+            bits: 16,
+            length: Tick::from_units(frames as i64, 48000),
+            offset: Tick::ZERO,
+            start_tc: None,
+            tc_rate: FrameRate::FPS_25,
+            embedded: embedded.then(|| (0..frames).flat_map(|n| (n as i16).to_le_bytes()).collect()),
+            markers: Vec::new(),
+            nested: None,
+        }
+    }
+    fn write(&self, doc: &craft_aaf::model::Document) {
+        let identity =
+            craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: *b"soundcraft-test." };
+        let bytes =
+            craft_aaf::aaf::write(doc, &craft_aaf::aaf::WriteOptions { identity, small_sectors: false }, &mut craft_aaf::Report::default()).unwrap();
+        std::fs::write(self.path(), bytes).unwrap();
+    }
+}
+impl Drop for DocAaf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A one-track sound composition at `rate` with these items.
+fn sound_composition(name: &str, rate: craft_aaf::time::FrameRate, items: Vec<craft_aaf::model::CItem>) -> craft_aaf::model::Composition {
+    use craft_aaf::model::{CKind, CTrack, Composition};
+    Composition {
+        name: name.into(),
+        aaf_mob_id: None,
+        rate,
+        sample_rate: 48000,
+        width: 1920,
+        height: 1080,
+        start_tc: 0,
+        drop: false,
+        tracks: vec![CTrack { kind: CKind::Sound, name: "A1".into(), number: 1, channels: 1, items }],
+        markers: Vec::new(),
+    }
+}
+
+/// One edit of `frames` (at 25 fps) from `source`, starting `start` samples into it.
+fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
+    use craft_aaf::time::Tick;
+    craft_aaf::model::CItem::Clip(craft_aaf::model::CClip {
+        len: Tick::from_units(frames, 25),
+        source,
+        start: Tick::from_units(start, 48000),
+        gain: None,
+        name: format!("Cut {start}"),
+    })
+}
+
+/// The embedded reader is chosen by what the chosen composition uses, through nested compositions
+/// too: an edit whose embedded media is inside a nested composition still imports it.
+#[test]
+fn embedded_media_reached_through_a_nested_composition_uses_the_embedded_reader() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let mut nested = f.source("Nested", 48000, true);
+    (nested.embedded, nested.nested) = (None, Some(0));
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Outer", FrameRate::FPS_25, vec![cut(1, 0, 25)])],
+        nested: vec![sound_composition("Inner", FrameRate::FPS_25, vec![cut(0, 0, 25)])],
+        sources: vec![f.source("Embedded", 48000, true), nested],
+    };
+    f.write(&doc);
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().tracks.len(), 1);
+    assert_eq!(e.session().sources.len(), 1);
+}
+
+/// With no picture or timecode clock the reader reports a sound slot's edit rate, the sample rate,
+/// as the composition's rate. That is no frame rate: the session keeps its default one and says so.
+/// (The shared writer always writes a timecode slot, so the test clocks it at the sample rate, which
+/// the reader reports the same way.)
+#[test]
+fn an_audio_only_composition_clocked_at_its_sample_rate_keeps_the_default_frame_rate() {
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Audio only", craft_aaf::time::FrameRate::new(48000, 1), vec![cut(0, 0, 25)])],
+        sources: vec![f.source("Embedded", 48000, true)],
+        ..Default::default()
+    };
+    f.write(&doc);
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
+    assert!(p["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("No composition timecode"))), "{p}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().frame_rate, Session::new("default", SampleRate::new(48000).unwrap()).frame_rate);
+}
+
+/// The edit model has only pairwise crossfades, so a clip whose two transitions overlap is refused
+/// before anything is imported; transitions that fit still import.
+#[test]
+fn a_clip_whose_two_transitions_overlap_is_refused() {
+    use craft_aaf::model::{CItem, CTransition};
+    use craft_aaf::time::{FrameRate, Tick};
+    let transition = |frames: i64| {
+        CItem::Transition(CTransition { len: Tick::from_units(frames, 25), cut: Tick::from_units(frames / 2, 25), effect: "constant_power".into() })
+    };
+    let import = |fade: i64| {
+        let f = DocAaf::new();
+        let items = vec![cut(0, 0, 10), transition(fade), cut(0, 19200, 10), transition(fade), cut(0, 38400, 10)];
+        let doc = craft_aaf::model::Document {
+            compositions: vec![sound_composition("Fades", FrameRate::FPS_25, items)],
+            sources: vec![f.source("Embedded", 96000, true)],
+            ..Default::default()
+        };
+        f.write(&doc);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
+        (result.map_err(|e| e.to_string()), e.session().tracks.len())
+    };
+    let (fits, tracks) = import(4);
+    fits.unwrap();
+    assert_eq!(tracks, 1);
+    let (overlapping, tracks) = import(6);
+    let err = overlapping.unwrap_err();
+    assert!(err.contains("overlapping transitions"), "{err}");
+    assert_eq!(tracks, 0, "nothing is imported");
+}
