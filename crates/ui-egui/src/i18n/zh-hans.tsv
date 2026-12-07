@@ -1429,3 +1429,27 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Paste Here	粘贴到此处
+	Split Here	在此处分割
+	Split on Grid	按网格分割
+	Join Notes	合并音符
+	Fix Overlaps	修复重叠
+	Time Range	时间范围
+	Start Range Here	范围从此处开始
+	End Range Here	范围到此处结束
+	Select Notes in Range	选择范围内的音符
+	Delete Range	删除范围
+	Delete Range and Close Gap	删除范围并填补空隙
+	Insert Space	插入空白
+	Note Properties	音符属性
+	Pitch	音高
+	Release Velocity	释放力度
+	Length (ticks)	长度（tick）
+	Trim Clip to Range	将片段修剪到范围
+	Start (ticks)	起点（tick）
+	Copy Range	复制范围
+	Cut Range	剪切范围
+	Clip Start	片段起点
+	Clip End	片段终点
+	Ramp Up	渐强
+	Ramp Down	渐弱

@@ -1,0 +1,118 @@
+//! A small window to type exact values for the selected notes.
+
+use super::Roll;
+use crate::SoundApp;
+use serde_json::json;
+use soundcraft_model::ClipId;
+
+/// What the window edits. A field is sent only if it differs from what it showed on opening, so a
+/// mixed selection keeps its own values for everything left untouched.
+#[derive(Debug, Clone)]
+pub struct NoteProperties {
+    /// The notes the window was opened for: it closes if the selection moves on.
+    notes: Vec<usize>,
+    shown: Values,
+    typed: Values,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Values {
+    /// In ticks from the clip's start. The earliest selected note goes here and the rest follow.
+    start: i64,
+    pitch: u8,
+    velocity: u8,
+    release_velocity: u8,
+    length: i64,
+    /// Counted from 1, as musicians name channels.
+    channel: u8,
+}
+
+/// Open the window on the selection, showing its first note's values.
+pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
+    let Some(n) = app.midi.selected.iter().min().and_then(|&i| g.sequence.notes.get(i)) else { return };
+    let shown = Values {
+        start: n.start,
+        pitch: n.pitch,
+        velocity: n.velocity,
+        release_velocity: n.release_velocity,
+        length: n.length,
+        channel: n.channel.saturating_add(1),
+    };
+    app.midi.properties = Some(NoteProperties { notes: app.midi.selected.clone(), shown, typed: shown });
+}
+
+pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
+    let Some(mut state) = app.midi.properties.take() else { return };
+    if state.notes != app.midi.selected {
+        return;
+    }
+    let (mut open, mut apply, mut cancel) = (true, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+    egui::Window::new(crate::localization::text("Note Properties"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            egui::Grid::new("note-properties").num_columns(2).show(ui, |ui| {
+                let v = &mut state.typed;
+                let field = |ui: &mut egui::Ui, label: &str, value: egui::DragValue<'_>| {
+                    let name = ui.label(label).id;
+                    ui.add(value).labelled_by(name);
+                    ui.end_row();
+                };
+                field(ui, crate::localization::text("Start (ticks)"), egui::DragValue::new(&mut v.start).range(0..=i64::MAX));
+                let pitch = egui::DragValue::new(&mut v.pitch).range(0..=127).custom_formatter(|p, _| soundcraft_midi::note_name(p as u8));
+                field(ui, crate::localization::text("Pitch"), pitch);
+                field(ui, crate::localization::text("Velocity"), egui::DragValue::new(&mut v.velocity).range(1..=127));
+                field(ui, crate::localization::text("Release Velocity"), egui::DragValue::new(&mut v.release_velocity).range(0..=127));
+                field(ui, crate::localization::text("Length (ticks)"), egui::DragValue::new(&mut v.length).range(1..=i64::MAX));
+                field(ui, crate::localization::text("Channel"), egui::DragValue::new(&mut v.channel).range(1..=16));
+            });
+            ui.horizontal(|ui| {
+                apply = ui.button(crate::localization::text("Apply")).clicked();
+                cancel |= ui.button(crate::localization::text("Cancel")).clicked();
+            });
+        });
+    if apply {
+        let (new, old) = (state.typed, state.shown);
+        let mut params = json!({"clip": cid.0, "indices": state.notes});
+        if new.pitch != old.pitch {
+            params["pitch"] = json!(new.pitch);
+        }
+        if new.velocity != old.velocity {
+            params["velocity"] = json!(new.velocity);
+        }
+        if new.release_velocity != old.release_velocity {
+            params["release_velocity"] = json!(new.release_velocity);
+        }
+        if new.length != old.length {
+            params["length_ticks"] = json!(new.length);
+        }
+        if new.channel != old.channel {
+            params["channel"] = json!(new.channel.saturating_sub(1));
+        }
+        // Properties first, then the move: one undo step for the two.
+        let mut selected = state.notes.clone();
+        let indices = |v: serde_json::Value| v.get("indices").and_then(|i| serde_json::from_value::<Vec<usize>>(i.clone()).ok());
+        const MERGE: &str = "note-properties";
+        app.engine.end_merge();
+        if (Values { start: old.start, ..new }) != old {
+            match app.engine.execute_merged("midi.notes_set", &params, MERGE).map(indices) {
+                Ok(Some(found)) => selected = found,
+                _ => selected.clear(),
+            }
+        }
+        if new.start != old.start && !selected.is_empty() {
+            let params = json!({"clip": cid.0, "indices": selected, "ticks": new.start.saturating_sub(old.start)});
+            match app.engine.execute_merged("midi.notes_move", &params, MERGE).map(indices) {
+                Ok(Some(found)) => selected = found,
+                _ => selected.clear(),
+            }
+        }
+        app.engine.end_merge();
+        app.midi.selected = selected;
+    } else if open && !cancel {
+        app.midi.properties = Some(state);
+    }
+}

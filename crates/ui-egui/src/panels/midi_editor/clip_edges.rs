@@ -1,0 +1,74 @@
+//! Grips on the roll's two top corners that trim or extend the clip being edited.
+
+use super::{Roll, target_clip};
+use crate::SoundApp;
+use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
+use serde_json::json;
+use soundcraft_model::ClipId;
+
+const GRIP: egui::Vec2 = vec2(9.0, 18.0);
+
+/// Where a grip dragged `dx` points from `edge` lands, in note ticks: whole grid steps, and never
+/// past the other end of the clip.
+fn dragged_to(g: &Roll<'_>, start: bool, dx: f32) -> i64 {
+    let by = g.snap(dx / g.px_per_tick.max(f32::EPSILON));
+    let step = g.grid_ticks.max(1);
+    if start { by.min(g.len_ticks - step) } else { (g.len_ticks + by).max(step) }
+}
+
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
+    let color = crate::theme::Tokens::current().text;
+    let ends =
+        [(true, g.roll.min.x, 1.0, crate::localization::text("Clip Start")), (false, g.roll.max.x, -1.0, crate::localization::text("Clip End"))];
+    for (start, x, inward, name) in ends {
+        let rect = Rect::from_two_pos(pos2(x, g.roll.min.y), pos2(x + inward * GRIP.x, g.roll.min.y + GRIP.y));
+        let resp = ui.interact(rect, ui.scope_id().with(("clip-edge", cid.0, start)), Sense::drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+        let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(name);
+        // A bracket facing into the clip, filled so it stays visible over notes.
+        let painter = ui.painter();
+        painter.rect_filled(rect, 1.0, color.gamma_multiply(if resp.hovered() || resp.dragged() { 0.35 } else { 0.18 }));
+        let stroke = Stroke::new(2.0, color);
+        painter.line_segment([rect.left_top(), rect.left_bottom()].map(|p| pos2(x + inward, p.y)), stroke);
+        for y in [rect.min.y + 1.0, rect.max.y - 1.0] {
+            painter.line_segment([pos2(x + inward, y), pos2(x + inward * 6.0, y)], stroke);
+        }
+        if resp.dragged()
+            && let Some(delta) = resp.total_drag_delta()
+        {
+            let to = dragged_to(g, start, delta.x);
+            // Past the roll's edge the line is not drawn, but the drag still counts.
+            let at = g.x_of(to);
+            painter.line_segment([pos2(at, g.roll.min.y), pos2(at, g.roll.max.y)], Stroke::new(1.0, color));
+            app.midi.edge_drag = Some((start, to));
+        }
+    }
+    if let Some((start, to)) = app.midi.edge_drag
+        && !ui.input(|i| i.pointer.primary_down())
+    {
+        app.midi.edge_drag = None;
+        if ui.input(|i| i.key_down(egui::Key::Escape)) {
+            return;
+        }
+        trim(app, cid, start, to);
+    }
+}
+
+/// Move one end of the clip to note tick `to`.
+fn trim(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
+    let s = app.engine.session();
+    let Some((_, clip)) = s.find_clip(cid) else { return };
+    let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    let sample = s.tempo.tick_to_samples(base.saturating_add(to).max(0), s.sample_rate);
+    if sample == if start { clip.start } else { clip.end() } {
+        return;
+    }
+    let params = if start { json!({"clip": cid.0, "start": sample}) } else { json!({"clip": cid.0, "end": sample}) };
+    if app.run("edit.trim_clip", params).is_ok() {
+        // The notes are counted from the clip's start, so the old selection may mean other notes.
+        app.midi.selected.clear();
+        if target_clip(app) != Some(cid) {
+            let _ = app.run("edit.select", json!({"clips": [cid.0]}));
+        }
+    }
+}

@@ -11,6 +11,11 @@ const KEY_W: f32 = 48.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
 
+mod clip_edges;
+mod note_actions;
+mod properties;
+mod range;
+
 #[derive(Debug, Clone, Default)]
 pub struct MidiEditorState {
     pub selected: Vec<usize>,
@@ -19,6 +24,14 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// Where the roll was last right-clicked: what "here" means in its menu.
+    pub menu_at: Option<egui::Pos2>,
+    /// The keyboard asked for that menu.
+    pub open_menu: bool,
+    /// A clip end being dragged: whether it is the start, and the note tick it would move to.
+    pub edge_drag: Option<(bool, i64)>,
+    /// The Note Properties window, while open.
+    pub properties: Option<properties::NoteProperties>,
 }
 
 impl MidiEditorState {
@@ -29,6 +42,10 @@ impl MidiEditorState {
             self.selected.clear();
             self.drag = None;
             self.band = None;
+            self.menu_at = None;
+            self.open_menu = false;
+            self.edge_drag = None;
+            self.properties = None;
         }
         self.clip = Some(id);
     }
@@ -176,10 +193,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     draw_roll_background(&painter, &g);
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
+    range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
+    note_actions::keys(app, ui, &g, cid);
+    clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    properties::window(app, ui.ctx(), cid);
 }
 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
@@ -343,6 +364,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    note_actions::menu(app, &resp, g, cid);
     if resp.drag_started()
         && let Some(p) = resp.interact_pointer_pos()
     {

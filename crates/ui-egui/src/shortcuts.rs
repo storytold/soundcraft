@@ -212,6 +212,28 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("edit.clear", json!({}));
             true
         }
+        // With notes selected in the MIDI editor, its own copy, cut, duplicate, split and join run
+        // instead of the clip ones; paste does so while the pointer is over the editor.
+        Key::C | Key::X | Key::D | Key::E | Key::H
+            if mods_match(Modifiers::COMMAND, m, mac)
+                && midi_editor_drawn(app)
+                && !app.midi.selected.is_empty()
+                && crate::panels::midi_editor::target_clip(app).is_some() =>
+        {
+            true
+        }
+        Key::V
+            if mods_match(Modifiers::COMMAND, m, mac)
+                && midi_editor_drawn(app)
+                && piano_roll_has_pointer(app)
+                && !app.engine.note_clipboard.is_empty() =>
+        {
+            true
+        }
+        // +/- nudge the notes selected in the MIDI editor, not the clips.
+        Key::Plus | Key::Equals | Key::Minus if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() => true,
+        // I and O set the range's ends while the pointer is over the MIDI editor.
+        Key::I | Key::O if plain && midi_editor_drawn(app) && piano_roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
             let step = if key == Key::Minus { -1 } else { 1 };

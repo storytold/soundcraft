@@ -1,21 +1,47 @@
 //! Copy, cut, paste and duplicate notes inside MIDI clips.
 //!
 //! The note clipboard is apart from the clip clipboard, so copying notes does not lose copied
-//! clips. Only notes are carried: controllers and SysEx stay where they are.
+//! clips. Copying notes carries notes only; copying a range also carries the controllers inside it.
+//! SysEx stays where it is.
 
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{MAX_EVENTS, Note, Sequence};
+use soundcraft_midi::{CtrlEvent, CtrlKind, MAX_EVENTS, Note, Sequence};
 use soundcraft_model::ClipContent;
 use std::collections::BTreeSet;
+
+/// What was last copied from a MIDI clip, starting at tick 0.
+#[derive(Debug, Clone, Default)]
+pub struct NoteClipboard {
+    pub notes: Vec<Note>,
+    pub ctrls: Vec<CtrlEvent>,
+    /// Ticks the copy spans, including any silence at either end of a copied range.
+    pub length: i64,
+}
+
+impl NoteClipboard {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.ctrls.is_empty()
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "midi.notes_copy", "Copy Notes", [], None, "{clip, indices: [n]}", always, copy),
         cmd!("midi.notes_cut", "Cut Notes", [], None, "{clip, indices: [n]}", always, cut),
-        cmd!("midi.notes_paste", "Paste Notes", [], None, "{clip, at_ticks} (the first copied note lands there)", always, paste),
+        cmd!(
+            "midi.notes_paste",
+            "Paste Notes",
+            [],
+            None,
+            "{clip, at_ticks} (the first copied note, or the start of a copied range, lands there)",
+            always,
+            paste
+        ),
         cmd!("midi.notes_duplicate", "Duplicate Notes", [], None, "{clip, indices: [n], ticks?: the notes' own span}", always, duplicate),
+        cmd!(noundo "midi.range_copy", "Copy Note Range", [], None, "{clip, start_ticks, end_ticks}", always, range_copy),
+        cmd!("midi.range_cut", "Cut Note Range", [], None, "{clip, start_ticks, end_ticks, shift?: false}", always, range_cut),
     ]
 }
 
@@ -78,7 +104,8 @@ fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     let notes = chosen(e, p, "midi.notes_copy")?;
     let (start, length) = span(&notes);
     let count = notes.len();
-    e.note_clipboard = notes.into_iter().map(|n| Note { start: n.start.saturating_sub(start), ..n }).collect();
+    let notes = notes.into_iter().map(|n| Note { start: n.start.saturating_sub(start), ..n }).collect();
+    e.note_clipboard = NoteClipboard { notes, ctrls: Vec::new(), length };
     Ok(json!({"copied": count, "length_ticks": length}))
 }
 
@@ -99,12 +126,77 @@ fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_paste";
     let at = p.get("at_ticks").and_then(Value::as_i64).filter(|t| *t >= 0).ok_or_else(|| bad(CMD, "`at_ticks` must be a tick of 0 or more"))?;
-    let notes: Vec<Note> = e.note_clipboard.iter().map(|n| Note { start: n.start.saturating_add(at), ..*n }).collect();
-    if notes.is_empty() {
+    let copied = e.note_clipboard.clone();
+    if copied.is_empty() {
         return Err(bad(CMD, "no notes have been copied"));
     }
-    let indices = add(seq_mut(e, p, CMD)?, &notes, CMD)?;
-    Ok(json!({"pasted": notes.len(), "indices": indices}))
+    let later = |t: i64| t.saturating_add(at);
+    let notes: Vec<Note> = copied.notes.iter().map(|n| Note { start: later(n.start), ..*n }).collect();
+    let seq = seq_mut(e, p, CMD)?;
+    if seq.ctrls.len().saturating_add(copied.ctrls.len().saturating_mul(2)) > MAX_EVENTS {
+        return Err(bad(CMD, "the clip cannot hold that many controller events"));
+    }
+    paste_ctrls(seq, &copied.ctrls, at, later(copied.length));
+    let indices = add(seq, &notes, CMD)?;
+    Ok(json!({"pasted": notes.len(), "indices": indices, "controllers": copied.ctrls.len()}))
+}
+
+/// Add the copied controllers, then at `end` give each one back the value the clip had there, so a
+/// pasted pedal press or bend does not carry on into what follows.
+fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64) {
+    let mut restore: Vec<CtrlEvent> = Vec::new();
+    seq.ctrls.sort_by_key(|c| c.tick);
+    for c in copied {
+        if restore.iter().any(|r| r.channel == c.channel && r.kind == c.kind) {
+            continue;
+        }
+        let before = seq.ctrls.iter().rev().find(|x| x.tick <= end && x.channel == c.channel && x.kind == c.kind).map(|x| x.value);
+        // With nothing to go back to, only pedals and the bend wheel have an obvious rest.
+        let rest = matches!(c.kind, CtrlKind::Cc(64..=69) | CtrlKind::PitchBend).then_some(0);
+        if let Some(value) = before.or(rest) {
+            restore.push(CtrlEvent { tick: end, value, ..*c });
+        }
+    }
+    seq.ctrls.extend(copied.iter().map(|c| CtrlEvent { tick: c.tick.saturating_add(at), ..*c }));
+    // Ahead of events already at `end`, which still have the last word.
+    restore.append(&mut seq.ctrls);
+    restore.sort_by_key(|c| (c.tick, c.tick != end));
+    seq.ctrls = restore;
+}
+
+fn range(p: &Value, cmd: &str) -> Result<(i64, i64)> {
+    let tick = |key| p.get(key).and_then(Value::as_i64).filter(|t| *t >= 0);
+    match (tick("start_ticks"), tick("end_ticks")) {
+        (Some(a), Some(b)) if a < b => Ok((a, b)),
+        _ => Err(bad(cmd, "`start_ticks` and `end_ticks` must be ticks of 0 or more, in that order")),
+    }
+}
+
+/// Copy what sounds inside the range: notes are cut to it, and controllers in it come along.
+fn range_copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.range_copy";
+    let (start, end) = range(p, CMD)?;
+    let seq = seq_mut(e, p, CMD)?;
+    let notes: Vec<Note> = seq
+        .notes
+        .iter()
+        .filter(|n| n.start < end && n.start.saturating_add(n.length) > start)
+        .map(|n| {
+            let from = n.start.max(start);
+            Note { start: from - start, length: n.start.saturating_add(n.length).min(end) - from, ..*n }
+        })
+        .collect();
+    let ctrls: Vec<CtrlEvent> =
+        seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end).map(|c| CtrlEvent { tick: c.tick - start, ..*c }).collect();
+    let counts = json!({"copied": notes.len(), "controllers": ctrls.len(), "length_ticks": end - start});
+    e.note_clipboard = NoteClipboard { notes, ctrls, length: end - start };
+    Ok(counts)
+}
+
+fn range_cut(e: &mut Engine, p: &Value) -> Result<Value> {
+    let copied = range_copy(e, p)?;
+    super::midi_range::range_delete(e, p)?;
+    Ok(copied)
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -159,6 +251,30 @@ mod tests {
         let other = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
         e.execute("midi.notes_paste", &json!({"clip": other, "at_ticks": 1000})).unwrap();
         assert_eq!(starts(&mut e, other), [(1000, 60), (1150, 64)]);
+    }
+
+    #[test]
+    fn a_copied_range_keeps_its_silence_and_cuts_notes_to_it() {
+        let (mut e, clip) = clip_with(&[(0, 60), (200, 64)]);
+        // From the middle of the first note to just past the second one's start.
+        e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 250})).unwrap();
+        assert_eq!(starts(&mut e, clip), [(0, 60), (250, 64)]);
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 1000})).unwrap();
+        assert_eq!(starts(&mut e, clip), [(0, 60), (250, 64), (1000, 60), (1150, 64)]);
+    }
+
+    #[test]
+    fn a_pasted_pedal_press_is_released_where_the_paste_ends() {
+        let (mut e, clip) = clip_with(&[]);
+        let pedal = CtrlEvent { tick: 20, channel: 0, kind: CtrlKind::Cc(64), value: 127 };
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls = vec![pedal];
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 100})).unwrap();
+        e.note_clipboard.notes.clear();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Lead"));
+        let other = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.notes_paste", &json!({"clip": other, "at_ticks": 500})).unwrap();
+        let ctrls: Vec<(i64, i32)> = seq_mut(&mut e, &json!({"clip": other}), "test").unwrap().ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(ctrls, [(520, 127), (600, 0)]);
     }
 
     #[test]

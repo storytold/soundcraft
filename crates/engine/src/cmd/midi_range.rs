@@ -51,7 +51,7 @@ fn end_of(n: &Note) -> i64 {
     n.start.saturating_add(n.length)
 }
 
-fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.range_delete";
     let start = tick(p, "start_ticks", CMD)?;
     let end = tick(p, "end_ticks", CMD)?;
