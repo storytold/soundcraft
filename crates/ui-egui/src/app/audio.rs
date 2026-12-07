@@ -275,7 +275,9 @@ impl SoundApp {
         self.reset_since_open = true;
         // Only the reset that answers the fallback's own reopen is part of the fallback's news
         // (`keep_fallback_news`); a later one is the device's own, and what it stopped is said.
-        if !after_own_open {
+        // So is a recording it stops, even inside that window: the take was cut, which the
+        // fallback's news does not say.
+        if !after_own_open || self.engine.transport.recording {
             self.signal.note = None;
         }
         if self.is_playing() || self.engine.transport.recording {
@@ -1619,8 +1621,13 @@ mod signal_tests {
             assert!(app.reopen_pending.is_some());
             assert_eq!(app.ui.status, note, "the frame before the reopen keeps the news too");
             app.watch_output();
-            if !app.player.as_ref().is_none_or(|p| p.silent) {
+            // The news stays only when the reopen brought back the input that asked; this
+            // machine's devices decide whether it did. Otherwise the input's failure is said.
+            if !app.player.as_ref().is_none_or(|p| p.silent) && app.recorder.is_some() {
                 assert_eq!(app.ui.status, note);
+            } else {
+                assert_ne!(app.ui.status, note);
+                assert!(!app.ui.status.is_empty(), "the failed reopen is said");
             }
         } else {
             assert_ne!(app.ui.status, note);
@@ -1750,6 +1757,28 @@ mod signal_tests {
         app.signal.note = Some(("SoundCraft went back to 48 kHz".into(), now));
         app.recorder = Some(zeros(48_000, 0.5));
         app.advance_test_clock(std::time::Duration::from_secs(6));
+        app.engine.transport.recording = true;
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), true);
+        assert!(app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
+        app.engine.transport.recording = false;
+        app.watch_output();
+        assert!(!app.ui.status.contains("SoundCraft went back to"), "{}", app.ui.status);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A reset inside `OWN_OPEN_WINDOW` of the fallback's reopen that stops a recording started
+    /// since says so: the take was cut, which the fallback's news does not say.
+    #[test]
+    fn a_reset_that_stops_a_recording_soon_after_a_fallback_keeps_its_own_status() {
+        let mut app = app();
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let now = app.clock_now();
+        app.opened_at = Some(now);
+        app.signal.note = Some(("SoundCraft went back to 48 kHz".into(), now));
+        app.recorder = Some(zeros(48_000, 0.5));
+        app.advance_test_clock(std::time::Duration::from_millis(500));
         app.engine.transport.recording = true;
         app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), true);
         assert!(app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
