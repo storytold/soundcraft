@@ -89,7 +89,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   Because the input runs while the output is still opening, input piles up in the monitor buffer
   (about 0.5 s on an Apply); the output drops it down to one buffer when it starts reading, and
   later drops a backlog that stays more than half a buffer above that for 100 ms (an input faster
-  than the output).
+  than the output), or for a second where the input runs on a thread of its own (an output
+  callback found no new input or two periods of it: WASAPI, ALSA, two devices).
   `audio.health` reports the buffer's depth, target and what was dropped; takes keep every frame.
   A standalone probe on the same UFX (cpal 0.18.2, input opened first) saw both callbacks on one
   thread in every IO cycle, input first and 7–9 µs apart, over 3 minutes at 64 and 256 frames. A
