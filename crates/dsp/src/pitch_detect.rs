@@ -62,6 +62,30 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
     None
 }
 
+/// Only the extended upper register can newly mistake a strong overtone for a
+/// high piano note. Check once for actual energy at half the YIN estimate.
+fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
+    if hz <= 1600.0 {
+        return hz;
+    }
+    let n = frame.len() as f32;
+    let mean = frame.iter().sum::<f32>() / n;
+    let (mut re, mut im, mut energy) = (0.0, 0.0, 0.0);
+    for (i, &sample) in frame.iter().enumerate() {
+        let x = sample - mean;
+        let phase = std::f32::consts::TAU * i as f32;
+        let window = 0.5 - 0.5 * (phase / (n - 1.0)).cos();
+        let (s, c) = (phase * (0.5 * hz / sr)).sin_cos();
+        re += window * x * c;
+        im += window * x * s;
+        energy += x * x;
+    }
+    // Hann coherent gain is 1/2, so the single-sided amplitude is ~4 |X| / n.
+    // Compare with whole-frame AC RMS, not a possibly absent spectral line.
+    let amplitude = 4.0 * re.hypot(im) / n;
+    if amplitude > 0.1 * (energy / n).sqrt() { 0.5 * hz } else { hz }
+}
+
 /// Convert mono audio to notes: frames of `hop` samples, pitch per frame, then runs of the same
 /// semitone at least `min_frames` long become notes.
 pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
@@ -75,7 +99,9 @@ pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
         let Some(frame) = audio.get(pos..pos + win) else { break };
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
         let pitch = if rms > 0.01 {
-            yin(frame, sr, 50.0, (sr * 0.45).min(5000.0), 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
+            yin(frame, sr, 50.0, (sr * 0.45).min(5000.0), 0.15)
+                .map(|hz| upper_register_fundamental(frame, sr, hz))
+                .map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
         } else {
             None
         };
@@ -141,6 +167,43 @@ mod tests {
             let n = audio_to_notes(&tone(f, 0.4, sr), sr);
             let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
             assert_eq!(pitches, vec![p], "{f} {n:?}");
+        }
+    }
+
+    #[test]
+    fn strong_second_harmonic_is_not_octave_up() {
+        let sr = 48_000.0;
+        let harmonic_tone = |f: f32, ratio: f32| -> Vec<f32> {
+            (0..(0.4 * sr) as usize)
+                .map(|i| {
+                    let phase = i as f32 * f * std::f32::consts::TAU / sr;
+                    (phase.sin() + ratio * (2.0 * phase).sin()) * 0.5 / (1.0 + ratio)
+                })
+                .collect()
+        };
+        // The 1760 Hz case is a pure, unaccompanied tone: it must stay up.
+        for (f, ratio, p) in [(880.0, 4.0, 81), (1000.0, 5.0, 83), (1760.0, 0.0, 93)] {
+            let n = audio_to_notes(&harmonic_tone(f, ratio), sr);
+            let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+            assert_eq!(pitches, vec![p], "{f} x{ratio} {n:?}");
+        }
+    }
+
+    #[test]
+    fn a_dc_offset_or_absent_fundamental_is_not_evidence_for_a_lower_note() {
+        let sr = 48_000.0;
+        for (cycles, dc, a, b, c, pitch) in [
+            (7.0, 0.5, 0.04, 0.0, 0.0, 51),
+            (41.0, 0.0, 0.0, 0.3, 0.3, 81),
+            (83.0, 0.0, 0.0, 0.3, 0.3, 93),
+        ] {
+            let freq = cycles * sr / 2208.0;
+            let signal: Vec<_> = (0..19200).map(|i| {
+                let phase = std::f32::consts::TAU * freq * i as f32 / sr;
+                dc + a * phase.sin() + b * (2.0 * phase).sin() + c * (3.0 * phase).sin()
+            }).collect();
+            let pitches: Vec<_> = audio_to_notes(&signal, sr).into_iter().map(|n| n.pitch).collect();
+            assert_eq!(pitches, vec![pitch]);
         }
     }
 
