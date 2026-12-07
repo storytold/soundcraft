@@ -671,6 +671,59 @@ fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
     })
 }
 
+/// At 29.97 fps a frame is not a whole number of 48 kHz samples, so an edit's rounded timeline edges
+/// can span one sample more than the edit lasts. A tail edit whose exact end, rounded once, is the
+/// source's end still imports, with its window inside the source; a source one sample shorter is a
+/// real overrun and is refused. The shared writer clocks sound slots at the sample rate, so the
+/// sound slot is written at a marker rate that is then changed to 30000/1001 in the file.
+#[test]
+fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_does_not() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    const MARKER: i64 = 47_999;
+    fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+        let mut count = 0;
+        let mut at = 0;
+        while let Some(i) = bytes[at..].windows(from.len()).position(|w| w == from) {
+            bytes[at + i..at + i + to.len()].copy_from_slice(to);
+            at += i + to.len();
+            count += 1;
+        }
+        count
+    }
+    let rational = |n: i32, d: i32| [n.to_le_bytes(), d.to_le_bytes()].concat();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    // Four frames of filler, then two frames from source sample 100: exactly 3203.2 samples, whose
+    // rounded timeline edges are 3204 samples apart.
+    let (offset, exact) = (100, 2.0 * 48000.0 * 1001.0 / 30000.0_f64);
+    let import = |frames: usize| {
+        let f = DocAaf::new();
+        let CItem::Clip(mut tail) = cut(0, offset, 0) else { unreachable!() };
+        tail.len = Tick::from_units(2, MARKER);
+        let mut c = sound_composition("NTSC", FrameRate::FPS_29_97, vec![CItem::Filler(Tick::from_units(4, MARKER)), CItem::Clip(tail)]);
+        c.sample_rate = MARKER as u32;
+        f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", frames, true)], ..Default::default() });
+        let mut bytes = std::fs::read(f.path()).unwrap();
+        assert!(replace(&mut bytes, &rational(MARKER as i32, 1), &rational(30000, 1001)) > 0, "the sound slot's edit rate");
+        assert!(replace(&mut bytes, &utf16(&MARKER.to_string()), &utf16("48000")) > 0, "the composition's sample rate");
+        std::fs::write(f.path(), bytes).unwrap();
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
+        (result.map_err(|e| e.to_string()), e.session().tracks.iter().flat_map(|t| t.clips().to_vec()).collect::<Vec<_>>())
+    };
+    let source = offset as usize + exact.round() as usize;
+    let (fits, clips) = import(source);
+    fits.unwrap();
+    let [clip] = clips.as_slice() else { panic!("one clip: {clips:?}") };
+    assert!(clip.length as f64 > exact, "the rounded edges span more than the edit lasts: {}", clip.length);
+    assert!(clip.source_offset() >= 0 && clip.source_offset() + clip.length <= source as i64, "{} + {}", clip.source_offset(), clip.length);
+    let (overrun, clips) = import(source - 1);
+    let err = overrun.unwrap_err();
+    assert!(err.contains("out-of-range edit"), "{err}");
+    assert!(clips.is_empty(), "nothing is imported");
+}
+
 /// The embedded reader is chosen by what the chosen composition uses, through nested compositions
 /// too: an edit whose embedded media is inside a nested composition still imports it.
 #[test]

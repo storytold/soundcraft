@@ -154,6 +154,8 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
 struct Leaf {
     index: usize,
     first: i64,
+    /// The exact source offset that `first` rounds.
+    start: Tick,
     gain: f64,
 }
 fn samples(t: Tick, rate: u32) -> i64 {
@@ -163,14 +165,16 @@ fn samples(t: Tick, rate: u32) -> i64 {
 fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
     let mut clip = outer;
     let mut first = 0i64;
+    let mut start = Tick::ZERO;
     let mut gain = 1.0;
     for _ in 0..=16 {
         first = first.checked_add(samples(clip.start, rate)).ok_or_else(|| bad("source offset overflow"))?;
+        start = Tick(start.0.checked_add(clip.start.0).ok_or_else(|| bad("source offset overflow"))?);
         if let Some(Gain::Constant(g)) = clip.gain {
             gain *= g;
         }
         let src = doc.sources.get(clip.source).ok_or_else(|| bad("edit names a missing source"))?;
-        let Some(n) = src.nested else { return Ok(Leaf { index: clip.source, first, gain }) };
+        let Some(n) = src.nested else { return Ok(Leaf { index: clip.source, first, start, gain }) };
         let nested = doc.nested.get(n).ok_or_else(|| bad("edit names a missing nested composition"))?;
         let [track] = nested.tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
         let [CItem::Clip(inner)] = track.items.as_slice() else { return Err(bad("nested sequence needs multiple edits or gaps")) };
@@ -228,7 +232,7 @@ impl Builder<'_> {
                 return Err(bad("timeline outside supported range"));
             }
             if let CItem::Clip(c) = item {
-                let l = leaf(self.reader.document(), c, sr)?;
+                let mut l = leaf(self.reader.document(), c, sr)?;
                 let src = &self.reader.document().sources[l.index];
                 let len = stop - start;
                 let layout = match src.channels {
@@ -239,7 +243,7 @@ impl Builder<'_> {
                 if channels.replace(layout).is_some_and(|old| old != layout) {
                     return Err(bad("mixed channel layouts on track"));
                 }
-                let id = self.source_for_edit(&l, len, &c.name)?;
+                let id = self.source_for_edit(&mut l, len, c.len, &c.name)?;
                 let mut clip = Clip::audio(ClipId(self.session.alloc()), &c.name, id, l.first, start, len);
                 if !l.gain.is_finite() || l.gain < 0.0 {
                     return Err(bad("invalid clip gain"));
@@ -280,11 +284,22 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn source_for_edit(&mut self, leaf: &Leaf, len: i64, clip_name: &str) -> Result<SourceId> {
+    /// `len` is the edit's length between its rounded timeline edges and `exact_len` its length
+    /// before rounding. When the edit's source window goes past the source's end only because of
+    /// that rounding, `leaf.first` is moved back so the window ends at the source's end.
+    fn source_for_edit(&mut self, leaf: &mut Leaf, len: i64, exact_len: Tick, clip_name: &str) -> Result<SourceId> {
         let s = &self.reader.document().sources[leaf.index];
         let pcm = self.reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
         let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
-        let end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
+        let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
+        // The offset and the two timeline edges are rounded to samples separately. At a frame rate
+        // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
+        // past a source that the edit's exact end, rounded once, still fits.
+        let exact_end = leaf.start.0.checked_add(exact_len.0).ok_or_else(|| bad("edit length overflow"))?;
+        if end > frames && samples(Tick(exact_end), self.session.sample_rate.hz()) <= frames {
+            leaf.first -= end - frames;
+            end = frames;
+        }
         if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != self.session.sample_rate.hz() {
             return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
         }
