@@ -414,6 +414,14 @@ impl Player {
         }
     }
 
+    /// Output callbacks since the output opened (blocks of up to 8192 frames: one per callback at
+    /// usual buffer sizes), never started afresh (unlike
+    /// [`Player::health`]'s count, which [`Player::take_health`] restarts): for a watch that
+    /// compares counts over time.
+    pub fn callback_count(&self) -> u64 {
+        self.fault.beats.load(Ordering::Relaxed)
+    }
+
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
