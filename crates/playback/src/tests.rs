@@ -1044,7 +1044,12 @@ fn the_output_trims_a_monitor_backlog_to_one_buffer() {
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
         let ring = record::InputRing::new(1, 48_000);
-        ring.push(&[0.25; 20_000]);
+        // What the input opened first brought in its periods (the output's buffer) before the
+        // output read.
+        for _ in 0..20_000 / n {
+            ring.push(&vec![0.25; n]);
+        }
+        ring.push(&vec![0.25; 20_000 % n]);
         tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
         let mut out = vec![0.0f32; 2 * n];
         for k in 0..50 {
