@@ -23,6 +23,8 @@ impl SoundApp {
         // A signal the old input delivered since the last frame's look counts, by its own system.
         self.note_heard();
         self.signal.user_open(&cfg);
+        // The device that opens now is not the one an endpoint arrival reopened.
+        self.iface.arrival_reopen = None;
         // A device the user chooses now: a silence from here on is not the lost one's.
         self.signal.lost = None;
         self.ui.audio = cfg;
@@ -88,6 +90,13 @@ impl SoundApp {
             return;
         }
         let Some(player) = &self.player else { return };
+        // While the chosen device is waited for, the silent clock runs and no other device's input
+        // opens in its place: a session opened meanwhile clears `recorder_failed` (it has no
+        // recorder to finish), and an armed track then asks here. A reopen being checked is the
+        // device itself, whose input may open.
+        if self.awaiting.is_some() && player.silent {
+            return;
+        }
         // After an idle ASIO recovery, wait for the output to reopen before attaching the input.
         if player.awaiting_asio_output() {
             return;
@@ -470,6 +479,8 @@ impl SoundApp {
     pub fn reconnect_audio(&mut self) {
         let cfg = self.ui.audio.clone();
         self.signal.user_open(&cfg);
+        // The device that opens now is not the one an endpoint arrival reopened.
+        self.iface.arrival_reopen = None;
         self.auto_reopens.clear();
         self.reopen_devices(false);
     }
@@ -739,7 +750,8 @@ impl SoundApp {
     ///
     /// A reopen is the device back only once it proves it ([`reopened`]): its input delivers a
     /// signal, or its output calls back ([`callbacks_run`] by [`RUN_EARLY`]) and its input,
-    /// if it delivered a signal before the device went away, delivers one again. Otherwise it is
+    /// if it delivered a signal before the device went away, delivers one again; with the
+    /// interface known to be behind it away, only its input's signal does. Otherwise it is
     /// closed again and tried again later ([`retry_delay`]), and the status line keeps naming the
     /// device that went away. Windows, ASIO4ALL with a TASCAM Model 12 unplugged while recording:
     /// the driver stayed listed, its reopen called back with exact zeros, and the status said "is
@@ -777,7 +789,13 @@ impl SoundApp {
             // A reopen for a Record press needs no signal (the source may be digital silence),
             // unless the interface behind the device is known to be away.
             let expected = absent.is_some() || (heard_before && !record);
-            let verdict = reopened(elapsed, runs, starting, input, expected);
+            let verdict = match reopened(elapsed, runs, starting, input, expected) {
+                // The interface known to be behind it is away, and no input opened to show
+                // otherwise: its output calling back is the driver alone (ASIO4ALL runs without
+                // it), not the device back.
+                Reopened::Back if input.is_none() && absent.is_some() => Reopened::SilentInput,
+                verdict => verdict,
+            };
             if verdict == Reopened::Checking {
                 return;
             }
@@ -800,8 +818,14 @@ impl SoundApp {
                     // What arrived just before it ran again is its interface.
                     self.learn_interface(&name, true, now, LEARN_WINDOW);
                     if s.record {
-                        log::info!("recording: “{name}” runs again; the record pass waiting for it starts");
-                        self.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+                        use soundcraft_engine::TransportRequest::{Pause, ResetSession, Stop};
+                        // A Stop (or a new session) queued since is the user's last word.
+                        if self.engine.transport_requests.iter().any(|r| matches!(r, Stop | Pause | ResetSession)) {
+                            log::info!("recording: “{name}” runs again; the record pass waiting for it does not start (stopped since)");
+                        } else {
+                            log::info!("recording: “{name}” runs again; the record pass waiting for it starts");
+                            self.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+                        }
                     }
                 }
                 Reopened::SilentInput => {
@@ -1096,6 +1120,22 @@ impl SoundApp {
         self.stop_and_watch(name, cause, status, recording, true);
     }
 
+    /// Drop a Record press waiting for the device's reopen (see `reopen_before_record`): the user
+    /// pressed Stop or Pause, or the document it was pressed in is gone. The status line no longer
+    /// says that recording starts.
+    pub(super) fn drop_waiting_record(&mut self) {
+        let Some(away) = &mut self.awaiting else { return };
+        let Some(s) = &mut away.stopped else { return };
+        if !std::mem::take(&mut s.record) {
+            return;
+        }
+        log::info!("recording: the record pass waiting for “{}” is dropped (stopped, or the session was replaced)", away.name);
+        let shown = s.shown();
+        if self.device_problem.as_ref().is_some_and(|(status, _)| *status == self.ui.status) {
+            self.show_device_problem(shown, Side::Output);
+        }
+    }
+
     /// Record pressed with audio tracks armed (see `start_recording`): whether the pass waits for
     /// the device to be reopened first. A pass started on a device that does not run records
     /// exact zeros: on Windows, ASIO4ALL with a TASCAM Model 12 unplugged and plugged back in while
@@ -1106,7 +1146,8 @@ impl SoundApp {
     /// - A device waited for whose interface is known to be away: the press says so and records
     ///   nothing.
     /// - A device waited for as one that stopped: it is reopened now, and the pass starts once
-    ///   the reopen proves it (`watch_device_return`).
+    ///   the reopen proves it (`watch_device_return`), unless Stop, Pause or a new session
+    ///   dropped the press since (`drop_waiting_record`).
     /// - An open output that has not called back for [`DEAD_AT_RECORD`], an input that went to
     ///   exact zeros after an endpoint left, or a device whose endpoint left and came back while
     ///   it stayed open with no signal since (`watch_interface`): closed, reopened, and the pass
@@ -3233,6 +3274,93 @@ mod device_return_tests {
         let s = app.awaiting.as_mut().and_then(|a| a.stopped.as_mut()).expect("waited for as a device that stopped");
         s.check = Some((now, 0));
         app.player.as_ref().unwrap().callbacks_for_test(callbacks);
+    }
+
+    /// A session opened while the chosen device is waited for clears `recorder_failed` (there is
+    /// no recorder to finish): an armed track then asks for the input, and the silent clock must
+    /// not open the default input in the chosen device's place.
+    #[test]
+    fn a_session_opened_while_the_device_is_away_opens_no_other_input() {
+        let mut app = app();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{UFX}” asked to be reopened")), false);
+        app.watch_output();
+        assert!(app.awaiting.is_some() && app.player.as_ref().is_some_and(|p| p.silent));
+        app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
+        app.handle_transport(0.0);
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "no other device's input");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The user opens another device (Apply, Reconnect) while a reopen for an endpoint arrival
+    /// waits for the input's signal: that signal is no longer the arrival's device coming back.
+    #[test]
+    fn a_users_open_ends_the_wait_for_an_arrivals_signal() {
+        let mut app = app();
+        app.iface.arrival_reopen = Some(app.clock_now());
+        app.reconnect_audio();
+        assert!(app.iface.arrival_reopen.is_none(), "after Reconnect");
+        app.iface.arrival_reopen = Some(app.clock_now());
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert!(app.iface.arrival_reopen.is_none(), "after Apply");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The interface known to be behind ASIO4ALL leaves the list while a reopen is checked, and
+    /// no input opened with it: the output calling back alone is not the device back.
+    #[test]
+    fn a_reopen_whose_interface_is_away_is_not_back_on_its_output_alone() {
+        static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
+        let mut app = asio4all();
+        app.watch_endpoints = || watching(&LIST);
+        model12_unplugged(&mut app, false);
+        reopen_as_asio4all(&mut app, 15);
+        app.recorder = None;
+        knows_model12(&mut app);
+        look_until(&mut app, "the endpoint list was not read", |app| app.endpoints.as_ref().and_then(|e| e.list()).is_some());
+        assert!(app.interface_absent(M12).is_some());
+        app.advance_test_clock(std::time::Duration::from_millis(600));
+        app.watch_device_return(false);
+        assert!(app.awaiting.is_some(), "still waited for: {}", app.ui.status);
+        assert!(!app.ui.status.ends_with("SoundCraft reopened it."), "{}", app.ui.status);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A Record press waiting for the reopen is dropped by Stop, Pause or a new session: the
+    /// device back later does not start a pass the user stopped, or one in another document.
+    #[test]
+    fn stop_or_a_new_session_drops_a_record_press_waiting_for_the_reopen() {
+        use soundcraft_engine::TransportRequest;
+        for stop in [TransportRequest::Stop, TransportRequest::Pause, TransportRequest::ResetSession] {
+            let mut app = asio4all();
+            model12_unplugged(&mut app, true);
+            assert!(app.reopen_before_record(), "the press waits for the reopen");
+            assert!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.record));
+            app.engine.transport_requests.push(stop.clone());
+            app.handle_transport(0.0);
+            assert!(!app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.record), "{stop:?} drops it");
+            // A Stop still queued when the device proves back: no Record behind it.
+            let mut app = asio4all();
+            model12_unplugged(&mut app, true);
+            app.reopen_before_record();
+            reopen_as_asio4all(&mut app, 15);
+            feed(app.recorder.as_ref().unwrap(), true, 1);
+            app.engine.transport_requests.push(stop.clone());
+            app.advance_test_clock(std::time::Duration::from_millis(600));
+            app.watch_device_return(false);
+            assert!(app.awaiting.is_none(), "back");
+            assert!(!app.engine.transport_requests.contains(&TransportRequest::Record), "{stop:?} queued first");
+            if let Some(p) = app.player.take() {
+                p.stop();
+            }
+        }
     }
 
     fn stopped_status() -> String {
