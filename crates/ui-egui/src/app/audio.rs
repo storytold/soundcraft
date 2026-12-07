@@ -677,9 +677,9 @@ impl SoundApp {
     /// clock, and try again, each time a little later ([`retry_delay`]).
     ///
     /// After an audio endpoint arrived, the next reopens come soon ([`ARRIVAL_RETRIES`]: at once,
-    /// then 1 s, then 2 s on) before the backoff resumes: on Windows, ASIO4ALL never drove the
-    /// TASCAM Model 12 at the first reopen after its endpoints came back (0.2 s, 2.3 s or 3.9 s
-    /// after them alike), and always at the next. A Record pressed for this reopen (see
+    /// then 1 s, then 2 s on) before the backoff resumes: on Windows, while the first reopen came
+    /// 0.2 s, 2.3 s or 3.9 s after the TASCAM Model 12's endpoints came back, ASIO4ALL never drove
+    /// it at that reopen, and always at the next. A Record pressed for this reopen (see
     /// `reopen_before_record`) waits through those quick reopens, and is dropped once the backoff
     /// resumes: the device is not back.
     ///
@@ -716,13 +716,15 @@ impl SoundApp {
     /// [`DEVICE_POLL`] on a thread of its own (a lookup lists the audio system's devices, and on
     /// ASIO loads drivers), and reopen it once it is listed and the transport is stopped. An audio
     /// endpoint that arrived meanwhile (`arrival`, see `watch_interface`) has it looked for at
-    /// once: waiting does not help the first reopen after a replug (Windows, ASIO4ALL with a
-    /// TASCAM Model 12: it did not run 0.2 s, 2.3 s or 3.9 s after the arrival alike), the quick
-    /// reopen after it does ([`ARRIVAL_RETRIES`]). After a reopen that did not run, the next one
-    /// opens the device without a lookup: it was listed a moment ago, and a lookup (on ASIO it
-    /// loads drivers) only put off the reopen said to come "in 1s" to 2.2 s. While the interface
-    /// known to be behind it (see `learn_interface`) has no endpoint listed, it is not reopened:
-    /// it would open without it. `SoundApp::device_wake` has the frames come when this is due.
+    /// once: waiting did not help the first reopen after a replug (Windows, ASIO4ALL with a
+    /// TASCAM Model 12: it did not run 0.2 s, 2.3 s or 3.9 s after the arrival alike; reopened at
+    /// once, it ran, back 0.6 to 1.2 s after the replug), and the quick reopens after it
+    /// ([`ARRIVAL_RETRIES`]) are there for one that does not run. After a reopen that did not
+    /// run, the next one opens the device without a lookup: it was listed a moment ago, and a
+    /// lookup (on ASIO it loads drivers) only put off the reopen said to come "in 1s" to 2.2 s.
+    /// While the interface known to be behind it (see `learn_interface`) has no endpoint listed,
+    /// it is not reopened: it would open without it. `SoundApp::device_wake` has the frames come
+    /// when this is due.
     ///
     /// A reopen is the device back only once it proves it ([`reopened`]): its input delivers a
     /// signal, or its output calls back ([`callbacks_run`] by [`RUN_EARLY`]) and its input,
@@ -1160,7 +1162,7 @@ impl SoundApp {
             away.next = now;
             if let Some(s) = &mut away.stopped {
                 s.record = true;
-                // The first reopen after a replug does not run under ASIO4ALL: the quick reopens
+                // The first reopen after a replug may not run under ASIO4ALL: the quick reopens
                 // after it ([`ARRIVAL_RETRIES`]) keep the press waiting.
                 if replugged.is_some() {
                     s.quick = ARRIVAL_RETRIES.len();
@@ -1309,9 +1311,9 @@ const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
 const ARRIVAL_BACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The waits before the next reopens after an audio endpoint arrived, before the backoff
-/// ([`retry_delay`]) resumes: the first at once (on the next frame), since ASIO4ALL never drove a
-/// TASCAM Model 12 just plugged back in at the first reopen whenever it came, and always at the
-/// next; then 1 s and 2 s on, for a slower interface.
+/// ([`retry_delay`]) resumes: the first at once (on the next frame), since ASIO4ALL, while the
+/// first reopen came 0.2 s to 3.9 s after a TASCAM Model 12 was plugged back in, never drove it at
+/// that reopen, and always at the next; then 1 s and 2 s on, for a slower interface.
 const ARRIVAL_RETRIES: [std::time::Duration; 3] = [std::time::Duration::ZERO, std::time::Duration::from_secs(1), std::time::Duration::from_secs(2)];
 
 /// How close to a device's loss (or return) an endpoint has to leave (or arrive) to be taken for
