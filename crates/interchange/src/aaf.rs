@@ -320,7 +320,8 @@ fn property_total(current: usize, additional: usize) -> Result<usize> {
 /// The `urn:smpte:umid:` text [`AafOptions::composition`] matches, for a MobID written as its 32
 /// bytes in 64 hexadecimal digits (the form `craft-aaf` reports); `None` if `hex` isn't that.
 pub fn mob_urn_from_hex(hex: &str) -> Option<String> {
-    if hex.len() != 64 || !hex.is_ascii() {
+    // `from_str_radix` also takes a sign, so check the digits first.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut b = [0u8; 32];
@@ -1109,6 +1110,8 @@ mod tests {
         assert_eq!(mob_urn_from_hex(&hex), Some(mob_urn(&b)));
         assert_eq!(mob_urn_from_hex(&hex[1..]), None);
         assert_eq!(mob_urn_from_hex(&format!("{}zz", &hex[2..])), None);
+        // a sign is not a hex digit, though `from_str_radix` would take one
+        assert_eq!(mob_urn_from_hex(&format!("+{}", &hex[1..])), None);
     }
 
     fn wav(tag: u16, channels: u16, bits: u16, data: u32, junk: u32) -> Vec<u8> {

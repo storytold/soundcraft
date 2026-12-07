@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex};
 use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Source, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 struct Opened {
     preview: Preview,
@@ -118,7 +121,8 @@ pub(super) enum Analysis {
 }
 
 pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysis> {
-    let Some(mut opened) = open(path, dir)? else { return Ok(Analysis::External(None)) };
+    // The external reader matches only the SMPTE URN form, so a hex MobID is converted here too.
+    let Some(mut opened) = open(path, dir)? else { return Ok(Analysis::External(id.and_then(mob_urn_from_hex))) };
     let doc = opened.preview.document();
     let c = composition(doc, id)?;
     if !uses_embedded(&opened.preview, c) {
@@ -126,6 +130,8 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     }
     let s = session(c, &mut opened.warnings)?;
     opened.token["composition"] = json!(c.aaf_mob_id);
+    // The sources this composition's sound edits use, as the external preview counts them.
+    let mut used = HashSet::new();
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -133,13 +139,15 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         .enumerate()
         .map(|(index, t)| {
             let clips = t.items.iter().filter_map(|i| if let CItem::Clip(cl) = i { Some(cl) } else { None });
-            let channels = clips.clone().filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| doc.sources[l.index].channels).max();
+            let leaves: Vec<_> = clips.clone().filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| l.index).collect();
+            used.extend(leaves.iter().copied());
+            let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
             json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count()})
         })
         .collect();
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
-        "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":(0..doc.sources.len()).filter(|i| opened.preview.is_embedded(*i)).count(),"warnings":opened.warnings}),
+        "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"warnings":opened.warnings}),
     ))
 }
 
@@ -161,9 +169,10 @@ fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
         if let Some(Gain::Constant(g)) = clip.gain {
             gain *= g;
         }
-        let src = &doc.sources[clip.source];
+        let src = doc.sources.get(clip.source).ok_or_else(|| bad("edit names a missing source"))?;
         let Some(n) = src.nested else { return Ok(Leaf { index: clip.source, first, gain }) };
-        let [track] = doc.nested[n].tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
+        let nested = doc.nested.get(n).ok_or_else(|| bad("edit names a missing nested composition"))?;
+        let [track] = nested.tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
         let [CItem::Clip(inner)] = track.items.as_slice() else { return Err(bad("nested sequence needs multiple edits or gaps")) };
         if track.kind != CKind::Sound || first < 0 || first.checked_add(samples(outer.len, rate)).is_none_or(|end| end > samples(inner.len, rate)) {
             return Err(bad("edit outside nested sound slot"));

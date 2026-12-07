@@ -791,14 +791,49 @@ fn a_composition_is_chosen_by_its_hex_or_smpte_mob_id_in_either_reader() {
     let preview = |dir: &PathBuf, id: &str| {
         Engine::default().execute("file.preview_aaf", &json!({"path": dir.join("Separate mono.aaf"), "media_dir": dir, "composition": id}))
     };
-    // external WAVs: the external reader matches the URN made from craft-aaf's hex
+    // external WAVs: the external reader is given the URN, whichever form was chosen
     let external = MonoWavAaf::new(1);
-    let (urn, _) = urn_of(&external.dir);
-    assert!(preview(&external.dir, &urn).unwrap()["plan"].get("embedded_aaf").is_none());
+    let (urn, hex) = urn_of(&external.dir);
+    for id in [urn, hex] {
+        assert!(preview(&external.dir, &id).unwrap()["plan"].get("embedded_aaf").is_none(), "{id}");
+    }
     // embedded media: the embedded reader takes either form
     let embedded = MonoWavAaf::generate(1, true);
     let (urn, hex) = urn_of(&embedded.dir);
     for id in [urn, hex] {
         assert!(preview(&embedded.dir, &id).unwrap()["plan"].get("embedded_aaf").is_some(), "{id}");
     }
+}
+
+/// The embedded preview counts the sources the composition's sound edits use, as the external
+/// preview does, not every embedded source the file holds (here an embedded picture source too).
+#[test]
+fn the_embedded_preview_counts_only_the_sources_its_sound_edits_use() {
+    use craft_aaf::model::{CItem, CKind, CTrack};
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let mut c = sound_composition("Picture and sound", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(0, 9600, 10)]);
+    c.tracks.push(CTrack { kind: CKind::Picture, name: "V1".into(), number: 1, channels: 0, items: vec![cut(1, 0, 10)] });
+    let mut picture = f.source("Embedded picture", 48000, true);
+    picture.kind = CKind::Picture;
+    f.write(&craft_aaf::model::Document {
+        compositions: vec![c],
+        sources: vec![f.source("Embedded sound", 48000, true), picture],
+        ..Default::default()
+    });
+    let file = std::fs::File::open(f.path()).unwrap();
+    let preview = craft_aaf::aaf::preview::Preview::open(file, &Default::default(), &mut craft_aaf::Report::default()).unwrap();
+    let doc = preview.document();
+    let embedded = (0..doc.sources.len()).filter(|&i| preview.is_embedded(i)).count();
+    let sound: std::collections::HashSet<_> = doc.compositions[0]
+        .tracks
+        .iter()
+        .filter(|t| t.kind == CKind::Sound)
+        .flat_map(|t| &t.items)
+        .filter_map(|i| if let CItem::Clip(cl) = i { Some(cl.source) } else { None })
+        .collect();
+    assert!(sound.len() < embedded, "the file embeds more than the sound edits use");
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
+    assert_eq!(p["sources"].as_u64(), Some(sound.len() as u64), "{p}");
 }
