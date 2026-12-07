@@ -48,6 +48,7 @@ impl SoundApp {
             reopen_pending: None,
             device_problem: None,
             input_problem: None,
+            recovered_notice: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

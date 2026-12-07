@@ -95,6 +95,7 @@ impl SoundApp {
     /// too slow is rebuilt (`Player::recover_idle_asio`), with the status line saying what
     /// happened.
     pub(super) fn watch_output(&mut self) {
+        self.retire_recovered_notice();
         if self.reopen_if_pending() {
             return;
         }
@@ -117,7 +118,7 @@ impl SoundApp {
                     self.show_device_problem(status, Side::Output);
                 } else {
                     self.device_problem.take_if(|(_, side)| *side == Side::Output);
-                    self.ui.status = status;
+                    self.show_recovered(status);
                 }
             }
         }
@@ -205,7 +206,7 @@ impl SoundApp {
             self.show_device_problem(status, Side::Input);
         } else {
             self.device_problem = None;
-            self.ui.status = status;
+            self.show_recovered(status);
         }
         true
     }
@@ -218,6 +219,27 @@ impl SoundApp {
         use soundcraft_engine::TransportRequest::{HalfSpeed, Play, PlayFrom, PlaySelection, Record, TogglePlay};
         if self.reopen_pending.is_some() && reqs.iter().any(|r| matches!(r, Play | PlayFrom(_) | TogglePlay | PlaySelection | HalfSpeed | Record)) {
             self.reopen_if_pending();
+        }
+    }
+
+    /// Show that SoundCraft got a device back by itself (`status`), to leave the status line after
+    /// [`RECOVERED_NOTICE_TIME`] (`retire_recovered_notice`).
+    fn show_recovered(&mut self, status: String) {
+        self.recovered_notice = Some((status.clone(), self.clock_now()));
+        self.ui.status = status;
+    }
+
+    /// A notice that SoundCraft got a device back by itself is news for a moment: after
+    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it. Pro Tools
+    /// speaks up about its Playback Engine only when it is unavailable (Reference Guide p. 107),
+    /// and a device that runs again is no longer a problem to show (see `device_back`).
+    fn retire_recovered_notice(&mut self) {
+        let Some((_, shown_at)) = &self.recovered_notice else { return };
+        if self.clock_now().saturating_duration_since(*shown_at) < RECOVERED_NOTICE_TIME {
+            return;
+        }
+        if self.recovered_notice.take().is_some_and(|(shown, _)| shown == self.ui.status) {
+            self.ui.status.clear();
         }
     }
 
@@ -424,6 +446,10 @@ impl SoundApp {
     }
 }
 
+/// How long a notice that SoundCraft got a device back by itself stays on the status line (see
+/// `SoundApp::retire_recovered_notice`).
+const RECOVERED_NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The span within which automatic reopens after device resets are counted (see
 /// `SoundApp::reopen_after_reset`).
 const AUTO_REOPEN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
@@ -571,8 +597,8 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 #[cfg(test)]
 mod reset_tests {
     use super::{
-        AUTO_REOPEN_GAP, AUTO_REOPEN_LIMIT, OWN_OPEN_WINDOW, Side, follows_own_open, idle_recovery_status, input_status, may_reopen, output_status,
-        reset_reopen_status,
+        AUTO_REOPEN_GAP, AUTO_REOPEN_LIMIT, OWN_OPEN_WINDOW, RECOVERED_NOTICE_TIME, Side, follows_own_open, idle_recovery_status, input_status,
+        may_reopen, output_status, reset_reopen_status,
     };
     use soundcraft_playback::IdleRecovery;
     use std::time::{Duration, Instant};
@@ -736,6 +762,40 @@ mod reset_tests {
         assert_eq!(app.ui.status, output_away, "the input opening says nothing of the output");
         app.device_back(Side::Output);
         assert_eq!(app.ui.status, "");
+    }
+
+    /// Windows (ASIO4ALL, Model 12, #2025 540e4904): the driver's reset about 100 ms after an open
+    /// was reopened, and "Audio input: “ASIO4ALL v2” asked to be reopened. SoundCraft reopened
+    /// it." stayed on the status line for good, as if the device were still in trouble. A device
+    /// SoundCraft got back by itself is news for a moment only: the notice leaves after
+    /// [`RECOVERED_NOTICE_TIME`]. A status shown since stays.
+    #[test]
+    fn a_reopened_notice_leaves_the_status_line_after_a_few_seconds() {
+        let mut app = frozen_app();
+        let reopened = format!("Audio input: {CAUSE}. SoundCraft reopened it.");
+        app.show_recovered(reopened.clone());
+        app.advance_test_clock(RECOVERED_NOTICE_TIME - Duration::from_millis(1));
+        app.watch_output();
+        assert_eq!(app.ui.status, reopened, "still news");
+        app.advance_test_clock(Duration::from_millis(1));
+        app.watch_output();
+        assert_eq!(app.ui.status, "", "the device is back: nothing to say any more");
+
+        app.show_recovered(reopened);
+        app.ui.status = "Saved “Song”.".into();
+        app.advance_test_clock(RECOVERED_NOTICE_TIME);
+        app.watch_output();
+        assert_eq!(app.ui.status, "Saved “Song”.", "a status shown since stays");
+
+        // The automatic reopen after a reset shows its notice this way.
+        let mut app = app_after_an_automatic_reopen();
+        if app.player.as_ref().is_some_and(|p| !p.silent) {
+            assert_eq!(app.ui.status, reset_reopen_status(CAUSE, false, false, true));
+            app.advance_test_clock(RECOVERED_NOTICE_TIME);
+            app.watch_output();
+            assert_eq!(app.ui.status, "");
+        }
+        close(&mut app);
     }
 
     /// A punch whose transport stopped and that still takes in its tail, at the longest tail there
