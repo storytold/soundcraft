@@ -42,6 +42,8 @@ enum Action {
     Properties,
     /// Change every selected note's length by this many ticks.
     Lengthen(i64),
+    /// Move the start by that many ticks; the end stays.
+    MoveStart(i64),
     /// Move the selected notes by this many ticks.
     Move(i64),
 }
@@ -102,6 +104,7 @@ fn run(app: &mut SoundApp, ctx: &egui::Context, g: &Roll<'_>, cid: ClipId, actio
         Action::VelocityRamp(from, to) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity_ramp": [from, to]})),
         Action::Range(_) | Action::Properties => return,
         Action::Lengthen(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "length_add": by})),
+        Action::MoveStart(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "start_add": by})),
         Action::Move(by) => ("midi.notes_move", json!({"clip": clip, "indices": indices, "ticks": by})),
     };
     let Ok(result) = app.run(id, params) else { return };
@@ -187,7 +190,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     if app.midi.selected.is_empty() {
         return;
     }
-    // Alt+Left/Right shortens or lengthens by a grid step; +/- move by the Edit window's Nudge value.
+    // Alt+Left/Right moves the notes' ends by a grid step, with Shift their starts; +/- move the
+    // notes by the Edit window's Nudge value.
+    let (start_earlier, start_later) = ui.input(|i| {
+        let m = i.modifiers;
+        let both = m.alt && m.shift && !m.command && !m.ctrl;
+        (both && i.key_pressed(egui::Key::ArrowLeft), both && i.key_pressed(egui::Key::ArrowRight))
+    });
     let (shorter, longer, back, forward) = ui.input(|i| {
         let m = i.modifiers;
         let alt = m.alt && !m.command && !m.shift;
@@ -199,7 +208,11 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             plain && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
         )
     });
-    let action = if shorter {
+    let action = if start_earlier {
+        Action::MoveStart(-g.grid_ticks)
+    } else if start_later {
+        Action::MoveStart(g.grid_ticks)
+    } else if shorter {
         Action::Lengthen(-g.grid_ticks)
     } else if longer {
         Action::Lengthen(g.grid_ticks)

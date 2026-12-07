@@ -99,6 +99,21 @@ fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
 }
 
 #[test]
+fn alt_shift_arrows_move_a_notes_start_and_keep_its_end() {
+    let mut h = harness();
+    let end = |c: &Clip, i: usize| notes(c)[i].start + notes(c)[i].length;
+    let (before, _) = clip(&h);
+    press(&mut h, Key::ArrowRight, Modifiers::ALT | Modifiers::SHIFT);
+    let (later, _) = clip(&h);
+    let first = h.state().midi.selected[0];
+    assert!(notes(&later)[first].start > notes(&before)[0].start);
+    assert_eq!(end(&later, first), end(&before, 0));
+    press(&mut h, Key::ArrowLeft, Modifiers::ALT | Modifiers::SHIFT);
+    let (back, _) = clip(&h);
+    assert_eq!(notes(&back), notes(&before));
+}
+
+#[test]
 fn right_clicking_the_roll_opens_the_note_menu() {
     let mut h = harness();
     // A point inside the piano roll.

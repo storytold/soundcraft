@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Set Note Properties",
         [],
         None,
-        "{clip, indices: [n], pitch?, length_ticks? | length_add?, velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
+        "{clip, indices: [n], pitch?, length_ticks? | length_add? | start_add? (moves the start, the end stays), velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
         always,
         notes_set
     )]
@@ -76,6 +76,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let pitch = within(p, "pitch", 0, 127, CMD)?;
     let length = within(p, "length_ticks", 1, i64::MAX, CMD)?;
     let length_add = within(p, "length_add", i64::MIN, i64::MAX, CMD)?;
+    let start_add = within(p, "start_add", i64::MIN, i64::MAX, CMD)?;
     let velocity = within(p, "velocity", 1, 127, CMD)?;
     let add = within(p, "velocity_add", -127, 127, CMD)?;
     let percent = within(p, "velocity_percent", 0, 12_700, CMD)?;
@@ -95,10 +96,10 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     if [velocity.is_some(), add.is_some(), percent.is_some(), ramp.is_some()].iter().filter(|x| **x).count() > 1 {
         return Err(bad(CMD, "give only one of `velocity`, `velocity_add`, `velocity_percent` or `velocity_ramp`"));
     }
-    if length.is_some() && length_add.is_some() {
-        return Err(bad(CMD, "give only one of `length_ticks` or `length_add`"));
+    if [length, length_add, start_add].iter().flatten().count() > 1 {
+        return Err(bad(CMD, "give only one of `length_ticks`, `length_add` or `start_add`"));
     }
-    if ramp.is_none() && [pitch, length, length_add, velocity, add, percent, release, channel].iter().all(Option::is_none) {
+    if ramp.is_none() && [pitch, length, length_add, start_add, velocity, add, percent, release, channel].iter().all(Option::is_none) {
         return Err(bad(CMD, "name at least one property to set"));
     }
     let mut sequence = sequence_of(e, id, CMD)?;
@@ -118,10 +119,17 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
         let new_velocity = velocity.or(add.map(|a| v + a)).or(percent.map(|pc| (v * pc + 50) / 100)).or(ramped(n.start));
+        // Moving the start keeps the end, and stops a tick short of it and at the clip's start.
+        let end = n.start.saturating_add(n.length);
+        let start = start_add.map_or(n.start, |d| n.start.saturating_add(d).min(end.saturating_sub(1)).max(0));
         *n = Note {
+            start,
             pitch: pitch.map_or(n.pitch, |x| x as u8),
             // A relative change never shrinks a note away.
-            length: length.or(length_add.map(|d| n.length.saturating_add(d).max(1))).unwrap_or(n.length),
+            length: length
+                .or(length_add.map(|d| n.length.saturating_add(d).max(1)))
+                .or(start_add.map(|_| end.saturating_sub(start)))
+                .unwrap_or(n.length),
             velocity: new_velocity.map_or(n.velocity, |x| x.clamp(1, 127) as u8),
             release_velocity: release.map_or(n.release_velocity, |x| x as u8),
             channel: channel.map_or(n.channel, |x| x as u8),
@@ -210,6 +218,21 @@ mod tests {
         e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "velocity": 40})).unwrap();
         e.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(notes(&mut e, clip).len(), 2);
+    }
+
+    #[test]
+    fn start_add_moves_the_start_and_keeps_the_end() {
+        let (mut e, clip) = clip_with(&[90]);
+        e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "start_ticks": 100, "length_ticks": 50})).unwrap();
+        let span = |e: &mut Engine| {
+            let n = notes(e, clip);
+            (n[0]["start"].as_i64().unwrap(), n[0]["length"].as_i64().unwrap())
+        };
+        for (by, start) in [(-30, 70), (-500, 0), (500, 149)] {
+            e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "start_add": by})).unwrap();
+            assert_eq!(span(&mut e), (start, 150 - start), "start_add {by}");
+        }
+        assert!(e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "start_add": 1, "length_add": 1})).is_err());
     }
 
     #[test]
