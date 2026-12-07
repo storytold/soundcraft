@@ -99,6 +99,7 @@ impl SoundApp {
     /// too slow is rebuilt (`Player::recover_idle_asio`), with the status line saying what
     /// happened.
     pub(super) fn watch_output(&mut self) {
+        self.retire_recovered_notice();
         if self.reopen_if_pending() {
             return;
         }
@@ -121,7 +122,7 @@ impl SoundApp {
                     self.show_device_problem(status, Side::Output);
                 } else {
                     self.device_problem.take_if(|(_, side)| *side == Side::Output);
-                    self.ui.status = status;
+                    self.show_recovered(status);
                 }
             }
         }
@@ -161,8 +162,10 @@ impl SoundApp {
             OutputTrouble::Reset => {
                 let cause = format!("“{}” {}", name, crate::localization::text("asked to be reopened"));
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
-                let then = self.reopen_after_reset(&cause, false);
-                self.show_device_problem(output_status(recording, playing, &cause, &then), Side::Output);
+                // The input of the same device can have asked in this frame too, before
+                // `watch_input` looks.
+                let input_asked = self.recorder.as_ref().is_some_and(soundcraft_playback::record::Recorder::reset_requested);
+                self.output_reset(&cause, recording, playing, input_asked);
                 self.keep_fallback_news();
                 return;
             }
@@ -212,23 +215,52 @@ impl SoundApp {
             }
         }
         let input_open = self.recorder.is_some();
-        let mut status = reset_reopen_status(&cause, input, silent, input_open);
-        // The reset that answers the reopen of a rate fallback is part of it: its news stays.
-        if !silent
-            && !(input && !input_open)
-            && let Some(note) = self.signal.recent_note(self.clock_now())
-        {
-            status = note;
-        }
+        let status = reset_reopen_status(&cause, input, silent, input_open);
         if silent {
             self.show_device_problem(status, Side::Output);
         } else if input && !input_open {
             self.show_device_problem(status, Side::Input);
+        } else if let Some(note) = self.signal.recent_note(self.clock_now()) {
+            // The reset that answers the reopen of a rate fallback is part of it: its news stays.
+            self.device_problem = None;
+            self.ui.status = note;
         } else {
             self.device_problem = None;
-            self.ui.status = status;
+            self.show_recovered(status);
         }
         true
+    }
+
+    /// A device reset read in this frame reopens the devices on the next one (see
+    /// `reopen_after_reset`). A queued request (`reqs`) that starts the transport would start the
+    /// player that reopen replaces, and the reopen would stop it: reopen first, as a Record press
+    /// does (`start_recording`).
+    pub(super) fn reopen_before_start(&mut self, reqs: &[soundcraft_engine::TransportRequest]) {
+        use soundcraft_engine::TransportRequest::{HalfSpeed, Play, PlayFrom, PlaySelection, Record, TogglePlay};
+        if self.reopen_pending.is_some() && reqs.iter().any(|r| matches!(r, Play | PlayFrom(_) | TogglePlay | PlaySelection | HalfSpeed | Record)) {
+            self.reopen_if_pending();
+        }
+    }
+
+    /// Show that SoundCraft got a device back by itself (`status`), to leave the status line after
+    /// [`RECOVERED_NOTICE_TIME`] (`retire_recovered_notice`).
+    fn show_recovered(&mut self, status: String) {
+        self.recovered_notice = Some((status.clone(), self.clock_now()));
+        self.ui.status = status;
+    }
+
+    /// A notice that SoundCraft got a device back by itself is news for a moment: after
+    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it. Pro Tools
+    /// speaks up about its Playback Engine only when it is unavailable (Reference Guide p. 107),
+    /// and a device that runs again is no longer a problem to show (see `device_back`).
+    fn retire_recovered_notice(&mut self) {
+        let Some((_, shown_at)) = &self.recovered_notice else { return };
+        if self.clock_now().saturating_duration_since(*shown_at) < RECOVERED_NOTICE_TIME {
+            return;
+        }
+        if self.recovered_notice.take().is_some_and(|(shown, _)| shown == self.ui.status) {
+            self.ui.status.clear();
+        }
     }
 
     /// Show a device problem of the input or the output `side` on the status line, to go once
@@ -261,7 +293,8 @@ impl SoundApp {
     /// driver's own settings); the `input` stream reported it, or the output. Stop the transport,
     /// keeping a take in progress up to here, and reopen the device on the next frame, as
     /// Reconnect audio device does, so that the other stream of the same device, reporting its
-    /// reset in this frame, joins the one reopen. Says what happens next.
+    /// reset in this frame, joins the one reopen. Says what happens next. `input` is also given
+    /// for an output reset when the input asked in the same frame (see `output_reset`).
     ///
     /// The reopen itself can make the device ask again: ASIO4ALL asks about 95 ms after an open
     /// (on the input stream when the input opened first), and Core Audio asked 1.1 s after a
@@ -320,6 +353,15 @@ impl SoundApp {
                 n = AUTO_REOPEN_LIMIT
             )
         }
+    }
+
+    /// The output asked to be reopened (`cause`), while `recording` and `playing` were as given;
+    /// `input_asked`: the open input asked in the same frame, before `watch_input` read it. That
+    /// input gives a take in its tail nothing more, so the reset is acted on as the input's
+    /// (`reopen_after_reset`): the tail is not waited out, and the reopen opens the input again.
+    fn output_reset(&mut self, cause: &str, recording: bool, playing: bool, input_asked: bool) {
+        let then = self.reopen_after_reset(cause, input_asked);
+        self.show_device_problem(output_status(recording, playing, cause, &then), Side::Output);
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -854,6 +896,10 @@ fn khz(rate: u32) -> String {
     format!("{} kHz", k.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// How long a notice that SoundCraft got a device back by itself stays on the status line (see
+/// `SoundApp::retire_recovered_notice`).
+const RECOVERED_NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The span within which automatic reopens after device resets are counted (see
 /// `SoundApp::reopen_after_reset`).
 const AUTO_REOPEN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1016,8 +1062,8 @@ mod reset_tests {
     }
 
     use super::{
-        AUTO_REOPEN_GAP, AUTO_REOPEN_LIMIT, OWN_OPEN_WINDOW, Side, follows_own_open, idle_recovery_status, input_status, may_reopen, output_status,
-        reset_reopen_status,
+        AUTO_REOPEN_GAP, AUTO_REOPEN_LIMIT, OWN_OPEN_WINDOW, RECOVERED_NOTICE_TIME, Side, follows_own_open, idle_recovery_status, input_status,
+        may_reopen, output_status, reset_reopen_status,
     };
     use soundcraft_playback::IdleRecovery;
     use std::time::{Duration, Instant};
@@ -1183,6 +1229,40 @@ mod reset_tests {
         assert_eq!(app.ui.status, "");
     }
 
+    /// Windows (ASIO4ALL, Model 12, #2025 540e4904): the driver's reset about 100 ms after an open
+    /// was reopened, and "Audio input: “ASIO4ALL v2” asked to be reopened. SoundCraft reopened
+    /// it." stayed on the status line for good, as if the device were still in trouble. A device
+    /// SoundCraft got back by itself is news for a moment only: the notice leaves after
+    /// [`RECOVERED_NOTICE_TIME`]. A status shown since stays.
+    #[test]
+    fn a_reopened_notice_leaves_the_status_line_after_a_few_seconds() {
+        let mut app = frozen_app();
+        let reopened = format!("Audio input: {CAUSE}. SoundCraft reopened it.");
+        app.show_recovered(reopened.clone());
+        app.advance_test_clock(RECOVERED_NOTICE_TIME - Duration::from_millis(1));
+        app.watch_output();
+        assert_eq!(app.ui.status, reopened, "still news");
+        app.advance_test_clock(Duration::from_millis(1));
+        app.watch_output();
+        assert_eq!(app.ui.status, "", "the device is back: nothing to say any more");
+
+        app.show_recovered(reopened);
+        app.ui.status = "Saved “Song”.".into();
+        app.advance_test_clock(RECOVERED_NOTICE_TIME);
+        app.watch_output();
+        assert_eq!(app.ui.status, "Saved “Song”.", "a status shown since stays");
+
+        // The automatic reopen after a reset shows its notice this way.
+        let mut app = app_after_an_automatic_reopen();
+        if app.player.as_ref().is_some_and(|p| !p.silent) {
+            assert_eq!(app.ui.status, reset_reopen_status(CAUSE, false, false, true));
+            app.advance_test_clock(RECOVERED_NOTICE_TIME);
+            app.watch_output();
+            assert_eq!(app.ui.status, "");
+        }
+        close(&mut app);
+    }
+
     /// A punch whose transport stopped and that still takes in its tail, at the longest tail there
     /// is (a record offset of -96000: 2 s at 48 kHz).
     fn app_in_a_long_tail() -> super::SoundApp {
@@ -1220,6 +1300,20 @@ mod reset_tests {
         app.input_trouble(Trouble::Device("“USB Mic” is unavailable".into()), false);
         assert!(began.elapsed() < Duration::from_millis(500), "took {:?}", began.elapsed());
         assert!(app.take_tail.is_none() && app.take_plan.is_none(), "the take is finished");
+    }
+
+    /// The output and the input of a device both ask to be reopened in one frame: the output's
+    /// reset is acted on first (`watch_output` before `watch_input`), and the input, which gives
+    /// the take in its tail nothing more, is taken as having asked too. The tail is not waited
+    /// out, and the reopen opens the input again.
+    #[test]
+    fn an_output_reset_with_the_input_asking_too_does_not_wait_for_the_tail() {
+        let mut app = app_in_a_long_tail();
+        let began = std::time::Instant::now();
+        app.output_reset(CAUSE, false, false, true);
+        assert!(began.elapsed() < Duration::from_millis(500), "took {:?}", began.elapsed());
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "the take is finished");
+        assert_eq!(app.reopen_pending, Some((CAUSE.to_string(), true)), "the reopen opens the input again");
     }
 
     /// The idle ASIO recovery drops the input to rebuild the output: a punch's tail still records
@@ -1372,6 +1466,23 @@ mod reset_tests {
         // silent output opens no input and tries none.
         let silent = app.player.as_ref().is_none_or(|p| p.silent);
         assert!(app.recorder.is_some() || app.recorder_failed || silent, "the input was opened or its failure recorded");
+        close(&mut app);
+    }
+
+    /// A Play queued in the frame a reset is read goes to the reopened device: before, it started
+    /// the player the reopen replaced on the next frame, and the reopen stopped it.
+    #[test]
+    fn a_play_queued_with_a_reset_in_the_same_frame_plays_on_the_reopened_device() {
+        use soundcraft_engine::TransportRequest;
+        use soundcraft_playback::record::Trouble;
+        let mut app = frozen_app();
+        app.input_trouble(Trouble::Reset(CAUSE.into()), false);
+        assert!(app.reopen_pending.is_some());
+        app.engine.transport_requests.push(TransportRequest::Play);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.reopen_pending.is_none(), "the devices were reopened before the Play");
+        app.watch_output();
+        assert!(app.is_playing(), "still playing after the frame that would have reopened");
         close(&mut app);
     }
 
