@@ -805,6 +805,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
+                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    let discard = || {
+                        let mut params = then.1.clone();
+                        if let Value::Object(map) = &mut params {
+                            map.insert("replace".into(), json!(true));
+                        }
+                        (then.0.clone(), params)
+                    };
                     if revert || cfg!(target_arch = "wasm32") {
                         let (question, ok) = if revert {
                             (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
@@ -813,14 +821,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
                         if buttons(ui, ok, false) {
-                            action = Some(then.clone());
+                            action = Some(discard());
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(then.clone());
+                                action = Some(discard());
                             }
                             if buttons(ui, "Save", enter) {
                                 save_first = Some(then.clone());
