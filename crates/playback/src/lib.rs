@@ -218,6 +218,16 @@ fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
     assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
 }
 
+/// The configuration an input opened first (see [`Player::with_input`]) asks for: `cfg` at the
+/// rate the output opens at first (`rates`: the chosen one, then the session's). With Device
+/// default chosen the input would open at the device's own rate, and on Core Audio an output
+/// opened next at the session's rate changes the device's rate under it, which invalidates the
+/// input stream as soon as it opened. Where the device offers no such input rate, the input still
+/// opens at its own (see `Recorder::open_on_device`).
+fn input_first_config(cfg: &AudioConfig, rates: &[u32]) -> AudioConfig {
+    AudioConfig { sample_rate: rates.first().copied().or(cfg.sample_rate), ..cfg.clone() }
+}
+
 impl Player {
     /// Open the default output device. Never fails: without a device it runs a silent clock.
     pub fn new(session: Arc<Session>) -> Player {
@@ -249,8 +259,9 @@ impl Player {
         // The rates `stream::open_device` tries: the chosen one, then the session's.
         let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
         let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let first = input_first_config(cfg, &rates);
         let open_input = |d: &cpal::Device| {
-            record::Recorder::open_on(cfg, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+            record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
         let (player, input) =
             devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));

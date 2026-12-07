@@ -2241,3 +2241,14 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "{rec:?}");
 }
+
+/// An input opened first asks for the rate the output opens at: on Core Audio with Device default
+/// chosen it opened at the device's rate, and the output opened next at the session's rate
+/// changed the device's rate under it (a reset as soon as the devices opened).
+#[test]
+fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    let cfg = AudioConfig { sample_rate: None, ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
+    let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
+}

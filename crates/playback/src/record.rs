@@ -871,10 +871,11 @@ struct RingState {
     /// longer a backlog from before the output started (see [`InputRing::settle`]).
     settled: bool,
     /// The fewest input frames buffered at the start of an output callback in this window, the
-    /// input frames the output needed in it, and its callbacks.
+    /// input frames the output needed in it, its callbacks, and the most one of them needed.
     low: usize,
     window_frames: usize,
     window_calls: u32,
+    window_need: usize,
 }
 
 /// Input frames the reader keeps beyond what it outputs: it interpolates between the frame at its
@@ -941,6 +942,7 @@ impl InputRing {
                 low: usize::MAX,
                 window_frames: 0,
                 window_calls: 0,
+                window_need: 0,
             }),
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
@@ -1004,6 +1006,7 @@ impl InputRing {
             s.low = usize::MAX;
             s.window_frames = 0;
             s.window_calls = 0;
+            s.window_need = 0;
             self.depth.store(0, Ordering::Relaxed);
         }
     }
@@ -1023,8 +1026,9 @@ impl InputRing {
     /// target are dropped. After that, the fewest frames buffered at the start of a callback are
     /// watched over a short window ([`TRIM_WINDOW`]); input and output on threads of their own
     /// (WASAPI, two devices) make that number swing by up to a buffer, but a backlog keeps it up
-    /// for the whole window. When it stayed more than half an output buffer above the target,
-    /// what was never needed in that window is dropped; with what a drifting input adds during a
+    /// for the whole window. When it stayed more than half an output buffer above the target (the
+    /// largest buffer the output asked for in that window, plus [`LOOKAHEAD`]), what was never
+    /// needed in that window is dropped; with what a drifting input adds during a
     /// window, the monitor then stays within a buffer of the target. Real-time safe: the same `try_lock` as the
     /// reader, and no allocation.
     pub fn settle(&self, frames: f64, session_rate: u32) {
@@ -1045,13 +1049,18 @@ impl InputRing {
             s.low = s.low.min(held);
             s.window_frames += need;
             s.window_calls += 1;
+            s.window_need = s.window_need.max(need);
             let rate = if self.rate == 0 { 48_000.0 } else { f64::from(self.rate) };
             if s.window_calls < TRIM_WINDOW_CALLS || (s.window_frames as f64) < rate * TRIM_WINDOW {
                 0
             } else {
                 let low = std::mem::replace(&mut s.low, usize::MAX);
+                // Trimmed to the largest request of the window, so a request that grew within it
+                // is not left short.
+                let most = std::mem::take(&mut s.window_need);
                 (s.window_frames, s.window_calls) = (0, 0);
-                if low > target + need / 2 { low - target } else { 0 }
+                let keep = most + LOOKAHEAD;
+                if low > keep + most / 2 { low - keep } else { 0 }
             }
         } else {
             s.settled = true;
@@ -1070,7 +1079,8 @@ impl InputRing {
         self.depth.store(held - excess, Ordering::Relaxed);
     }
 
-    /// Input frames buffered at the start of the last output callback that read.
+    /// Input frames buffered at the start of the last output callback that read, after
+    /// [`InputRing::settle`] dropped what the reader had moved past and any backlog it trimmed.
     pub fn depth(&self) -> usize {
         self.depth.load(Ordering::Relaxed)
     }
@@ -1334,6 +1344,22 @@ mod ring_tests {
             assert!(contiguous(&read), "{pushes:?}: a frame was dropped, repeated or silent");
             assert!(late.iter().all(|l| *l <= (480 + n) as i64), "{pushes:?}");
         }
+    }
+
+    /// An output whose requests grow within a trim window (64, then 512 frames) keeps enough for
+    /// the largest of them: a trim to the last request's target would leave the next 512-frame
+    /// read short.
+    #[test]
+    fn a_trim_keeps_the_largest_request_of_its_window() {
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&[0.0; 20_000]);
+        ring.settle(512.0, 48_000);
+        ring.push(&[0.0; 1_000]);
+        for frames in [512.0; 9].into_iter().chain([64.0; 4]) {
+            ring.settle(frames, 48_000);
+        }
+        assert!(ring.trimmed(false) > 0, "the backlog was trimmed");
+        assert!(ring.depth() > 512, "depth {} after the trim: a 512-frame read would come up short", ring.depth());
     }
 
     /// Takes do not come from the monitor ring: the input callback queues each block for the take
