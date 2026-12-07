@@ -134,6 +134,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Always" => "Sempre",
         "Reduce visual effects" => "Reduzir efeitos visuais",
         "Legato" => "Legato",
+        "Extend Clip Start" => "Estender o início do clipe",
+        "Extend Clip End" => "Estender o fim do clipe",
         "Ramp Up" => "Rampa crescente",
         "Ramp Down" => "Rampa decrescente",
         "Clip Start" => "Início do clipe",

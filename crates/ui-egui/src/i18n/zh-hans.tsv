@@ -1453,3 +1453,5 @@ automation	trim	微调
 	Clip End	片段终点
 	Ramp Up	渐强
 	Ramp Down	渐弱
+	Extend Clip Start	向前延长片段
+	Extend Clip End	向后延长片段

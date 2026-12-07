@@ -198,6 +198,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
     note_actions::keys(app, ui, &g, cid);
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
     properties::window(app, ui.ctx(), cid);

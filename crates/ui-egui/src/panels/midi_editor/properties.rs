@@ -11,6 +11,8 @@ use soundcraft_model::ClipId;
 pub struct NoteProperties {
     /// The notes the window was opened for: it closes if the selection moves on.
     notes: Vec<usize>,
+    /// Those notes as they were: an undo or another edit can put other notes at the same indices.
+    originals: Vec<soundcraft_midi::Note>,
     shown: Values,
     typed: Values,
 }
@@ -38,12 +40,19 @@ pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
         length: n.length,
         channel: n.channel.saturating_add(1),
     };
-    app.midi.properties = Some(NoteProperties { notes: app.midi.selected.clone(), shown, typed: shown });
+    let originals = app.midi.selected.iter().filter_map(|&i| g.sequence.notes.get(i).copied()).collect();
+    app.midi.properties = Some(NoteProperties { notes: app.midi.selected.clone(), originals, shown, typed: shown });
 }
 
 pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
     let Some(mut state) = app.midi.properties.take() else { return };
-    if state.notes != app.midi.selected {
+    let unchanged = match app.engine.session().find_clip(cid).map(|(_, c)| &c.content) {
+        Some(soundcraft_model::ClipContent::Midi { sequence }) => {
+            state.notes.iter().filter_map(|&i| sequence.notes.get(i)).eq(state.originals.iter())
+        }
+        _ => false,
+    };
+    if state.notes != app.midi.selected || !unchanged {
         return;
     }
     let (mut open, mut apply, mut cancel) = (true, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));

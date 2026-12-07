@@ -50,6 +50,9 @@ pub(super) enum RangeAction {
     CloseGap,
     InsertSpace,
     TrimClip,
+    /// One grid step more clip at that end: the grips' drag, for the keyboard.
+    ExtendStart,
+    ExtendEnd,
 }
 
 pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAction) {
@@ -79,12 +82,20 @@ pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAc
                 app.midi.selected.clear();
             }
         }
-        (RangeAction::TrimClip, Some(_)) => {
-            if let Some((track, _)) = app.engine.session().find_clip(cid) {
-                let _ = app.run("edit.trim_to_selection", json!({"tracks": [track.0]}));
-                app.midi.selected.clear();
+        (RangeAction::TrimClip, Some((a, b))) => {
+            // This clip only: trimming to the selection would also cut its neighbours.
+            let s = app.engine.session();
+            if let Some((_, c)) = s.find_clip(cid) {
+                let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                let sample = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate).clamp(c.start, c.end());
+                let (start, end) = (sample(a), sample(b));
+                if start < end && app.run("edit.trim_clip", json!({"clip": clip, "start": start, "end": end})).is_ok() {
+                    app.midi.selected.clear();
+                }
             }
         }
+        (RangeAction::ExtendStart, _) => super::clip_edges::trim(app, cid, true, -g.grid_ticks.max(1)),
+        (RangeAction::ExtendEnd, _) => super::clip_edges::trim(app, cid, false, g.len_ticks.saturating_add(g.grid_ticks.max(1))),
         (_, None) => {}
     }
 }

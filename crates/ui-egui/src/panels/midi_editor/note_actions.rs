@@ -279,6 +279,8 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
             item(ui, ranged, crate::localization::text("Delete Range and Close Gap"), "", Action::Range(RangeAction::CloseGap));
             item(ui, ranged, crate::localization::text("Insert Space"), "", Action::Range(RangeAction::InsertSpace));
             item(ui, ranged, crate::localization::text("Trim Clip to Range"), "", Action::Range(RangeAction::TrimClip));
+            item(ui, true, crate::localization::text("Extend Clip Start"), "", Action::Range(RangeAction::ExtendStart));
+            item(ui, true, crate::localization::text("Extend Clip End"), "", Action::Range(RangeAction::ExtendEnd));
         });
         ui.add_enabled_ui(selected, |ui| {
             ui.menu_button(crate::localization::text("Velocity"), |ui| {

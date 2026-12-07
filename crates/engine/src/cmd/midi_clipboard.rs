@@ -332,4 +332,17 @@ mod tests {
         e.execute("midi.notes_copy", &json!({"clip": clip, "indices": [0]})).unwrap();
         assert!(e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": i64::MAX})).is_err());
     }
+
+    #[test]
+    fn a_range_copy_takes_the_pedal_already_down_and_a_cut_leaves_sysex() {
+        let (mut e, clip) = clip_with(&[(60, 60)]);
+        let params = json!({"clip": clip});
+        let ctrl = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
+        let seq = seq_mut(&mut e, &params, "test").unwrap();
+        seq.ctrls = vec![ctrl(20, 127), ctrl(80, 0)];
+        seq.sysex = vec![soundcraft_midi::SysExEvent { tick: 60, data: vec![0xF0, 0xF7] }];
+        e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
+        assert_eq!(e.note_clipboard.ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>(), [(0, 127), (30, 0)]);
+        assert_eq!(seq_mut(&mut e, &params, "test").unwrap().sysex.len(), 1);
+    }
 }

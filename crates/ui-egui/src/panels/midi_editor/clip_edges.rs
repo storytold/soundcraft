@@ -2,18 +2,19 @@
 
 use super::{Roll, target_clip};
 use crate::SoundApp;
-use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{PointerButton, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::ClipId;
 
 const GRIP: egui::Vec2 = vec2(9.0, 18.0);
 
 /// Where a grip dragged `dx` points from `edge` lands, in note ticks: whole grid steps, and never
-/// past the other end of the clip.
-fn dragged_to(g: &Roll<'_>, start: bool, dx: f32) -> i64 {
+/// past the other end of the clip. `None` if it has not moved a step, even on a clip shorter than
+/// the grid.
+fn dragged_to(g: &Roll<'_>, start: bool, dx: f32) -> Option<i64> {
     let by = g.snap(dx / g.px_per_tick.max(f32::EPSILON));
     let step = g.grid_ticks.max(1);
-    if start { by.min(g.len_ticks - step) } else { (g.len_ticks + by).max(step) }
+    (by != 0).then(|| if start { by.min(g.len_ticks - step) } else { (g.len_ticks + by).max(step) })
 }
 
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
@@ -33,29 +34,33 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         for y in [rect.min.y + 1.0, rect.max.y - 1.0] {
             painter.line_segment([pos2(x + inward, y), pos2(x + inward * 6.0, y)], stroke);
         }
-        if resp.dragged()
+        if resp.dragged_by(PointerButton::Primary)
             && let Some(delta) = resp.total_drag_delta()
         {
-            let to = dragged_to(g, start, delta.x);
-            // Past the roll's edge the line is not drawn, but the drag still counts.
-            let at = g.x_of(to);
-            painter.line_segment([pos2(at, g.roll.min.y), pos2(at, g.roll.max.y)], Stroke::new(1.0, color));
-            app.midi.edge_drag = Some((start, to));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                app.midi.edge_drag = None;
+                ui.ctx().stop_dragging();
+            } else {
+                app.midi.edge_drag = dragged_to(g, start, delta.x).map(|to| (start, to));
+                if let Some((_, to)) = app.midi.edge_drag {
+                    // Past the roll's edge the line is not drawn, but the drag still counts.
+                    let at = g.x_of(to);
+                    painter.line_segment([pos2(at, g.roll.min.y), pos2(at, g.roll.max.y)], Stroke::new(1.0, color));
+                }
+            }
         }
-    }
-    if let Some((start, to)) = app.midi.edge_drag
-        && !ui.input(|i| i.pointer.primary_down())
-    {
-        app.midi.edge_drag = None;
-        if ui.input(|i| i.key_down(egui::Key::Escape)) {
-            return;
+        // Only a release seen by the grip commits: a drag left over from a hidden editor does not.
+        if resp.drag_stopped_by(PointerButton::Primary)
+            && let Some((end, to)) = app.midi.edge_drag.take()
+            && end == start
+        {
+            trim(app, cid, end, to);
         }
-        trim(app, cid, start, to);
     }
 }
 
 /// Move one end of the clip to note tick `to`.
-fn trim(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
+pub(super) fn trim(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
     let s = app.engine.session();
     let Some((_, clip)) = s.find_clip(cid) else { return };
     let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);

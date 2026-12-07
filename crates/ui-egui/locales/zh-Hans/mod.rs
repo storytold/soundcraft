@@ -390,6 +390,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Export Clip Groups..." => "导出片段组...",
         "Export Clips as Files..." => "将片段导出为文件...",
         "Exported {} clip(s) to {}" => "已将 {} 个片段导出至 {}",
+        "Extend Clip End" => "向后延长片段",
+        "Extend Clip Start" => "向前延长片段",
         "Extend Edit Down" => "向下扩展编辑",
         "Extend Edit Down to Members" => "向下扩展到编组成员",
         "Extend Edit Selection To Marker Lane Above" => "将编辑选区扩展到上方标记道",
