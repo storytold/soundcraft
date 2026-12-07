@@ -339,6 +339,17 @@ pub fn shares_stream_clock(host: &str) -> bool {
     matches!(host, "CoreAudio" | "WASAPI" | "ASIO")
 }
 
+/// Whether a stream stamps its times on the stream clock: its system shares one with the other
+/// stream (`shared`, see [`shares_stream_clock`]) and, on macOS, its Core Audio device latency was
+/// read (`device_latency`, see [`coreaudio_device_latency`]). Without that latency one stream
+/// would keep cpal's times while the other is moved to the converters: one clock, two bases, a
+/// take placed off by the buffer and the safety offset that cpal's times add (about 1 000
+/// samples at 48 kHz, inside the bound [`placement_offset`] trusts the clock within). The
+/// callback timing places the take then.
+pub(crate) fn clock_usable(shared: bool, device_latency: Option<Duration>) -> bool {
+    shared && (!cfg!(target_os = "macos") || device_latency.is_some())
+}
+
 /// [`shares_stream_clock`] for the audio system `device` belongs to.
 pub(crate) fn device_shares_stream_clock(device: &cpal::Device) -> bool {
     use cpal::traits::DeviceTrait;
@@ -384,8 +395,9 @@ pub(crate) fn from_host_time(host_time: f64, device_latency: Duration, input: bo
 /// buffer, the safety offset and the device latency again (RustAudio/cpal#1398). Measured on a
 /// Fireface UFX through a cable, the host time moved by the device latency alone gives the round
 /// trip the converters show; cpal's capture and playback times give twice the buffer and both
-/// safety offsets more. `None` when the device or the property cannot be read; the clocks then
-/// keep cpal's times (and the callback timing places the take, see [`placement_offset`]).
+/// safety offsets more. `None` when the device or the property cannot be read; that stream then
+/// stamps no time on the stream clock (see [`clock_usable`]) and the callback timing places the
+/// take (see [`placement_offset`]).
 #[cfg(target_os = "macos")]
 pub(crate) fn coreaudio_device_latency(device: &cpal::Device, input: bool, rate: u32) -> Option<Duration> {
     use coreaudio::audio_unit::macos_helpers::{audio_unit_from_device_id_uninitialized, get_device_id_from_name};
@@ -433,6 +445,17 @@ pub fn frames(latency: Duration, rate: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A Core Audio stream whose device latency could not be read stamps no stream-clock time: its
+    /// raw cpal time would be set against the other stream's corrected one. Elsewhere the shared
+    /// clock is used as cpal stamps it.
+    #[test]
+    fn a_stream_without_its_core_audio_latency_stamps_no_clock_time() {
+        let read = Some(Duration::from_micros(500));
+        assert!(clock_usable(true, read));
+        assert!(!clock_usable(false, read), "not a shared clock");
+        assert_eq!(clock_usable(true, None), !cfg!(target_os = "macos"), "the latency of a Core Audio device is needed");
+    }
+
     use super::*;
     use cpal::{InputCallbackInfo, InputStreamTimestamp, OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
 

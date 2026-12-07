@@ -219,7 +219,7 @@ where
     let rate = f64::from(config.sample_rate).max(1.0);
     let mut owed = 0;
     let device_latency = crate::latency::coreaudio_device_latency(device, true, config.sample_rate);
-    let shared_clock = crate::latency::device_shares_stream_clock(device);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
