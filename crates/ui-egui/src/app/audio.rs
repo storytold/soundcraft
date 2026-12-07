@@ -131,7 +131,7 @@ impl SoundApp {
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if p.awaiting_asio_output() && (recording || playing) {
             let cause = format!("“{}” {}", p.device_name, crate::localization::text("is unavailable"));
-            log::warn!("audio output trouble: “{}” is unavailable while {}; stopping the transport", p.device_name, doing(recording, playing));
+            log::warn!("{}", unavailable_warning(&p.device_name, p.device_rate, recording, playing));
             self.stop_play();
             self.show_device_problem(
                 output_status(recording, playing, &cause, crate::localization::text("SoundCraft reopens it when it is back.")),
@@ -344,12 +344,15 @@ impl SoundApp {
     /// stream's reset (an ASIO driver's reset request lands there when the input opened first)
     /// reopens the devices on the next frame, as one on the output does.
     fn input_trouble(&mut self, trouble: Trouble, recording: bool) {
+        // Read before the input closes: the WARNs name it, its rate, and what the transport did.
+        let (name, rate) = self.recorder.as_ref().map(|r| (r.device_name.clone(), r.sample_rate)).unwrap_or_default();
+        let playing = self.is_playing();
         // Stop first in every case: stopping finishes the take with the recorder still open.
         let then = match &trouble {
             Trouble::Reset(what) => self.reopen_after_reset(what, true),
             Trouble::Device(what) => {
                 // Reported once: the input closes here until Reconnect.
-                log::warn!("audio input trouble: {what} while {}; the input closes until Reconnect", doing(recording, false));
+                log::warn!("{}", input_device_warning(what, &name, rate, recording, playing));
                 if recording {
                     self.stop_play();
                 }
@@ -360,7 +363,7 @@ impl SoundApp {
                 crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.").to_string()
             }
             Trouble::Disk(what) => {
-                log::warn!("audio input trouble: writing the take failed while {}: {what}", doing(recording, false));
+                log::warn!("{}", input_disk_warning(what, &name, rate, recording, playing));
                 if recording {
                     self.stop_play();
                 }
@@ -825,6 +828,22 @@ fn doing(recording: bool, playing: bool) -> &'static str {
     }
 }
 
+/// The WARN for an output that is away while the transport runs (see `SoundApp::watch_output`).
+/// `rate` is the configured one: the device does not run at it now.
+fn unavailable_warning(name: &str, rate: u32, recording: bool, playing: bool) -> String {
+    format!("audio output trouble: “{name}” (configured at {rate} Hz) is unavailable while {}; stopping the transport", doing(recording, playing))
+}
+
+/// The WARN for an input `name` at `rate` that went away or broke (`what`).
+fn input_device_warning(what: &str, name: &str, rate: u32, recording: bool, playing: bool) -> String {
+    format!("audio input trouble: “{name}” at {rate} Hz: {what} while {}; the input closes until Reconnect", doing(recording, playing))
+}
+
+/// The WARN for a take from the input `name` at `rate` whose writing failed (`what`).
+fn input_disk_warning(what: &str, name: &str, rate: u32, recording: bool, playing: bool) -> String {
+    format!("audio input trouble: writing the take from “{name}” at {rate} Hz failed while {}: {what}", doing(recording, playing))
+}
+
 /// `rate` in kHz as a user reads it: "48 kHz", "44.1 kHz", "22.05 kHz".
 fn khz(rate: u32) -> String {
     let k = format!("{:.2}", f64::from(rate) / 1000.0);
@@ -977,6 +996,21 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod reset_tests {
+    /// Each trouble's WARN names the device, its rate, and what the transport was doing: an
+    /// input that goes away while only playing (a monitored input) was logged as "stopped", and
+    /// neither input WARN said the device or its rate.
+    #[test]
+    fn device_trouble_warnings_name_the_device_its_rate_and_the_transport() {
+        let line = super::unavailable_warning("ASIO4ALL v2", 48_000, false, true);
+        assert!(line.contains("“ASIO4ALL v2”") && line.contains("48000 Hz") && line.contains("while playing"), "{line}");
+        let line = super::input_device_warning("the device is no longer available", "USB Mic", 44_100, false, true);
+        assert!(line.contains("“USB Mic”") && line.contains("44100 Hz") && line.contains("while playing"), "{line}");
+        let line = super::input_device_warning("broken", "USB Mic", 44_100, true, true);
+        assert!(line.contains("while recording"), "recording comes first: {line}");
+        let line = super::input_disk_warning("disk full", "USB Mic", 44_100, false, true);
+        assert!(line.contains("“USB Mic”") && line.contains("44100 Hz") && line.contains("while playing"), "{line}");
+    }
+
     use super::{
         AUTO_REOPEN_GAP, AUTO_REOPEN_LIMIT, OWN_OPEN_WINDOW, Side, follows_own_open, idle_recovery_status, input_status, may_reopen, output_status,
         reset_reopen_status,
