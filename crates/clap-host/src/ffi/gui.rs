@@ -335,14 +335,17 @@ impl GuiLink {
                 // #1448: the plugin asked for this size itself, so the request is honoured
                 // even when the editor cannot be resized by dragging — `can_resize` gates
                 // the host's resize affordance, not the plugin's own request. A request already
-                // accepted on the main thread stays exact; an asynchronous one is capped at the
-                // work area of the monitor the window is on and negotiated with `adjust_size`.
-                let vt = GuiLink::vt(&g);
-                let (mut tw, mut th) = (f64::from(w), f64::from(h));
-                if !exact {
+                // accepted on the main thread stays exact and is not negotiated a second time;
+                // an asynchronous one is capped at the work area of the monitor the window is
+                // on and negotiated with `adjust_size`.
+                if exact {
+                    hostwin::resize(win, f64::from(w), f64::from(h));
+                    g.accepted_size = Some((w, h));
+                } else {
+                    let vt = GuiLink::vt(&g);
                     let resizable = vt.and_then(|v| v.can_resize).is_some_and(|f| unsafe { f(g.plugin) });
                     let (fw, fh) = hostwin::fit_client_at(win, f64::from(w), f64::from(h));
-                    (tw, th) = (fw, fh);
+                    let (mut tw, mut th) = (fw, fh);
                     if resizable
                         && (fw, fh) != (f64::from(w), f64::from(h))
                         && let Some(adj) = vt.and_then(|v| v.adjust_size)
@@ -355,23 +358,37 @@ impl GuiLink {
                             th = f64::from(ah.min(16_384));
                         }
                     }
-                }
-                let before = hostwin::bounds(win);
-                let (aw, ah) = hostwin::resize(win, tw, th);
-                let size = (aw.max(0.0) as u32, ah.max(0.0) as u32);
-                let accepted = match vt.and_then(|v| v.set_size) {
-                    Some(f) => {
-                        // SAFETY: live plugin, main thread; it is told the size applied.
-                        unsafe { f(g.plugin, size.0, size.1) }
+                    let before = hostwin::bounds(win);
+                    let (aw, ah) = hostwin::resize(win, tw, th);
+                    let size = (aw.max(0.0) as u32, ah.max(0.0) as u32);
+                    let set_size = vt.and_then(|v| v.set_size);
+                    let accepted = match set_size {
+                        Some(f) => {
+                            // SAFETY: live plugin, main thread; it is told the size applied.
+                            unsafe { f(g.plugin, size.0, size.1) }
+                        }
+                        // Without `set_size` there is nothing to notify; the resize stands.
+                        None => true,
+                    };
+                    if accepted {
+                        g.accepted_size = Some(size);
+                    } else if let Some((bx, by, bw, bh)) = before {
+                        let (rw, rh) = g.accepted_size.map(|(w, h)| (f64::from(w), f64::from(h))).unwrap_or((bw, bh));
+                        hostwin::resize_at(win, bx, by, rw, rh);
+                        // CLAP requires the host to revert an unsatisfied asynchronous request
+                        // through `set_size`: the plugin may already have taken the request's size.
+                        if let (Some(f), Some((pw, ph))) = (set_size, g.accepted_size) {
+                            // SAFETY: live plugin, main thread; it is told to restore the last
+                            // size it accepted.
+                            if unsafe { f(g.plugin, pw, ph) } {
+                                g.accepted_size = Some((pw, ph));
+                            } else {
+                                // The editor cannot be brought back to one consistent size; close
+                                // it rather than leave a clipped GUI in a smaller host window.
+                                self.destroy(&mut g);
+                            }
+                        }
                     }
-                    // Without `set_size` there is nothing to notify; the resize stands.
-                    None => true,
-                };
-                if accepted {
-                    g.accepted_size = Some(size);
-                } else if let Some((bx, by, bw, bh)) = before {
-                    let (rw, rh) = g.accepted_size.map(|(w, h)| (f64::from(w), f64::from(h))).unwrap_or((bw, bh));
-                    hostwin::resize_at(win, bx, by, rw, rh);
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
@@ -464,8 +481,24 @@ mod tests {
     /// Serialises the window tests: the fake editor's state and real windows are shared.
     static GUARD: Mutex<()> = Mutex::new(());
     static SET_SIZE: AtomicU64 = AtomicU64::new(0);
+    static FIRST_SET_SIZE: AtomicU64 = AtomicU64::new(0);
+    static SET_SIZE_COUNT: AtomicU64 = AtomicU64::new(0);
+    static PLUGIN_SIZE: AtomicU64 = AtomicU64::new(0);
+    static REFUSE_SIZE: AtomicU64 = AtomicU64::new(0);
+    static REFUSE_ALL: AtomicBool = AtomicBool::new(false);
     static RESIZABLE: AtomicBool = AtomicBool::new(true);
-    static ACCEPT: AtomicBool = AtomicBool::new(true);
+
+    fn packed(w: u32, h: u32) -> u64 {
+        (u64::from(w) << 32) | u64::from(h)
+    }
+
+    fn reset_size_recording() {
+        SET_SIZE.store(0, Ordering::Relaxed);
+        FIRST_SET_SIZE.store(0, Ordering::Relaxed);
+        SET_SIZE_COUNT.store(0, Ordering::Relaxed);
+        REFUSE_SIZE.store(0, Ordering::Relaxed);
+        REFUSE_ALL.store(false, Ordering::Relaxed);
+    }
 
     unsafe extern "C" fn can_resize(_: *const clap_plugin) -> bool {
         RESIZABLE.load(Ordering::Relaxed)
@@ -482,8 +515,17 @@ mod tests {
     }
 
     unsafe extern "C" fn set_size(_: *const clap_plugin, w: u32, h: u32) -> bool {
-        SET_SIZE.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        ACCEPT.load(Ordering::Relaxed)
+        let size = packed(w, h);
+        if SET_SIZE_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+            FIRST_SET_SIZE.store(size, Ordering::Relaxed);
+        }
+        SET_SIZE.store(size, Ordering::Relaxed);
+        let refused = REFUSE_SIZE.load(Ordering::Relaxed);
+        if REFUSE_ALL.load(Ordering::Relaxed) || refused == size {
+            return false;
+        }
+        PLUGIN_SIZE.store(size, Ordering::Relaxed);
+        true
     }
 
     static GUI: clap_plugin_gui = clap_plugin_gui {
@@ -522,6 +564,7 @@ mod tests {
     /// A link whose fake embedded editor is open and shown in a real host window of `w`×`h`.
     fn editor_link(w: f64, h: f64) -> Result<GuiLink, String> {
         let link = GuiLink::default();
+        PLUGIN_SIZE.store(packed(w as u32, h as u32), Ordering::Relaxed);
         let win = hostwin::HostWindow::new("editor", w, h)?;
         win.raise();
         let raw = win.raw();
@@ -554,13 +597,13 @@ mod tests {
     fn a_resize_is_negotiated_before_the_window_moves() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
         on_main(|| {
-            SET_SIZE.store(0, Ordering::Relaxed);
+            reset_size_recording();
             RESIZABLE.store(true, Ordering::Relaxed);
-            ACCEPT.store(true, Ordering::Relaxed);
             let link = editor_link(400.0, 300.0).unwrap();
             link.host.gui_resize.store((9_000u64 << 32) | 9_000, Ordering::Relaxed);
             link.idle();
-            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (800u64 << 32) | 500, "set_size got the negotiated size");
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), packed(800, 500), "set_size got the negotiated size");
+            assert_eq!(PLUGIN_SIZE.load(Ordering::Relaxed), packed(800, 500), "the plugin took it");
             let win = link.lock().window.as_ref().unwrap().raw();
             assert_eq!(hostwin::client_size(win), Some((800.0, 500.0)), "the window got it too");
             link.close();
@@ -575,9 +618,9 @@ mod tests {
     fn a_refused_resize_restores_the_window() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
         on_main(|| {
-            SET_SIZE.store(0, Ordering::Relaxed);
+            reset_size_recording();
             RESIZABLE.store(true, Ordering::Relaxed);
-            ACCEPT.store(false, Ordering::Relaxed);
+            REFUSE_SIZE.store(packed(800, 500), Ordering::Relaxed);
             let link = editor_link(400.0, 300.0).unwrap();
             let win = link.lock().window.as_ref().unwrap().raw();
             // Park the window far outside every work area: the resize below must move it to
@@ -585,9 +628,14 @@ mod tests {
             // leave it moved.
             assert_eq!(hostwin::resize_at(win, 60_000, 60_000, 400.0, 300.0), (400.0, 300.0));
             let before = hostwin::bounds(win);
+            // An asynchronous acknowledgement can leave the plugin at its optimistic requested
+            // size before `idle` learns that the negotiated size cannot be applied.
+            PLUGIN_SIZE.store(packed(9_000, 9_000), Ordering::Relaxed);
             link.host.gui_resize.store((9_000u64 << 32) | 9_000, Ordering::Relaxed);
             link.idle();
-            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (800u64 << 32) | 500, "the plugin was still asked");
+            assert_eq!(FIRST_SET_SIZE.load(Ordering::Relaxed), packed(800, 500), "the negotiated size was still asked");
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), packed(400, 300), "the plugin was told to revert");
+            assert_eq!(PLUGIN_SIZE.load(Ordering::Relaxed), packed(400, 300), "the plugin's size was restored");
             assert_eq!(hostwin::client_size(win), Some((400.0, 300.0)), "the window was restored");
             assert_eq!(hostwin::bounds(win), before, "the window's position was restored too");
             link.close();
@@ -602,9 +650,8 @@ mod tests {
     fn an_accepted_exact_resize_is_not_renegotiated() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
         on_main(|| {
-            SET_SIZE.store(0, Ordering::Relaxed);
+            reset_size_recording();
             RESIZABLE.store(true, Ordering::Relaxed);
-            ACCEPT.store(true, Ordering::Relaxed);
             let link = editor_link(400.0, 300.0).unwrap();
             let win = link.lock().window.as_ref().unwrap().raw();
             let (fw, fh) = hostwin::fit_client_at(win, 16_384.0, 16_384.0);
@@ -612,7 +659,7 @@ mod tests {
             assert!(w <= 16_384 && h <= 16_384, "the test monitor leaves room above its work area");
             link.host.gui_resize.store(GUI_RESIZE_EXACT | (u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
             link.idle();
-            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (u64::from(w) << 32) | u64::from(h), "set_size got the accepted size");
+            assert_eq!(SET_SIZE_COUNT.load(Ordering::Relaxed), 0, "accepting the request was not followed by a second negotiation");
             assert_eq!(hostwin::client_size(win), Some((f64::from(w), f64::from(h))), "the window was not negotiated down");
             link.close();
         })
@@ -623,17 +670,17 @@ mod tests {
     fn a_refused_resize_restores_the_last_accepted_size() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
         on_main(|| {
-            SET_SIZE.store(0, Ordering::Relaxed);
+            reset_size_recording();
             RESIZABLE.store(true, Ordering::Relaxed);
-            ACCEPT.store(true, Ordering::Relaxed);
             let link = editor_link(400.0, 300.0).unwrap();
             link.host.gui_resize.store((500u64 << 32) | 400, Ordering::Relaxed);
             link.idle();
             let win = link.lock().window.as_ref().unwrap().raw();
             assert_eq!(hostwin::client_size(win), Some((500.0, 400.0)), "the first resize was accepted");
+            assert_eq!(PLUGIN_SIZE.load(Ordering::Relaxed), packed(500, 400), "the plugin took it");
             let Some((x, y, _, _)) = hostwin::bounds(win) else { panic!("the test window exists") };
             assert_eq!(hostwin::resize_at(win, x, y, 400.0, 300.0), (400.0, 300.0));
-            ACCEPT.store(false, Ordering::Relaxed);
+            REFUSE_SIZE.store(packed(600, 450), Ordering::Relaxed);
             link.host.gui_resize.store((600u64 << 32) | 450, Ordering::Relaxed);
             link.idle();
             assert_eq!(
@@ -641,7 +688,27 @@ mod tests {
                 Some((500.0, 400.0)),
                 "rollback used the size the plugin last accepted, not the lagging window size"
             );
+            assert_eq!(PLUGIN_SIZE.load(Ordering::Relaxed), packed(500, 400), "the plugin kept that size");
             link.close();
+        })
+        .unwrap();
+    }
+
+    /// If neither the negotiated size nor the rollback can be applied, the editor cannot be
+    /// left open with the plugin and its host window at different sizes (#1448).
+    #[test]
+    fn an_async_resize_that_cannot_be_rolled_back_closes_the_editor() {
+        let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+        on_main(|| {
+            reset_size_recording();
+            RESIZABLE.store(true, Ordering::Relaxed);
+            let link = editor_link(400.0, 300.0).unwrap();
+            REFUSE_ALL.store(true, Ordering::Relaxed);
+            link.host.gui_resize.store((600u64 << 32) | 450, Ordering::Relaxed);
+            link.idle();
+            assert!(SET_SIZE_COUNT.load(Ordering::Relaxed) >= 2, "both the resize and its rollback were tried");
+            assert!(!link.lock().created, "the inconsistent editor was closed");
+            assert!(link.lock().window.is_none(), "its host window was closed too");
         })
         .unwrap();
     }
@@ -653,13 +720,12 @@ mod tests {
     fn an_unresizable_editor_still_gets_its_requested_size() {
         let _guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
         on_main(|| {
-            SET_SIZE.store(0, Ordering::Relaxed);
+            reset_size_recording();
             RESIZABLE.store(false, Ordering::Relaxed);
-            ACCEPT.store(true, Ordering::Relaxed);
             let link = editor_link(400.0, 300.0).unwrap();
             link.host.gui_resize.store((700u64 << 32) | 500, Ordering::Relaxed);
             link.idle();
-            assert_eq!(SET_SIZE.load(Ordering::Relaxed), (700u64 << 32) | 500, "set_size got the requested size");
+            assert_eq!(SET_SIZE.load(Ordering::Relaxed), packed(700, 500), "set_size got the requested size");
             let win = link.lock().window.as_ref().unwrap().raw();
             assert_eq!(hostwin::client_size(win), Some((700.0, 500.0)), "the window got it too");
             link.close();
