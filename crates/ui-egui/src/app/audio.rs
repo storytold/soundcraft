@@ -944,14 +944,15 @@ impl SoundApp {
                     log::info!("audio device “{name}” runs again after reopen {}: {callbacks} callbacks in {elapsed:?}, input {input:?}", s.reopens);
                     self.device_problem = None;
                     // A recording it cut stays said: "is back" alone would read as nothing lost.
-                    self.ui.status = if s.cut {
-                        crate::localized_format!(
+                    // "Is back" alone is news for a moment (`show_recovered`).
+                    if s.cut {
+                        self.ui.status = crate::localized_format!(
                             "Audio device “{name}” is back. SoundCraft reopened it. The recording stopped when it went away; the take is kept up to there.",
                             name = name
-                        )
+                        );
                     } else {
-                        crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name)
-                    };
+                        self.show_recovered(crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name));
+                    }
                     // What arrived just before it ran again is its interface.
                     self.learn_interface(&name, true, now, LEARN_WINDOW);
                     if s.record {
@@ -1190,7 +1191,7 @@ impl SoundApp {
                 log::info!("audio device “{name}” delivers a signal {since:?} after the reopen for an endpoint arrival: it is back");
                 self.signal.reset_news = None;
                 self.device_problem = None;
-                self.ui.status = crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name);
+                self.show_recovered(crate::localized_format!("Audio device “{name}” is back. SoundCraft reopened it.", name = name));
                 if since <= LEARN_WINDOW {
                     self.learn_interface(&name, true, at, LEARN_WINDOW);
                 }
@@ -3880,6 +3881,10 @@ mod device_return_tests {
         assert_eq!(app.ui.status, format!("Audio device “{M12}” is back. SoundCraft reopened it."));
         app.watch_signal();
         assert_eq!(app.signal.lost, None, "a signal again: the loss is over");
+        // A device back is news for a moment, as #2025's reopened notice is.
+        app.advance_test_clock(super::RECOVERED_NOTICE_TIME);
+        app.retire_recovered_notice();
+        assert_eq!(app.ui.status, "", "the device is back: nothing to say any more");
     }
 
     /// An input that never delivered a signal tells nothing: the output's callbacks decide. When
@@ -4656,6 +4661,9 @@ mod device_return_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, format!("Audio device “{M12}” is back. SoundCraft reopened it."));
         assert!(app.iface.arrival_reopen.is_none());
+        app.advance_test_clock(super::RECOVERED_NOTICE_TIME);
+        app.retire_recovered_notice();
+        assert_eq!(app.ui.status, "", "news for a moment");
     }
 
     #[test]
