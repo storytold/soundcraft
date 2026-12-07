@@ -19,9 +19,12 @@ fn bad(message: impl Into<String>) -> EngineError {
 
 pub fn preview(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(preview) = embedded::analyze(path, media_dir, composition)? {
-        return Ok(preview);
-    }
+    let chosen = match embedded::analyze(path, media_dir, composition)? {
+        embedded::Analysis::Embedded(preview) => return Ok(preview),
+        embedded::Analysis::External(chosen) => chosen,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let composition = chosen.as_deref().or(composition);
     let plan = crate::io::read_aaf_plan(path, media_dir, composition)?;
     let parsed: Plan = serde_json::from_value(plan.clone()).map_err(|e| bad(e.to_string()))?;
     let built = build_session(parsed).map_err(|e| bad(e.to_string()))?;

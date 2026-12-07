@@ -745,3 +745,60 @@ fn a_clip_whose_two_transitions_overlap_is_refused() {
     assert!(err.contains("overlapping transitions"), "{err}");
     assert_eq!(tracks, 0, "nothing is imported");
 }
+
+/// A file that shares nested compositions among many clips previews promptly: the reader shares a
+/// nested composition among every clip that uses it, so the embedded-media check must not walk
+/// every path (20 clips per level over 8 levels is 20^8 of them).
+#[test]
+fn shared_nested_compositions_do_not_make_the_embedded_check_exponential() {
+    use craft_aaf::model::{CItem, CKind, CTrack};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let levels = 8;
+    // source k is nested composition k; the last level holds only a gap
+    let mut sources: Vec<_> = (0..levels)
+        .map(|k| {
+            let mut s = f.source(&format!("Level {k}"), 48000 * 20, true);
+            (s.embedded, s.nested) = (None, Some(k));
+            s
+        })
+        .collect();
+    sources.push(f.source("Embedded", 48000, true));
+    let nested = (0..levels)
+        .map(|k| {
+            let items = if k + 1 < levels { (0..20).map(|_| cut(k + 1, 0, 1)).collect() } else { vec![CItem::Filler(Tick::from_units(1, 25))] };
+            sound_composition(&format!("Level {k}"), FrameRate::FPS_25, items)
+        })
+        .collect();
+    // the nested track is looked at before the track with the embedded clip
+    let mut top = sound_composition("Top", FrameRate::FPS_25, (0..20).map(|_| cut(0, 0, 1)).collect());
+    top.tracks.push(CTrack { kind: CKind::Sound, name: "A2".into(), number: 2, channels: 1, items: vec![cut(levels, 0, 25)] });
+    f.write(&craft_aaf::model::Document { compositions: vec![top], nested, sources });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
+}
+
+/// A composition can be chosen by its MobID as craft-aaf gives it (hex) or as the external reader
+/// lists it (a SMPTE URN), and the two name the same composition for both readers.
+#[test]
+fn a_composition_is_chosen_by_its_hex_or_smpte_mob_id_in_either_reader() {
+    let urn_of = |dir: &PathBuf| {
+        let bytes = std::fs::read(dir.join("Separate mono.aaf")).unwrap();
+        let doc = craft_aaf::aaf::read(&bytes, &mut craft_aaf::Report::default()).unwrap();
+        let hex = doc.compositions[0].aaf_mob_id.clone().unwrap();
+        (soundcraft_interchange::aaf::mob_urn_from_hex(&hex).unwrap(), hex)
+    };
+    let preview = |dir: &PathBuf, id: &str| {
+        Engine::default().execute("file.preview_aaf", &json!({"path": dir.join("Separate mono.aaf"), "media_dir": dir, "composition": id}))
+    };
+    // external WAVs: the external reader matches the URN made from craft-aaf's hex
+    let external = MonoWavAaf::new(1);
+    let (urn, _) = urn_of(&external.dir);
+    assert!(preview(&external.dir, &urn).unwrap()["plan"].get("embedded_aaf").is_none());
+    // embedded media: the embedded reader takes either form
+    let embedded = MonoWavAaf::generate(1, true);
+    let (urn, hex) = urn_of(&embedded.dir);
+    for id in [urn, hex] {
+        assert!(preview(&embedded.dir, &id).unwrap()["plan"].get("embedded_aaf").is_some(), "{id}");
+    }
+}

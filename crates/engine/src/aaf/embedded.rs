@@ -8,7 +8,7 @@ use craft_aaf::{
     time::Tick,
 };
 use serde_json::{Value, json};
-use soundcraft_interchange::{HandleReport, Imported, Rational, Report};
+use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex};
 use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Source, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{collections::HashMap, sync::Arc};
@@ -47,7 +47,9 @@ fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Compositio
     {
         return Ok(only);
     }
-    if let Some(c) = doc.compositions.iter().find(|c| id.is_some() && c.aaf_mob_id.as_deref() == id) {
+    // The MobID as craft-aaf gives it (hex) or as the external reader lists it (a SMPTE URN).
+    let matches = |c: &Composition| c.aaf_mob_id.as_deref().is_some_and(|m| Some(m) == id || mob_urn_from_hex(m).as_deref() == id);
+    if let Some(c) = doc.compositions.iter().find(|c| id.is_some() && matches(c)) {
         return Ok(c);
     }
     let choices: Vec<_> = doc.compositions.iter().filter_map(|c| Some((&c.name, c.aaf_mob_id.as_ref()?))).collect();
@@ -57,16 +59,27 @@ fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Compositio
 /// Whether the composition's sound tracks use embedded essence, directly or through nested
 /// compositions. One that uses only external files goes to the external reader, even when another
 /// composition in the same file embeds its media.
+/// Each nested composition is looked at once per depth: the reader shares a nested composition
+/// among every clip that uses it, so walking every path could take exponential time.
 fn uses_embedded(preview: &Preview, c: &Composition) -> bool {
-    fn reaches(preview: &Preview, clip: &CClip, depth: u8) -> bool {
-        let doc = preview.document();
+    type Seen = HashMap<(usize, u8), bool>;
+    fn clip(preview: &Preview, clip: &CClip, depth: u8, seen: &mut Seen) -> bool {
         preview.is_embedded(clip.source)
-            || depth < 16
-                && doc.sources.get(clip.source).and_then(|s| s.nested).and_then(|n| doc.nested.get(n)).is_some_and(|nested| {
-                    nested.tracks.iter().flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(inner) if reaches(preview, inner, depth + 1)))
-                })
+            || depth < 16 && preview.document().sources.get(clip.source).and_then(|s| s.nested).is_some_and(|n| nested(preview, n, depth, seen))
     }
-    c.tracks.iter().filter(|t| t.kind == CKind::Sound).flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(clip) if reaches(preview, clip, 0)))
+    fn nested(preview: &Preview, n: usize, depth: u8, seen: &mut Seen) -> bool {
+        if let Some(&known) = seen.get(&(n, depth)) {
+            return known;
+        }
+        seen.insert((n, depth), false);
+        let found = preview.document().nested.get(n).is_some_and(|nc| {
+            nc.tracks.iter().flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(inner) if clip(preview, inner, depth + 1, seen)))
+        });
+        seen.insert((n, depth), found);
+        found
+    }
+    let mut seen = Seen::new();
+    c.tracks.iter().filter(|t| t.kind == CKind::Sound).flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(cl) if clip(preview, cl, 0, &mut seen)))
 }
 
 fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
@@ -95,12 +108,21 @@ fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
     Ok(s)
 }
 
-pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Option<Value>> {
-    let Some(mut opened) = open(path, dir)? else { return Ok(None) };
+/// What [`analyze`] found.
+pub(super) enum Analysis {
+    /// The preview of a composition that uses embedded media.
+    Embedded(Value),
+    /// The external reader reads it: with this composition (a SMPTE URN, the form it matches) when
+    /// one was chosen here, otherwise with the caller's.
+    External(Option<String>),
+}
+
+pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysis> {
+    let Some(mut opened) = open(path, dir)? else { return Ok(Analysis::External(None)) };
     let doc = opened.preview.document();
     let c = composition(doc, id)?;
     if !uses_embedded(&opened.preview, c) {
-        return Ok(None);
+        return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
     let s = session(c, &mut opened.warnings)?;
     opened.token["composition"] = json!(c.aaf_mob_id);
@@ -115,7 +137,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Option<
             json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count()})
         })
         .collect();
-    Ok(Some(
+    Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":(0..doc.sources.len()).filter(|i| opened.preview.is_embedded(*i)).count(),"warnings":opened.warnings}),
     ))
@@ -217,12 +239,15 @@ impl Builder<'_> {
                 if l.gain > 0.0 {
                     clip.gain_db = (20.0 * l.gain.log10()) as f32;
                 }
-                let fade = |at: Option<&CItem>| match at {
-                    Some(CItem::Transition(tr)) => samples(tr.len, sr),
+                // A fade spans the clip's own rounded edge and the rounded edge of its neighbour,
+                // so two fades that meet share one boundary sample.
+                let transition = |at: Option<&CItem>| match at {
+                    Some(CItem::Transition(tr)) => tr.len.0,
                     _ => 0,
                 };
-                clip.fade_in.len = fade(i.checked_sub(1).and_then(|n| t.items.get(n)));
-                clip.fade_out.len = fade(t.items.get(i + 1));
+                let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
+                clip.fade_in.len = edge(pos.0.checked_add(transition(i.checked_sub(1).and_then(|n| t.items.get(n)))))? - start;
+                clip.fade_out.len = stop - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?;
                 if clip.fade_in.len > len || clip.fade_out.len > len {
                     return Err(bad("transition exceeds clip duration"));
                 }
