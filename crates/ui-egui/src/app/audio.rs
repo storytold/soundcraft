@@ -156,8 +156,10 @@ impl SoundApp {
             OutputTrouble::Reset => {
                 let cause = format!("“{}” {}", name, crate::localization::text("asked to be reopened"));
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
-                let then = self.reopen_after_reset(&cause, false);
-                self.show_device_problem(output_status(recording, playing, &cause, &then), Side::Output);
+                // The input of the same device can have asked in this frame too, before
+                // `watch_input` looks.
+                let input_asked = self.recorder.as_ref().is_some_and(soundcraft_playback::record::Recorder::reset_requested);
+                self.output_reset(&cause, recording, playing, input_asked);
                 return;
             }
         };
@@ -238,7 +240,8 @@ impl SoundApp {
     /// driver's own settings); the `input` stream reported it, or the output. Stop the transport,
     /// keeping a take in progress up to here, and reopen the device on the next frame, as
     /// Reconnect audio device does, so that the other stream of the same device, reporting its
-    /// reset in this frame, joins the one reopen. Says what happens next.
+    /// reset in this frame, joins the one reopen. Says what happens next. `input` is also given
+    /// for an output reset when the input asked in the same frame (see `output_reset`).
     ///
     /// The reopen itself can make the device ask again: ASIO4ALL asks about 95 ms after an open
     /// (on the input stream when the input opened first), and Core Audio asked 1.1 s after a
@@ -290,6 +293,15 @@ impl SoundApp {
                 n = AUTO_REOPEN_LIMIT
             )
         }
+    }
+
+    /// The output asked to be reopened (`cause`), while `recording` and `playing` were as given;
+    /// `input_asked`: the open input asked in the same frame, before `watch_input` read it. That
+    /// input gives a take in its tail nothing more, so the reset is acted on as the input's
+    /// (`reopen_after_reset`): the tail is not waited out, and the reopen opens the input again.
+    fn output_reset(&mut self, cause: &str, recording: bool, playing: bool, input_asked: bool) {
+        let then = self.reopen_after_reset(cause, input_asked);
+        self.show_device_problem(output_status(recording, playing, cause, &then), Side::Output);
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -752,6 +764,20 @@ mod reset_tests {
         app.input_trouble(Trouble::Device("“USB Mic” is unavailable".into()), false);
         assert!(began.elapsed() < Duration::from_millis(500), "took {:?}", began.elapsed());
         assert!(app.take_tail.is_none() && app.take_plan.is_none(), "the take is finished");
+    }
+
+    /// The output and the input of a device both ask to be reopened in one frame: the output's
+    /// reset is acted on first (`watch_output` before `watch_input`), and the input, which gives
+    /// the take in its tail nothing more, is taken as having asked too. The tail is not waited
+    /// out, and the reopen opens the input again.
+    #[test]
+    fn an_output_reset_with_the_input_asking_too_does_not_wait_for_the_tail() {
+        let mut app = app_in_a_long_tail();
+        let began = std::time::Instant::now();
+        app.output_reset(CAUSE, false, false, true);
+        assert!(began.elapsed() < Duration::from_millis(500), "took {:?}", began.elapsed());
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "the take is finished");
+        assert_eq!(app.reopen_pending, Some((CAUSE.to_string(), true)), "the reopen opens the input again");
     }
 
     /// The idle ASIO recovery drops the input to rebuild the output: a punch's tail still records

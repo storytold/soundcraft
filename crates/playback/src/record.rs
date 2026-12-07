@@ -496,6 +496,12 @@ impl Recorder {
         (self.seen.1.elapsed() >= STALL).then(|| Trouble::Device(format!("“{name}” stopped sending audio")))
     }
 
+    /// Whether the input stream asked to be rebuilt ([`Trouble::Reset`]); unlike
+    /// [`Recorder::trouble`] it reports nothing else and takes nothing it reports once.
+    pub fn reset_requested(&self) -> bool {
+        self.shared.fault.load(Ordering::Relaxed) == RESET
+    }
+
     /// Input the current take has lost to a slow disk so far, in milliseconds.
     pub fn lost_ms(&self) -> u64 {
         let frames = self.shared.dropped.load(Ordering::Relaxed) / self.channels.max(1);
@@ -840,8 +846,11 @@ mod tests {
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
         let reset = Arc::new(Shared::new(CaptureRing::new(64)));
+        assert!(!recorder(&reset).reset_requested());
         reset.fault.store(RESET, Ordering::Relaxed);
+        assert!(recorder(&reset).reset_requested());
         assert_eq!(recorder(&reset).trouble(), Some(Trouble::Reset("“Mic In” asked to be reopened".into())));
+        assert!(!recorder(&gone).reset_requested(), "a lost device is not a reset");
     }
 
     #[test]
