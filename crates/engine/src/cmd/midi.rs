@@ -154,6 +154,20 @@ fn seq_mut_copy(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
     }
 }
 
+/// The index of each of `wanted` in `notes`, ascending. Equal notes get one index each.
+fn positions(notes: &[Note], wanted: &[Note]) -> Vec<usize> {
+    let mut taken = vec![false; notes.len()];
+    let mut found = Vec::with_capacity(wanted.len());
+    for w in wanted {
+        if let Some(j) = notes.iter().enumerate().position(|(j, n)| !taken[j] && n == w) {
+            taken[j] = true;
+            found.push(j);
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 /// Make the clip `kept` plus `new`, sorted, and say where `new` ended up. Matching by value would
 /// pick the wrong one of two equal notes.
 fn replace_notes(seq: &mut Sequence, kept: Vec<Note>, new: Vec<Note>) -> Vec<usize> {
