@@ -479,12 +479,22 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     ui.painter().rect_filled(vel, 0.0, t.midi.lane_bg);
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
+    // Each mark sits on an outline, as the notes do, so a track colour close to the lane's
+    // (most of them on the light lane) still shows.
+    let outline = |fill: Color32| {
+        let [r, g, b, a] = craft_theme::identifiable_outline(t.midi.note_outline.into(), fill.into(), &[t.midi.lane_bg.into()], false).0;
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+    let (base_outline, selected_outline) = (outline(base), outline(t.midi.note_selected));
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { t.midi.note_selected } else { base };
-        ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
-        ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
+        let (col, edge) = if app.midi.selected.contains(&i) { (t.midi.note_selected, selected_outline) } else { (base, base_outline) };
+        let (foot, tip) = (pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h));
+        ui.painter().line_segment([foot + vec2(0.0, 1.0), tip], Stroke::new(5.0, edge));
+        ui.painter().circle_filled(tip, 3.5, edge);
+        ui.painter().line_segment([foot, tip], Stroke::new(3.0, col));
+        ui.painter().circle_filled(tip, 2.5, col);
     }
     if (vresp.clicked() || vresp.dragged())
         && let Some(p) = vresp.interact_pointer_pos()
