@@ -210,8 +210,10 @@ fn place_take(
         sources.push((src, name, span));
     }
     let mut out = Vec::new();
-    for (index, kept, clip_start) in kept_passes {
-        if index > 0
+    // The first pass that keeps anything goes on the playlist in use, each later one on a new
+    // playlist: a pass capture had not reached yet, or one outside the punch, takes none.
+    for (n, (_, kept, clip_start)) in kept_passes.into_iter().enumerate() {
+        if n > 0
             && let Some(t) = s.track_mut(tid)
         {
             t.playlists.push(soundcraft_model::Playlist::new(format!("{}.{:02}", t.name, t.playlists.len() + 1)));
@@ -232,8 +234,10 @@ fn place_take(
 /// span). The take's first sample belongs `shift` samples before `start` (after it when negative).
 /// Without `pass` the take is one span, cut to `punch`, or to `start` onwards when it began early.
 /// With `pass` (loop recording) pass `i` is the take from `shift + i × pass` on, each starting at
-/// `start` (the first one later by as much as capture began late); at most 1000 passes, and a last
-/// pass shorter than an eighth of `pass` is dropped.
+/// `start` (the first one later by as much as capture began late) and cut to `punch`; at most 1000
+/// passes from the first one capture reached (rounds wholly before the take's first sample are
+/// skipped, not counted), and a last pass shorter than an eighth of `pass` is dropped. A pass that
+/// keeps nothing (capture had not reached it, or it is outside the punch) is left out.
 fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples>, punch: Option<Range>) -> Vec<(usize, Range, Samples)> {
     let mut kept = Vec::new();
     let Some(pass) = pass.filter(|p| *p > 0) else {
@@ -245,7 +249,10 @@ fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples
         }
         return kept;
     };
-    for index in 0..1_000_usize {
+    // The first round capture reached: rounds that ended before the take's first sample hold
+    // nothing and do not count toward the limit.
+    let skip = usize::try_from(shift.saturating_neg().max(0) / pass).unwrap_or(usize::MAX);
+    for index in skip..skip.saturating_add(1_000) {
         let Some(from) = pass.checked_mul(index as Samples).and_then(|e| e.checked_add(shift)) else { break };
         if from >= len {
             break;
@@ -255,8 +262,14 @@ fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples
         }
         let first = from.max(0);
         let end = from.saturating_add(pass).min(len);
-        if end > first {
-            kept.push((index, Range::new(first, end), start.saturating_add(first - from)));
+        if end <= first {
+            continue;
+        }
+        // Where this pass lies on the timeline, cut to the punch.
+        let on = Range::new(start.saturating_add(first - from), start.saturating_add(end - from));
+        if let Some(on) = punch.map_or(Some(on), |p| on.intersect(&p)).filter(|r| !r.is_empty()) {
+            let back = start.saturating_sub(from);
+            kept.push((index, Range::new(on.start.saturating_sub(back), on.end.saturating_sub(back)), on.start));
         }
     }
     kept
@@ -313,6 +326,46 @@ mod record_tests {
         assert_eq!(kept_spans(1_000, 100, 1_350, Some(400), None).len(), 4);
         // Capture that began late leaves the first pass short at its front.
         assert_eq!(kept_spans(1_000, -40, 800, Some(400), None)[0], (0, Range::new(0, 360), 1_040));
+    }
+
+    #[test]
+    fn loop_passes_are_cut_to_the_punch() {
+        // Passes of 400 from 1_000 (the loop 1_000..1_400), the take's sample 100 at the loop
+        // start; the punch 1_100..1_200 keeps 100 samples of each pass, where they were played.
+        let punch = Some(Range::new(1_100, 1_200));
+        let passes = kept_spans(1_000, 100, 1_300, Some(400), punch);
+        assert_eq!(passes, [(0, Range::new(200, 300), 1_100), (1, Range::new(600, 700), 1_100), (2, Range::new(1_000, 1_100), 1_100)]);
+        // Capture that began 250 samples late missed the punch in the first pass.
+        assert_eq!(kept_spans(1_000, -250, 550, Some(400), punch), [(1, Range::new(250, 350), 1_100)]);
+    }
+
+    #[test]
+    fn the_pass_limit_counts_from_the_first_pass_that_reaches_the_take() {
+        // A 65-sample loop and capture 96 000 samples late (record offset at its limit, no device
+        // timing): the first 1476 rounds end before the take's first sample. The 1000-pass limit
+        // counts from the round the take reaches, so the take is still placed.
+        let passes = kept_spans(0, -96_000, 650, Some(65), None);
+        assert_eq!(passes.first(), Some(&(1_476, Range::new(0, 5), 60)));
+        assert_eq!(passes.len(), 11);
+        assert_eq!(passes.last().map(|p| p.1), Some(Range::new(590, 650)));
+    }
+
+    #[test]
+    fn capture_that_began_over_a_pass_late_keeps_its_first_pass_on_the_playlist_in_use() {
+        // Passes of 400 from 1_000, capture 500 samples late: pass 0 holds nothing, pass 1 is the
+        // take's first 300 samples and pass 2 the rest.
+        assert_eq!(kept_spans(1_000, -500, 700, Some(400), None), [(1, Range::new(0, 300), 1_100), (2, Range::new(300, 700), 1_000)]);
+        let dir = std::env::temp_dir().join(format!("soundcraft-late-loop-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 700);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan = Recording { start: 1_000, pass: Some(400), punch: None, placement_offset: -500, rate: 48_000, takes: Vec::new() };
+        place_recording(&mut e, &plan, vec![(vox, take)]);
+        let t = |n: &str, start, len, at| (n.to_string(), start, len, at);
+        assert_eq!(passes(&e, vox), [vec![t("Vox_01", 1_100, 300, 0)], vec![t("Vox_01", 1_000, 400, 300)]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn armed(e: &mut Engine, name: &str, format: &str, input: &str) -> TrackId {
