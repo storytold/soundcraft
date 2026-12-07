@@ -480,12 +480,28 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
     name.and_then(|n| devices.iter().find(|d| d.name == n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
-/// Device picker with a Default entry and channel counts, labelled for accessibility.
-fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
+/// Whether an input left at Default opens on the output's device: under ASIO it does
+/// (`Player::open_input`), since only one ASIO driver can be loaded at a time.
+fn input_default_is_output(system: Option<&AudioSystem>) -> bool {
+    system.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"))
+}
+
+/// The Default entry of a device picker: the system default device by name, or "same as output"
+/// when the default input opens on the output's device.
+fn default_device_label(devices: &[DeviceInfo], same_as_output: bool) -> String {
+    if same_as_output {
+        return crate::localization::text("Default (same as output)").to_string();
+    }
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
-    let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
+    crate::localized_format!("Default ({default})", default = default)
+}
+
+/// Device picker with a Default entry and channel counts, labelled for accessibility.
+fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], same_as_output: bool) {
+    let default = default_device_label(devices, same_as_output);
+    let shown = value.clone().unwrap_or_else(|| default.clone());
     let combo = craft_ui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
+        ui.selectable_value(value, None, default);
         for d in devices {
             ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
         }
@@ -625,10 +641,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
             ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
+            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), false);
             ui.end_row();
             ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
+            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs), input_default_is_output(sys));
             ui.end_row();
             let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
             ui.label(crate::localization::text("Sample rate"));
@@ -951,6 +967,42 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
         });
     });
     app.ui.show_clip_effects = open;
+}
+
+#[cfg(test)]
+mod device_label_tests {
+    use super::*;
+
+    fn system(name: &str) -> AudioSystem {
+        let device = |name: &str| DeviceInfo {
+            name: name.into(),
+            is_default: true,
+            max_channels: 2,
+            sample_rates: vec![48_000],
+            buffer_min: None,
+            buffer_max: None,
+        };
+        AudioSystem { name: name.into(), is_default: true, outputs: vec![device("Speakers")], inputs: vec![device("Microphone")] }
+    }
+
+    /// The Default input entry as the Playback Engine window builds it for `system`.
+    fn default_input(system: &AudioSystem) -> String {
+        default_device_label(&system.inputs, input_default_is_output(Some(system)))
+    }
+
+    #[test]
+    fn under_asio_the_default_input_stops_naming_the_system_default_device() {
+        let asio = system("ASIO");
+        // Under ASIO the default input opens on the output's device, not the first driver.
+        assert!(!default_input(&asio).contains("Microphone"));
+        for other in ["WASAPI", "CoreAudio"] {
+            let other = system(other);
+            assert!(default_input(&other).contains("Microphone"));
+            assert_ne!(default_input(&asio), default_input(&other));
+        }
+        // The output picker keeps naming its default device under ASIO too.
+        assert!(default_device_label(&asio.outputs, false).contains("Speakers"));
+    }
 }
 
 #[cfg(test)]

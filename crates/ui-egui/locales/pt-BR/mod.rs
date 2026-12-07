@@ -960,6 +960,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Bouncing {} ({:.0}%)" => "Renderizando {} ({:.0}%)",
         "Configuration {n}" => "Configuração {n}",
         "Default ({default})" => "Padrão ({default})",
+        "Default (same as output)" => "Padrão (igual à saída)",
         "Device default" => "Padrão do dispositivo",
         "Importing {name}{more}" => "Importando {name}{more}",
         "Main output: {}" => "Saída principal: {}",
