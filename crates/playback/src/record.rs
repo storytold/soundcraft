@@ -337,6 +337,8 @@ pub struct Recorder {
     /// The device channels the last take recorded only exact zeros from (see
     /// [`Recorder::silent_in_take`]).
     silent_in_take: Vec<usize>,
+    /// The device channels each track's take records, as armed (see [`Recorder::take_inputs`]).
+    take_inputs: Vec<(TrackId, Vec<usize>)>,
 }
 
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
@@ -554,6 +556,7 @@ impl Recorder {
             writer: None,
             seen,
             silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
         })
     }
 
@@ -588,6 +591,7 @@ impl Recorder {
             .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
             .collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
+        self.take_inputs = takes.iter().map(|t| (t.id, t.inputs.clone())).collect();
         let recorded: Vec<usize> = takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
         self.shared.watch(&recorded);
         self.silent_in_take.clear();
@@ -668,6 +672,12 @@ impl Recorder {
         &self.silent_in_take
     }
 
+    /// The device channels (0-based) each track's take of the last recording records, in the
+    /// order of the take file's channels: channel `k` of a track's take is its `k`-th input.
+    pub fn take_inputs(&self) -> &[(TrackId, Vec<usize>)] {
+        &self.take_inputs
+    }
+
     /// Input callbacks since the stream opened.
     pub fn input_callbacks(&self) -> u64 {
         self.shared.beats.load(Ordering::Relaxed)
@@ -693,6 +703,7 @@ impl Recorder {
             writer: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
         }
     }
 
@@ -1040,6 +1051,7 @@ mod tests {
             writer: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
         }
     }
 
