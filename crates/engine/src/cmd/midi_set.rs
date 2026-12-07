@@ -29,12 +29,32 @@ fn sequence_of(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
 }
 
 /// Write the sequence back only if it changed: a command that changes nothing must not add an undo
-/// step or drop the redo history.
-fn store(e: &mut Engine, id: ClipId, sequence: Sequence) {
-    let same = matches!(e.session().find_clip(id).map(|(_, c)| &c.content), Some(ClipContent::Midi { sequence: old }) if *old == sequence);
-    if !same && let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+/// step or drop the redo history. A loaded session may hold its notes unsorted, so sorting alone
+/// is not a change. Returns whether it wrote.
+fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
+    let Some(ClipContent::Midi { sequence: old }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+        return false;
+    };
+    let mut sorted = old.clone();
+    sorted.sort();
+    if *old == sequence || sorted == sequence {
+        return false;
+    }
+    if let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         *old = sequence;
     }
+    true
+}
+
+/// Sort as `Sequence::sort` does and say where the marked notes end up. Matching by value would
+/// pick the wrong one of two equal notes.
+fn sort_marked(sequence: &mut Sequence, marked: Vec<bool>) -> Vec<usize> {
+    let mut notes: Vec<(Note, bool)> = sequence.notes.drain(..).zip(marked).collect();
+    notes.sort_by_key(|(n, _)| (n.start, n.pitch, n.channel, n.length, n.velocity));
+    let indices = notes.iter().enumerate().filter(|(_, n)| n.1).map(|(i, _)| i).collect();
+    sequence.notes = notes.into_iter().map(|n| n.0).collect();
+    sequence.sort();
+    indices
 }
 
 /// An optional whole number that must lie in `min..=max`.
@@ -48,8 +68,11 @@ fn within(p: &Value, key: &str, min: i64, max: i64, cmd: &str) -> Result<Option<
 fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_set";
     let id = clip_id(p, CMD)?;
-    let idx: BTreeSet<usize> =
-        p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default();
+    let idx: BTreeSet<usize> = p
+        .get("indices")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect())
+        .unwrap_or_default();
     let pitch = within(p, "pitch", 0, 127, CMD)?;
     let length = within(p, "length_ticks", 1, i64::MAX, CMD)?;
     let length_add = within(p, "length_add", i64::MIN, i64::MAX, CMD)?;
@@ -88,7 +111,9 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
             from + (i128::from(to - from) * i128::from(at.saturating_sub(first)) / span) as i64
         })
     };
-    let mut changed = Vec::new();
+    let marked_len = sequence.notes.len();
+    let marked: Vec<bool> = (0..marked_len).map(|i| idx.contains(&i)).collect();
+    let mut changed = 0usize;
     for (_, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
@@ -102,23 +127,14 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
             channel: channel.map_or(n.channel, |x| x as u8),
             ..*n
         };
-        changed.push(*n);
+        changed += 1;
     }
-    sequence.sort();
-    // Where the changed notes ended up after sorting, one index each even if two are now equal.
-    let mut taken = vec![false; sequence.notes.len()];
-    let mut indices = Vec::with_capacity(changed.len());
-    for w in &changed {
-        let from = sequence.notes.partition_point(|n| n.start < w.start);
-        let hit = sequence.notes.iter().enumerate().skip(from).take_while(|(_, n)| n.start == w.start).find(|(j, n)| !taken[*j] && *n == w);
-        if let Some((j, _)) = hit {
-            taken[j] = true;
-            indices.push(j);
-        }
+    let mut indices = sort_marked(&mut sequence, marked);
+    if !store(e, id, sequence) {
+        // Nothing was written, so the notes are where they were.
+        indices = idx.into_iter().take_while(|i| *i < marked_len).collect();
     }
-    indices.sort_unstable();
-    store(e, id, sequence);
-    Ok(json!({"changed": changed.len(), "indices": indices}))
+    Ok(json!({"changed": changed, "indices": indices}))
 }
 
 #[cfg(test)]
