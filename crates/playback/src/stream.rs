@@ -88,10 +88,14 @@ where
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
-    let shared_clock = crate::latency::device_shares_stream_clock(device);
-    // A late error from this stream after it was replaced on the same player (the idle ASIO
-    // recovery) must not mark the new stream's latency lost.
-    let generation = shared.output_latency.generation();
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
+    // A late error from a stream built before this one on the same player (an attempt at another
+    // buffer size, or the stream the idle ASIO recovery replaced) must not mark this one's latency
+    // lost, nor this one's a later stream's: each stream has a generation of its own.
+    let generation = shared.output_latency.next_stream();
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     #[cfg(all(windows, feature = "asio"))]
@@ -115,7 +119,8 @@ where
             let at = Some(std::time::Instant::now());
             #[cfg(target_arch = "wasm32")]
             let at = None;
-            let cycle = Cycle { at, playback_clock: crate::latency::playback_clock(info, device_latency, shared_clock), chunk_offset: 0 };
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            let cycle = Cycle { at, playback_clock: crate::latency::playback_clock(info, device_latency, clock), chunk_offset: 0 };
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 let cycle = Cycle { chunk_offset: index * (chunk / frame), ..cycle };
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
@@ -134,11 +139,16 @@ where
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback: a reset on a
             // device still present is reopened automatically, a lost device waits for Reconnect;
-            // a rerouted default device (`DeviceChanged`) keeps playing on the new
-            // route, and an xrun is transient, so neither counts as losing the stream.
+            // a rerouted default device (`DeviceChanged`) keeps playing on the new route (with no
+            // stream-clock time where that used the former device's latency, see
+            // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
+            // losing the stream.
             gone.note_stream_error(&e);
             if devices::stream_lost(&e) {
                 lost.output_latency.lose_from(generation);
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             log::warn!("audio stream error: {e}");
         },
