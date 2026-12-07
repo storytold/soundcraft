@@ -501,6 +501,38 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
     }
 }
 
+/// A punch on the fly and a PlayFrom or a Locate read by the same callback: the record start is
+/// still heard when the sample it was punched in at would have been, not as the first sample after
+/// the jump (2 s on at 48 kHz, which the one-second check alone would not catch at 0.5 s).
+#[test]
+fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
+    use std::time::{Duration, Instant};
+    for (label, jump) in [("PlayFrom", Cmd::Play { from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+        for k in 0..5 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // `start_recording` while playing, then the jump, before the next callback reads either.
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        let start = st.shared.position.load(Ordering::Relaxed);
+        tx.send(jump).unwrap();
+        for k in 5..25 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // That callback would have output sample 1_280 (5 × 256), the punch-in point.
+        assert_eq!(start, 1_280);
+        let want = at(5) + Duration::from_micros(6_750);
+        let got = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
+    }
+}
+
 /// Loop recording and a punch during loop playback are timed as before: the loop record start is
 /// the pass start, stamped exactly, and a punch keeps the round it began in.
 #[test]
