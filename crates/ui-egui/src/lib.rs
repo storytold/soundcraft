@@ -390,6 +390,12 @@ pub struct SoundApp {
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
+    /// Opens the devices of a configuration at launch and at a reopen
+    /// (`SoundApp::open_audio_devices`; tests put in their own).
+    open_devices: fn(
+        std::sync::Arc<soundcraft_model::Session>,
+        &soundcraft_playback::AudioConfig,
+    ) -> (soundcraft_playback::Player, Option<soundcraft_playback::record::Recorder>),
     /// The audio endpoint watch, on ASIO and while a chosen device is away (see
     /// `SoundApp::watch_interface`).
     endpoints: Option<soundcraft_playback::endpoints::EndpointWatch>,

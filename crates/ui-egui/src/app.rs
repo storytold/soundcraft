@@ -53,6 +53,7 @@ impl SoundApp {
             signal: Default::default(),
             awaiting: None,
             find_missing: soundcraft_playback::devices::missing_choice,
+            open_devices: SoundApp::open_audio_devices,
             endpoints: None,
             watch_endpoints: soundcraft_playback::endpoints::EndpointWatch::start,
             iface: Default::default(),
