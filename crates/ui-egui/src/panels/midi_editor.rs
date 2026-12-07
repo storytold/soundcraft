@@ -87,12 +87,12 @@ fn trim_zone(width: f32) -> f32 {
 /// may grow into: from the end of the previous note of its pitch (or 0) to the start of the next.
 fn trimmed(start: i64, length: i64, end: NoteEnd, dx: i64, grid_ticks: i64, room: (i64, i64)) -> (i64, i64) {
     let min = grid_ticks.min(length).max(1);
-    let stop = start + length;
+    let stop = start.saturating_add(length);
     match end {
-        NoteEnd::End => (start, (length + dx).max(min).min(room.1.max(stop) - start)),
+        NoteEnd::End => (start, length.saturating_add(dx).max(min).min(room.1.max(stop).saturating_sub(start))),
         NoteEnd::Start => {
-            let s = (start + dx).min(stop - min).max(room.0.min(start).max(0));
-            (s, stop - s)
+            let s = start.saturating_add(dx).min(stop.saturating_sub(min)).max(room.0.min(start).max(0));
+            (s, stop.saturating_sub(s))
         }
     }
 }
@@ -105,16 +105,29 @@ fn trim_room(notes: &[soundcraft_midi::Note], i: usize) -> (i64, i64) {
     let (mut lo, mut hi) = (0, i64::MAX);
     for m in same {
         if m.start < n.start {
-            lo = lo.max(m.start + m.length);
+            lo = lo.max(m.start.saturating_add(m.length));
             // `m` covers all of `n`: growing the end would only add overlap.
-            if m.start + m.length > n.start + n.length {
-                hi = hi.min(n.start + n.length);
+            if m.start.saturating_add(m.length) > n.start.saturating_add(n.length) {
+                hi = hi.min(n.start.saturating_add(n.length));
             }
         } else {
             hi = hi.min(m.start);
         }
     }
     (lo, hi)
+}
+
+/// The selection after the engine re-sorted the notes: the edited one at `edited`, and each of
+/// `others` wherever it is now.
+fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note], edited: usize) -> Vec<usize> {
+    let mut selected = vec![edited];
+    for other in others {
+        if let Some(i) = notes.iter().enumerate().position(|(i, n)| n == other && !selected.contains(&i)) {
+            selected.push(i);
+        }
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Draw the MIDI editor for the target clip, with an empty-state prompt that adds a clip on the selected MIDI track.
@@ -148,7 +161,7 @@ impl Roll<'_> {
     /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
     fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
         let y = self.y_of(pitch);
-        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start + length).max(self.x_of(start) + 3.0), y + ROW_H))
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
     }
 
     /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
@@ -457,10 +470,19 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                 && d.dx_ticks != 0
             {
                 let (start, length) = trimmed(n.start, n.length, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, d.index));
-                // One command, so a start trim (which moves both fields) is one undo step. The engine
-                // re-sorts the notes: keep the trimmed note selected at its new index.
-                let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
-                app.midi.selected = edited.ok().and_then(|v| v["index"].as_u64()).map(|i| vec![i as usize]).unwrap_or_default();
+                // A trim held back by a neighbour changes nothing: no command, so no empty undo step.
+                if (start, length) != (n.start, n.length) {
+                    let others: Vec<_> =
+                        app.midi.selected.iter().filter(|&&i| i != d.index).filter_map(|&i| sequence.notes.get(i).copied()).collect();
+                    // One command, so a start trim (which moves both fields) is one undo step. The
+                    // engine re-sorts the notes: find the selected ones again.
+                    let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
+                    let at = edited.ok().and_then(|v| v["index"].as_u64()).and_then(|i| usize::try_from(i).ok());
+                    app.midi.selected = match (at, app.engine.session().find_clip(cid).map(|(_, c)| &c.content)) {
+                        (Some(at), Some(ClipContent::Midi { sequence })) => reselected(&sequence.notes, &others, at),
+                        _ => Vec::new(),
+                    };
+                }
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
@@ -655,6 +677,14 @@ mod tests {
         assert!(l <= 480, "a nested note's end adds no overlap: length {l}");
         let (s, _) = trimmed(480, 480, NoteEnd::Start, -500, 120, trim_room(&nested, 1));
         assert!(s >= 480, "nor does its start: starts at {s}");
+    }
+
+    #[test]
+    fn the_other_selected_notes_stay_selected_after_a_re_sort() {
+        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        // The note trimmed from 300 now sorts first; the selected note at 100 moved up a place.
+        let notes = [note(50), note(100), note(200)];
+        assert_eq!(reselected(&notes, &[note(200)], 0), [0, 2]);
     }
 
     #[test]
