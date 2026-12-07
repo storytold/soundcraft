@@ -190,6 +190,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Can't Redo" => "无法重做",
         "Can't Undo" => "无法撤销",
         "Cancel" => "取消",
+        "Cannot import: {}" => "无法导入：{}",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => "无法录音：未连接 MIDI 输入设备（Setup > Playback Engine 中列出了设备）",
         "Cannot record: {error}" => "无法录音：{error}",
         "Cannot record: {err}" => "无法录音：{err}",

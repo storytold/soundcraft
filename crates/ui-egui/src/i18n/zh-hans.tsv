@@ -1434,3 +1434,4 @@ automation	trim	微调
 	Copy full sources when saving	保存时复制完整源文件
 	Clips retain all available audio before and after each edit.	每个片段都保留剪辑点前后的全部可用音频。
 	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。
+	Cannot import: {}	无法导入：{}

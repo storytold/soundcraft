@@ -132,6 +132,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     opened.token["composition"] = json!(c.aaf_mob_id);
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
+    let mut refused = Vec::new();
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -142,9 +143,18 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             let leaves: Vec<_> = clips.clone().filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| l.index).collect();
             used.extend(leaves.iter().copied());
             let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
-            json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count()})
+            // The checks the import makes, from the file's metadata: no audio is read here.
+            match check_track(&opened.preview, s.sample_rate.hz(), t) {
+                Ok(_) => json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":true}),
+                Err(e) => {
+                    let problem = e.to_string();
+                    refused.push(format!("Track {} ({}) cannot be imported: {problem}", index + 1, t.name));
+                    json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
+                }
+            }
         })
         .collect();
+    opened.warnings.extend(refused);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"warnings":opened.warnings}),
@@ -210,6 +220,114 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
     Ok(Imported { session: builder.session, report: Report { warnings: opened.warnings, handles: builder.handles } })
 }
 
+/// One edit of a sound track that the import supports, as [`check_track`] found it.
+struct Edit<'a> {
+    clip: &'a CClip,
+    leaf: Leaf,
+    /// Timeline position and length, in samples.
+    start: i64,
+    len: i64,
+    fade_in: i64,
+    fade_out: i64,
+    /// Sample frames in the edit's source.
+    frames: i64,
+}
+
+/// A sound track whose every edit the import supports.
+struct CheckedTrack<'a> {
+    layout: Option<ChannelFormat>,
+    edits: Vec<Edit<'a>>,
+}
+
+/// Whether the import supports every edit of a sound track at the session's sample rate `sr`,
+/// judged from the AAF's metadata alone (no audio is read): the timeline range, nested edits, the
+/// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
+/// a track this refuses, and the import checks each selected track with it before reading audio, so
+/// the two agree.
+fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
+    let doc = reader.document();
+    let mut pos = Tick::ZERO;
+    let mut edits = Vec::new();
+    let mut layout = None;
+    // Each source's full decoded size, counted once however many of the track's edits use it.
+    let mut full_sources: HashMap<usize, u64> = HashMap::new();
+    for (i, item) in t.items.iter().enumerate() {
+        let delta = if matches!(item, CItem::Transition(_)) { -item.len().0 } else { item.len().0 };
+        let end = Tick(pos.0.checked_add(delta).ok_or_else(|| bad("timeline overflow"))?);
+        let start = samples(pos, sr);
+        let stop = samples(end, sr);
+        if !(0..=MAX_POSITION).contains(&stop) {
+            return Err(bad("timeline outside supported range"));
+        }
+        if let CItem::Clip(c) = item {
+            let mut l = leaf(doc, c, sr)?;
+            let src = &doc.sources[l.index];
+            let len = stop - start;
+            let this = match src.channels {
+                1 => ChannelFormat::Mono,
+                2 => ChannelFormat::Stereo,
+                _ => return Err(bad("unsupported channel layout")),
+            };
+            if layout.replace(this).is_some_and(|old| old != this) {
+                return Err(bad("mixed channel layouts on track"));
+            }
+            let frames = source_window(reader, sr, &mut l, len, c.len)?;
+            if !l.gain.is_finite() || l.gain < 0.0 {
+                return Err(bad("invalid clip gain"));
+            }
+            // A fade spans the clip's own rounded edge and the rounded edge of its neighbour,
+            // so two fades that meet share one boundary sample.
+            let transition = |at: Option<&CItem>| match at {
+                Some(CItem::Transition(tr)) => tr.len.0,
+                _ => 0,
+            };
+            let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
+            let fade_in = edge(pos.0.checked_add(transition(i.checked_sub(1).and_then(|n| t.items.get(n)))))? - start;
+            let fade_out = stop - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?;
+            if fade_in > len || fade_out > len {
+                return Err(bad("transition exceeds clip duration"));
+            }
+            // The edit model has only pairwise crossfades: a clip's two fades may not overlap.
+            if fade_in + fade_out > len {
+                return Err(bad("overlapping transitions on one clip"));
+            }
+            let size =
+                u64::try_from(frames).ok().and_then(|n| n.checked_mul(u64::from(src.channels))).ok_or_else(|| bad("source length overflow"))?;
+            full_sources.insert(l.index, size);
+            edits.push(Edit { clip: c, leaf: l, start, len, fade_in, fade_out, frames });
+        }
+        pos = end;
+    }
+    // A track whose sources alone exceed the import's decoded budget can never be imported.
+    if full_sources.values().try_fold(0u64, |sum, n| sum.checked_add(*n)).is_none_or(|n| n > crate::io::MAX_IMPORT_SAMPLES as u64) {
+        return Err(bad("the track's full sources exceed the decoded import limit"));
+    }
+    Ok(CheckedTrack { layout, edits })
+}
+
+/// Checks an edit's source window from the source's PCM descriptor and returns the source's length
+/// in frames. `len` is the edit's length between its rounded timeline edges and `exact_len` its
+/// length before rounding. When the window goes past the source's end only because of that
+/// rounding, `leaf.first` is moved back so the window ends at the source's end.
+fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len: Tick) -> Result<i64> {
+    let s = &reader.document().sources[leaf.index];
+    let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
+    let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
+    let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
+    // The offset and the two timeline edges are rounded to samples separately. At a frame rate
+    // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
+    // past a source that the edit's exact end, rounded once, still fits.
+    let exact_end = leaf.start.0.checked_add(exact_len.0).ok_or_else(|| bad("edit length overflow"))?;
+    if end > frames && samples(Tick(exact_end), sr) <= frames {
+        leaf.first -= end - frames;
+        end = frames;
+    }
+    if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != sr {
+        return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
+    }
+    Ok(frames)
+}
+
 struct Builder<'a> {
     reader: &'a Preview,
     session: Session,
@@ -219,64 +337,24 @@ struct Builder<'a> {
 }
 impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
-        let sr = self.session.sample_rate.hz();
-        let mut pos = Tick::ZERO;
-        let mut clips = Vec::new();
-        let mut channels = None;
-        for (i, item) in t.items.iter().enumerate() {
-            let delta = if matches!(item, CItem::Transition(_)) { -item.len().0 } else { item.len().0 };
-            let end = Tick(pos.0.checked_add(delta).ok_or_else(|| bad("timeline overflow"))?);
-            let start = samples(pos, sr);
-            let stop = samples(end, sr);
-            if !(0..=MAX_POSITION).contains(&stop) {
-                return Err(bad("timeline outside supported range"));
+        let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
+        let mut clips = Vec::with_capacity(checked.edits.len());
+        for edit in &checked.edits {
+            let id = self.source_for_edit(edit)?;
+            let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
+            clip.muted = edit.leaf.gain == 0.0;
+            if edit.leaf.gain > 0.0 {
+                clip.gain_db = (20.0 * edit.leaf.gain.log10()) as f32;
             }
-            if let CItem::Clip(c) = item {
-                let mut l = leaf(self.reader.document(), c, sr)?;
-                let src = &self.reader.document().sources[l.index];
-                let len = stop - start;
-                let layout = match src.channels {
-                    1 => ChannelFormat::Mono,
-                    2 => ChannelFormat::Stereo,
-                    _ => return Err(bad("unsupported channel layout")),
-                };
-                if channels.replace(layout).is_some_and(|old| old != layout) {
-                    return Err(bad("mixed channel layouts on track"));
-                }
-                let id = self.source_for_edit(&mut l, len, c.len, &c.name)?;
-                let mut clip = Clip::audio(ClipId(self.session.alloc()), &c.name, id, l.first, start, len);
-                if !l.gain.is_finite() || l.gain < 0.0 {
-                    return Err(bad("invalid clip gain"));
-                }
-                clip.muted = l.gain == 0.0;
-                if l.gain > 0.0 {
-                    clip.gain_db = (20.0 * l.gain.log10()) as f32;
-                }
-                // A fade spans the clip's own rounded edge and the rounded edge of its neighbour,
-                // so two fades that meet share one boundary sample.
-                let transition = |at: Option<&CItem>| match at {
-                    Some(CItem::Transition(tr)) => tr.len.0,
-                    _ => 0,
-                };
-                let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
-                clip.fade_in.len = edge(pos.0.checked_add(transition(i.checked_sub(1).and_then(|n| t.items.get(n)))))? - start;
-                clip.fade_out.len = stop - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?;
-                if clip.fade_in.len > len || clip.fade_out.len > len {
-                    return Err(bad("transition exceeds clip duration"));
-                }
-                // The edit model has only pairwise crossfades: a clip's two fades may not overlap.
-                if clip.fade_in.len + clip.fade_out.len > len {
-                    return Err(bad("overlapping transitions on one clip"));
-                }
-                clips.push(clip);
-            }
-            pos = end;
+            clip.fade_in.len = edit.fade_in;
+            clip.fade_out.len = edit.fade_out;
+            clips.push(clip);
         }
         let mut track = Track::new(
             TrackId(self.session.alloc()),
             &t.name,
             TrackKind::Audio,
-            channels.unwrap_or(ChannelFormat::Mono),
+            checked.layout.unwrap_or(ChannelFormat::Mono),
             self.session.next_track_color(),
         );
         track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips = clips;
@@ -284,32 +362,18 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// `len` is the edit's length between its rounded timeline edges and `exact_len` its length
-    /// before rounding. When the edit's source window goes past the source's end only because of
-    /// that rounding, `leaf.first` is moved back so the window ends at the source's end.
-    fn source_for_edit(&mut self, leaf: &mut Leaf, len: i64, exact_len: Tick, clip_name: &str) -> Result<SourceId> {
-        let s = &self.reader.document().sources[leaf.index];
-        let pcm = self.reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
-        let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
-        let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
-        // The offset and the two timeline edges are rounded to samples separately. At a frame rate
-        // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
-        // past a source that the edit's exact end, rounded once, still fits.
-        let exact_end = leaf.start.0.checked_add(exact_len.0).ok_or_else(|| bad("edit length overflow"))?;
-        if end > frames && samples(Tick(exact_end), self.session.sample_rate.hz()) <= frames {
-            leaf.first -= end - frames;
-            end = frames;
-        }
-        if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != self.session.sample_rate.hz() {
-            return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
-        }
-        self.handles.push(HandleReport { clip: clip_name.to_owned(), before: leaf.first, after: frames - end });
-        if let Some(&id) = self.sources.get(&leaf.index) {
+    /// Reports the edit's handles and returns its source, created on first use and counted once
+    /// against the decoded import budget of the whole selection.
+    fn source_for_edit(&mut self, edit: &Edit) -> Result<SourceId> {
+        let end = edit.leaf.first + edit.len;
+        self.handles.push(HandleReport { clip: edit.clip.name.clone(), before: edit.leaf.first, after: edit.frames - end });
+        if let Some(&id) = self.sources.get(&edit.leaf.index) {
             return Ok(id);
         }
+        let s = &self.reader.document().sources[edit.leaf.index];
+        let frames = u64::try_from(edit.frames).map_err(|_| bad("source length overflow"))?;
         let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
-        self.samples = pcm
-            .frames
+        self.samples = frames
             .checked_mul(u64::from(channels))
             .and_then(|n| self.samples.checked_add(n))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
@@ -320,13 +384,13 @@ impl Builder<'_> {
             name: s.name.clone(),
             path: String::new(),
             channels,
-            frames: pcm.frames,
+            frames,
             sample_rate: s.sample_rate,
             format: FileFormat::Wav,
             time_reference: 0,
             unsaved: true,
         });
-        self.sources.insert(leaf.index, id);
+        self.sources.insert(edit.leaf.index, id);
         Ok(id)
     }
     fn decode(&self, index: usize) -> Result<craft_audio::AudioBuffer> {

@@ -121,7 +121,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         let result = rx.try_recv();
         match result {
             Ok(Ok(preview)) => {
-                state.selected = vec![true; preview.get("tracks").and_then(Value::as_array).map_or(0, Vec::len)];
+                state.selected = importable(&preview);
                 state.preview = Some(preview);
                 state.busy = None;
             }
@@ -235,7 +235,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.set_min_width(450.0);
                     ui.horizontal(|ui|{
                         ui.label("Tracks");ui.text_edit_singleline(&mut state.filter);
-                        if ui.button("All").clicked(){state.selected.fill(true);}
+                        if ui.button("All").clicked() && let Some(p)=&state.preview {state.selected=importable(p);}
                         if ui.button("Clear").clicked(){state.selected.fill(false);}
                     });
                     ui.separator();
@@ -247,8 +247,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
                                     let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>"Mono",Some(2)=>"Stereo",Some(_)=>"Multichannel",None=>"Unspecified"});
-                                    if let Some(on)=state.selected.get_mut(i){ui.checkbox(on,label);}else{ui.label(label);}
-                                    ui.label(t["clips"].to_string());ui.label("New Track");ui.end_row();
+                                    // A track the import would refuse is listed but cannot be selected.
+                                    let ok=t["importable"].as_bool().unwrap_or(true);
+                                    if let Some(on)=state.selected.get_mut(i){ *on&=ok; ui.add_enabled(ok,egui::Checkbox::new(on,label)); }else{ui.label(label);}
+                                    ui.label(t["clips"].to_string());
+                                    if ok {ui.label("New Track");} else {
+                                        let reason=crate::localization::error_text(t["problem"].as_str().unwrap_or(""));
+                                        ui.colored_label(ui.visuals().warn_fg_color,crate::localized_format!("Cannot import: {}",reason));
+                                    }
+                                    ui.end_row();
                                 }
                             }
                         });
@@ -308,6 +315,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     app.aaf_import = state;
 }
 
+/// Which of the preview's tracks can be imported: each one the preview does not flag. These are the
+/// tracks selected after analysis and by "All".
+fn importable(preview: &Value) -> Vec<bool> {
+    preview["tracks"].as_array().map_or_else(Vec::new, |tracks| tracks.iter().map(|t| t["importable"].as_bool().unwrap_or(true)).collect())
+}
+
 /// (name, MobID) pairs from the reader's "Choose exactly one composition" error, so the window
 /// can offer a choice instead of asking for an ID it gives no way to enter.
 fn composition_choices(error: &str) -> Vec<(String, String)> {
@@ -359,6 +372,29 @@ mod tests {
         state.path = "/c/third.aaf".into();
         state.path_edited("/b/second.aaf");
         assert_eq!(state.media_dir, "/media/elsewhere");
+    }
+    /// A track the preview flags is listed but not selected after analysis, and a selection that
+    /// names it anyway is dropped when the list is drawn, so Import never sends it.
+    #[test]
+    fn a_track_the_preview_cannot_import_is_listed_but_not_selected() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let frame = |app: &mut SoundApp| {
+            let raw =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+            ctx.run_ui(raw, |ui| show(app, ui.ctx())).textures_delta.clear();
+        };
+        let (tx, rx) = mpsc::channel();
+        app.aaf_import.open = true;
+        app.aaf_import.busy = Some(rx);
+        let track = |name: &str, importable: bool| json!({"name": name, "channels": 1, "clips": 1, "importable": importable, "problem": "nested sequence needs multiple edits or gaps"});
+        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true)]}))).unwrap();
+        frame(&mut app);
+        assert_eq!(app.aaf_import.selected, [true, false, true]);
+        app.aaf_import.selected = vec![true; 3];
+        frame(&mut app);
+        assert_eq!(app.aaf_import.selected, [true, false, true]);
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {

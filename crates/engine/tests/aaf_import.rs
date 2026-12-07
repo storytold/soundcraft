@@ -890,3 +890,63 @@ fn the_embedded_preview_counts_only_the_sources_its_sound_edits_use() {
     assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
     assert_eq!(p["sources"].as_u64(), Some(sound.len() as u64), "{p}");
 }
+
+/// The embedded preview flags each sound track the import would refuse, with the import's own
+/// reason, from the file's metadata, and the supported track stays importable on its own. The
+/// generated tracks: a supported edit; a nested composition of several edits; an external WAV in a
+/// composition that otherwise embeds its audio; an embedded source at another sample rate; mono and
+/// stereo sources on one track.
+#[test]
+fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_importable() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut nested = f.source("Nested", 48000, true);
+    (nested.embedded, nested.nested) = (None, Some(0));
+    let mut other_rate = f.source("Other rate", 44100, true);
+    (other_rate.sample_rate, other_rate.length) = (44100, Tick::from_units(44100, 44100));
+    let mut stereo = f.source("Stereo", 48000, true);
+    (stereo.channels, stereo.file_channels) = (2, 2);
+    stereo.embedded = Some((0..2 * 48000).flat_map(|n| (n as i16).to_le_bytes()).collect());
+    let sources = vec![f.source("Embedded", 48000, true), nested, f.source("External.wav", 48000, false), other_rate, stereo];
+    let track = |n: u32, items| CTrack { kind: CKind::Sound, name: format!("A{n}"), number: n, channels: 1, items };
+    let mut c = sound_composition("Mixed", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+    c.tracks.extend([
+        track(2, vec![cut(1, 0, 10)]),
+        track(3, vec![cut(2, 0, 10)]),
+        track(4, vec![cut(3, 0, 10)]),
+        track(5, vec![cut(0, 0, 10), cut(4, 0, 10)]),
+    ]);
+    let inner = sound_composition("Inner", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(0, 9600, 10)]);
+    f.write(&Document { compositions: vec![c], nested: vec![inner], sources });
+
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_some(), "{p}");
+    let tracks = p["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 5, "every sound track is listed: {p}");
+    assert_eq!(tracks[0]["importable"], json!(true), "{p}");
+    assert!(tracks[0].get("problem").is_none(), "{p}");
+    let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let expected = ["nested sequence", "requires supported embedded PCM", "different sample rate", "mixed channel layouts"];
+    for (t, reason) in tracks[1..].iter().zip(expected) {
+        assert_eq!(t["importable"], json!(false), "{t}");
+        let problem = t["problem"].as_str().unwrap();
+        assert!(problem.contains(reason), "{t}");
+        let name = t["name"].as_str().unwrap();
+        assert!(warnings.iter().any(|w| w.contains(name) && w.contains(problem)), "{name}: {warnings:?}");
+    }
+
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    for t in &tracks[1..] {
+        for selected in [json!([t["index"]]), json!([0, t["index"]])] {
+            let err = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": selected})).unwrap_err().to_string();
+            assert!(err.contains(t["problem"].as_str().unwrap()), "the import refuses it for the reason the preview gave: {err}");
+            assert_eq!(e.session().to_json().unwrap(), before);
+        }
+    }
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().tracks.len(), 2);
+    assert_eq!(e.session().tracks[1].name, "A1");
+    assert_eq!(e.session().tracks[1].clips().len(), 1);
+}
