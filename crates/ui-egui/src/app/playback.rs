@@ -376,12 +376,16 @@ impl SoundApp {
         // An input that delivered only exact zeros since it opened recorded a silent take.
         let silent = self.silent_input();
         let mut silent_inputs = Vec::new();
+        let mut take_inputs = Vec::new();
+        let mut device_channels = 0;
         let (takes, problem) = match (&mut self.recorder, &plan) {
             (Some(r), _) => {
                 let done = r.finish();
                 // An input that went dead (or never came) for the whole take, on a device that
                 // delivers elsewhere: the device-wide check above does not see it.
                 silent_inputs = r.silent_in_take().to_vec();
+                take_inputs = r.take_inputs().to_vec();
+                device_channels = r.channels;
                 done
             }
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
@@ -405,6 +409,9 @@ impl SoundApp {
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        // A punch keeps only its range: an input that went dead there recorded a silent clip,
+        // whatever it delivered in the pre- and post-roll around it.
+        let silent_inputs = super::audio::silent_where_kept(self.engine.session(), &ids, &take_inputs, device_channels, silent_inputs);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -800,6 +807,40 @@ mod tests {
             "Recorded 2 clip(s), but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface."
         );
         assert!(!app.ui.status.contains("In 1"));
+    }
+
+    /// A punch keeps only its punch range: an input that delivered a signal in the pre-roll and
+    /// only exact zeros through the punch recorded a silent clip, and the take's notice names it.
+    /// One with a signal in the punch is not named, however silent its pre-roll.
+    #[test]
+    fn a_punch_names_an_input_silent_in_what_the_take_keeps() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let s = app.engine.session_mut();
+        for input in ["In 5", "In 3"] {
+            let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let t = s.track_mut(id).unwrap();
+            t.mixer.input = Route::Hardware(input.into());
+            t.mixer.record_arm = true;
+        }
+        // A punch of 1000 samples at 2000 with 1000 samples of pre-roll: recording starts at 1000.
+        s.edit.selection = Range::new(2_000, 3_000);
+        s.edit.pre_post_roll = true;
+        s.edit.pre_roll = 1_000;
+        s.edit.post_roll = 0;
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", rate, 12));
+        for (pre_roll, punch, named) in [(0.5, 0.0, true), (0.0, 0.5, false)] {
+            app.start_recording();
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            model12(app.recorder.as_ref().unwrap(), pre_roll, 10);
+            model12(app.recorder.as_ref().unwrap(), punch, 11);
+            app.finish_recording();
+            assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
+            let said = app.ui.status.ends_with(", but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface.");
+            assert_eq!(said, named, "In 5 {pre_roll} in the pre-roll, {punch} in the punch: {}", app.ui.status);
+            assert!(!app.ui.status.contains("In 3"), "In 3 has its floor: {}", app.ui.status);
+        }
     }
 
     #[test]

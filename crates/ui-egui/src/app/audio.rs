@@ -1662,7 +1662,8 @@ impl SoundApp {
     }
 
     /// Say that the inputs (device channels) `silent` recorded only exact zeros into the take just
-    /// recorded (the status line says how it went), from its first frame to its last.
+    /// recorded (the status line says how it went), in all of it that was placed (see
+    /// [`silent_where_kept`]).
     pub(super) fn say_silent_inputs(&mut self, silent: &[usize]) {
         let inputs = input_names(silent);
         log::warn!("recording: {inputs} recorded only exact zeros into the take");
@@ -1800,6 +1801,44 @@ impl SoundApp {
         let r = self.recorder.as_ref()?;
         (r.signal() == soundcraft_playback::record::InputSignal::Silent).then(|| (r.device_name.clone(), r.sample_rate))
     }
+}
+
+/// The inputs (device channels) that recorded only exact zeros into what the take keeps: those
+/// `whole_take` names (exact zeros from the take's first frame to its last), and those whose every
+/// sample in the placed clips `ids` is exactly zero, though the take around them was not (a
+/// punch keeps its range, not the pre- and post-roll). `inputs` are each track's take's device
+/// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
+/// device's `channels` (a track with no input) are left out, as they record silence by design.
+pub(super) fn silent_where_kept(
+    s: &soundcraft_model::Session,
+    ids: &[soundcraft_model::ClipId],
+    inputs: &[(soundcraft_model::TrackId, Vec<usize>)],
+    channels: usize,
+    whole_take: Vec<usize>,
+) -> Vec<usize> {
+    // Each recorded input the kept clips hold, and whether any of its kept samples is not zero.
+    let mut kept: Vec<(usize, bool)> = Vec::new();
+    for &id in ids {
+        // Loop recording puts the passes on playlists of their own: every playlist is looked at.
+        let found = s.tracks.iter().find_map(|t| t.playlists.iter().flat_map(|p| &p.clips).find(|c| c.id == id).map(|c| (t.id, c)));
+        let Some((track, clip)) = found else { continue };
+        let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
+        let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
+        let from = usize::try_from(*offset).unwrap_or(0);
+        let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
+        for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
+            let heard = samples.get(from.min(samples.len())..to.min(samples.len())).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
+            match kept.iter_mut().find(|(c, _)| *c == input) {
+                Some((_, any)) => *any |= heard,
+                None => kept.push((input, heard)),
+            }
+        }
+    }
+    let mut silent = whole_take;
+    silent.extend(kept.into_iter().filter(|(_, heard)| !heard).map(|(c, _)| c));
+    silent.sort_unstable();
+    silent.dedup();
+    silent
 }
 
 /// Device channels as the user names the inputs: "In 5", "In 3, In 5".
