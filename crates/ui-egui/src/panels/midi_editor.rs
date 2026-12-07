@@ -282,10 +282,11 @@ fn selected_notes(app: &SoundApp) -> Option<serde_json::Value> {
 /// selected clips from the menu. An error shows in the status bar, as for any command.
 pub fn run_note_op(app: &mut SoundApp, id: &str, otherwise: serde_json::Value) {
     let params = selected_notes(app).unwrap_or(otherwise);
-    if let Ok(r) = app.run(id, params)
-        && let Some(moved) = r.get("indices").and_then(serde_json::Value::as_array)
-    {
-        app.midi.selected = moved.iter().filter_map(serde_json::Value::as_u64).map(|i| i as usize).collect();
+    if let Ok(r) = app.run(id, params) {
+        // Without `indices` it ran on whole clips. Their notes are re-sorted by start and pitch,
+        // so both operations can reorder them and the old indices would name other notes.
+        let moved = r.get("indices").and_then(serde_json::Value::as_array);
+        app.midi.selected = moved.map(|m| m.iter().filter_map(serde_json::Value::as_u64).map(|i| i as usize).collect()).unwrap_or_default();
     }
 }
 

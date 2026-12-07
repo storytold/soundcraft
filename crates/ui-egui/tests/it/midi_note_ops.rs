@@ -60,8 +60,29 @@ fn with_no_selection_invert_pitches_flips_the_whole_clip() {
     h.get_by_label("Invert Pitches").click();
     h.run_steps(3);
     let after = notes(&mut h, &clip);
+    assert_eq!(after.len(), before.len(), "no note is added or removed: {after:?}");
     let (low, high) = (60, 65);
     for (b, a) in before.iter().zip(&after) {
         assert_eq!(pitch(a), low + high - pitch(b), "every note mirrors between the lowest and highest: {after:?}");
+    }
+}
+
+#[test]
+fn from_the_menu_with_the_editor_hidden_the_selection_does_not_land_on_other_notes() {
+    for (id, label) in [("event.reverse_notes", "Reverse Notes"), ("event.invert_pitches", "Invert Pitches")] {
+        // A chord, then a note: both operations reorder the chord's notes in the clip.
+        let (mut h, clip) = editor(&[(60, 0, 480), (64, 0, 480), (67, 0, 480), (62, 960, 480)]);
+        h.state_mut().midi.selected = vec![0];
+        let before = notes(&mut h, &clip);
+        h.state_mut().ui.show_midi_editor = false;
+        h.run_steps(2);
+        // Hidden, the editor's selection isn't a target, so the menu acts on the selected clip.
+        soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), id, &format!("Event > MIDI Operations > {label}"));
+        h.state_mut().ui.show_midi_editor = true;
+        h.run_steps(3);
+        let after = notes(&mut h, &clip);
+        assert_ne!(after, before, "{label} ran on the clip");
+        let selected = &h.state().midi.selected;
+        assert!(selected.is_empty(), "{label}: the selection {selected:?} now names other notes: {after:?}");
     }
 }
