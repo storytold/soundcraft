@@ -249,6 +249,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
 
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
+    let m = Tokens::current().midi;
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -256,18 +257,18 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
         let pitch = top - r;
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { Color32::from_rgb(30, 30, 32) } else { Color32::from_rgb(40, 40, 42) });
+        painter.rect_filled(row, 0.0, if is_black(pitch) { m.row_black } else { m.row_white });
         let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
-        painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
+        painter.rect_filled(key, 1.0, if is_black(pitch) { m.key_black } else { m.key_white });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
             painter.text(
                 pos2(key.max.x - 3.0, key.center().y),
                 Align2::RIGHT_CENTER,
                 soundcraft_midi::note_name(pitch as u8),
                 regular(8.0),
-                Color32::from_rgb(40, 40, 40),
+                m.key_label,
             );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, m.octave_line));
         }
     }
     // Grid.
@@ -276,10 +277,7 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     while tick <= len_ticks {
         let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
         let x = g.x_of(tick);
-        painter.line_segment(
-            [pos2(x, roll.min.y), pos2(x, roll.max.y)],
-            Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
-        );
+        painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, if bar { m.bar_line } else { m.grid_line }));
         tick = tick.saturating_add(step);
     }
 }
@@ -310,6 +308,7 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
     let Roll { sequence, grid_ticks, .. } = *g;
+    let m = Tokens::current().midi;
     // Notes.
     let drag = app.midi.drag.clone();
     for (i, n) in sequence.notes.iter().enumerate() {
@@ -330,11 +329,11 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
-            Color32::WHITE
+            m.note_selected
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
-        painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        painter.rect(r, 2.0, fill, Stroke::new(1.0, m.note_outline), StrokeKind::Inside);
     }
 }
 
@@ -358,13 +357,8 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
         let band = Rect::from_two_pos(a, b);
-        ui.painter().rect(
-            band,
-            0.0,
-            Color32::from_rgba_unmultiplied(120, 170, 255, 40),
-            Stroke::new(1.0, Color32::from_rgb(120, 170, 255)),
-            StrokeKind::Inside,
-        );
+        let accent = Tokens::current().accent;
+        ui.painter().rect(band, 0.0, accent.gamma_multiply(0.16), Stroke::new(1.0, accent), StrokeKind::Inside);
         if resp.drag_stopped() {
             app.midi.selected = sequence
                 .notes
@@ -482,13 +476,13 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     let Roll { sequence, vel, .. } = *g;
     let t = Tokens::current();
     // Velocity lane.
-    ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
+    ui.painter().rect_filled(vel, 0.0, t.midi.lane_bg);
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
+        let col = if app.midi.selected.contains(&i) { t.midi.note_selected } else { base };
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
