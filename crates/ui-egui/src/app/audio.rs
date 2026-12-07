@@ -186,7 +186,7 @@ impl SoundApp {
 /// information; one while monitoring ran means the input got ahead of the output.
 fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
     let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
-    let (n, t) = (trim.frames, trim.target);
+    let (n, t) = (trim.frames, trim.kept);
     if trim.running {
         log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
     } else {

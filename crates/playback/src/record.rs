@@ -883,9 +883,13 @@ struct RingState {
     window_frames: usize,
     window_calls: u32,
     window_need: usize,
-    /// The most input frames one push brought since the ring was made or last cleared: the
-    /// input's period, which the output may have to wait through for the next.
+    /// The most input frames one push brought since the ring was made or last cleared, and from
+    /// the first running trim on, in the last trim window and this one: the input's period, which
+    /// the output may have to wait through for the next. A long push once (an input that held
+    /// back, then caught up) ages out with its windows; a steady period comes in every window.
     period: usize,
+    /// The most input frames one push brought in this trim window.
+    window_period: usize,
 }
 
 /// Input frames the reader keeps beyond what it outputs: it interpolates between the frame at its
@@ -902,8 +906,10 @@ const TRIM_WINDOW_CALLS: u32 = 4;
 pub struct MonitorTrim {
     /// Input frames dropped.
     pub frames: usize,
-    /// Input frames kept: the target depth (see [`InputRing::target`]).
-    pub target: usize,
+    /// Input frames kept: what was buffered after the trim, at least the target depth of the
+    /// callback that made it (see [`InputRing::target`]) and, on a running trim, the largest of its
+    /// window.
+    pub kept: usize,
     /// The input's rate in Hz (0 when unknown).
     pub rate: u32,
     /// Dropped while monitoring ran, not when the output started reading.
@@ -954,6 +960,7 @@ impl InputRing {
                 window_calls: 0,
                 window_need: 0,
                 period: 0,
+                window_period: 0,
             }),
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
@@ -971,6 +978,7 @@ impl InputRing {
         if let Ok(mut s) = self.state.try_lock() {
             let frames = samples.len() / self.channels.load(Ordering::Relaxed).max(1);
             s.period = s.period.max(frames);
+            s.window_period = s.window_period.max(frames);
             s.data.extend(samples.iter().copied().map(finite));
             while s.data.len() > self.cap {
                 s.data.pop_front();
@@ -1021,6 +1029,7 @@ impl InputRing {
             s.window_calls = 0;
             s.window_need = 0;
             s.period = 0;
+            s.window_period = 0;
             self.depth.store(0, Ordering::Relaxed);
         }
     }
@@ -1043,7 +1052,8 @@ impl InputRing {
     /// (WASAPI, two devices) make that number swing by up to a buffer, but a backlog keeps it up
     /// for the whole window. When it stayed more than half an output buffer above the target (the
     /// largest buffer the output asked for in that window, plus [`LOOKAHEAD`]), or more than the
-    /// input's period beyond that buffer where the period is longer, what was never needed in
+    /// input's period beyond that buffer where the period is longer (the most one push brought in
+    /// that window or the one before, so one long push ages out), what was never needed in
     /// that window is dropped; with what a drifting input adds during a
     /// window, the monitor then stays within a buffer of the target. Real-time safe: the same `try_lock` as the
     /// reader, and no allocation.
@@ -1079,6 +1089,8 @@ impl InputRing {
                 // An input on a thread of its own swings by up to its period (the start keeps
                 // one): that much above the target is its phase, not a backlog.
                 let slack = (most / 2).max(s.period.saturating_sub(most));
+                // The next window looks at the period of this one and its own.
+                s.period = std::mem::take(&mut s.window_period);
                 if low > keep + slack { low - keep } else { 0 }
             }
         } else {
@@ -1096,7 +1108,7 @@ impl InputRing {
             // and the first time while monitoring runs (later ones are only counted).
             if excess > 2 * need && !(running && self.warned.swap(true, Ordering::Relaxed)) {
                 let slot = if running { &self.running_notice } else { &self.started_notice };
-                slot.store(pack_trim(excess, target), Ordering::Relaxed);
+                slot.store(pack_trim(excess, held - excess), Ordering::Relaxed);
             }
         }
         self.depth.store(held - excess, Ordering::Relaxed);
@@ -1127,7 +1139,7 @@ impl InputRing {
             let n = slot.swap(0, Ordering::Relaxed);
             (n != 0).then(|| MonitorTrim {
                 frames: usize::try_from(n >> 32).unwrap_or(usize::MAX),
-                target: usize::try_from(n & u64::from(u32::MAX)).unwrap_or(usize::MAX),
+                kept: usize::try_from(n & u64::from(u32::MAX)).unwrap_or(usize::MAX),
                 rate: self.rate,
                 running,
             })
@@ -1135,11 +1147,11 @@ impl InputRing {
     }
 }
 
-/// A trim notice: `frames` dropped << 32 | `target`, each saturated to 32 bits. Never 0: only
+/// A trim notice: `frames` dropped << 32 | `kept`, each saturated to 32 bits. Never 0: only
 /// trims of more than two output buffers are noted.
-fn pack_trim(frames: usize, target: usize) -> u64 {
+fn pack_trim(frames: usize, kept: usize) -> u64 {
     let part = |n: usize| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    (part(frames) << 32) | part(target)
+    (part(frames) << 32) | part(kept)
 }
 
 #[cfg(test)]
@@ -1292,7 +1304,7 @@ mod ring_tests {
             assert_eq!((ring.depth(), ring.target()), (n + LOOKAHEAD, n + LOOKAHEAD), "{n}");
             assert_eq!(ring.trimmed(false), (20_000 - LOOKAHEAD) as u64, "{n}");
             let trim = ring.take_trim().unwrap();
-            assert_eq!((trim.frames, trim.target, trim.running), (20_000 - LOOKAHEAD, n + LOOKAHEAD, false), "{n}");
+            assert_eq!((trim.frames, trim.kept, trim.running), (20_000 - LOOKAHEAD, n + LOOKAHEAD, false), "{n}");
             assert_eq!(ring.take_trim(), None, "{n}: reported once");
             assert_eq!(ring.trimmed(true), (20_000 - LOOKAHEAD) as u64);
             assert_eq!(ring.trimmed(false), 0, "{n}: the count was taken");
@@ -1300,7 +1312,7 @@ mod ring_tests {
     }
 
     /// A trim when the output started that the UI has not read yet is not replaced by one while
-    /// monitoring runs: each is reported, with the target of the callback that made it.
+    /// monitoring runs: each is reported, with what it kept.
     #[test]
     fn a_trim_when_the_output_started_and_one_while_monitoring_are_both_reported() {
         let ring = InputRing::new(1, 48_000);
@@ -1317,9 +1329,9 @@ mod ring_tests {
             ring.settle(256.0, 48_000);
         }
         let started = ring.take_trim().unwrap();
-        assert_eq!((started.frames, started.target, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
+        assert_eq!((started.frames, started.kept, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
         let running = ring.take_trim().unwrap();
-        assert_eq!((running.target, running.running), (256 + LOOKAHEAD, true), "the target when it was trimmed");
+        assert_eq!((running.kept, running.running), (256 + LOOKAHEAD, true), "what it kept: the target when it was trimmed");
         assert!(running.frames > 2 * 256, "{}", running.frames);
         assert_eq!(ring.take_trim(), None);
     }
@@ -1409,6 +1421,48 @@ mod ring_tests {
         }
         assert!(ring.trimmed(false) > 0, "the backlog was trimmed");
         assert!(ring.depth() > 512, "depth {} after the trim: a 512-frame read would come up short", ring.depth());
+        // The notice says what the trim kept, not the 65-frame target of the callback that made it.
+        let running = std::iter::from_fn(|| ring.take_trim()).find(|t| t.running).unwrap();
+        assert_eq!(running.kept, ring.depth());
+    }
+
+    /// One long input period (the input held back for 8,192 frames, then brought them in one
+    /// push, among 64-frame ones) protects the backlog it left only for a window or two: once the
+    /// input is back to its usual cadence the running trim takes the monitor back to its target
+    /// (it stayed 8,193 frames, 170 ms, behind).
+    #[test]
+    fn a_long_input_period_once_does_not_keep_a_backlog_for_good() {
+        let ring = InputRing::new(1, 48_000);
+        let mut out = vec![vec![0.0; 64]];
+        ring.push(&[0.0; 65]);
+        let mut cycle = |ring: &InputRing, input: usize| {
+            ring.push(&vec![0.0; input]);
+            ring.settle(64.0, 48_000);
+            ring.pop_into(&mut out, 64, 48_000);
+        };
+        for _ in 0..100 {
+            cycle(&ring, 64);
+        }
+        for k in 0..128 {
+            cycle(&ring, if k == 127 { 8_192 } else { 0 });
+        }
+        for _ in 0..750 {
+            cycle(&ring, 64);
+        }
+        assert!(ring.depth() <= 2 * 64 + LOOKAHEAD, "{} frames behind a second later", ring.depth());
+        // A sustained period longer than the output's buffer is still the input's phase.
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&[0.0; 481]);
+        let before = ring.trimmed(false);
+        for k in 0..1_500 {
+            if k % 15 == 14 {
+                ring.push(&[0.0; 480]);
+            }
+            ring.settle(32.0, 48_000);
+            let mut out = vec![vec![0.0; 32]];
+            ring.pop_into(&mut out, 32, 48_000);
+        }
+        assert_eq!(ring.trimmed(false), before, "a steady 480-frame period is not trimmed");
     }
 
     /// Takes do not come from the monitor ring: the input callback queues each block for the take
