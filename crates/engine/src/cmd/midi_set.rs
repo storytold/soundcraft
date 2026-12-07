@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Set Note Properties",
         [],
         None,
-        "{clip, indices: [n], pitch?, length_ticks? | length_add? | start_add? (moves the start, the end stays), velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
+        "{clip, indices: [n], pitch?, length_ticks? | length_add? | start_add? (moves the start, the end stays; neither relative change runs into a neighbour of the same pitch), velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
         always,
         notes_set
     )]
@@ -55,6 +55,38 @@ fn sort_marked(sequence: &mut Sequence, marked: Vec<bool>) -> Vec<usize> {
     sequence.notes = notes.into_iter().map(|n| n.0).collect();
     sequence.sort();
     indices
+}
+
+/// For each note, how far a relative change may grow it: back to the end of an earlier note of its
+/// pitch and channel, on to the start of the next. Notes that already overlap may keep doing so.
+fn room(notes: &[Note]) -> Vec<(i64, i64)> {
+    let mut order: Vec<(u8, u8, i64, i64, usize)> =
+        notes.iter().enumerate().map(|(i, n)| (n.channel, n.pitch, n.start, n.start.saturating_add(n.length), i)).collect();
+    order.sort_unstable();
+    let mut room = vec![(0, i64::MAX); notes.len()];
+    for same in order.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        // The furthest end among the notes that start earlier.
+        let mut earlier = 0;
+        for together in same.chunk_by(|a, b| a.2 == b.2) {
+            let next = same.get(same.partition_point(|n| n.2 <= together.first().map_or(0, |t| t.2))).map_or(i64::MAX, |n| n.2);
+            for &(_, _, start, end, i) in together {
+                // Another note struck at the same time, or one that already covers this one,
+                // leaves no room to grow the end.
+                let after = if together.len() > 1 {
+                    start
+                } else if earlier > end {
+                    end
+                } else {
+                    next
+                };
+                if let Some(r) = room.get_mut(i) {
+                    *r = (earlier, after);
+                }
+            }
+            earlier = together.iter().map(|n| n.3).fold(earlier, i64::max);
+        }
+    }
+    room
 }
 
 /// An optional whole number that must lie in `min..=max`.
@@ -114,20 +146,22 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let marked_len = sequence.notes.len();
     let marked: Vec<bool> = (0..marked_len).map(|i| idx.contains(&i)).collect();
+    let room = room(&sequence.notes);
     let mut changed = 0usize;
-    for (_, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
+    for (i, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
+        let (back, on) = room.get(i).copied().unwrap_or((0, i64::MAX));
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
         let new_velocity = velocity.or(add.map(|a| v + a)).or(percent.map(|pc| (v * pc + 50) / 100)).or(ramped(n.start));
         // Moving the start keeps the end, and stops a tick short of it and at the clip's start.
         let end = n.start.saturating_add(n.length);
-        let start = start_add.map_or(n.start, |d| n.start.saturating_add(d).min(end.saturating_sub(1)).max(0));
+        let start = start_add.map_or(n.start, |d| n.start.saturating_add(d).min(end.saturating_sub(1)).max(back.min(n.start)));
         *n = Note {
             start,
             pitch: pitch.map_or(n.pitch, |x| x as u8),
             // A relative change never shrinks a note away.
             length: length
-                .or(length_add.map(|d| n.length.saturating_add(d).max(1)))
+                .or(length_add.map(|d| n.length.saturating_add(d).min(on.max(end).saturating_sub(n.start)).max(1)))
                 .or(start_add.map(|_| end.saturating_sub(start)))
                 .unwrap_or(n.length),
             velocity: new_velocity.map_or(n.velocity, |x| x.clamp(1, 127) as u8),
@@ -233,6 +267,23 @@ mod tests {
             assert_eq!(span(&mut e), (start, 150 - start), "start_add {by}");
         }
         assert!(e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "start_add": 1, "length_add": 1})).is_err());
+    }
+
+    #[test]
+    fn relative_changes_stop_at_the_neighbouring_notes_of_the_same_pitch() {
+        let (mut e, clip) = clip_with(&[90]);
+        let pitch = notes(&mut e, clip)[0]["pitch"].clone();
+        e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "start_ticks": 100, "length_ticks": 50})).unwrap();
+        for start in [0, 200] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        let spans = |e: &mut Engine| -> Vec<(i64, i64)> {
+            notes(e, clip).iter().map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap())).collect()
+        };
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "length_add": 500})).unwrap();
+        assert_eq!(spans(&mut e), [(0, 50), (100, 100), (200, 50)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "start_add": -500})).unwrap();
+        assert_eq!(spans(&mut e), [(0, 50), (50, 150), (200, 50)]);
     }
 
     #[test]
