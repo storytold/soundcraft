@@ -247,7 +247,10 @@ impl SoundApp {
     /// Session samples the take's first sample precedes `start` by: from when the input captured
     /// it to when the output played the sample at `start`, both as the devices report them, less
     /// `record_offset`. Without both moments (no device), without both reported latencies, or
-    /// with an implausible difference of a second or more, only `record_offset` applies. When
+    /// with an implausible difference of a second or more, only `record_offset` applies. The
+    /// output's latency is the one the stamp of `start` included: one the stream reported only
+    /// after it does not time it, and one lost since (the output went away during the take) does
+    /// not stop it timing the take. When
     /// `start` was heard is the moment latched as the record pass began, which neither a PlayFrom
     /// while recording (a new pass from another position) nor a Locate moves. In `looped`
     /// playback the sample at `start` is heard once a round: the round the take began in counts.
@@ -259,8 +262,8 @@ impl SoundApp {
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
-        let heard = player.and_then(|p| p.take_start_heard(start, rate, looped, captured));
-        let output = self.player.as_ref().and_then(|p| p.output_latency());
+        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
+        let output = output.flatten();
         let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
         // waits for no round trip (see `punch_tail`): the take is placed without the devices. So

@@ -593,18 +593,26 @@ impl Player {
     }
 
     /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
-    /// in the round of `looped` that pass began in, and the speed then: from the moment latched as
-    /// the pass began, not from a later callback. `None` until that moment is published.
-    pub fn record_start_heard(&self, sample: Samples, rate: f64, looped: Option<Range>) -> Option<(latency::Moment, f64)> {
-        self.shared.heard.record_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64))
+    /// in the round of the loop played then that pass began in, and the speed then: from the
+    /// moment latched as the pass began, not from a later callback. `None` until that moment is
+    /// published.
+    pub fn record_start_heard(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.record_start_heard(sample as f64, rate)
     }
 
     /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
     /// to place the take whose first sample was `captured`: the moment latched as the pass began
-    /// ([`Player::record_start_heard`], in the round of `looped` it began in), which a PlayFrom,
-    /// a Locate or a loop round since does not move; projected only while there is none yet (see
-    /// [`latency::HeardStamps::take_start_heard`]).
-    pub fn take_start_heard(&self, sample: Samples, rate: f64, looped: Option<Range>, captured: Option<latency::Moment>) -> Option<latency::Moment> {
+    /// ([`Player::record_start_heard`], in the round it began in), which a PlayFrom, a Locate or
+    /// a loop round since does not move; projected only while there is none yet, then in the
+    /// round of `looped` nearest `captured` (see [`latency::HeardStamps::take_start_heard`]).
+    /// With it, the output latency that moment includes (`None`: the stream had reported none).
+    pub fn take_start_heard(
+        &self,
+        sample: Samples,
+        rate: f64,
+        looped: Option<Range>,
+        captured: Option<latency::Moment>,
+    ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
         self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
     }
 
