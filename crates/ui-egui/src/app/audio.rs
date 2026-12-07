@@ -1143,8 +1143,8 @@ impl SoundApp {
     /// engine during playback and recording unless told to ignore them (Reference Guide p. 118):
     /// SoundCraft does not start a pass on a device that has not shown it runs.
     ///
-    /// - A device waited for whose interface is known to be away: the press says so and records
-    ///   nothing.
+    /// - A device waited for, or open, whose interface is known to be away: the press says so and
+    ///   records nothing.
     /// - A device waited for as one that stopped: it is reopened now, and the pass starts once
     ///   the reopen proves it (`watch_device_return`), unless Stop, Pause or a new session
     ///   dropped the press since (`drop_waiting_record`).
@@ -1180,6 +1180,16 @@ impl SoundApp {
         }
         let Some(p) = self.player.as_ref().filter(|p| !p.silent) else { return false };
         let name = p.device_name.clone();
+        // Open, but the interface known to be behind it is away (ASIO4ALL opened at launch without
+        // it, before its input has shown a second of zeros): nothing to record from, as while it
+        // is waited for.
+        if self.on_asio()
+            && let Some(interface) = self.interface_absent(&name)
+        {
+            log::info!("recording: the interface “{interface}” behind “{name}” is away; nothing to record from");
+            self.ui.status = crate::localized_format!("Cannot record: {err}", err = interface_cause(&name, &interface));
+            return true;
+        }
         // The web has no device stream to watch.
         #[cfg(not(target_arch = "wasm32"))]
         let dead = p.no_callbacks_for(now).filter(|q| *q >= DEAD_AT_RECORD);
@@ -3487,6 +3497,25 @@ mod device_return_tests {
     /// Plugging the Model 12 back in reached neither ASIO4ALL's stream nor SoundCraft: the wait
     /// only tried again at its next retry, up to 8 s later. An audio endpoint that arrives has the
     /// device looked for at once, and the reopens after it come soon.
+    /// ASIO4ALL open (at launch) while the Model 12 known to be behind it is not listed, and no
+    /// wait began yet (its input has not shown a second of zeros): Record records nothing and
+    /// says why.
+    #[test]
+    fn record_on_an_open_device_whose_interface_is_away_records_nothing() {
+        static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
+        let mut app = asio4all();
+        app.watch_endpoints = || watching(&LIST);
+        knows_model12(&mut app);
+        open_asio4all(&mut app);
+        look_until(&mut app, "the endpoint list was not read", |app| app.endpoints.as_ref().and_then(|e| e.list()).is_some());
+        assert!(app.awaiting.is_none());
+        assert!(app.reopen_before_record(), "the press is answered here");
+        assert!(app.ui.status.starts_with("Cannot record:"), "{}", app.ui.status);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
     #[test]
     fn an_endpoint_arrival_has_the_device_looked_for_at_once() {
         static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
