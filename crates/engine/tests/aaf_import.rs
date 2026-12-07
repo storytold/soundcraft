@@ -950,3 +950,39 @@ fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_i
     assert_eq!(e.session().tracks[1].name, "A1");
     assert_eq!(e.session().tracks[1].clips().len(), 1);
 }
+
+/// A destination at another sample rate, or a mapping that puts a clip before the session start, is
+/// refused before any source audio is read: the source WAV here is no longer a WAV, and the refusal
+/// still names the rate or the mapping. With acceptable options the unreadable WAV is reported.
+#[test]
+fn rate_and_mapping_refusals_come_before_the_source_audio_is_read() {
+    let f = Fixture::new();
+    std::fs::write(f.dir.join("Source á with spaces.wav"), b"not audio").unwrap();
+    let mut s = Session::new("44.1", SampleRate::HZ_44100);
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Existing"));
+    let err = Engine::new(s).execute("file.import_aaf", &f.params).unwrap_err().to_string();
+    assert!(err.contains("sample rates differ"), "{err}");
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let mut p = f.params.clone();
+    (p["mapping"], p["offset_samples"]) = (json!("relative"), json!(-96000));
+    let err = e.execute("file.import_aaf", &p).unwrap_err().to_string();
+    assert!(err.contains("precedes session start"), "{err}");
+    let err = e.execute("file.import_aaf", &f.params).unwrap_err().to_string();
+    assert!(!err.contains("sample rates differ") && !err.contains("precedes"), "the media itself is refused: {err}");
+    assert_eq!(e.session().to_json().unwrap(), before);
+}
+
+/// An embedded import into a session at another rate is refused and changes nothing.
+#[test]
+fn an_embedded_import_into_a_session_at_another_rate_is_refused() {
+    let f = MonoWavAaf::generate(1, true);
+    let p = f.preview().unwrap();
+    let mut s = Session::new("44.1", SampleRate::HZ_44100);
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Existing"));
+    let mut e = Engine::new(s);
+    let before = e.session().to_json().unwrap();
+    let err = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap_err().to_string();
+    assert!(err.contains("sample rates differ"), "{err}");
+    assert_eq!(e.session().to_json().unwrap(), before);
+}

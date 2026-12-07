@@ -196,7 +196,9 @@ fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
     Err(bad("too many nested compositions"))
 }
 
-pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
+/// Builds and checks the selected tracks from the AAF's metadata and returns them with the step
+/// that reads their sources' audio, which the caller runs only after its own destination checks.
+pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::Decode)> {
     let path = token["path"].as_str().ok_or_else(|| bad("missing AAF path"))?;
     let dir = params["media_dir"].as_str().ok_or_else(|| bad("missing media folder"))?;
     let mut opened = open(path, dir)?.ok_or_else(|| bad("embedded AAF changed since analysis"))?;
@@ -212,12 +214,17 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<Imported> {
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
     }
-    // Validate all selected edits and the aggregate pool size before reading audio.
-    for (&index, &id) in &builder.sources {
-        let buffer = builder.decode(index)?;
-        builder.session.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
-    }
-    Ok(Imported { session: builder.session, report: Report { warnings: opened.warnings, handles: builder.handles } })
+    // All selected edits and the aggregate pool size are checked; no audio has been read yet.
+    let Builder { session, sources, handles, .. } = builder;
+    let preview = opened.preview;
+    let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
+        for (index, id) in sources {
+            let buffer = decode(&preview, index)?;
+            incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
+        }
+        Ok(())
+    });
+    Ok((Imported { session, report: Report { warnings: opened.warnings, handles } }, read_audio))
 }
 
 /// One edit of a sound track that the import supports, as [`check_track`] found it.
@@ -393,30 +400,31 @@ impl Builder<'_> {
         self.sources.insert(edit.leaf.index, id);
         Ok(id)
     }
-    fn decode(&self, index: usize) -> Result<craft_audio::AudioBuffer> {
-        let s = &self.reader.document().sources[index];
-        let pcm = self.reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
-        let frames = pcm.frames;
-        let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
-        let file_channels = u16::try_from(s.file_channels).map_err(|_| bad("unsupported file channels"))?;
-        let mut buffer = craft_audio::AudioBuffer::new(s.sample_rate, channels, frames as usize);
-        let mut done = 0;
-        while done < frames {
-            let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
-            let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
-            self.reader.copy_pcm(index, done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
-            if !wav.len().is_multiple_of(2) {
-                wav.push(0);
-            }
-            let (_, chunk) = craft_audio::decode(&wav, Some("wav")).map_err(|e| bad(e.to_string()))?;
-            for (i, dest) in buffer.channels.iter_mut().enumerate() {
-                let input = s.channel.map_or(i, |c| c as usize);
-                let values =
-                    chunk.channels.get(input).filter(|v| v.len() == count as usize).ok_or_else(|| bad("invalid PCM channel or frame count"))?;
-                dest[done as usize..(done + count) as usize].copy_from_slice(values);
-            }
-            done += count;
+}
+
+/// Decodes one embedded source in bounded blocks.
+fn decode(reader: &Preview, index: usize) -> Result<craft_audio::AudioBuffer> {
+    let s = &reader.document().sources[index];
+    let pcm = reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
+    let frames = pcm.frames;
+    let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
+    let file_channels = u16::try_from(s.file_channels).map_err(|_| bad("unsupported file channels"))?;
+    let mut buffer = craft_audio::AudioBuffer::new(s.sample_rate, channels, frames as usize);
+    let mut done = 0;
+    while done < frames {
+        let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
+        let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
+        reader.copy_pcm(index, done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
+        if !wav.len().is_multiple_of(2) {
+            wav.push(0);
         }
-        Ok(buffer)
+        let (_, chunk) = craft_audio::decode(&wav, Some("wav")).map_err(|e| bad(e.to_string()))?;
+        for (i, dest) in buffer.channels.iter_mut().enumerate() {
+            let input = s.channel.map_or(i, |c| c as usize);
+            let values = chunk.channels.get(input).filter(|v| v.len() == count as usize).ok_or_else(|| bad("invalid PCM channel or frame count"))?;
+            dest[done as usize..(done + count) as usize].copy_from_slice(values);
+        }
+        done += count;
     }
+    Ok(buffer)
 }
