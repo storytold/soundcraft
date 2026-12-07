@@ -85,6 +85,7 @@ thread_local! {
     /// its parameters while activating).
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -93,6 +94,13 @@ thread_local! {
 extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain: bool) {
     FAIL_NEXT_ACTIVATE.with(|c| c.set(fail_next_activate));
     FORGET_GAIN_ON_ACTIVATE.with(|c| c.set(forget_gain));
+}
+
+/// Test hook: when enabled on this thread, `GainProcessor` adds the previous block's last input
+/// sample to the output and clears that memory on `setActive(true)`.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_echo_memory(enabled: bool) {
+    ECHO_MEMORY.with(|c| c.set(enabled));
 }
 
 fn log_call(call: &'static str) {
@@ -115,6 +123,8 @@ struct GainProcessor {
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     arrangement: AtomicU64,
+    /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
+    prev_sample: AtomicU32,
     _live: Live,
 }
 
@@ -174,6 +184,7 @@ impl IComponentTrait for GainProcessor {
             if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
                 return kInternalError;
             }
+            self.prev_sample.store(0.0f32.to_bits(), Ordering::Relaxed);
             if FORGET_GAIN_ON_ACTIVATE.with(|c| c.get()) {
                 self.gain.store(0.25f64.to_bits(), Ordering::Relaxed);
             }
@@ -255,11 +266,16 @@ impl IAudioProcessorTrait for GainProcessor {
         }
         let frames = d.numSamples.max(0) as usize;
         let g = 2.0 * f64::from_bits(self.gain.load(Ordering::Relaxed)) as f32;
+        let echo = ECHO_MEMORY.with(|c| c.get());
+        let prev = if echo { f32::from_bits(self.prev_sample.load(Ordering::Relaxed)) } else { 0.0 };
         let (ins, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.outputs, frames)) };
         for (i, o) in ins.iter().zip(outs) {
             for (x, y) in i.iter().zip(o.iter_mut()) {
-                *y = g * x;
+                *y = g * x + prev;
             }
+        }
+        if echo && let Some(last) = ins.first().and_then(|c| c.last()) {
+            self.prev_sample.store(last.to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
@@ -823,6 +839,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
+                prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()

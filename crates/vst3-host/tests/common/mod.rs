@@ -64,6 +64,16 @@ pub fn set_fixture_activation_mode(fail_next_activate: bool, forget_gain: bool) 
     unsafe { set(fail_next_activate, forget_gain) };
 }
 
+/// Enables or disables the fixture gain processor's internal memory on this thread (cleared on
+/// `setActive(true)`).
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_echo_memory(enabled: bool) {
+    type SetEcho = unsafe extern "C" fn(bool);
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let set: libloading::Symbol<SetEcho> = unsafe { lib.get(b"fixture_set_echo_memory\0") }.expect("fixture_set_echo_memory symbol");
+    unsafe { set(enabled) };
+}
+
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
 /// call, oldest first. The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it

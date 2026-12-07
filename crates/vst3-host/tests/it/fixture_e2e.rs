@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::{fixture_dir, set_fixture_activation_mode, take_fixture_calls};
+use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -368,10 +368,14 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(synth.editor_size().is_err());
 }
 
-fn block(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f32 {
-    let mut io = vec![vec![1.0f32; 64], vec![1.0f32; 64]];
+fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
+    let mut io = vec![vec![sample; 64], vec![sample; 64]];
     soundcraft_dsp::Plugin::process(p, &mut io, 64);
     io[0][0]
+}
+
+fn block(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f32 {
+    block_of(p, 1.0)
 }
 
 fn fixture_gain() -> soundcraft_vst3_host::Vst3Plugin {
@@ -432,4 +436,18 @@ fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() 
     // Preparing again starts it afresh, and reactivation works again.
     soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
     p.reactivate().unwrap();
+}
+
+#[test]
+fn reactivate_flushes_internal_state_while_state_survives_without_it() {
+    let mut p = fixture_gain();
+    set_fixture_echo_memory(true);
+    // Feed a 1.0 block so the fixture's internal memory holds 1.0.
+    block(&mut p);
+    assert_eq!(block_of(&mut p, 0.0), 1.0, "without reactivate, prior state leaks into silence");
+    // Prime the memory again, then reactivate and verify silence comes back clean.
+    block(&mut p);
+    p.reactivate().unwrap();
+    assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
+    set_fixture_echo_memory(false);
 }
