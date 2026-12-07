@@ -29,19 +29,32 @@ fn sequence_of(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
 }
 
 /// Write the sequence back only if it changed: a command that changes nothing must not add an undo
-/// step or drop the redo history.
-fn store(e: &mut Engine, id: ClipId, sequence: Sequence) {
-    let same = matches!(e.session().find_clip(id).map(|(_, c)| &c.content), Some(ClipContent::Midi { sequence: old }) if *old == sequence);
-    if !same && let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+/// step or drop the redo history. A loaded session may hold its notes unsorted, so sorting alone
+/// is not a change. Returns whether it wrote.
+fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
+    let Some(ClipContent::Midi { sequence: old }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+        return false;
+    };
+    let mut sorted = old.clone();
+    sorted.sort();
+    if *old == sequence || sorted == sequence {
+        return false;
+    }
+    if let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         *old = sequence;
     }
+    true
 }
 
 fn fix_overlaps(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_fix_overlaps";
     let id = clip_id(p, CMD)?;
-    let wanted: Option<BTreeSet<usize>> =
-        p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect());
+    // Only a missing `indices` means every note: a malformed one must not widen the edit.
+    let wanted: Option<BTreeSet<usize>> = match p.get("indices") {
+        None => None,
+        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect()),
+        Some(_) => return Err(bad(CMD, "`indices` must be a list of note numbers")),
+    };
     let mut sequence = sequence_of(e, id, CMD)?;
     let chosen = |i: &usize| wanted.as_ref().is_none_or(|w| w.contains(i));
 
@@ -142,5 +155,11 @@ mod tests {
         assert_eq!(r["indices"], json!([0, 2]));
         let none = e.execute("midi.notes_fix_overlaps", &json!({"clip": clip, "indices": []})).unwrap();
         assert_eq!(none["trimmed"], 0);
+    }
+    #[test]
+    fn malformed_indices_do_not_widen_the_edit() {
+        let (mut e, clip) = clip_with(&[(0, 100, 60), (50, 100, 60)]);
+        assert!(e.execute("midi.notes_fix_overlaps", &json!({"clip": clip, "indices": "0"})).is_err());
+        assert_eq!(spans(&mut e, clip)[0].1, 100);
     }
 }
