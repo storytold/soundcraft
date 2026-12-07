@@ -495,8 +495,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 // The monitor input's ring, in input frames: buffered at the start of the last
                 // output callback, its target depth, and what was dropped to keep it; and whether
                 // the input delivered a signal since it opened ("waiting", "heard", "silent"); its
-                // callbacks and frames since it opened (never reset); and, while recording, each
-                // recorded input with how long it has delivered only exact zeros.
+                // callbacks and frames since it opened (never reset); and, while a take records
+                // (through a punch's tail too), each recorded input with how long it has delivered
+                // only exact zeros.
                 let input = app.recorder.as_ref().map(|r| {
                     let recorded: Vec<_> = r
                         .input_silence()
