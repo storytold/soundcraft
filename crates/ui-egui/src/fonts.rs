@@ -467,6 +467,7 @@ mod tests {
     /// primary faces count too: fontconfig's "sans-serif" match can itself be a Han face, so a
     /// Japanese interface leads a system-regular or system-bold face that draws Japanese, and only
     /// there; one that does not stays first, so Latin text keeps its face and bold weight.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn japanese_face_leads_only_a_japanese_interface() {
         assert!(japanese_first("ja"));
@@ -513,6 +514,7 @@ mod tests {
 
     /// The probe tells a face that draws Japanese (the bundled Japanese face, a Chinese face) from a
     /// Latin UI face (egui's bundled default).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn draws_japanese_tells_cjk_faces_from_latin_ones() {
         assert!(draws_japanese(&Arc::new(FontData::from_static(BUNDLED_JA))));
@@ -525,6 +527,7 @@ mod tests {
     /// In a Japanese interface a Latin primary face stays first (bold Latin text keeps its bold
     /// face), a primary face that draws Japanese yields to the bundled face, and a family without a
     /// system face leads with the bundled face.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn japanese_face_follows_a_latin_primary_face_and_leads_a_cjk_one() {
         let names = |faces: &[&str]| faces.iter().map(|face| face.to_string()).collect::<Vec<_>>();
