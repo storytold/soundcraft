@@ -197,9 +197,10 @@ pub struct Player {
     pub device_name: String,
     #[cfg(all(windows, feature = "asio"))]
     asio_device: Option<cpal::Device>,
-    /// Frames the ASIO output had asked for when last checked, and when (`asio_clock_slow`).
+    /// Frames the ASIO output had asked for at the start of the window, when it started, and the
+    /// last look (`asio_clock_slow`).
     #[cfg(all(windows, feature = "asio"))]
-    asio_watch: Mutex<Option<(u64, std::time::Instant)>>,
+    asio_watch: Mutex<Option<(u64, std::time::Instant, std::time::Instant)>>,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,

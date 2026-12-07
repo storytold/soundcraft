@@ -51,21 +51,40 @@ impl Fault {
 
 /// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
 /// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+/// `seen` holds the frames at the window's start, when it started, and the last look. A look
+/// further apart than [`ASIO_LOOK_GAP`] from the last one starts a new window: the machine slept
+/// or the app ran no frames, and the frames since then say nothing about the time before.
 #[cfg(any(test, all(windows, feature = "asio")))]
-pub(crate) fn asio_clock_slow(seen: &mut Option<(u64, std::time::Instant)>, frames: u64, now: std::time::Instant, rate: u32, playing: bool) -> bool {
-    if !playing {
+pub(crate) fn asio_clock_slow(
+    seen: &mut Option<(u64, std::time::Instant, std::time::Instant)>,
+    frames: u64,
+    now: std::time::Instant,
+    rate: u32,
+    playing: bool,
+) -> bool {
+    if !playing || seen.is_some_and(|(_, _, looked)| now.saturating_duration_since(looked) > ASIO_LOOK_GAP) {
         *seen = None;
+    }
+    if !playing {
         return false;
     }
-    let (previous, since) = *seen.get_or_insert((frames, now));
+    let (previous, since, _) = *seen.get_or_insert((frames, now, now));
+    if let Some((_, _, looked)) = seen {
+        *looked = now;
+    }
     let elapsed = now.saturating_duration_since(since);
     if elapsed < STALL {
         return false;
     }
-    *seen = Some((frames, now));
+    *seen = Some((frames, now, now));
     // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
     (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
 }
+
+/// Looks at an ASIO output's frames further apart than this start its window afresh (see
+/// [`asio_clock_slow`]).
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) const ASIO_LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(2_500);
 
 /// How long a playing output may go without a block before it counts as stalled.
 #[cfg(not(target_arch = "wasm32"))]
