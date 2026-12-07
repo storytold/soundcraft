@@ -75,7 +75,7 @@ pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
         let Some(frame) = audio.get(pos..pos + win) else { break };
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
         let pitch = if rms > 0.01 {
-            yin(frame, sr, 50.0, 1600.0, 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
+            yin(frame, sr, 50.0, (sr * 0.45).min(5000.0), 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
         } else {
             None
         };
@@ -132,6 +132,16 @@ mod tests {
         let n = audio_to_notes(&a, sr);
         let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
         assert_eq!(pitches, vec![60, 67], "{n:?}");
+    }
+
+    #[test]
+    fn high_piano_tones_are_not_octave_down() {
+        let sr = 48000.0;
+        for (f, p) in [(1046.5, 84), (2093.0, 96), (4186.01, 108)] {
+            let n = audio_to_notes(&tone(f, 0.4, sr), sr);
+            let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+            assert_eq!(pitches, vec![p], "{f} {n:?}");
+        }
     }
 
     #[test]
