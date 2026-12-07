@@ -138,6 +138,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Audio input: {cause}. {then}" => "音频输入：{cause}。{then}",
         "Audio input: {what} {then}" => "音频输入：{what} {then}",
         "Audio input: {what}. {then}" => "音频输入：{what}。{then}",
+        "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero). SoundCraft reopened the devices at {to}, where it delivered audio, but the input opened at {now}." => "音频输入：“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）。SoundCraft 已按它曾传来音频的 {to} 重新打开设备，但输入以 {now} 打开。",
         "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine." => "音频输入：“{name}”在 {rate} 下只传来静音（所有输入都恰好为零），因此 SoundCraft 已改回它曾传来音频的 {to}。要以 {rate} 录音，请先将音频接口设为 {rate}，再在“设置 › 播放引擎”中重新选择 {rate}。",
         "Audio output: {cause} {then}" => "音频输出：{cause} {then}",
         "Audio output: {cause}. {then}" => "音频输出：{cause}。{then}",

@@ -1361,6 +1361,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
         "asked to be reopened" => "pediu para ser reaberto",
+        "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero). SoundCraft reopened the devices at {to}, where it delivered audio, but the input opened at {now}." => {
+            "Entrada de áudio: “{name}” forneceu apenas silêncio em {rate} (todas as entradas exatamente zero). O SoundCraft reabriu os dispositivos em {to}, onde ela fornecia áudio, mas a entrada abriu em {now}."
+        }
         "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine." => {
             "Entrada de áudio: “{name}” forneceu apenas silêncio em {rate} (todas as entradas exatamente zero), então o SoundCraft voltou para {to}, onde ela fornecia áudio. Para gravar em {rate}, ajuste a interface para {rate} primeiro e depois escolha {rate} de novo em Configurar › Mecanismo de reprodução."
         }

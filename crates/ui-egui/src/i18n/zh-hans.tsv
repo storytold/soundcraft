@@ -1431,6 +1431,7 @@ automation	trim	微调
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
 	SoundCraft reopens it when it is back.	设备恢复后，SoundCraft 会重新打开它。
+	Audio input: “{name}” delivered only silence at {rate} (every input exactly zero). SoundCraft reopened the devices at {to}, where it delivered audio, but the input opened at {now}.	音频输入：“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）。SoundCraft 已按它曾传来音频的 {to} 重新打开设备，但输入以 {now} 打开。
 	Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine.	音频输入：“{name}”在 {rate} 下只传来静音（所有输入都恰好为零），因此 SoundCraft 已改回它曾传来音频的 {to}。要以 {rate} 录音，请先将音频接口设为 {rate}，再在“设置 › 播放引擎”中重新选择 {rate}。
 	“{name}” delivers only silence at {rate} (every input exactly zero)	“{name}”在 {rate} 下只传来静音（所有输入都恰好为零）
 	“{lost}” went away or stopped providing audio before: check that the interface is connected and switched on, then use Reconnect audio device in Setup › Playback Engine.	“{lost}”之前已断开或停止提供音频：请检查音频接口是否已连接并开启，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。
