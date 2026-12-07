@@ -211,13 +211,17 @@ pub(crate) fn open_in_order<D, I, O>(
         found = output.zip(input);
         names
     });
-    let mut found = found.filter(|_| first);
+    let mut found = found.filter(|_| first).map(|(output, input)| (output, Some(input)));
     if let Some((output, _)) = &found
         && set_rate(output)
     {
-        found = find(true).zip(find(false));
+        // Listed again, the two must still be the one device: an input that is another device
+        // now (the chosen one went away meanwhile and the lookup fell back) is not opened first.
+        let (output, input) = (find(true), find(false));
+        let same = output.as_ref().and_then(&name).is_some_and(|o| input.as_ref().and_then(&name).is_some_and(|i| i == o));
+        found = output.map(|output| (output, input.filter(|_| same)));
     }
-    let (output, input) = found.unzip();
+    let (output, input) = found.map_or((None, None), |(output, input)| (Some(output), input));
     let input = input.as_ref().and_then(open_input);
     (open_output(output.as_ref()), input)
 }
@@ -612,6 +616,25 @@ mod tests {
             |_| (),
         );
         assert!(!set.get());
+    }
+
+    /// Listed again after the rate was set, the input is another device (the chosen one went away
+    /// in between and the lookup fell back to the default): it is not opened first, and the
+    /// output opens on its own device as before.
+    #[test]
+    fn an_input_that_is_another_device_when_listed_again_is_not_opened_first() {
+        let finds = std::cell::Cell::new(0);
+        let find = |output: bool| {
+            finds.set(finds.get() + 1);
+            Some(if output || finds.get() <= 2 { "ASIO Fireface USB" } else { "ASIO4ALL v2" })
+        };
+        let name = |d: &&str| Some((*d).to_owned());
+        let (output, input) = open_in_order("ASIO", find, name, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
+        assert_eq!((output, input), (Some("ASIO Fireface USB"), None));
+        // Still one device: both open, the input first.
+        let (output, input) =
+            open_in_order("ASIO", |_| Some("ASIO Fireface USB"), name, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
+        assert_eq!((output, input), (Some("ASIO Fireface USB"), Some("ASIO Fireface USB")));
     }
 
     #[test]

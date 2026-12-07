@@ -130,21 +130,40 @@ impl Fault {
 
 /// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
 /// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+/// `seen` holds the frames at the window's start, when it started, and the last look. A look
+/// further apart than [`ASIO_LOOK_GAP`] from the last one starts a new window: the machine slept
+/// or the app ran no frames, and the frames since then say nothing about the time before.
 #[cfg(any(test, all(windows, feature = "asio")))]
-pub(crate) fn asio_clock_slow(seen: &mut Option<(u64, std::time::Instant)>, frames: u64, now: std::time::Instant, rate: u32, playing: bool) -> bool {
-    if !playing {
+pub(crate) fn asio_clock_slow(
+    seen: &mut Option<(u64, std::time::Instant, std::time::Instant)>,
+    frames: u64,
+    now: std::time::Instant,
+    rate: u32,
+    playing: bool,
+) -> bool {
+    if !playing || seen.is_some_and(|(_, _, looked)| now.saturating_duration_since(looked) > ASIO_LOOK_GAP) {
         *seen = None;
+    }
+    if !playing {
         return false;
     }
-    let (previous, since) = *seen.get_or_insert((frames, now));
+    let (previous, since, _) = *seen.get_or_insert((frames, now, now));
+    if let Some((_, _, looked)) = seen {
+        *looked = now;
+    }
     let elapsed = now.saturating_duration_since(since);
     if elapsed < STALL {
         return false;
     }
-    *seen = Some((frames, now));
+    *seen = Some((frames, now, now));
     // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
     (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
 }
+
+/// Looks at an ASIO output's frames further apart than this start its window afresh (see
+/// [`asio_clock_slow`]).
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) const ASIO_LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(2_500);
 
 /// How long a playing output may go without a block before it counts as stalled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -371,8 +390,12 @@ impl AudioState {
         }
     }
 
-    fn drain(&mut self) {
+    /// Apply the commands sent since the last fill; `speed` is the one this fill renders at.
+    fn drain(&mut self, speed: f64) {
         let mut changed = false;
+        // Whether the transport was rendering before these commands: a punch on the fly. A Play
+        // read here starts rendering only with this fill.
+        let mut rolling = self.playing;
         while let Ok(c) = self.rx.try_recv() {
             match c {
                 Cmd::Input(r) => self.input = Some(r),
@@ -437,6 +460,9 @@ impl AudioState {
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Play { from, end, looped } => {
+                    if rolling {
+                        self.latch_record_before_jump(speed);
+                    }
                     self.pos = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
@@ -449,6 +475,7 @@ impl AudioState {
                     self.pass_started = true;
                 }
                 Cmd::Stop => {
+                    rolling = false;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.playing = false;
                     self.end = None;
@@ -456,6 +483,9 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    if rolling {
+                        self.latch_record_before_jump(speed);
+                    }
                     self.midi_stopped = None;
                     self.pos = at;
                     self.pending_len = 0;
@@ -806,10 +836,24 @@ impl AudioState {
     /// [`super::latency::playback_clock`]).
     fn stamp_heard(&mut self, speed: f64) {
         let pass_started = std::mem::take(&mut self.pass_started);
-        let Some(called) = self.callback_at.filter(|_| self.playing) else { return };
+        let Some(heard) = self.next_heard(speed) else { return };
+        self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
+        if let Some(n) = self.record_begun.take() {
+            self.pending_record = Some((n, heard));
+        }
+        self.shared.heard.record_begun(&mut self.pending_record);
+    }
+
+    /// When the next output frame of this fill is heard, and which session sample it is (see
+    /// `stamp_heard`); `None` while stopped or untimed.
+    fn next_heard(&self, speed: f64) -> Option<super::latency::Heard> {
+        let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
-        let lead = self.shared.output_latency.get().unwrap_or_default().as_secs_f64() + into;
-        let Some(at) = super::latency::shift(called, lead) else { return };
+        // Without a report yet the stamp is the callback's time alone, and says so: a take it
+        // times is placed without the device timing, whatever the stream reports later.
+        let output_latency = self.shared.output_latency.get();
+        let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
+        let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
         // The next output frame: `read` frames into the pending block, which ends at `pos`. Once
         // that block is used up at the loop end, the next one starts at the loop start
@@ -819,12 +863,22 @@ impl AudioState {
             Some(l) if unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
             _ => self.pos as f64 + unread,
         };
-        let heard = super::latency::Heard { sample, when, speed };
-        self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
-        if let Some(n) = self.record_begun.take() {
+        let round = self.looped.map(|l| l.len() as f64);
+        Some(super::latency::Heard { sample, when, speed, output_latency, round })
+    }
+
+    /// A record pass punched in while the transport was rendering, read by this callback together
+    /// with a jump (PlayFrom, Locate) that follows it: its record start was the frame due before
+    /// the jump, so that frame latches it now. After the jump `stamp_heard` would latch the first
+    /// frame of the new position. A pass started from stop keeps the first frame its pass renders
+    /// (the caller, `drain`, latches here only while rendering).
+    fn latch_record_before_jump(&mut self, speed: f64) {
+        if self.record_begun.is_some()
+            && let Some(heard) = self.next_heard(speed)
+            && let Some(n) = self.record_begun.take()
+        {
             self.pending_record = Some((n, heard));
         }
-        self.shared.heard.record_begun(&mut self.pending_record);
     }
 
     /// Fill an interleaved device buffer.
@@ -869,7 +923,7 @@ impl AudioState {
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
-        self.drain();
+        self.drain(speed);
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
             // that command belongs to the pass too: take it in as well, with the pass as it was,

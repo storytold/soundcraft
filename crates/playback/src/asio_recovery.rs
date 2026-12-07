@@ -23,13 +23,25 @@ impl Cadence {
     }
 }
 
+/// The stream configurations to try, in order: `config`, then, when it asks for a fixed buffer size,
+/// the same with the driver's default buffer size. The first open falls back so when the device
+/// refuses the chosen size, and so does the idle reopen: a driver back from a USB mode change can
+/// accept only another fixed size, and the stored one would then fail every retry.
+pub(crate) fn buffer_attempts(config: cpal::StreamConfig) -> Vec<cpal::StreamConfig> {
+    let mut attempts = vec![config];
+    if config.buffer_size != cpal::BufferSize::Default {
+        attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
+    }
+    attempts
+}
+
 pub(crate) fn recovery_due(slow: bool, playing: bool, recording: bool, pending_transport: bool, retry_at: Option<Instant>, now: Instant) -> bool {
     slow && !playing && !recording && !pending_transport && retry_at.is_none_or(|at| now >= at)
 }
 
 #[cfg(all(windows, feature = "asio"))]
 pub(crate) mod native {
-    use super::{Cadence, Duration, Instant, recovery_due};
+    use super::{Cadence, Duration, Instant, buffer_attempts, recovery_due};
     use crate::{Arc, AudioState, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::atomic::AtomicBool;
@@ -49,13 +61,23 @@ pub(crate) mod native {
         }
 
         pub(crate) fn build(&self, device: &cpal::Device, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<cpal::Stream, cpal::Error> {
+            self.build_with(device, self.config, fault, shared)
+        }
+
+        fn build_with(
+            &self,
+            device: &cpal::Device,
+            config: cpal::StreamConfig,
+            fault: &Arc<Fault>,
+            shared: &Arc<Shared>,
+        ) -> Result<cpal::Stream, cpal::Error> {
             let graph = Arc::clone(&self.graph);
             let slow = Arc::clone(&self.slow);
-            let rate = self.config.sample_rate;
+            let rate = config.sample_rate;
             let mut cadence = Cadence::default();
             stream::build_format(
                 device,
-                self.config,
+                config,
                 self.format,
                 fault,
                 shared,
@@ -71,12 +93,23 @@ pub(crate) mod native {
             )
         }
 
-        fn reopen(&self, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<(cpal::Device, cpal::Stream), String> {
+        /// Open the stream again on the device, with the configuration it opened with or, when the
+        /// driver now refuses that buffer size, its default one (see [`buffer_attempts`]); the
+        /// stored configuration stays, so a later reopen tries the chosen size first again.
+        fn reopen(&self, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<(cpal::Device, cpal::Stream, cpal::StreamConfig), String> {
             let host = cpal::host_from_id(self.device_id.host()).map_err(|e| e.to_string())?;
             let device = host.device_by_id(&self.device_id).ok_or_else(|| format!("{} is unavailable", self.device_id))?;
-            let stream = self.build(&device, fault, shared).map_err(|e| e.to_string())?;
-            stream.play().map_err(|e| e.to_string())?;
-            Ok((device, stream))
+            let mut last = String::new();
+            for config in buffer_attempts(self.config) {
+                match self.build_with(&device, config, fault, shared).and_then(|stream| stream.play().map(|()| stream)) {
+                    Ok(stream) => return Ok((device, stream, config)),
+                    Err(e) => {
+                        log::info!("idle ASIO reopen on {} with buffer {:?} failed: {e}", self.device_id, config.buffer_size);
+                        last = e.to_string();
+                    }
+                }
+            }
+            Err(last)
         }
     }
 
@@ -107,7 +140,14 @@ pub(crate) mod native {
             recovery.retry_at = Some(now + Duration::from_secs(3));
             let fault = Arc::new(Fault::default());
             match recovery.reopen(&fault, &self.shared) {
-                Ok((device, stream)) => {
+                Ok((device, stream, config)) => {
+                    // The buffer size it runs at now; a shared input opens with it, and the
+                    // Playback Engine shows what the reopened stream reports.
+                    self.device_buffer = match config.buffer_size {
+                        cpal::BufferSize::Fixed(n) => Some(n),
+                        cpal::BufferSize::Default => None,
+                    };
+                    self.device_buffer_running = crate::stream::running_buffer(&stream);
                     self._stream = Some(stream);
                     self.fault = fault;
                     // Shared capture opens again on the reopened device.

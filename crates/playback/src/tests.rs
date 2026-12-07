@@ -297,6 +297,17 @@ fn sustained_slow_asio_callbacks_request_idle_recovery() {
     assert!(requested, "continuing quarter-second callbacks must request a rebuild when stopped");
 }
 
+/// The idle ASIO reopen, like the first open, falls back to the driver's default buffer when the
+/// driver back from a mode change refuses the stored fixed size; a default stays the one attempt.
+#[test]
+fn a_reopen_falls_back_to_the_default_buffer_size() {
+    let fixed = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+    let sizes: Vec<_> = asio_recovery::buffer_attempts(fixed).into_iter().map(|c| (c.buffer_size, c.sample_rate, c.channels)).collect();
+    assert_eq!(sizes, [(cpal::BufferSize::Fixed(256), 48_000, 2), (cpal::BufferSize::Default, 48_000, 2)]);
+    let default = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..fixed };
+    assert_eq!(asio_recovery::buffer_attempts(default).len(), 1);
+}
+
 #[test]
 fn recovery_waits_for_transport_recording_and_retry_deadline() {
     use asio_recovery::recovery_due;
@@ -571,7 +582,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
                 st.callback_at = Some(at(k));
                 st.fill(&mut [0.0; 512], 2);
             }
-            let got = st.shared.heard.take_start_heard(from as f64, 48_000.0, None, None).unwrap();
+            let (got, _) = st.shared.heard.take_start_heard(from as f64, 48_000.0, None, None).unwrap();
             assert!(near(got.at, heard), "{from} {jump}: {got:?} vs {heard:?}");
             // Projected from the new pass, it would be off by the jump (bar the 20 callbacks since).
             let (projected, _) = st.shared.heard.heard_at(from as f64, 48_000.0).unwrap();
@@ -610,10 +621,42 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
         }
         // The callback after the command outputs sample 1_280 (5 × 256).
         let want = at(5) + Duration::from_micros(6_750) + Duration::from_secs_f64((start - 1_280) as f64 / 48_000.0);
-        let got = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
         assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
         let (projected, _) = st.shared.heard.heard_at(start as f64, 48_000.0).unwrap();
         assert!(projected.at.max(want).duration_since(projected.at.min(want)) > Duration::from_millis(400), "{label}: {projected:?}");
+    }
+}
+
+/// A punch on the fly and a PlayFrom or a Locate read by the same callback: the record start is
+/// still heard when the sample it was punched in at would have been, not as the first sample after
+/// the jump (2 s on at 48 kHz, which the one-second check alone would not catch at 0.5 s).
+#[test]
+fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
+    use std::time::{Duration, Instant};
+    for (label, jump) in [("PlayFrom", Cmd::Play { from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+        for k in 0..5 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // `start_recording` while playing, then the jump, before the next callback reads either.
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        let start = st.shared.position.load(Ordering::Relaxed);
+        tx.send(jump).unwrap();
+        for k in 5..25 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // That callback would have output sample 1_280 (5 × 256), the punch-in point.
+        assert_eq!(start, 1_280);
+        let want = at(5) + Duration::from_micros(6_750);
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
     }
 }
 
@@ -636,7 +679,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
         st.fill(&mut [0.0; 512], 2);
     }
     let want = at(0) + Duration::from_micros(6_750);
-    let got = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    let (got, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
     assert!(near(got.at, want), "{got:?} vs {want:?}");
     assert_eq!(Some(got), st.shared.heard.heard_at(0.0, 48_000.0).map(|(h, _)| h), "as the pass stamp placed it");
     // A punch while the loop plays: as `Player::record_start_heard` placed it.
@@ -654,8 +697,44 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
         st.callback_at = Some(at(k));
         st.fill(&mut [0.0; 512], 2);
     }
-    let (latched, _) = st.shared.heard.record_start_heard(start, 48_000.0, Some(4_800.0)).unwrap();
-    assert_eq!(st.shared.heard.take_start_heard(start, 48_000.0, Some(4_800.0), None), Some(latched));
+    let (latched, _) = st.shared.heard.record_start_heard(start, 48_000.0).unwrap();
+    assert_eq!(st.shared.heard.take_start_heard(start, 48_000.0, Some(4_800.0), None).map(|(h, _)| h), Some(latched));
+}
+
+/// A record start stamped before the output reported a latency is the callback's time alone,
+/// and says so: the take is placed without the device timing, even once the stream reports one
+/// (a later 10 ms report would time a stamp that lacks those 10 ms). A stamp taken with a report
+/// keeps it, even once the stream is lost (the output went away during the take).
+#[test]
+fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    st.callback_at = Some(at(0));
+    st.fill(&mut [0.0; 512], 2);
+    st.shared.output_latency.observe(Some(Duration::from_millis(10)));
+    for k in 1..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    assert_eq!(latency, None, "stamped before any report");
+    assert!(near(heard.at, at(0)), "the callback's time alone: {heard:?}");
+    // A punch while it plays, stamped with the report, then the output is lost.
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    let start = st.shared.position.load(Ordering::Relaxed) as f64;
+    for k in 5..10 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    st.shared.output_latency.lose();
+    let (_, latency) = st.shared.heard.take_start_heard(start, 48_000.0, None, None).unwrap();
+    assert_eq!(latency, Some(Duration::from_millis(10)), "the report the stamp was taken with");
 }
 
 /// A punch on the fly while a loop plays: the callback after the record command latches when the
@@ -685,7 +764,7 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     }
     // The callback after the command outputs sample 1_280 (5 × 256).
     let want = at(5) + Duration::from_micros(6_750) + Duration::from_secs_f64((start - 1_280) as f64 / 48_000.0);
-    let (heard, speed) = st.shared.heard.record_start_heard(start as f64, 48_000.0, Some(4_800.0)).unwrap();
+    let (heard, speed) = st.shared.heard.record_start_heard(start as f64, 48_000.0).unwrap();
     assert_eq!(speed, 1.0);
     assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
     // Projected from the latest callback, the record start falls in a later round.
@@ -1160,7 +1239,12 @@ fn the_output_trims_a_monitor_backlog_to_one_buffer() {
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
         let ring = record::InputRing::new(1, 48_000);
-        ring.push(&[0.25; 20_000]);
+        // What the input opened first brought in its periods (the output's buffer) before the
+        // output read.
+        for _ in 0..20_000 / n {
+            ring.push(&vec![0.25; n]);
+        }
+        ring.push(&vec![0.25; 20_000 % n]);
         tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
         let mut out = vec![0.0f32; 2 * n];
         for k in 0..50 {
@@ -2356,4 +2440,33 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     rec.clear();
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "{rec:?}");
+}
+
+/// An input opened first asks for the rate the output opens at: on Core Audio with Device default
+/// chosen it opened at the device's rate, and the output opened next at the session's rate
+/// changed the device's rate under it (a reset as soon as the devices opened).
+#[test]
+fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    let cfg = AudioConfig { sample_rate: None, ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
+    let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
+}
+
+/// The machine slept while playing (or the app ran no frames): the first look after it must not
+/// divide the few frames since the wake by the whole time asleep. A look further apart than
+/// `ASIO_LOOK_GAP` starts a new window; a regularly watched slow clock is still told.
+#[test]
+fn a_look_after_a_long_gap_starts_the_asio_clock_window_afresh() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    let s = std::time::Duration::from_secs;
+    assert!(!slow(&mut seen, 0, s(0), true));
+    assert!(!slow(&mut seen, 2_048, s(60), true), "a minute asleep: a new window, not a slow clock");
+    assert!(!slow(&mut seen, 2_048 + 96_000, s(62), true), "a full window at the rate");
+    let slept = seen;
+    assert!(slow(&mut seen, 2_048 + 96_000 + 1_000, s(64), true), "watched every look: a slow clock is told");
+    let mut seen = slept;
+    assert!(!slow(&mut seen, 2_048 + 96_000 + 1_000, s(65) + s(1) / 2, true), "a look 3.5 s after the last starts afresh");
 }

@@ -403,6 +403,10 @@ pub struct SoundApp {
     watch_endpoints: fn() -> Option<soundcraft_playback::endpoints::EndpointWatch>,
     /// What the endpoint watch saw lately (see `SoundApp::watch_interface`).
     iface: app::InterfaceWatch,
+    /// A device SoundCraft got back by itself (reopened after a reset, or back after an idle ASIO
+    /// recovery): the notice shown and when, to leave the status line after
+    /// `RECOVERED_NOTICE_TIME` (see `SoundApp::retire_recovered_notice`).
+    recovered_notice: Option<(String, web_time::Instant)>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

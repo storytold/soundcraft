@@ -214,9 +214,10 @@ pub struct Player {
     pub device_name: String,
     #[cfg(all(windows, feature = "asio"))]
     asio_device: Option<cpal::Device>,
-    /// Frames the ASIO output had asked for when last checked, and when (`asio_clock_slow`).
+    /// Frames the ASIO output had asked for at the start of the window, when it started, and the
+    /// last look (`asio_clock_slow`).
     #[cfg(all(windows, feature = "asio"))]
-    asio_watch: Mutex<Option<(u64, std::time::Instant)>>,
+    asio_watch: Mutex<Option<(u64, std::time::Instant, std::time::Instant)>>,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -262,6 +263,16 @@ fn shared_asio_capture_requires_the_opened_output_or_default_input() {
     assert!(!reuses_output_device(Some("Other Input"), "USB Mixer"));
 }
 
+/// The configuration an input opened first (see [`Player::with_input`]) asks for: `cfg` at the
+/// rate the output opens at first (`rates`: the chosen one, then the session's). With Device
+/// default chosen the input would open at the device's own rate, and on Core Audio an output
+/// opened next at the session's rate changes the device's rate under it, which invalidates the
+/// input stream as soon as it opened. Where the device offers no such input rate, the input still
+/// opens at its own (see `Recorder::open_on_device`).
+fn input_first_config(cfg: &AudioConfig, rates: &[u32]) -> AudioConfig {
+    AudioConfig { sample_rate: rates.first().copied().or(cfg.sample_rate), ..cfg.clone() }
+}
+
 impl Player {
     /// Open the default output device. Never fails: without a device it runs a silent clock.
     pub fn new(session: Arc<Session>) -> Player {
@@ -293,8 +304,9 @@ impl Player {
         // The rates `stream::open_device` tries: the chosen one, then the session's.
         let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
         let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let first = input_first_config(cfg, &rates);
         let open_input = |d: &cpal::Device| {
-            record::Recorder::open_on(cfg, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+            record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
         let (player, input) =
             devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
@@ -858,18 +870,26 @@ impl Player {
     }
 
     /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
-    /// in the round of `looped` that pass began in, and the speed then: from the moment latched as
-    /// the pass began, not from a later callback. `None` until that moment is published.
-    pub fn record_start_heard(&self, sample: Samples, rate: f64, looped: Option<Range>) -> Option<(latency::Moment, f64)> {
-        self.shared.heard.record_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64))
+    /// in the round of the loop played then that pass began in, and the speed then: from the
+    /// moment latched as the pass began, not from a later callback. `None` until that moment is
+    /// published.
+    pub fn record_start_heard(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.record_start_heard(sample as f64, rate)
     }
 
     /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
     /// to place the take whose first sample was `captured`: the moment latched as the pass began
-    /// ([`Player::record_start_heard`], in the round of `looped` it began in), which a PlayFrom,
-    /// a Locate or a loop round since does not move; projected only while there is none yet (see
-    /// [`latency::HeardStamps::take_start_heard`]).
-    pub fn take_start_heard(&self, sample: Samples, rate: f64, looped: Option<Range>, captured: Option<latency::Moment>) -> Option<latency::Moment> {
+    /// ([`Player::record_start_heard`], in the round it began in), which a PlayFrom, a Locate or
+    /// a loop round since does not move; projected only while there is none yet, then in the
+    /// round of `looped` nearest `captured` (see [`latency::HeardStamps::take_start_heard`]).
+    /// With it, the output latency that moment includes (`None`: the stream had reported none).
+    pub fn take_start_heard(
+        &self,
+        sample: Samples,
+        rate: f64,
+        looped: Option<Range>,
+        captured: Option<latency::Moment>,
+    ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
         self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
     }
 

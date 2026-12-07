@@ -57,6 +57,7 @@ impl SoundApp {
             endpoints: None,
             watch_endpoints: soundcraft_playback::endpoints::EndpointWatch::start,
             iface: Default::default(),
+            recovered_notice: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
