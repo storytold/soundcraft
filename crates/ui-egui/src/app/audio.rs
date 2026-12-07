@@ -464,7 +464,7 @@ pub(crate) struct SignalWatch {
 
 impl SignalWatch {
     /// The devices open again: a new stream, measured anew. The silence statuses shown (the open
-    /// input's, and the last take's), which are old news now.
+    /// input's, the recorded inputs', and the last take's), which are old news now.
     fn opened(&mut self) -> [Option<String>; 3] {
         self.said = None;
         self.quiet.clear();
