@@ -168,6 +168,17 @@ fn positions(notes: &[Note], wanted: &[Note]) -> Vec<usize> {
     found
 }
 
+/// Make the clip `kept` plus `new`, sorted, and say where `new` ended up. Matching by value would
+/// pick the wrong one of two equal notes.
+fn replace_notes(seq: &mut Sequence, kept: Vec<Note>, new: Vec<Note>) -> Vec<usize> {
+    let mut notes: Vec<(Note, bool)> = kept.into_iter().map(|n| (n, false)).chain(new.into_iter().map(|n| (n, true))).collect();
+    notes.sort_by_key(|(n, _)| (n.start, n.pitch, n.channel, n.length, n.velocity));
+    let indices = notes.iter().enumerate().filter(|(_, n)| n.1).map(|(i, _)| i).collect();
+    seq.notes = notes.into_iter().map(|n| n.0).collect();
+    seq.sort();
+    indices
+}
+
 /// Most pieces one split may make, so a fine grid on a very long note cannot exhaust memory.
 const MAX_SPLIT_PIECES: usize = 10_000;
 
@@ -175,8 +186,13 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_split";
     let id = clip_id(p, CMD)?;
     let idx: BTreeSet<usize> = indices(p).into_iter().collect();
-    let at = p.get("at_ticks").and_then(Value::as_i64);
-    let grid = p.get("grid_ticks").and_then(Value::as_i64);
+    // A value that is there but not a number must not read as left out.
+    let number = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| bad(CMD, format!("`{key}` must be a whole number"))),
+    };
+    let at = number("at_ticks")?;
+    let grid = number("grid_ticks")?;
     if at.is_some() == grid.is_some() {
         return Err(bad(CMD, "give one of `at_ticks` or `grid_ticks`"));
     }
@@ -216,15 +232,13 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         pieces.push(Note { start: from, length: end.saturating_sub(from), ..*n });
     }
-    if split > 0 {
-        seq.notes = kept;
-        seq.notes.extend_from_slice(&pieces);
-        seq.sort();
-    }
-    let indices = positions(&seq.notes, &pieces);
-    if split > 0 {
+    let indices = if split > 0 {
+        let indices = replace_notes(&mut seq, kept, pieces);
         *seq_mut(e, id, CMD)? = seq;
-    }
+        indices
+    } else {
+        idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
+    };
     Ok(json!({"split": split, "indices": indices}))
 }
 
@@ -256,15 +270,13 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let removed = before - joined.len();
-    if removed > 0 {
-        seq.notes = kept;
-        seq.notes.extend_from_slice(&joined);
-        seq.sort();
-    }
-    let indices = positions(&seq.notes, &joined);
-    if removed > 0 {
+    let indices = if removed > 0 {
+        let indices = replace_notes(&mut seq, kept, joined);
         *seq_mut(e, id, CMD)? = seq;
-    }
+        indices
+    } else {
+        idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
+    };
     Ok(json!({"joined": removed, "indices": indices}))
 }
 
