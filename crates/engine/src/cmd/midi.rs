@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
+pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
         Some(_) => Err(bad(cmd, "not a MIDI clip")),
@@ -100,7 +100,7 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
 }
 
-fn indices(p: &Value) -> Vec<usize> {
+pub(super) fn indices(p: &Value) -> Vec<usize> {
     p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
 }
 
@@ -137,18 +137,24 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
+    let indices = sort_and_locate(seq, &moved);
+    Ok(json!({"moved": idx.len(), "indices": indices}))
+}
+
+/// Sorts the sequence and returns where the `changed` notes ended up, in ascending order, so the
+/// editor can keep them selected.
+pub(super) fn sort_and_locate(seq: &mut Sequence, changed: &[Note]) -> Vec<usize> {
     seq.sort();
-    // Where the moved notes ended up after sorting, so the editor can keep them selected.
     let mut taken = vec![false; seq.notes.len()];
-    let mut indices = Vec::with_capacity(moved.len());
-    for m in &moved {
+    let mut indices = Vec::with_capacity(changed.len());
+    for m in changed {
         if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
             taken[j] = true;
             indices.push(j);
         }
     }
     indices.sort_unstable();
-    Ok(json!({"moved": idx.len(), "indices": indices}))
+    indices
 }
 
 #[cfg(test)]

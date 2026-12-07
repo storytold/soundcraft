@@ -128,6 +128,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Input device" => "Dispositivo de entrada",
         "Instrument" => "Instrumento",
         "Interface scale" => "Escala da interface",
+        "Invert Pitches" => "Inverter alturas",
         "Language" => "Idioma",
         "Never" => "Nunca",
         "Only During Playback" => "Apenas durante a reprodução",
@@ -192,6 +193,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Place on New Track" => "Colocar em nova faixa",
         "Place on Selected Track" => "Colocar na faixa selecionada",
         "Play (Space)" => "Reproduzir (Espaço)",
+        "Play the selected notes (or the whole clip) backwards" => "Toca as notas selecionadas (ou o clipe inteiro) de trás para frente",
         "Playlists" => "Playlists",
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
@@ -225,6 +227,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Report a problem" => "Relatar um problema",
         "Reset" => "Redefinir",
         "Reverse the order" => "Inverter a ordem",
+        "Reverse Notes" => "Retrogradar notas",
         "Revert" => "Reverter",
         "Route as an immersive object or to the bed" => "Rotear como objeto imersivo ou para a camada base",
         "Sample rate" => "Taxa de amostragem",
@@ -291,6 +294,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Tracks" => "Faixas",
         "Transport" => "Transporte",
         "Transpose" => "Transpor",
+        "Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap" => {
+            "Vira as notas selecionadas (ou o clipe inteiro) de cabeça para baixo: a nota mais aguda e a mais grave trocam de lugar"
+        }
         "Unknown label" => "Rótulo desconhecido",
         "Update check is not supported in the web browser." => "A verificação de atualizações não é compatível com o navegador.",
         "Updated by ArtCraft Launcher." => "Atualizado pelo ArtCraft Launcher.",
