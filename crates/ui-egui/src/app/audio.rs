@@ -1919,10 +1919,12 @@ pub(super) fn silent_where_kept(
 ) -> Vec<usize> {
     // Each recorded input the kept clips hold, and whether any of its kept samples is not zero.
     let mut kept: Vec<(usize, bool)> = Vec::new();
-    for &id in ids {
-        // Loop recording puts the passes on playlists of their own: every playlist is looked at.
-        let found = s.tracks.iter().find_map(|t| t.playlists.iter().flat_map(|p| &p.clips).find(|c| c.id == id).map(|c| (t.id, c)));
-        let Some((track, clip)) = found else { continue };
+    // The placed clips, found in one pass over every track's playlists (loop recording puts the
+    // passes on playlists of their own), not one search per clip: a loop take places up to 1000
+    // passes on each armed track.
+    let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let found = s.tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|p| &p.clips).filter(|c| wanted.contains(&c.id)).map(move |c| (t.id, c)));
+    for (track, clip) in found {
         let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
         let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
         let from = usize::try_from(*offset).unwrap_or(0);

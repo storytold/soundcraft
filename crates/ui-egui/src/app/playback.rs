@@ -821,24 +821,26 @@ mod tests {
     #[test]
     fn a_punch_names_an_input_silent_in_what_the_take_keeps() {
         use soundcraft_model::{ChannelFormat, Route, TrackKind};
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
-        let rate = app.engine.session().sample_rate.hz();
-        let s = app.engine.session_mut();
-        for input in ["In 5", "In 3"] {
-            let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-            let t = s.track_mut(id).unwrap();
-            t.mixer.input = Route::Hardware(input.into());
-            t.mixer.record_arm = true;
-        }
-        // A punch of 1000 samples at 2000 with 1000 samples of pre-roll: recording starts at 1000.
-        s.edit.selection = Range::new(2_000, 3_000);
-        s.edit.pre_post_roll = true;
-        s.edit.pre_roll = 1_000;
-        s.edit.post_roll = 0;
-        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", rate, 12));
         for (pre_roll, punch, named) in [(0.5, 0.0, true), (0.0, 0.5, false)] {
+            // Each case from stop, so each records the punch it describes.
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+            let rate = app.engine.session().sample_rate.hz();
+            let s = app.engine.session_mut();
+            for input in ["In 5", "In 3"] {
+                let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let t = s.track_mut(id).unwrap();
+                t.mixer.input = Route::Hardware(input.into());
+                t.mixer.record_arm = true;
+            }
+            // A punch of 1000 samples at 2000 with 1000 samples of pre-roll: recording starts at 1000.
+            s.edit.selection = Range::new(2_000, 3_000);
+            s.edit.pre_post_roll = true;
+            s.edit.pre_roll = 1_000;
+            s.edit.post_roll = 0;
+            app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", rate, 12));
             app.start_recording();
             assert!(app.engine.transport.recording, "{}", app.ui.status);
+            assert_eq!(app.punch, Some(Range::new(2_000, 3_000)), "a punch, pre-roll {pre_roll}");
             model12(app.recorder.as_ref().unwrap(), pre_roll, 10);
             model12(app.recorder.as_ref().unwrap(), punch, 11);
             app.finish_recording();
