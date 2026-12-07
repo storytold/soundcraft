@@ -297,6 +297,17 @@ fn sustained_slow_asio_callbacks_request_idle_recovery() {
     assert!(requested, "continuing quarter-second callbacks must request a rebuild when stopped");
 }
 
+/// The idle ASIO reopen, like the first open, falls back to the driver's default buffer when the
+/// driver back from a mode change refuses the stored fixed size; a default stays the one attempt.
+#[test]
+fn a_reopen_falls_back_to_the_default_buffer_size() {
+    let fixed = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+    let sizes: Vec<_> = asio_recovery::buffer_attempts(fixed).into_iter().map(|c| (c.buffer_size, c.sample_rate, c.channels)).collect();
+    assert_eq!(sizes, [(cpal::BufferSize::Fixed(256), 48_000, 2), (cpal::BufferSize::Default, 48_000, 2)]);
+    let default = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..fixed };
+    assert_eq!(asio_recovery::buffer_attempts(default).len(), 1);
+}
+
 #[test]
 fn recovery_waits_for_transport_recording_and_retry_deadline() {
     use asio_recovery::recovery_due;
@@ -2416,4 +2427,22 @@ fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
     assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
     let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
     assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
+}
+
+/// The machine slept while playing (or the app ran no frames): the first look after it must not
+/// divide the few frames since the wake by the whole time asleep. A look further apart than
+/// `ASIO_LOOK_GAP` starts a new window; a regularly watched slow clock is still told.
+#[test]
+fn a_look_after_a_long_gap_starts_the_asio_clock_window_afresh() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    let s = std::time::Duration::from_secs;
+    assert!(!slow(&mut seen, 0, s(0), true));
+    assert!(!slow(&mut seen, 2_048, s(60), true), "a minute asleep: a new window, not a slow clock");
+    assert!(!slow(&mut seen, 2_048 + 96_000, s(62), true), "a full window at the rate");
+    let slept = seen;
+    assert!(slow(&mut seen, 2_048 + 96_000 + 1_000, s(64), true), "watched every look: a slow clock is told");
+    let mut seen = slept;
+    assert!(!slow(&mut seen, 2_048 + 96_000 + 1_000, s(65) + s(1) / 2, true), "a look 3.5 s after the last starts afresh");
 }
