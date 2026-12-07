@@ -219,14 +219,18 @@ where
     let rate = f64::from(config.sample_rate).max(1.0);
     let mut owed = 0;
     let device_latency = crate::latency::coreaudio_device_latency(device, true, config.sample_rate);
-    let shared_clock = crate::latency::device_shares_stream_clock(device);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
             sh.input_latency.observe(crate::latency::input_report(info));
             let called = std::time::Instant::now();
-            let captured = crate::latency::capture_clock(info, device_latency, shared_clock);
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
+            let captured = crate::latency::capture_clock(info, device_latency, clock);
             sh.guarded(|| {
                 for (index, part) in data.chunks(chunk).enumerate() {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
@@ -259,6 +263,9 @@ where
             if crate::devices::stream_lost(&e) {
                 let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
                 errors.input_latency.lose();
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, Ordering::Relaxed);
             }
             log::warn!("input stream error: {e}");
         },
