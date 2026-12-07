@@ -537,6 +537,7 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
+        self.reopen_before_start(&reqs);
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {

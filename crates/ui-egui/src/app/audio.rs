@@ -210,6 +210,17 @@ impl SoundApp {
         true
     }
 
+    /// A device reset read in this frame reopens the devices on the next one (see
+    /// `reopen_after_reset`). A queued request (`reqs`) that starts the transport would start the
+    /// player that reopen replaces, and the reopen would stop it: reopen first, as a Record press
+    /// does (`start_recording`).
+    pub(super) fn reopen_before_start(&mut self, reqs: &[soundcraft_engine::TransportRequest]) {
+        use soundcraft_engine::TransportRequest::{HalfSpeed, Play, PlayFrom, PlaySelection, Record, TogglePlay};
+        if self.reopen_pending.is_some() && reqs.iter().any(|r| matches!(r, Play | PlayFrom(_) | TogglePlay | PlaySelection | HalfSpeed | Record)) {
+            self.reopen_if_pending();
+        }
+    }
+
     /// Show a device problem of the input or the output `side` on the status line, to go once
     /// that side opens again.
     fn show_device_problem(&mut self, status: String, side: Side) {
@@ -930,6 +941,23 @@ mod reset_tests {
         // silent output opens no input and tries none.
         let silent = app.player.as_ref().is_none_or(|p| p.silent);
         assert!(app.recorder.is_some() || app.recorder_failed || silent, "the input was opened or its failure recorded");
+        close(&mut app);
+    }
+
+    /// A Play queued in the frame a reset is read goes to the reopened device: before, it started
+    /// the player the reopen replaced on the next frame, and the reopen stopped it.
+    #[test]
+    fn a_play_queued_with_a_reset_in_the_same_frame_plays_on_the_reopened_device() {
+        use soundcraft_engine::TransportRequest;
+        use soundcraft_playback::record::Trouble;
+        let mut app = frozen_app();
+        app.input_trouble(Trouble::Reset(CAUSE.into()), false);
+        assert!(app.reopen_pending.is_some());
+        app.engine.transport_requests.push(TransportRequest::Play);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.reopen_pending.is_none(), "the devices were reopened before the Play");
+        app.watch_output();
+        assert!(app.is_playing(), "still playing after the frame that would have reopened");
         close(&mut app);
     }
 

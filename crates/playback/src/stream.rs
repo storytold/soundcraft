@@ -89,9 +89,10 @@ where
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::device_shares_stream_clock(device);
-    // A late error from this stream after it was replaced on the same player (the idle ASIO
-    // recovery) must not mark the new stream's latency lost.
-    let generation = shared.output_latency.generation();
+    // A late error from a stream built before this one on the same player (an attempt at another
+    // buffer size, or the stream the idle ASIO recovery replaced) must not mark this one's latency
+    // lost, nor this one's a later stream's: each stream has a generation of its own.
+    let generation = shared.output_latency.next_stream();
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     #[cfg(all(windows, feature = "asio"))]

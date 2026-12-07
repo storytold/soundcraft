@@ -68,6 +68,14 @@ impl ReportedLatency {
         }
     }
 
+    /// A stream is being built on the player: it reports in a generation of its own, from nothing
+    /// reported. A stream built before it (an attempt at another buffer size that did not start,
+    /// or one the idle ASIO recovery replaced) that reports its loss late changes nothing.
+    pub fn next_stream(&self) -> u64 {
+        self.clear();
+        self.generation()
+    }
+
     /// The generation of the stream that reports now: a stream takes it when it is built.
     pub fn generation(&self) -> u64 {
         self.0.load(Relaxed) >> 32
@@ -807,6 +815,21 @@ mod tests {
         assert_eq!(latency.get(), Some(Duration::from_micros(5333)), "the late error is ignored");
         latency.lose_from(latency.generation());
         assert_eq!(latency.get(), None, "the new stream's own error still counts");
+    }
+
+    /// The player tries the chosen buffer size, then the device's default: an attempt that
+    /// failed to start, whose stream reports its loss late, does not leave the retry that runs
+    /// unreported. Each stream built takes a generation of its own.
+    #[test]
+    fn a_failed_attempts_late_loss_does_not_silence_the_retry() {
+        let latency = ReportedLatency::default();
+        let abandoned = latency.next_stream();
+        let retry = latency.next_stream();
+        latency.observe(Some(Duration::from_micros(5333)));
+        latency.lose_from(abandoned);
+        assert_eq!(latency.get(), Some(Duration::from_micros(5333)));
+        latency.lose_from(retry);
+        assert_eq!(latency.get(), None, "the retry's own loss still counts");
     }
 
     #[test]
