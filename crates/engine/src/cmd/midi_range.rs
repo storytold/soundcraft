@@ -6,7 +6,7 @@
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{CtrlEvent, Note, Sequence};
+use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipContent, ClipId};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -34,12 +34,21 @@ fn sequence_of(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
 }
 
 /// Write the sequence back only if it changed: a command that changes nothing must not add an undo
-/// step or drop the redo history.
-fn store(e: &mut Engine, id: ClipId, sequence: Sequence) {
-    let same = matches!(e.session().find_clip(id).map(|(_, c)| &c.content), Some(ClipContent::Midi { sequence: old }) if *old == sequence);
-    if !same && let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+/// step or drop the redo history. A loaded session may hold its notes unsorted, so sorting alone
+/// is not a change. Returns whether it wrote.
+fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
+    let Some(ClipContent::Midi { sequence: old }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+        return false;
+    };
+    let mut sorted = old.clone();
+    sorted.sort();
+    if *old == sequence || sorted == sequence {
+        return false;
+    }
+    if let Some(ClipContent::Midi { sequence: old }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         *old = sequence;
     }
+    true
 }
 
 /// A required tick that is not negative.
@@ -51,7 +60,50 @@ fn end_of(n: &Note) -> i64 {
     n.start.saturating_add(n.length)
 }
 
-pub(super) fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
+/// What `events` leave in force, in their own order: the last of each controller, plus the bank
+/// selects behind a retained program change, since they only take effect with it.
+pub(super) fn in_force(events: &[CtrlEvent]) -> Vec<CtrlEvent> {
+    let mut kept = Vec::new();
+    let mut seen: Vec<(u8, CtrlKind)> = Vec::new();
+    // Per channel: still looking for the bank MSB and LSB of the retained program.
+    let mut wanted = [[false; 2]; 16];
+    for c in events.iter().rev() {
+        let channel = usize::from(c.channel & 15);
+        let bank = match c.kind {
+            CtrlKind::Cc(0) => Some(0),
+            CtrlKind::Cc(32) => Some(1),
+            _ => None,
+        };
+        let for_program = bank.is_some_and(|b| wanted.get_mut(channel).and_then(|w| w.get_mut(b)).is_some_and(std::mem::take));
+        let last = !seen.contains(&(c.channel, c.kind));
+        if last {
+            seen.push((c.channel, c.kind));
+            if c.kind == CtrlKind::Program
+                && let Some(w) = wanted.get_mut(channel)
+            {
+                *w = [true; 2];
+            }
+        }
+        if last || for_program {
+            kept.push(*c);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+/// The clip's length in its own ticks. Playback sends nothing at or after it.
+pub(super) fn clip_ticks(e: &Engine, id: ClipId) -> i64 {
+    let s = e.session();
+    s.find_clip(id).map_or(0, |(_, c)| s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate))
+}
+
+fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
+    delete(e, p, false)
+}
+
+/// `midi.range_delete`. With `keep_sysex`, packets in the range stay: a cut does not carry them.
+pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Value> {
     const CMD: &str = "midi.range_delete";
     let start = tick(p, "start_ticks", CMD)?;
     let end = tick(p, "end_ticks", CMD)?;
@@ -86,33 +138,27 @@ pub(super) fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
 
-    // The last value each controller reached inside the range still holds after it, so it is kept
-    // at the far edge: a pedal released in the range must not stay down.
-    let mut carried: Vec<CtrlEvent> = Vec::new();
-    let mut ctrls = Vec::with_capacity(seq.ctrls.len());
-    let mut after = Vec::new();
+    // What the range's controllers leave in force still holds after it, so it is kept at the far
+    // edge: a pedal released in the range must not stay down. At the clip's end it would not be
+    // played, so it goes on the last tick instead.
+    let length = clip_ticks(e, id);
+    let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
-    for c in &seq.ctrls {
-        if c.tick < start {
-            ctrls.push(*c);
-        } else if c.tick >= end {
-            after.push(CtrlEvent { tick: c.tick - back, ..*c });
-        } else {
-            let held = CtrlEvent { tick: resume, ..*c };
-            match carried.iter_mut().find(|k| k.channel == c.channel && k.kind == c.kind) {
-                Some(k) => *k = held,
-                None => carried.push(held),
-            }
-        }
-    }
-    ctrls.append(&mut carried);
-    ctrls.append(&mut after);
+    let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
+    let inside: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end).copied().collect();
+    ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
+    ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
     seq.notes = notes;
     seq.ctrls = ctrls;
     seq.sysex.retain_mut(|x| {
         if x.tick >= end {
             x.tick -= back;
+            true
+        } else if x.tick >= start && keep_sysex {
+            if shift {
+                x.tick = start;
+            }
             true
         } else {
             x.tick < start
@@ -247,5 +293,12 @@ mod tests {
         // Extreme ticks saturate instead of overflowing.
         e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 0, "length_ticks": i64::MAX})).unwrap();
         e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": i64::MAX, "shift": true})).unwrap();
+    }
+    #[test]
+    fn retained_programs_keep_their_bank_and_order() {
+        let c = |kind, value| CtrlEvent { tick: 0, channel: 0, kind, value };
+        let (msb, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let events = [c(program, 5), c(msb, 1), c(program, 6), c(msb, 2)];
+        assert_eq!(in_force(&events), events[1..]);
     }
 }
