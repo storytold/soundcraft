@@ -235,8 +235,9 @@ fn place_take(
 /// Without `pass` the take is one span, cut to `punch`, or to `start` onwards when it began early.
 /// With `pass` (loop recording) pass `i` is the take from `shift + i × pass` on, each starting at
 /// `start` (the first one later by as much as capture began late) and cut to `punch`; at most 1000
-/// passes, and a last pass shorter than an eighth of `pass` is dropped. A pass that keeps nothing
-/// (capture had not reached it, or it is outside the punch) is left out.
+/// passes from the first one capture reached (rounds wholly before the take's first sample are
+/// skipped, not counted), and a last pass shorter than an eighth of `pass` is dropped. A pass that
+/// keeps nothing (capture had not reached it, or it is outside the punch) is left out.
 fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples>, punch: Option<Range>) -> Vec<(usize, Range, Samples)> {
     let mut kept = Vec::new();
     let Some(pass) = pass.filter(|p| *p > 0) else {
@@ -248,7 +249,10 @@ fn kept_spans(start: Samples, shift: Samples, len: Samples, pass: Option<Samples
         }
         return kept;
     };
-    for index in 0..1_000_usize {
+    // The first round capture reached: rounds that ended before the take's first sample hold
+    // nothing and do not count toward the limit.
+    let skip = usize::try_from(shift.saturating_neg().max(0) / pass).unwrap_or(usize::MAX);
+    for index in skip..skip.saturating_add(1_000) {
         let Some(from) = pass.checked_mul(index as Samples).and_then(|e| e.checked_add(shift)) else { break };
         if from >= len {
             break;
@@ -333,6 +337,17 @@ mod record_tests {
         assert_eq!(passes, [(0, Range::new(200, 300), 1_100), (1, Range::new(600, 700), 1_100), (2, Range::new(1_000, 1_100), 1_100)]);
         // Capture that began 250 samples late missed the punch in the first pass.
         assert_eq!(kept_spans(1_000, -250, 550, Some(400), punch), [(1, Range::new(250, 350), 1_100)]);
+    }
+
+    #[test]
+    fn the_pass_limit_counts_from_the_first_pass_that_reaches_the_take() {
+        // A 65-sample loop and capture 96 000 samples late (record offset at its limit, no device
+        // timing): the first 1476 rounds end before the take's first sample. The 1000-pass limit
+        // counts from the round the take reaches, so the take is still placed.
+        let passes = kept_spans(0, -96_000, 650, Some(65), None);
+        assert_eq!(passes.first(), Some(&(1_476, Range::new(0, 5), 60)));
+        assert_eq!(passes.len(), 11);
+        assert_eq!(passes.last().map(|p| p.1), Some(Range::new(590, 650)));
     }
 
     #[test]

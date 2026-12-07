@@ -261,9 +261,10 @@ impl SoundApp {
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
         let heard = player.and_then(|p| p.take_start_heard(start, rate, looped, captured));
         let output = self.player.as_ref().and_then(|p| p.output_latency());
-        let round_trip = output.zip(self.recorder.as_ref().and_then(|r| r.input_latency())).map(|(o, i)| o + i);
+        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
-        // waits for no round trip (see `punch_tail`): the take is placed without the devices.
+        // waits for no round trip (see `punch_tail`): the take is placed without the devices. So
+        // is it with a round trip of a second or more, which the punch-out does not wait for.
         let measured = match heard.zip(captured).filter(|_| round_trip.is_some()) {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
@@ -533,6 +534,8 @@ impl SoundApp {
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
+                    // Nothing of the old document's take is placed in the new one.
+                    self.take_plan = None;
                     // The take belongs to the document it was recorded in, which is gone: the
                     // commands that replace it finish the take first (`ask_to_save`).
                     self.take_tail = None;
@@ -687,6 +690,13 @@ impl SoundApp {
     }
 }
 
+/// The devices' round trip, output plus input latency, when both are reported and it is under a
+/// second: the punch-out waits for it (`punch_tail`) and placement uses it (`placement_offset`).
+/// A longer one is not sized into a tail, so it does not place the take either.
+fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1))
+}
+
 /// How long the input keeps recording after a punch-out: the devices' reported round trip, the
 /// time the last punched sample takes from the output back to the input, and a negative
 /// `record_offset` (session samples at `rate`), which places the take earlier by as much again.
@@ -698,7 +708,7 @@ fn punch_tail(
     record_offset: Samples,
     rate: f64,
 ) -> Option<std::time::Duration> {
-    let round_trip = output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1)).unwrap_or_default();
+    let round_trip = device_round_trip(output, input).unwrap_or_default();
     let earlier = std::time::Duration::try_from_secs_f64(record_offset.min(0).unsigned_abs() as f64 / rate.max(1.0)).unwrap_or_default();
     Some(round_trip + earlier).filter(|wait| !wait.is_zero())
 }
@@ -826,6 +836,46 @@ mod tests {
         app.stop_play();
         crate::dialogs::ask_to_save(&mut app, "session.close", &json!({}));
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
+    }
+
+    /// Save and Save As while a punch is in its tail save the punch: the take is placed first.
+    #[test]
+    fn a_save_during_a_punch_tail_places_the_take_first() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-in-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Tail.scsession");
+        let _ = app.run("session.save_as", json!({"path": path.to_string_lossy()}));
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A document replaced through the command path (the control channel calls `run` with no
+    /// dialog) finishes the punch in its tail first, in the document it was recorded in.
+    #[test]
+    fn a_session_replaced_by_command_during_a_punch_tail_finishes_the_take_first() {
+        for id in ["session.new", "session.close"] {
+            let mut app = app_punching(-480);
+            app.stop_play();
+            assert!(app.take_tail.is_some());
+            let _ = app.run(id, json!({}));
+            assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{id}: finished before the replacement");
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.take_plan.is_none(), "{id}: no plan left for the new document");
+        }
+    }
+
+    /// The punch-out waits for no round trip of a second or more, so placement does not use one
+    /// either: both go by `device_round_trip`.
+    #[test]
+    fn a_round_trip_the_tail_does_not_wait_for_does_not_place_the_take() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(device_round_trip(Some(ms(600)), Some(ms(500))), None);
+        assert_eq!(punch_tail(Some(ms(600)), Some(ms(500)), 0, 48_000.0), None);
+        assert_eq!(device_round_trip(Some(ms(6)), Some(ms(5))), Some(ms(11)));
+        assert_eq!(device_round_trip(None, Some(ms(5))), None);
     }
 
     #[test]
