@@ -24,6 +24,7 @@ mod instrument;
 mod midi;
 mod midi_range;
 mod midi_clipboard;
+mod midi_overlaps;
 mod mix;
 mod more_util;
 mod options;
@@ -155,6 +156,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
+        v.extend(midi_overlaps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
         v.extend(clip_more::specs());
