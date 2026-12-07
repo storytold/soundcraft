@@ -146,6 +146,14 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": idx.len(), "indices": indices}))
 }
 
+fn seq_mut_copy(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
+    match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(sequence.clone()),
+        Some(_) => Err(bad(cmd, "not a MIDI clip")),
+        None => Err(bad(cmd, "no such clip")),
+    }
+}
+
 /// The index of each of `wanted` in `notes`, ascending. Equal notes get one index each.
 fn positions(notes: &[Note], wanted: &[Note]) -> Vec<usize> {
     let mut taken = vec![false; notes.len()];
@@ -175,7 +183,8 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     if grid.is_some_and(|g| g <= 0) {
         return Err(bad(CMD, "`grid_ticks` must be positive"));
     }
-    let seq = seq_mut(e, id, CMD)?;
+    // A copy to work on: a call that changes nothing must not add an undo step or drop the redo history.
+    let mut seq = seq_mut_copy(e, id, CMD)?;
     let mut kept = Vec::new();
     let mut pieces = Vec::new();
     let mut split = 0;
@@ -202,6 +211,9 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         if from != n.start {
             split += 1;
         }
+        if pieces.len() >= MAX_SPLIT_PIECES {
+            return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
+        }
         pieces.push(Note { start: from, length: end.saturating_sub(from), ..*n });
     }
     if split > 0 {
@@ -209,14 +221,19 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         seq.notes.extend_from_slice(&pieces);
         seq.sort();
     }
-    Ok(json!({"split": split, "indices": positions(&seq.notes, &pieces)}))
+    let indices = positions(&seq.notes, &pieces);
+    if split > 0 {
+        *seq_mut(e, id, CMD)? = seq;
+    }
+    Ok(json!({"split": split, "indices": indices}))
 }
 
 fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_join";
     let id = clip_id(p, CMD)?;
     let idx: BTreeSet<usize> = indices(p).into_iter().collect();
-    let seq = seq_mut(e, id, CMD)?;
+    // A copy to work on: a call that changes nothing must not add an undo step or drop the redo history.
+    let mut seq = seq_mut_copy(e, id, CMD)?;
     let mut kept = Vec::new();
     let mut chosen = Vec::new();
     for (i, n) in seq.notes.iter().enumerate() {
@@ -244,7 +261,11 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
         seq.notes.extend_from_slice(&joined);
         seq.sort();
     }
-    Ok(json!({"joined": removed, "indices": positions(&seq.notes, &joined)}))
+    let indices = positions(&seq.notes, &joined);
+    if removed > 0 {
+        *seq_mut(e, id, CMD)? = seq;
+    }
+    Ok(json!({"joined": removed, "indices": indices}))
 }
 
 #[cfg(test)]
@@ -393,5 +414,29 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         assert!(e.execute("midi.new_clip", &json!({"track": t.0})).is_err());
+    }
+
+    #[test]
+    fn a_split_or_join_that_changes_nothing_keeps_the_redo_history() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 64, "start_ticks": 960})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": 5000})).unwrap();
+        e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0]})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn the_piece_limit_counts_the_last_piece() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        let length = MAX_SPLIT_PIECES + 1;
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+        assert!(e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "grid_ticks": 1})).is_err());
     }
 }
