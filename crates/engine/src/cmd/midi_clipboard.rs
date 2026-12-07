@@ -340,7 +340,7 @@ mod tests {
         let ctrl = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
         let seq = seq_mut(&mut e, &params, "test").unwrap();
         seq.ctrls = vec![ctrl(20, 127), ctrl(80, 0)];
-        seq.sysex = vec![soundcraft_midi::SysExEvent { tick: 60, data: vec![0xF0, 0xF7] }];
+        seq.sysex = vec![soundcraft_midi::SysExEvent { tick: 60, status: 0xF0, data: vec![0xF7] }];
         e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
         assert_eq!(e.note_clipboard.ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>(), [(0, 127), (30, 0)]);
         assert_eq!(seq_mut(&mut e, &params, "test").unwrap().sysex.len(), 1);
