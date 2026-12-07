@@ -113,7 +113,7 @@ fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_paste";
     let at = p.get("at_ticks").and_then(Value::as_i64).filter(|t| *t >= 0).ok_or_else(|| bad(CMD, "`at_ticks` must be a tick of 0 or more"))?;
-    let notes = moved(&copied, at, CMD)?;
+    let notes = moved(&e.note_clipboard, at, CMD)?;
     if notes.is_empty() {
         return Err(bad(CMD, "no notes have been copied"));
     }
