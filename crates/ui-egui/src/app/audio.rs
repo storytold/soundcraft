@@ -879,6 +879,10 @@ impl SoundApp {
                         // A Stop (or a new session) queued since is the user's last word.
                         if self.engine.transport_requests.iter().any(|r| matches!(r, Stop | Pause | ResetSession)) {
                             log::info!("recording: “{name}” runs again; the record pass waiting for it does not start (stopped since)");
+                        } else if self.engine.transport_requests.contains(&soundcraft_engine::TransportRequest::Record) {
+                            // Pressed again while the reopen was checked: that press is this one,
+                            // and a second Record would punch the pass out in the same frame.
+                            log::info!("recording: “{name}” runs again; the record pass waiting for it starts (already asked)");
                         } else {
                             log::info!("recording: “{name}” runs again; the record pass waiting for it starts");
                             self.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
@@ -1214,7 +1218,18 @@ impl SoundApp {
     ///
     /// Not while playing (a punch in on the fly): the output runs, its own watch tells a stop.
     pub(super) fn reopen_before_record(&mut self) -> bool {
+        // A punch in on the fly, on an open device whose known interface is away (ASIO4ALL plays
+        // on without it): nothing to record from, as from stop. The checks that reopen first
+        // stay for a stopped transport, so a device that runs punches in without a reopen.
         if self.is_playing() {
+            if let Some(p) = self.player.as_ref().filter(|p| !p.silent && self.on_asio()) {
+                let name = p.device_name.clone();
+                if let Some(interface) = self.interface_absent(&name) {
+                    log::info!("recording: the interface “{interface}” behind “{name}” is away; nothing to record from");
+                    self.ui.status = crate::localized_format!("Cannot record: {err}", err = interface_cause(&name, &interface));
+                    return true;
+                }
+            }
             return false;
         }
         let now = self.clock_now();
@@ -3561,6 +3576,26 @@ mod device_return_tests {
         }
     }
 
+    /// Record pressed again while the reopen is checked: that queued press is the waiting one,
+    /// and the device back adds no second Record (which would punch the pass out at once).
+    #[test]
+    fn a_record_pressed_again_during_the_check_is_not_queued_twice() {
+        use soundcraft_engine::TransportRequest;
+        let mut app = asio4all();
+        model12_unplugged(&mut app, true);
+        app.reopen_before_record();
+        reopen_as_asio4all(&mut app, 15);
+        feed(app.recorder.as_ref().unwrap(), true, 1);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.advance_test_clock(std::time::Duration::from_millis(600));
+        app.watch_device_return(false);
+        assert!(app.awaiting.is_none(), "back");
+        assert_eq!(app.engine.transport_requests, [TransportRequest::Record], "one Record");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
     fn stopped_status() -> String {
         "Audio output: “ASIO4ALL v2” stopped providing audio at its configured rate. SoundCraft reopens it when it is back.".into()
     }
@@ -3696,6 +3731,29 @@ mod device_return_tests {
         assert!(app.awaiting.is_none());
         assert!(app.reopen_before_record(), "the press is answered here");
         assert!(app.ui.status.starts_with("Cannot record:"), "{}", app.ui.status);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// The same while playing: a punch in on the fly on ASIO4ALL playing on without its known
+    /// interface records nothing.
+    #[test]
+    fn a_punch_in_while_the_known_interface_is_away_records_nothing() {
+        static LIST: Endpoints = std::sync::Mutex::new(Vec::new());
+        let mut app = asio4all();
+        app.watch_endpoints = || watching(&LIST);
+        knows_model12(&mut app);
+        open_asio4all(&mut app);
+        look_until(&mut app, "the endpoint list was not read", |app| app.endpoints.as_ref().and_then(|e| e.list()).is_some());
+        app.engine.transport.playing = true;
+        assert!(app.reopen_before_record(), "the punch is answered here");
+        assert!(app.ui.status.starts_with("Cannot record:"), "{}", app.ui.status);
+        // With the interface listed, a punch in goes through without a reopen.
+        LIST.lock().unwrap().push("Line (Model 12)".into());
+        look_until(&mut app, "the arrival was not read", |app| app.interface_absent(M12).is_none());
+        app.engine.transport.playing = true;
+        assert!(!app.reopen_before_record());
         if let Some(p) = app.player.take() {
             p.stop();
         }
