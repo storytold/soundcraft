@@ -132,10 +132,15 @@ fn instrument_tracks_list_instruments_in_the_insert_menu() {
         step(&mut h);
     }
     let id = h.state().engine.session().track_by_name("VI").unwrap().id;
-    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
-    let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
 
-    click(&mut h, slot(0));
+    let slot = h.get_by_label("Insert A for VI").rect();
+    assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
+    click(&mut h, slot.center());
+    assert!(h.query_by_label("Instruments").is_some(), "clicking the named insert slot opened its menu");
     let instruments = h.get_by_label("Instruments").rect().center();
     h.state_mut().synthetic.push(Event::PointerMoved(instruments));
     for _ in 0..10 {
