@@ -83,6 +83,7 @@ pub struct StreamedAudio {
     misses: AtomicU64,
     failed: AtomicU64,
     overview: Vec<Vec<(f32, f32)>>,
+    power: Vec<Vec<f32>>,
 }
 
 impl std::fmt::Debug for StreamedAudio {
@@ -119,6 +120,12 @@ impl StreamedAudio {
         &self.overview
     }
 
+    /// Per channel, the mean square of each run of the [`overview`](Self::overview), for a
+    /// power (RMS) waveform.
+    pub fn power(&self) -> &[Vec<f32>] {
+        &self.power
+    }
+
     /// Bytes of decoded samples the cache holds now.
     pub fn cached_bytes(&self) -> usize {
         lock(&self.cache).blocks.iter().map(|(_, b, _)| b.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>()).sum()
@@ -126,7 +133,8 @@ impl StreamedAudio {
 
     /// Bytes the overview holds.
     pub fn overview_bytes(&self) -> usize {
-        self.overview.iter().map(|c| c.len() * size_of::<(f32, f32)>()).sum()
+        self.overview.iter().map(|c| c.len() * size_of::<(f32, f32)>()).sum::<usize>()
+            + self.power.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>()
     }
 
     /// Samples the audio thread wanted before they were read: each played as silence.
@@ -492,18 +500,23 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     let channels = usize::from(info.channels);
     let mut overview: Vec<Vec<(f32, f32)>> = (0..channels).map(|_| Vec::new()).collect();
     let mut run = vec![(f32::INFINITY, f32::NEG_INFINITY); channels];
+    let mut power: Vec<Vec<f32>> = (0..channels).map(|_| Vec::new()).collect();
+    let mut squares = vec![0f64; channels];
     let (mut frames, mut filled) = (0u64, 0usize);
     while let Some(b) = dec.next_block().map_err(|e| e.to_string())? {
         if b.channels.len() != channels {
             return Ok(None);
         }
         for i in 0..b.frames() {
-            for ((r, c), o) in run.iter_mut().zip(&b.channels).zip(overview.iter_mut()) {
+            for (((r, c), o), (sq, p)) in run.iter_mut().zip(&b.channels).zip(overview.iter_mut()).zip(squares.iter_mut().zip(power.iter_mut())) {
                 let v = c.get(i).copied().unwrap_or(0.0);
                 *r = (r.0.min(v), r.1.max(v));
+                *sq += f64::from(v) * f64::from(v);
                 if filled + 1 == OVERVIEW_FRAMES {
                     o.push(*r);
                     *r = (f32::INFINITY, f32::NEG_INFINITY);
+                    p.push((*sq / OVERVIEW_FRAMES as f64) as f32);
+                    *sq = 0.0;
                 }
             }
             filled = (filled + 1) % OVERVIEW_FRAMES;
@@ -511,8 +524,9 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         frames = frames.saturating_add(b.frames() as u64);
     }
     if filled > 0 {
-        for (r, o) in run.iter().zip(overview.iter_mut()) {
+        for ((r, o), (sq, p)) in run.iter().zip(overview.iter_mut()).zip(squares.iter().zip(power.iter_mut())) {
             o.push(*r);
+            p.push((*sq / filled as f64) as f32);
         }
     }
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
@@ -533,6 +547,7 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         overview,
+        power,
     });
     if !ensure_worker() {
         return Ok(None);
@@ -680,6 +695,8 @@ mod tests {
             let last = decoded.buffer.channels[1].chunks(OVERVIEW_FRAMES).last().unwrap();
             let lo = last.iter().copied().fold(f32::INFINITY, f32::min);
             assert_eq!(over.last().copied(), Some((lo, last.iter().copied().fold(f32::NEG_INFINITY, f32::max))));
+            let mean_square = last.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / last.len() as f64;
+            assert!((f64::from(*st.power()[1].last().unwrap()) - mean_square).abs() < 1e-6, "the overview keeps each run's power");
         }
     }
 

@@ -15,7 +15,7 @@ pub struct Canvas<'a> {
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
     if let Some(st) = soundcraft_mix::streamed(audio) {
-        overview(canvas, clip, st.overview(), channels, body, wave);
+        overview(canvas, clip, st.overview(), st.power(), channels, body, wave);
         return;
     }
     for (ch, band) in bands(body, channels.min(audio.peaks.len()).max(1)).enumerate() {
@@ -28,21 +28,28 @@ pub fn lanes(audio: &SourceAudio) -> usize {
     soundcraft_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
 }
 
-fn overview(canvas: Canvas<'_>, clip: &Clip, blocks: &[Vec<(f32, f32)>], channels: usize, body: Rect, wave: Color32) {
+fn overview(canvas: Canvas<'_>, clip: &Clip, blocks: &[Vec<(f32, f32)>], power: &[Vec<f32>], channels: usize, body: Rect, wave: Color32) {
     let Canvas { painter, s, tl } = canvas;
     let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
+    let show_power = s.edit.flag("waveform.power");
     let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
     let len = soundcraft_mix::OVERVIEW_FRAMES as f64;
     let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
-    for (blocks, band) in blocks.iter().zip(bands(body, channels.min(blocks.len()).max(1))) {
+    for ((blocks, power), band) in blocks.iter().zip(power).zip(bands(body, channels.min(blocks.len()).max(1))) {
         let Some(g) = Grid::new(painter, s, tl, band) else { continue };
         let base = g.cy + g.half;
         let ys: Vec<Option<(f32, f32)>> = (0..g.cols)
             .map(|c| {
                 let a = g.start() + c as f64 * g.step - origin;
                 let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + g.step + g.overlap()) / len).ceil().max(0.0) as usize);
-                let (lo, hi) =
-                    blocks.get(i..j.min(blocks.len()))?.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)));
+                let (lo, hi) = if show_power {
+                    // The RMS of the runs under the column, as the in-memory power view draws it.
+                    let runs = power.get(i..j.min(power.len())).filter(|r| !r.is_empty())?;
+                    let rms = (runs.iter().map(|&m| f64::from(m)).sum::<f64>() / runs.len() as f64).sqrt() as f32;
+                    (-rms, rms)
+                } else {
+                    blocks.get(i..j.min(blocks.len()))?.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)))
+                };
                 if lo > hi {
                     return None;
                 }

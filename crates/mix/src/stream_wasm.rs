@@ -26,6 +26,10 @@ impl StreamedAudio {
     pub fn overview(&self) -> &[Vec<(f32, f32)>] {
         match self.0 {}
     }
+
+    pub fn power(&self) -> &[Vec<f32>] {
+        match self.0 {}
+    }
 }
 
 pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {
@@ -55,5 +59,9 @@ pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usi
 }
 
 pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
+    0
+}
+
+pub fn registry_misses() -> u64 {
     0
 }
