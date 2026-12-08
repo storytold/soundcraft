@@ -58,6 +58,10 @@ impl Cache {
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
     path: PathBuf,
+    /// The file as opened when the take was registered. Every read (playback blocks, whole-file
+    /// and span decodes) goes through this handle with positional reads, so a file replaced at the
+    /// same path later does not mix its audio with what plays.
+    file: Arc<std::fs::File>,
     ext: Option<String>,
     channels: usize,
     frames: u64,
@@ -124,8 +128,7 @@ impl StreamedAudio {
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
-        let file = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        Decoder::open(file, self.ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
+        Decoder::open(Arc::clone(&self.file), self.ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
     }
 
     fn read_block(&self, idx: u64) -> Option<Block> {
@@ -466,8 +469,8 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Ok(None);
     }
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut dec = Decoder::open(file, ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
+    let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let info = dec.info().clone();
     let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
     let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
@@ -503,6 +506,7 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
         path: path.to_path_buf(),
+        file,
         ext,
         channels,
         frames,
@@ -633,6 +637,24 @@ mod tests {
             let lo = last.iter().copied().fold(f32::INFINITY, f32::min);
             assert_eq!(over.last().copied(), Some((lo, last.iter().copied().fold(f32::NEG_INFINITY, f32::max))));
         }
+    }
+
+    /// A file replaced at the same path after it was opened (as an editor saving over it does) does
+    /// not change what whole-file and span decodes return: they read the take that plays.
+    #[test]
+    fn decodes_read_the_opened_take_after_the_file_is_replaced() {
+        let dir = Scratch::new("replaced");
+        let (path, decoded) = write_wav(&dir.0, BitDepth::Float32, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let other = AudioBuffer { sample_rate: 48_000, channels: vec![noise(8, FRAMES), noise(9, FRAMES)] };
+        let bytes = craft_audio::encode(&other, &EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Float32)).unwrap();
+        let next = dir.0.join("next.wav");
+        std::fs::write(&next, bytes).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(st.decode_whole().unwrap().channels, decoded.buffer.channels, "the whole decode is the opened take");
+        let span = st.decode_span(STREAM_BLOCK as u64, 100).unwrap();
+        assert_eq!(span[1], decoded.buffer.channels[1][STREAM_BLOCK..STREAM_BLOCK + 100], "a span is read from the opened take");
     }
 
     #[test]
