@@ -32,7 +32,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
-    Send { letter: Option<char>, pre_fader: bool },
+    Send { letter: Option<char>, pre_fader: bool, muted: bool },
 }
 
 /// Slots narrower than this are a short track's squares: a mark, no name.
@@ -46,7 +46,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
         }
-        Mark::Send { letter, pre_fader } => {
+        Mark::Send { letter, pre_fader, muted } => {
             let t = Tokens::current();
             if pre_fader {
                 // The compact arrow keeps its mute colour above a separate pre-fader stripe.
@@ -55,10 +55,12 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 } else {
                     Rect::from_min_max(r.left_bottom() + vec2(1.0, -5.0), r.right_bottom() + vec2(-1.0, -1.5))
                 };
-                p.rect(field, 1.0, t.slot_pre_fader, Stroke::new(1.0, t.accent_dark), StrokeKind::Inside);
+                // Keep the blue cue as an outline when the mute ink needs a dark field.
+                let (fill, border) = if muted && letter.is_some() { (Color32::BLACK, t.slot_pre_fader) } else { (t.slot_pre_fader, t.accent_dark) };
+                p.rect(field, 1.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
             }
             if let Some(letter) = letter {
-                let ink = if pre_fader { t.text_dark } else { color };
+                let ink = if pre_fader && !muted { t.text_dark } else { color };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
             } else {
                 let at = at + vec2(0.0, 0.5);

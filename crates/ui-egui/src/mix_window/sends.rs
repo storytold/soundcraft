@@ -13,6 +13,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
     let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
+    let muted = snd.as_ref().is_some_and(|send| send.mute);
     let pre_fader_description = pre_fader.then(|| crate::localization::text("Pre-fader"));
     // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
     // destination. A short track's square has no icon, so all of it is the level.
@@ -25,12 +26,12 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     if let Some(description) = pre_fader_description {
         route_resp.describe_for_accessibility(description);
     }
-    let mark = Mark::Send { letter: (!compact).then_some((b'a' + slot as u8) as char), pre_fader };
+    let mark = Mark::Send { letter: (!compact).then_some((b'a' + slot as u8) as char), pre_fader, muted };
     match &snd {
         Some(s) => {
             let name = route_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
-            let color = if s.mute { t.mute } else { t.text };
+            let color = if muted { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
             let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));
@@ -531,7 +532,7 @@ mod tests {
     #[test]
     fn pre_fader_send_marker_preserves_mute_and_targets_in_mix_and_edit() {
         use crate::{MainWindow, theme::ThemeMode};
-        use egui::{Event, PointerButton, Shape};
+        use egui::{Color32, Event, PointerButton, Shape};
         use egui_kittest::kittest::NodeT;
 
         let _palette = crate::theme::lock_test_palette();
@@ -563,21 +564,35 @@ mod tests {
                 let level = h.get_by_label(level_label).rect();
                 let route = (!compact).then(|| h.get_by_label(route_label).rect());
                 let mark_area = route.unwrap_or(level);
-                let mark = |h: &Harness<'_, SoundApp>| {
+                let mark = |h: &Harness<'_, SoundApp>, muted: bool| {
+                    let (fill, border) = if muted && !compact { (Color32::BLACK, t.slot_pre_fader) } else { (t.slot_pre_fader, t.accent_dark) };
                     h.output().shapes.iter().find_map(|shape| match &shape.shape {
-                        Shape::Rect(rect) if rect.fill == t.slot_pre_fader && mark_area.contains_rect(rect.rect) => Some(rect.rect),
+                        Shape::Rect(rect) if rect.fill == fill && rect.stroke.color == border && mark_area.contains_rect(rect.rect) => {
+                            Some(rect.rect)
+                        }
                         _ => None,
                     })
                 };
-                assert!(mark(&h).is_none());
+                assert!(mark(&h, false).is_none());
                 let post_description = h.get_by_label(level_label).accesskit_node().description().unwrap().to_owned();
                 assert!(post_description.contains("Click for the send fader"));
                 assert!(!post_description.starts_with("Pre-fader"));
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
                 h.run_steps(3);
-                let pre_mark = mark(&h).expect("the used pre-fader send has a visible mark inside its existing control");
+                let pre_mark = mark(&h, false).expect("the used pre-fader send has a visible mark inside its existing control");
                 assert_eq!(pre_mark.height() < 5.0, compact);
+                let letter_ink = |h: &Harness<'_, SoundApp>| {
+                    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.text() == "a" && pre_mark.contains(text.visual_bounding_rect().center()) => {
+                            Some(text.override_text_color.unwrap_or(text.galley.job.sections[0].format.color))
+                        }
+                        _ => None,
+                    })
+                };
+                if !compact {
+                    assert_eq!(letter_ink(&h), Some(t.text_dark), "the unmuted letter contrasts with the pre-fader field");
+                }
                 assert_eq!(h.get_by_label(level_label).rect(), level);
                 let expected = format!("Pre-fader\n{post_description}");
                 assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
@@ -588,7 +603,15 @@ mod tests {
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "mute": true})).unwrap();
                 h.run_steps(3);
-                assert_eq!(mark(&h), Some(pre_mark), "mute keeps the pre-fader mark");
+                assert_eq!(mark(&h, true), Some(pre_mark), "mute keeps the pre-fader mark in place");
+                if !compact {
+                    let ink = letter_ink(&h).expect("the regular pre-fader letter is visible");
+                    assert_eq!(ink, t.mute, "the regular pre-fader letter shows mute");
+                    let [r, g, b, _] = egui::Rgba::from(ink).to_array();
+                    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let contrast = (luminance + 0.05) / 0.05; // The black field has zero luminance.
+                    assert!(contrast >= 4.5, "the muted letter contrast is {contrast:.2} in {theme:?}");
+                }
                 assert!(
                     h.output().shapes.iter().any(|shape| match &shape.shape {
                         Shape::Path(path) if compact && path.fill == t.mute => level.contains_rect(Rect::from_points(&path.points)),
