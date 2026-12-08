@@ -2,9 +2,9 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiTakeEvent};
-use soundcraft_midi::Sequence;
-use soundcraft_model::TrackId;
+use soundcraft_engine::io::{MidiPass, MidiTakeBuilder, MidiTakeEvent};
+use soundcraft_midi::Note;
+use soundcraft_model::{MidiInput, Route, TrackId};
 use soundcraft_playback::midi::{MidiFeed, MidiInputs, RecordedMidi};
 
 /// The MIDI of the record pass under way as its take will hold it, for the Edit window to draw
@@ -15,15 +15,32 @@ pub(crate) struct MidiPreview {
     pub(crate) shown: Range,
     /// Where the take's clips start: their notes are placed from here.
     pub(crate) start: Samples,
-    /// The notes so far of each track that records MIDI in this pass.
-    pub(crate) tracks: Vec<(TrackId, Sequence)>,
-    /// What `tracks` were worked out from: the number of entries, the take's range, the pass and
-    /// the engine's revision, which every session change bumps (the MIDI Input Filter, for one,
-    /// can change while the pass records). They are worked out again only when one of these
-    /// changes.
-    made_from: Option<(usize, Range, MidiPass, u64)>,
+    /// Each track that records MIDI in this pass, with what it recorded so far.
+    pub(crate) tracks: Vec<MidiPreviewTrack>,
+    /// Entries of the take read so far: each frame reads only those that arrived since.
+    taken: usize,
+    /// The device names they were read with, by [`MidiTakeEvent::device`].
+    devices: Vec<String>,
     /// The loop went round at least once (a loop pass then covers the whole loop).
     wrapped: bool,
+    /// Times the take was read from its start, and entries of the take read in all: for tests.
+    #[cfg(test)]
+    built: u32,
+    #[cfg(test)]
+    read: usize,
+}
+
+/// What one track recorded so far in the pass under way.
+#[derive(Debug)]
+pub(crate) struct MidiPreviewTrack {
+    pub(crate) track: TrackId,
+    /// Its MIDI input as the pass started.
+    route: Route,
+    /// The notes that ended and the controllers, read entry by entry as they arrived.
+    pub(crate) take: MidiTakeBuilder,
+    /// The keys still down, as notes that end where the pass would stop now: worked out every
+    /// frame (they follow the playhead in a loop pass), from the keys down alone.
+    pub(crate) held: Vec<Note>,
 }
 
 impl SoundApp {
@@ -132,35 +149,73 @@ impl SoundApp {
 
     /// Work out what the record pass under way has recorded so far on each track that records
     /// MIDI, as the take will hold it if the pass stops now (Reference Guide p.825: "Newly
-    /// recorded MIDI data appears as a clip in the record track"). Called every frame; the notes
-    /// are worked out again only when something new arrived or the session changed (such as the
-    /// MIDI Input Filter), and, in a loop pass, as the playhead moves: keys still down end there.
+    /// recorded MIDI data appears as a clip in the record track"). Called every frame, it reads
+    /// only the entries that arrived since the last frame, and works out the keys still down for
+    /// where the pass would stop now (in a loop pass they end at the playhead): what a frame
+    /// costs does not grow with the take, also in a loop pass where nothing arrives. The take is
+    /// read again from its start only when what it reads to changes: the session's tempo, sample
+    /// rate or MIDI Input Filter (which can change while the pass records), the take's range,
+    /// or a device name. Other session changes (a fader, automation written as the pass runs)
+    /// do not concern it.
     pub(crate) fn update_midi_preview(&mut self) {
         if !self.engine.transport.recording || self.midi_take_inputs.is_empty() {
-            if self.midi_preview.made_from.is_some() || !self.midi_preview.tracks.is_empty() {
+            if !self.midi_preview.tracks.is_empty() || self.midi_preview.taken > 0 {
                 self.midi_preview = MidiPreview::default();
             }
             return;
         }
         let now = self.position();
         let (range, pass) = self.live_midi_span(now);
-        let made_from = (self.midi_take.len(), range, pass, self.engine.revision);
-        if self.midi_preview.made_from != Some(made_from) {
-            let events = take_events(&self.midi_take);
-            let devices = self.midi_inputs.as_ref().map(|m| feed_devices(m.feed())).unwrap_or_default();
-            let s = self.engine.session();
-            let tracks = self
-                .midi_take_inputs
-                .iter()
-                .map(|(track, route)| (*track, soundcraft_engine::io::midi_take_preview(s, route, range, pass, &events, &devices)))
-                .collect();
-            let wrapped = events.iter().any(|e| e.status == MidiTakeEvent::WRAP);
-            self.midi_preview = MidiPreview { shown: Range::default(), start: range.start, tracks, made_from: Some(made_from), wrapped };
+        let feed = self.midi_inputs.as_ref().map(|m| m.feed());
+        let s = self.engine.session();
+        let live = &mut self.midi_preview;
+        let same_devices = match feed {
+            Some(f) => {
+                live.devices.len() == soundcraft_mix::MAX_MIDI_PORTS
+                    && live.devices.iter().enumerate().all(|(i, d)| u8::try_from(i).ok().and_then(|i| f.ports().name(i)).unwrap_or_default() == d)
+            }
+            None => live.devices.is_empty(),
+        };
+        let same_tracks = live.tracks.len() == self.midi_take_inputs.len()
+            && live.tracks.iter().zip(&self.midi_take_inputs).all(|(t, (id, route))| t.track == *id && t.route == *route);
+        if !same_tracks || !same_devices || live.taken > self.midi_take.len() || live.tracks.iter().any(|t| !t.take.made_for(s, range, pass)) {
+            *live = MidiPreview {
+                tracks: self
+                    .midi_take_inputs
+                    .iter()
+                    .map(|(track, route)| MidiPreviewTrack {
+                        track: *track,
+                        route: route.clone(),
+                        take: MidiTakeBuilder::new(s, range, pass),
+                        held: Vec::new(),
+                    })
+                    .collect(),
+                devices: feed.map(|f| feed_devices(f)).unwrap_or_default(),
+                #[cfg(test)]
+                built: live.built + 1,
+                #[cfg(test)]
+                read: live.read,
+                ..MidiPreview::default()
+            };
         }
+        live.start = range.start;
+        let arrived = self.midi_take.get(live.taken..).map(take_events).unwrap_or_default();
+        live.taken = self.midi_take.len();
+        #[cfg(test)]
+        {
+            live.read += arrived.len();
+        }
+        for t in &mut live.tracks {
+            if !arrived.is_empty() {
+                t.take.read(s, &MidiInput::of(&t.route), &arrived, &live.devices);
+            }
+            t.held = t.take.held(s, pass);
+        }
+        live.wrapped = live.tracks.iter().any(|t| t.take.went_round());
         // A loop pass covers the whole loop once it went round; until then the clip runs from
         // where the pass started recording (a punch-in while a loop plays starts inside the
         // loop) to the playhead.
-        self.midi_preview.shown = if self.midi_preview.wrapped {
+        live.shown = if live.wrapped {
             range
         } else {
             let end = now.clamp(range.start, range.end);
@@ -337,8 +392,14 @@ mod tests {
         RecordedMidi { at, port, status, data1: pitch, data2: if status == 0x90 { 100 } else { 0 } }
     }
 
+    /// What the preview shows of `track`: the notes that ended, the keys still down and the
+    /// controllers, in order.
     fn preview(app: &SoundApp, track: TrackId) -> Sequence {
-        app.midi_preview.tracks.iter().find(|(t, _)| *t == track).map(|(_, seq)| seq.clone()).unwrap()
+        let t = app.midi_preview.tracks.iter().find(|t| t.track == track).unwrap();
+        let mut seq = t.take.sequence().clone();
+        seq.notes.extend(t.held.iter().cloned());
+        seq.sort();
+        seq
     }
 
     fn notes(seq: &Sequence) -> Vec<(u8, i64, i64)> {
@@ -436,6 +497,51 @@ mod tests {
         app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
         app.update_midi_preview();
         assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
+    }
+
+    #[test]
+    fn a_silent_loop_pass_does_not_work_the_take_out_again_and_what_arrives_is_read_once() {
+        let (mut app, all, _) = midi_recording_app();
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.handle_transport(0.3);
+        // A long take: a mod wheel stream of 10 000 entries, and a key held from 12 000 (480
+        // ticks).
+        app.midi_take.extend((0..10_000u16).map(|i| RecordedMidi { at: i64::from(i), port: 0, status: 0xB0, data1: 1, data2: (i % 128) as u8 }));
+        app.midi_take.push(key(12_000, 0, 0x90, 60));
+        app.update_midi_preview();
+        let (built, read) = (app.midi_preview.built, app.midi_preview.read);
+        assert_eq!(read, 10_001);
+        // Frames go by and nothing arrives: the held key follows the playhead, and the take is
+        // neither worked out again nor read again.
+        for _ in 0..10 {
+            app.handle_transport(0.02);
+            app.update_midi_preview();
+            let s = app.engine.session();
+            let playhead = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
+            assert_eq!(notes(&preview(&app, all)), [(60, 480, playhead - 480)]);
+        }
+        assert_eq!((app.midi_preview.built, app.midi_preview.read), (built, read), "silence costs nothing");
+        // A session change that does not concern the take (a fader move, as automation writes
+        // on every frame while the transport runs): the same.
+        let t = all.0;
+        app.run("mix.volume", json!({"tracks": [t], "db": -6.0})).unwrap();
+        app.update_midi_preview();
+        assert_eq!((app.midi_preview.built, app.midi_preview.read), (built, read));
+        // What arrives is read once, not the whole take again.
+        app.midi_take.push(key(14_000, 0, 0x80, 60));
+        app.update_midi_preview();
+        assert_eq!((app.midi_preview.built, app.midi_preview.read), (built, read + 1));
+        assert_eq!(notes(&preview(&app, all)), [(60, 480, 80)]);
+        // A change of the MIDI Input Filter does change the take: it is worked out again.
+        app.run("setup.midi_input_filter", json!({"filter": ["cc"]})).unwrap();
+        app.update_midi_preview();
+        assert_eq!(app.midi_preview.built, built + 1);
+        assert_eq!(notes(&preview(&app, all)), [(60, 480, 80)]);
+        assert!(preview(&app, all).ctrls.is_empty());
     }
 
     #[test]

@@ -156,7 +156,7 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
 /// until the pass stops.
 pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let live = &app.midi_preview;
-    let Some((_, sequence)) = live.tracks.iter().find(|(id, _)| *id == track.id) else { return };
+    let Some(take) = live.tracks.iter().find(|t| t.track == track.id) else { return };
     if live.shown.is_empty() {
         return;
     }
@@ -166,7 +166,8 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
     if track.view != "blocks" {
         let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl };
-        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), sequence, wave, false);
+        // The notes that ended, and the keys still down up to where the pass would stop now.
+        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &[&take.take.sequence().notes, &take.held], wave, false);
     }
 }
 
@@ -298,28 +299,30 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
             let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl };
-            draw_midi_notes(canvas, body_r, clip.range(), sequence, wave, selected);
+            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], wave, selected);
         }
     }
 }
 
-/// The notes of `sequence`, placed from `span.start` and cut off at its end, across `body_r` from
-/// the lowest pitch to the highest. Only those in the painter's clip rectangle are drawn.
+/// The notes in `notes` (in any order), placed from `span.start` and cut off at its end, across
+/// `body_r` from the lowest pitch to the highest. Only those in the painter's clip rectangle are
+/// drawn.
 fn draw_midi_notes(
     canvas: crate::waveform::Canvas<'_>,
     body_r: Rect,
     span: Range,
-    sequence: &soundcraft_midi::Sequence,
+    notes: &[&[soundcraft_midi::Note]],
     wave: Color32,
     selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
-    let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+    let all = || notes.iter().flat_map(|n| n.iter());
+    let (lo, hi) = all().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
     let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
     let range = f32::from(hi.saturating_sub(lo).max(1));
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
-    for n in &sequence.notes {
+    for n in all() {
         let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
         let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(span.end);
         let nx0 = x_of(s, tl, a);
