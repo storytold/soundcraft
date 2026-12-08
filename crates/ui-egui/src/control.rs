@@ -716,7 +716,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
+            app.request_quit();
             ok(json!({}))
         }
         other => err(format!("unknown method `{other}`")),

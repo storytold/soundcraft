@@ -25,7 +25,7 @@ impl SoundApp {
                     self.release_autosave(false);
                 }
                 if id == "app.quit" {
-                    self.quit_requested = true;
+                    self.request_quit();
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.

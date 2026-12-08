@@ -294,6 +294,12 @@ impl Engine {
         Arc::clone(&self.doc)
     }
 
+    /// Whether the current document matches a captured snapshot, using the saved-state policy
+    /// for navigation and live input flags.
+    pub fn matches_document(&self, snapshot: &Session) -> bool {
+        std::ptr::eq(self.session(), snapshot) || same_document(snapshot, self.session())
+    }
+
     /// Mutable access (copy-on-write). Callers outside commands should prefer `execute`.
     pub fn session_mut(&mut self) -> &mut Session {
         self.revision = self.revision.wrapping_add(1);
