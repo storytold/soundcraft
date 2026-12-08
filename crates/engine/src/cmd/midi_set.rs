@@ -146,10 +146,32 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let marked_len = sequence.notes.len();
     let marked: Vec<bool> = (0..marked_len).map(|i| idx.contains(&i)).collect();
-    let room = room(&sequence.notes);
+    // Room is measured where the notes will be: a new pitch or channel brings new neighbours.
+    let placed: Vec<Note> = sequence
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| match idx.contains(&i) {
+            true => Note { pitch: pitch.map_or(n.pitch, |x| x as u8), channel: channel.map_or(n.channel, |x| x as u8), ..*n },
+            false => *n,
+        })
+        .collect();
+    let room = room(&placed);
+    // Named notes struck together would all move back at once, and their overlap would grow.
+    let mut struck: Vec<(u8, u8, i64)> = idx.iter().filter_map(|&i| placed.get(i)).map(|n| (n.channel, n.pitch, n.start)).collect();
+    struck.sort_unstable();
+    let together: BTreeSet<(u8, u8, i64)> = struck
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] if a == b => Some(*a),
+            _ => None,
+        })
+        .collect();
     let mut changed = 0usize;
     for (i, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
         let (back, on) = room.get(i).copied().unwrap_or((0, i64::MAX));
+        let key = (channel.map_or(n.channel, |x| x as u8), pitch.map_or(n.pitch, |x| x as u8), n.start);
+        let back = if together.contains(&key) { n.start } else { back };
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
         let new_velocity = velocity.or(add.map(|a| v + a)).or(percent.map(|pc| (v * pc + 50) / 100)).or(ramped(n.start));
@@ -299,5 +321,33 @@ mod tests {
             assert!(e.execute("midi.notes_set", &p).is_err(), "{p}");
         }
         assert_eq!(velocities(&mut e, clip), [40]);
+    }
+
+    /// A clip with one 50-tick note per `(start, pitch)`.
+    fn clip_at(at: &[(i64, u8)]) -> (Engine, u64) {
+        let (mut e, clip) = clip_with(&[]);
+        for &(start, pitch) in at {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        (e, clip)
+    }
+
+    fn starts_and_ends(e: &mut Engine, clip: u64) -> Vec<(i64, i64)> {
+        let tick = |n: &Value, key| n[key].as_i64().unwrap();
+        notes(e, clip).iter().map(|n| (tick(n, "start"), tick(n, "start") + tick(n, "length"))).collect()
+    }
+
+    #[test]
+    fn a_change_of_pitch_stops_before_the_new_neighbour() {
+        let (mut e, clip) = clip_at(&[(100, 60), (200, 62)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "pitch": 62, "length_add": 500})).unwrap();
+        assert_eq!(starts_and_ends(&mut e, clip).first(), Some(&(100, 200)));
+    }
+
+    #[test]
+    fn notes_struck_together_do_not_both_move_back() {
+        let (mut e, clip) = clip_at(&[(100, 60), (100, 60)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0, 1], "start_add": -50})).unwrap();
+        assert!(starts_and_ends(&mut e, clip).iter().all(|n| n.0 == 100));
     }
 }
