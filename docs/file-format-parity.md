@@ -20,7 +20,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | Pro Tools session `.ptx` (and `.ptf` from 7–9) | native | ❌ | ❌ | Proprietary, undocumented. Owner decision needed on black-box format study (G-03) |
 | Session templates `.ptxt` | read/write | ❌ | ❌ | We have no templates at all (G-16) |
 | AAF (Advanced Authoring Format) | import/export | 🟡 | 🟡 | #40. Strict subset: CompositionMob SourceClip/Filler edits with external mono/stereo PCM WAV; editable clips, handles, relink and timecode mapping. Import does not take gain, fades, transitions, embedded essence, split channels or mixed rates. Export writes audio tracks, clips, clip gain, fades, crossfades and markers as mono media (linked WAV or embedded); not yet tried in another DAW (G-03) |
-| OMF | import/export | ❌ | ❌ | Legacy, still delivered by some editors |
+| OMF | import/export | ❌ | 🟡 | Legacy, still delivered by some editors. Export (OMF 2.0) writes the same audio tracks, clips, clip gain, fades and crossfades as AAF export, without markers (OMF has none); sessions past 2³¹ samples are refused. Not yet tried in another DAW (G-03) |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
 | SoundCraft session `.scraft` + `Audio Files/` | — | ✅ | ✅ | JSON (serde); mutated-file property test loads or fails cleanly; plugin state embedded. Fades save optional `curvature` (-1..1); missing values default to 0 and preserve legacy envelopes |

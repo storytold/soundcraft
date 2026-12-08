@@ -216,7 +216,8 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
-            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home, false)),
+            "file.export_omf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home, true)),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -527,7 +528,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
-        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF/OMF",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::RenameMarker { .. } => "Rename Marker",
@@ -905,7 +906,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
-                Ok(v) if cmd == "file.export_aaf" => {
+                Ok(v) if cmd == "file.export_aaf" || cmd == "file.export_omf" => {
                     let done = aaf_export::AafExported::new(&v);
                     app.ui.status = done.summary.clone();
                     d = Dialog::AafExported(done);

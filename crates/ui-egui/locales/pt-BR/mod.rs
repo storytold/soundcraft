@@ -51,12 +51,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Bit Depth" => "Profundidade de bits",
         "A file with this name already exists." => "Já existe um arquivo com este nome.",
         "Inside the AAF file" => "Dentro do arquivo AAF",
+        "Inside the OMF file" => "Dentro do arquivo OMF",
         "Not carried over, or only approximately:" => "Não exportado, ou apenas aproximadamente:",
         "Selected tracks only" => "Somente as faixas selecionadas",
         "Separate WAV files" => "Arquivos WAV separados",
-        "Export AAF" => "Exportar AAF",
-        "Mixer settings, plugins and automation are not exported. OMF export is not available yet." => {
-            "Ajustes do mixer, plugins e automação não são exportados. A exportação OMF ainda não está disponível."
+        "Export AAF/OMF" => "Exportar AAF/OMF",
+        "Mixer settings, plugins and automation are not exported. OMF files hold no markers." => {
+            "Ajustes do mixer, plugins e automação não são exportados. Arquivos OMF não guardam marcadores."
         }
         "Bounces the edit selection, or the whole session when nothing is selected." => {
             "Renderiza a seleção de edição ou a sessão inteira quando nada está selecionado."
