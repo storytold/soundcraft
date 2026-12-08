@@ -77,6 +77,9 @@ pub struct StreamedAudio {
     next_hint: AtomicUsize,
     cues: [AtomicU64; CUES],
     next_cue: AtomicUsize,
+    /// Held by a test to keep the worker off this stream; the worker holds it while it prefetches.
+    #[cfg(test)]
+    gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
     overview: Vec<Vec<(f32, f32)>>,
@@ -454,6 +457,8 @@ fn worker_step() {
         let live: Vec<Arc<StreamedAudio>> =
             STREAMS.read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(w, _)| w.strong_count() > 0).map(|(_, s)| Arc::clone(s)).collect();
         for st in &live {
+            #[cfg(test)]
+            let Ok(_gate) = st.gate.try_lock() else { continue };
             st.prefetch();
         }
         drop(live);
@@ -523,6 +528,8 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         next_hint: AtomicUsize::new(0),
         cues: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_cue: AtomicUsize::new(0),
+        #[cfg(test)]
+        gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         overview,
@@ -835,13 +842,13 @@ mod tests {
         while lock(&st.cache).find(block).is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(worker_period);
         }
+        // From here the worker stays off this stream, so it cannot hold the cache while the audio
+        // thread reads it, nor refill what the test clears.
+        let _paused = lock(&st.gate);
         assert_eq!(live(disk.clone()), want, "the reader thread fetched what the audio thread asked for");
         lock(&st.cache).blocks.clear();
         cue_streams(&disk, at);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while lock(&st.cache).find(block).is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(worker_period);
-        }
+        assert!(lock(&st.cache).find(block).is_some(), "the cue read the block before it returned");
         assert_eq!(live(disk), want, "a cue fetches blocks before playback asks");
         assert!(st.cached_bytes() <= bound(&st));
     }
