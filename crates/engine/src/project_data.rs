@@ -68,11 +68,21 @@ impl ProjectData {
     }
 
     pub(crate) fn check_size(&self) -> Result<()> {
-        let size = serde_json::to_vec(&(&self.extensions, &self.muz)).map_err(error)?.len();
-        if size > MAX_BYTES {
-            return Err(error("more than 32 MiB of retained data"));
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len())
+                    .filter(|n| *n <= MAX_BYTES)
+                    .ok_or_else(|| std::io::Error::other("more than 32 MiB of retained data"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        Ok(())
+        serde_json::to_writer(Counter(0), &(&self.extensions, &self.muz)).map_err(error)
     }
 
     pub(crate) fn write(&self, session: &Session) -> Result<String> {
@@ -106,6 +116,20 @@ impl ProjectData {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oversized_escaped_metadata_cannot_replace_a_saved_extension_or_dirty_the_session() {
+        let mut engine = crate::Engine::default();
+        let original = json!({"draft":"Keep this draft"});
+        engine.set_project_extension("wingman", original.clone()).unwrap();
+        engine.mark_clean();
+        let revision = engine.autosave_revision();
+        let escaped = Value::String("\0".repeat(MAX_BYTES / 4));
+        assert!(engine.set_project_extension("wingman", escaped).is_err());
+        assert_eq!(engine.project_extension("wingman"), Some(&original));
+        assert_eq!(engine.autosave_revision(), revision);
+        assert!(!engine.is_dirty() && !engine.can_undo());
+    }
 
     #[test]
     fn an_unaware_session_writer_keeps_authored_source_and_opaque_extensions() {
