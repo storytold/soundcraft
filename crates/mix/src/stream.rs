@@ -386,15 +386,6 @@ pub fn streamed(audio: &SourceAudio) -> Option<Arc<StreamedAudio>> {
     find(&STREAMS.read().unwrap_or_else(PoisonError::into_inner), audio)
 }
 
-fn with_streamed<R>(audio: &SourceAudio, f: impl FnOnce(&StreamedAudio) -> R) -> Option<R> {
-    if !is_stub(audio) {
-        return None;
-    }
-    let streams = if crate::on_audio_thread() { STREAMS.try_read().ok()? } else { STREAMS.read().unwrap_or_else(PoisonError::into_inner) };
-    let st = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), audio) && w.strong_count() > 0).map(|(_, s)| s)?;
-    Some(f(st))
-}
-
 /// Frames per channel of `audio`, streamed or in memory.
 pub fn source_frames(audio: &SourceAudio) -> usize {
     match streamed(audio) {
@@ -526,16 +517,44 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     Ok(Some(stub))
 }
 
+/// Samples the audio thread played as silence because the stream registry was being changed (a
+/// file registered or released) when it looked a streamed source up. The stream itself cannot be
+/// reached then, so these misses are counted here instead of on it.
+static REGISTRY_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Samples played as silence while the stream registry was busy; see [`StreamedAudio::misses`]
+/// for the samples each stream missed.
+pub fn registry_misses() -> u64 {
+    REGISTRY_MISSES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64) -> bool {
-    with_streamed(audio, |st| {
-        let live = crate::on_audio_thread();
-        if live {
-            st.hint(u64::try_from(first).unwrap_or(0));
-        }
-        let mut r = st.reader(live);
-        each(&mut |ch, x| r.at(ch, x));
-    })
-    .is_some()
+    if !is_stub(audio) {
+        return false;
+    }
+    let live = crate::on_audio_thread();
+    let streams = if live {
+        let Ok(streams) = STREAMS.try_read() else {
+            // The audio thread never waits for the lock: the span plays as silence, counted.
+            each(&mut |_, _| {
+                REGISTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+                0.0
+            });
+            return true;
+        };
+        streams
+    } else {
+        STREAMS.read().unwrap_or_else(PoisonError::into_inner)
+    };
+    let Some(st) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), audio) && w.strong_count() > 0).map(|(_, s)| s) else {
+        return false;
+    };
+    if live {
+        st.hint(u64::try_from(first).unwrap_or(0));
+    }
+    let mut r = st.reader(live);
+    each(&mut |ch, x| r.at(ch, x));
+    true
 }
 
 #[cfg(test)]
@@ -713,6 +732,29 @@ mod tests {
         TEST_NO_WORKER.with(|c| c.set(false));
         assert!(none.unwrap().is_none(), "no stub is published without a worker");
         assert!(open_streamed(&path, 48_000, 0).unwrap().is_some(), "a later open streams again");
+    }
+
+    /// While the stream registry is being changed, the audio thread does not wait for it: a
+    /// streamed clip plays silence for that span, and every sample of it is counted as a miss.
+    #[test]
+    fn a_busy_registry_plays_silence_that_is_counted() {
+        let dir = Scratch::new("busy");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (disk, t) = session(Arc::clone(&stub));
+        let range = Range::new(100, 100 + 512);
+        let before = registry_misses();
+        let out = {
+            let _busy = STREAMS.write().unwrap_or_else(PoisonError::into_inner);
+            std::thread::spawn(move || {
+                crate::mark_audio_thread();
+                render_clips(&disk, t, range)
+            })
+            .join()
+            .unwrap()
+        };
+        assert!(out.iter().flatten().all(|&v| v == 0.0));
+        assert!(registry_misses() >= before + 512, "each silent sample of the clip is counted");
     }
 
     #[test]
