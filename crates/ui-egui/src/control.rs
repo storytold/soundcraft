@@ -11,6 +11,12 @@
 //! - `ui.key {key, cmd?, shift?, alt?, ctrl?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}`
 //! - `app.quit`
+//! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
+//!
+//! An agent's request (through the ArtCraft Launcher's switch, `crate::agents`) runs inside its
+//! agent folders: every file its commands read or write goes through the engine's folder checks
+//! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
+//! has applied it. A screenshot path is checked before the capture, which writes it later.
 //!
 //! Scripted-input methods reply only after a UI pass applied their events, and later requests wait
 //! behind that gesture. The connection's one-request-at-a-time reply order therefore also orders an
@@ -20,6 +26,8 @@ use crate::SoundApp;
 use crate::capture::CaptureSlot;
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
+use soundcraft_engine::file_access::{self, AutomationRoots};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use web_time::Instant;
 
@@ -27,13 +35,64 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
+    /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
+    /// do. `None` for the person's own channel (`--control`).
+    pub agent: Option<Arc<AgentScope>>,
 }
+
+/// What an agent's requests may do in the open window: the files they, and the input they queue
+/// while it is applied, read and write stay inside `roots` (the agent folders, checked as a
+/// headless agent session checks them).
+pub struct AgentScope {
+    pub roots: Arc<AutomationRoots>,
+    /// The `agent_folders` answer: the folders the requests may use.
+    pub folders: Value,
+}
+
+/// The control method `soundcraft-cli mcp`'s `agent_folders` tool calls.
+pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
+
+/// The UI commands an agent's request may not run: the agent settings choose the agent folders.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
     }
+
+    /// An agent's request answered on `reply`, which may do what `scope` allows.
+    pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
+        ControlRequest { method, params, reply, agent: Some(scope) }
+    }
+}
+
+/// The `agent_folders` answer on the person's own channel (`--control`), which isn't confined.
+fn unrestricted_folders() -> Value {
+    json!({
+        "read_folder": null,
+        "write_folder": null,
+        "unrestricted": true,
+        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+    })
+}
+
+/// An agent's request that names a file to write or a command it may not run: `Err` says why.
+/// `ui.screenshot` writes its file after the frame, outside the request, so its path is checked
+/// here; the other methods' files go through the engine's checks while the request runs.
+fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), String> {
+    let command = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str);
+    if matches!(method, "engine.execute" | "command" | "ui.menu.invoke")
+        && let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(id))
+    {
+        return Err(format!("`{id}` changes what agents may do; only the person can change it, in Preferences › AI Agents"));
+    }
+    if method == "ui.screenshot"
+        && let Some(path) = p.get("path").and_then(Value::as_str)
+    {
+        scope.roots.check(path, file_access::Access::Write)?;
+    }
+    Ok(())
 }
 
 /// One admitted `ui.screenshot` request. The app owns the strong completion slot; the callback the
@@ -334,7 +393,11 @@ pub(crate) fn synthetic_delivered(app: &mut SoundApp, delivered: usize) {
 pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.clock_now();
     if app.injected_acks.iter().any(|ack| now >= ack.deadline) {
-        WindowHost::of(ctx).withdraw_injected(egui::ViewportId::ROOT);
+        // A timed-out request is abandoned, not retargeted: `withdraw_injected` keeps keys and text
+        // queued for the current focus. `end_injection` drops everything still queued or in flight
+        // and queues the release of any key, button or modifier a delivered press still holds, so a
+        // tap cut between its press and release does not leave the key down.
+        WindowHost::of(ctx).end_injection();
         for mut ack in std::mem::take(&mut app.injected_acks) {
             if let Some(tx) = ack.reply.take() {
                 let _ = tx.send(err("synthetic input was not delivered"));
@@ -393,7 +456,12 @@ fn err(e: impl std::fmt::Display) -> Value {
 /// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
 /// requests observe its result. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(rx) = app.control_rx.take() else { return };
+    // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(agents) = app.agents.as_mut() {
+        agents.sync(&WindowHost::of(ctx));
+    }
+    let rx = app.control_rx.take();
     let mut n = 0;
     loop {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
@@ -401,26 +469,53 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         if gesture_pending(app) {
             break;
         }
-        let Ok(req) = rx.try_recv() else { break };
+        let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            Some(req) => req,
+            None => match next_agent_request(app) {
+                Some(req) => req,
+                None => break,
+            },
+        };
         n += 1;
-        // A handler that panics must not take the receiver with it: the UI pass catches the panic
-        // one level up, and a dead control channel afterwards would be a second failure.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, &req))) {
-            Ok(Some(v)) => {
-                let _ = req.reply.send(v);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = req.reply.send(err("control request failed"));
-            }
-        }
+        run_request(app, ctx, &req);
         if n > 64 {
             break;
         }
     }
-    app.control_rx = Some(rx);
+    app.control_rx = rx;
     if n > 0 {
         ctx.request_repaint();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_agent_request(app: &mut SoundApp) -> Option<ControlRequest> {
+    app.agents.as_mut()?.next_request()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
+    None
+}
+
+/// Run one request and send its reply, unless it replies later. An agent's request runs inside its
+/// agent folders, and input it queues keeps them until a UI pass has applied it.
+pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
+    let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    // A handler that panics must not take the receiver with it: the UI pass catches the panic
+    // one level up, and a dead control channel afterwards would be a second failure.
+    let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    if roots.is_some() && gesture_pending(app) {
+        app.agent_input_roots = roots;
+    }
+    match outcome {
+        Ok(Some(v)) => {
+            let _ = req.reply.send(v);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            let _ = req.reply.send(err("control request failed"));
+        }
     }
 }
 
@@ -470,6 +565,14 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
 /// Dispatch one control method to commands, inspection, menus or queued scripted input. Methods that need a UI pass
 /// return `None` and reply later; everything else returns the reply for [`drain`] to send.
 fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Option<Value> {
+    if req.method == AGENT_FOLDERS_METHOD {
+        return Some(ok(req.agent.as_ref().map_or_else(unrestricted_folders, |scope| scope.folders.clone())));
+    }
+    if let Some(scope) = &req.agent
+        && let Err(e) = agent_refuses(&req.method, &req.params, scope)
+    {
+        return Some(err(e));
+    }
     let p = &req.params;
     let f = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let pos = egui::pos2(f("x"), f("y"));

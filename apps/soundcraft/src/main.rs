@@ -187,6 +187,45 @@ fn services() -> Services {
     }
 }
 
+/// The window's agents link: the ArtCraft Launcher's switch, the agent settings saved in the
+/// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
+/// in. With `--control` the launch options manage the control channel for the whole run instead.
+fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
+    use soundcraft_automation::agents as cli;
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(cli::LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
+    let scope_dir = dir.clone();
+    let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, settings, save, scope);
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`soundcraft-cli mcp`), nothing writable in the settings folder `settings`.
+fn agent_scope(
+    folders: &craft_control::agents::AgentFolders,
+    settings: Option<&std::path::Path>,
+) -> Result<soundcraft_ui_egui::control::AgentScope, soundcraft_engine::file_access::RootError> {
+    let roots = soundcraft_automation::agents::roots_for(folders, settings)?;
+    Ok(soundcraft_ui_egui::control::AgentScope { folders: soundcraft_automation::agents::folders_answer(Some(&roots)), roots })
+}
+
 /// The window, Dock, taskbar and Alt-Tab icon. macOS gets Apple's icon grid (transparent margin);
 /// elsewhere the full tile. Regenerate with `packaging/icons.sh`.
 fn app_icon() -> Option<egui::IconData> {
@@ -397,6 +436,12 @@ fn main() -> eframe::Result {
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
+            }
+            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
+            // names SoundCraft, the window serves agents and publishes where. Not in a Nightly
+            // session, which the launcher doesn't list, nor in a run without preferences.
+            if !launch_profile::current().is_nightly() && env.prefs_enabled() {
+                app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
             }
             if previous_nightly_unclean || session_health_warning {
                 app.ui.status = if previous_nightly_unclean {
