@@ -913,6 +913,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     keep = true;
                 }
                 Ok(_) => {}
+                Err(e) if cmd == "file.export_aaf" || cmd == "file.export_omf" => {
+                    // Keep the form and its choices, and say there why it failed.
+                    if let Dialog::AafExport(form) = &mut d {
+                        form.error = Some(e.clone());
+                        keep = true;
+                    }
+                    app.ui.status = e;
+                }
                 Err(e) => app.ui.status = e,
             }
         }

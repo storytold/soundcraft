@@ -1,12 +1,13 @@
 //! Write the session as AAF or OMF: the interchange crate maps it, this module encodes the audio,
 //! either into the file or as WAV files beside it, and calls craft-aaf's writer.
 
-use super::{ClipNames, create_clip_file, make_dir, remove_created, sanitize_name, write_file};
+use super::{ClipNames, create_clip_file, make_dir, remove_created, sanitize_name, write_file, write_new_file, written_path};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_interchange::aaf_export::{Export, Format, Media, build, write};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The most audio an AAF or OMF holds inside itself: it is assembled in memory.
@@ -34,17 +35,24 @@ fn bits_param(session: &Session, p: &Value, notes: &mut Vec<String>) -> Result<u
     }
 }
 
-fn samples<'a>(session: &'a Session, media: &'a Media) -> Result<&'a [f32]> {
+fn samples<'a>(session: &'a Session, media: &Media) -> Result<Cow<'a, [f32]>> {
+    let gone = || bad("the audio to export is no longer loaded");
     match media {
-        Media::Rendered(samples) => Ok(samples),
-        Media::Pool { source, channel } => {
-            session.pool.get(*source).and_then(|a| a.channel(*channel)).ok_or_else(|| bad("the audio to export is no longer loaded"))
-        }
+        Media::Stretched { .. } => media.render(session).map(Cow::Owned).ok_or_else(gone),
+        Media::Pool { source, channel } => session.pool.get(*source).and_then(|a| a.channel(*channel)).map(Cow::Borrowed).ok_or_else(gone),
+    }
+}
+
+/// Frames of one media item, known without rendering it.
+fn frames(session: &Session, media: &Media) -> usize {
+    match media {
+        Media::Stretched { frames, .. } => *frames,
+        Media::Pool { source, channel } => session.pool.get(*source).and_then(|a| a.channel(*channel)).map_or(0, <[f32]>::len),
     }
 }
 
 fn wav(session: &Session, media: &Media, bits: u16) -> Result<Vec<u8>> {
-    let buffer = AudioBuffer { sample_rate: session.sample_rate.hz(), channels: vec![samples(session, media)?.to_vec()] };
+    let buffer = AudioBuffer { sample_rate: session.sample_rate.hz(), channels: vec![samples(session, media)?.into_owned()] };
     // No dither: audio already at this depth keeps its bits.
     let options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(if bits == 16 { BitDepth::Int16 } else { BitDepth::Int24 });
     craft_audio::encode(&buffer, &options).map_err(|e| bad(e.to_string()))
@@ -79,7 +87,7 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
         },
     };
     let session = e.session();
-    let mut export = build(session, only, format);
+    let mut export = build(session, only, format).map_err(bad)?;
     if export.clips == 0 && export.markers == 0 {
         return Err(bad("nothing to export: no audio clips or markers on the chosen tracks"));
     }
@@ -87,22 +95,24 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
     for source in &mut export.document.sources {
         source.bits = bits;
     }
-    let mut clipped = false;
-    let mut total = 0u64;
-    for media in &export.media {
-        let audio = samples(session, media)?;
-        clipped |= audio.iter().any(|x| x.abs() > 1.0);
-        total = total.saturating_add((audio.len() as u64).saturating_mul(u64::from(bits / 8)));
-    }
+    // Sized before anything is rendered: stretched clips are rendered one at a time below.
+    let total = export.media.iter().fold(0u64, |sum, m| sum.saturating_add((frames(session, m) as u64).saturating_mul(u64::from(bits / 8))));
     if embedded && total > MAX_EMBEDDED_BYTES {
         return Err(bad(format!("too much audio to embed in one {}: export with audio files instead", format.name())));
+    }
+    let mut clipped = false;
+    for media in &export.media {
+        clipped |= samples(session, media)?.iter().any(|x| x.abs() > 1.0);
     }
     if clipped {
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
 
     let mut written: Vec<PathBuf> = Vec::new();
-    let result = write_all(session, path, format, bits, embedded, &mut export, &mut written);
+    let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    // Without `replace`, a file that appeared while the audio was written is left alone.
+    let result = write_all(session, path, format, bits, embedded, &mut export, &mut written)
+        .and_then(|(bytes, changed)| if replace { write_file(path, &bytes) } else { write_new_file(path, &bytes) }.map(|()| (bytes.len(), changed)));
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
@@ -125,6 +135,7 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
     }))
 }
 
+/// Writes the audio (embedded or as files) and serialises the document; the caller commits the bytes.
 fn write_all(
     session: &Session,
     path: &str,
@@ -133,14 +144,15 @@ fn write_all(
     embedded: bool,
     export: &mut Export,
     written: &mut Vec<PathBuf>,
-) -> Result<(usize, Vec<String>)> {
+) -> Result<(Vec<u8>, Vec<String>)> {
     if embedded {
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
             let file = wav(session, media, bits)?;
             source.embedded = Some(pcm(&file).ok_or_else(|| bad("could not encode the audio"))?.to_vec());
         }
     } else if !export.media.is_empty() {
-        let target = Path::new(path);
+        // `write_file` follows a link to the exported file, so the audio goes beside the file it points to.
+        let target = written_path(path)?;
         let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Export");
         let folder = format!("{stem} Audio Files");
         let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder).to_string_lossy().into_owned();
@@ -157,6 +169,5 @@ fn write_all(
         }
     }
     let (bytes, changed) = write(&export.document, format, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
-    write_file(path, &bytes)?;
-    Ok((bytes.len(), changed))
+    Ok((bytes, changed))
 }

@@ -670,6 +670,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "No object tracks. Use the Object view in the Mix window to route tracks as objects." => "没有对象轨道。请在混音窗口的对象视图中将轨道路由为对象。",
         "No parameters." => "没有参数。",
         "No track is record-enabled: click the R button on the track to record." => "没有启用录音的轨道：单击轨道上的 R 按钮即可录音。",
+        "No tracks are selected." => "未选择任何轨道。",
         "Non-destructive, applied at playback to the selected MIDI tracks." => "非破坏性处理，在播放时应用于所选 MIDI 轨道。",
         "None" => "无",
         "Normalize" => "标准化",

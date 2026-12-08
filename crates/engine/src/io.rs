@@ -1017,6 +1017,39 @@ pub fn set_deliver(h: DeliverHook) {
 
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
+/// The file [`write_file`] writes for `path`: an existing symlink is followed, and a dangling
+/// link is refused even without automation roots.
+pub(crate) fn written_path(path: &str) -> Result<PathBuf> {
+    let named = Path::new(path);
+    match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}"))),
+        Ok(_) => Ok(named.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(named.to_path_buf()),
+        Err(err) => Err(EngineError::Io(format!("{path}: {err}"))),
+    }
+}
+
+/// Writes `bytes` to `path` only while nothing is there, so a file that appeared after the
+/// caller checked is never replaced. The browser has no files to protect: it delivers a download.
+pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{path}: {err}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(err)?;
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err(error));
+    }
+    Ok(())
+}
+
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         let deliver = DELIVER.get().ok_or_else(|| EngineError::Io("saving files is not available in this build".into()))?;
@@ -1024,14 +1057,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return deliver(name, bytes).map_err(EngineError::Io);
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    // Follow existing symlinks, and refuse dangling links even without automation roots.
-    let named = Path::new(path);
-    let path = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
-        Ok(_) => named.to_path_buf(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => named.to_path_buf(),
-        Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
-    };
+    let path = written_path(path)?;
     crate::file_access::check_write(&path).map_err(EngineError::Io)?;
     let metadata = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => Some(m),
