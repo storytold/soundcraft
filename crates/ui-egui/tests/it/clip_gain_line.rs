@@ -216,3 +216,17 @@ fn a_command_drag_with_the_selector_leaves_breakpoints_alone() {
     k.drag(p, &[vec2(0.0, -3.0), vec2(0.0, -6.0), vec2(0.0, -30.0)], Modifiers::COMMAND);
     assert!((level(&k.app, k.clip.id, rel) - before).abs() < 1e-3, "the Selector's Command-drag moved a breakpoint");
 }
+
+#[test]
+fn a_command_click_on_a_smart_tool_trim_edge_adds_no_breakpoint() {
+    let mut k = kick();
+    k.app.run("edit.tool", json!({"tool": "smart"})).unwrap();
+    let start = k.x_at(k.clip.start);
+    assert!(start > k.tl.min.x + 6.0, "the clip's start edge is on screen");
+    // Below the fade corner, so only the trim edge is under the pointer.
+    let y = k.lane.center().y + k.lane.height() * 0.25;
+    click(&k.ctx, &mut k.app, pos2(start + 2.0, y), Modifiers::COMMAND);
+    assert_eq!(breakpoints(&k.app, k.clip.id), 0, "the trim edge kept the click");
+    click(&k.ctx, &mut k.app, pos2(start + 30.0, y), Modifiers::COMMAND);
+    assert!(breakpoints(&k.app, k.clip.id) > 0, "inside the clip, away from the edge, Ctrl/Cmd-click adds a breakpoint");
+}

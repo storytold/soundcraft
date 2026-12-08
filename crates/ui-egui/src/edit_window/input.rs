@@ -256,12 +256,10 @@ fn fade_corner_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<bool> {
 }
 
 /// What the press grabs on the clip gain line, unless a fade handle, a Smart-tool trim edge or the clip gain
-/// icon wins it. Breakpoints answer the tools that grab automation breakpoints; the line answers Smart and Grabber.
+/// icon wins it (`blocked` covers the last two). Breakpoints answer the tools that grab automation breakpoints;
+/// the line answers Smart and Grabber.
 fn gain_hit_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>, blocked: bool, command: bool) -> Option<GainHit> {
     if blocked || hits.fade_handle.is_some() || hits.curve_handle.is_some() {
-        return None;
-    }
-    if inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(inp, c).is_some()) {
         return None;
     }
     let gl = GainLane { s: inp.s, track: inp.track, tl: inp.tl, lane: inp.lane };
@@ -462,7 +460,9 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         let c = clip_at(track, sample_at(&s, tl, q.x).max(0)).filter(|_| inp.auto_view.is_none())?;
         clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
-    let gain_blocked = fade_corner.is_some() || gain_icon_at(origin).is_some();
+    // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
+    let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
+    let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
     if resp.hovered() {

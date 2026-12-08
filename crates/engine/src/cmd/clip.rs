@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("clip.gain", "Clip Gain", [], None, "{clips?, db | delta_db}", has_selection, gain),
         cmd!(
             "clip.gain_point",
-            "Add Clip Gain Breakpoint",
+            "Set Clip Gain Breakpoint",
             [],
             None,
             "{clip?, at, db, from?, anchor?: true}: at is a session position inside the clip; db is the gain line's level there (the clip gain plus the point), -144..+36; from moves the point at that position to `at` instead of adding one; on a flat line, anchor first puts points at the clip's start and end at its level, so the new point shapes only its part of the clip",
@@ -435,9 +435,17 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let db = (db as f32).clamp(-144.0, 36.0);
     let from = position_param(e, CMD, p, "from")?;
     let anchor = p.get("anchor").and_then(Value::as_bool).unwrap_or(true);
-    let ids = audio_clips_at(e, p, at);
+    let mut ids = audio_clips_at(e, p, at);
     if ids.is_empty() {
         return Err(bad(CMD, "no audio clip at `at`"));
+    }
+    if let Some(from) = from {
+        // A move needs a point to move: without one the clip would get a lone point, which sets the whole clip's level.
+        let s = e.session();
+        ids.retain(|id| s.find_clip(*id).is_some_and(|(_, c)| c.gain_env.iter().any(|&(o, _)| o == from.saturating_sub(c.start))));
+        if ids.is_empty() {
+            return Err(bad(CMD, "no clip gain breakpoint at `from`"));
+        }
     }
     let s = e.session_mut();
     for id in &ids {
@@ -648,7 +656,7 @@ mod tests {
         assert!(line_db(&e, a, 5_000) < line_db(&e, a, 2_500), "the line dips toward the point");
         assert!(line_db(&e, a, 2_500) < start);
         assert!((line_db(&e, a, 0) - start).abs() < 1e-4 && (line_db(&e, a, 10_000) - end).abs() < 1e-4, "the clip's ends keep their level");
-        assert_eq!(e.undo_label(), Some("Add Clip Gain Breakpoint"));
+        assert_eq!(e.undo_label(), Some("Set Clip Gain Breakpoint"));
         assert!(e.undo());
         assert!(points(&e, a).is_empty());
     }
@@ -680,6 +688,18 @@ mod tests {
         assert_eq!(line_db(&e, a, 5_000), line_db(&e, b, 0));
         let off = e.execute("clip.gain_point", &json!({"clip": a.0, "at": 11_000, "db": 0.0}));
         assert!(off.is_err(), "a point outside the clip is refused");
+    }
+
+    #[test]
+    fn moving_a_gain_point_that_is_not_there_is_refused() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let with = points(&e, a);
+        let steps = e.undo_history().len();
+        let moved = e.execute("clip.gain_point", &json!({"clip": a.0, "from": 4_000, "at": 6_000, "db": -30.0}));
+        assert!(moved.is_err(), "no point at `from` to move");
+        assert_eq!(points(&e, a), with, "the line is unchanged");
+        assert_eq!(e.undo_history().len(), steps);
     }
 
     #[test]
