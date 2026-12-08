@@ -811,6 +811,7 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     // One callback is 1024 frames; each event arrived as its callback started.
     assert_eq!((rec[0].at, rec[1].at), (48_000 + 1024, 48_000 + 2048));
     assert_eq!(feed.take_recorded_lost(), 0);
+    assert_eq!((feed.dropped(), feed.unplayed()), (0, 0), "ordinary playing and recording report no loss");
 }
 
 #[test]
@@ -839,6 +840,43 @@ fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
         feed.receive(0, &[0x80, 60, 0]);
         assert!(!heard(&mut st, 60), "{flood}");
     }
+}
+
+#[test]
+fn live_midi_queue_overflow_counts_unplayed_events_without_losing_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_connected(2);
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    heard(&mut st, 1);
+
+    let capacity = callback::MIDI_EVENTS;
+    // Filling the live queue exactly is not a loss.
+    for _ in 0..capacity {
+        feed.receive(0, &[0xB0, 1, 0]);
+    }
+    heard(&mut st, 2);
+    assert_eq!((feed.dropped(), feed.unplayed()), (0, 0));
+    let mut recorded = Vec::new();
+    feed.take_recorded(&mut recorded);
+    assert_eq!(recorded.len(), capacity);
+    recorded.clear();
+
+    // Port 1 fits. Port 0 exceeds the limit, so its earlier pending events also go unplayed.
+    let mut sent = vec![(1, [0x90, 72, 100])];
+    sent.extend((0..capacity - 1).map(|_| (0, [0xB0, 1, 0])));
+    sent.extend([(0, [0x80, 64, 0]), (0, [0xB0, 64, 0])]);
+    for &(port, msg) in &sent {
+        feed.receive(port, &msg);
+    }
+    heard(&mut st, 2);
+
+    assert_eq!(feed.dropped(), 0, "all events reached the audio callback");
+    assert_eq!(feed.unplayed(), (sent.len() - 1) as u64, "only port 0's events went unplayed");
+    feed.take_recorded(&mut recorded);
+    let take: Vec<_> = recorded.iter().map(|e| (e.port, [e.status, e.data1, e.data2])).collect();
+    assert_eq!(take, sent, "the take keeps all events in arrival order and has no loss mark");
 }
 
 #[test]
@@ -894,6 +932,7 @@ fn lost_midi_input_is_written_into_the_take() {
     assert!(lost[0].at >= rec[0].at, "the held note ends at or after its start");
     assert!(!rec.iter().any(|e| e.status == 0x80), "its note-off was among the dropped events");
     assert!(feed.dropped() > 0);
+    assert_eq!(feed.unplayed(), 0, "device-queue losses are reported separately");
 }
 
 #[test]

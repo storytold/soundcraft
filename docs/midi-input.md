@@ -94,9 +94,11 @@ If that happens during a record pass, the status line says the take is incomplet
 that were held end at that point in the clip. The status line also says so when the audio engine
 did not answer at the end of the pass (an audio device that stopped): the last notes played may
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
-shows how many messages were dropped.
+shows input queue drops and live playback queue drops separately. Live playback overflow
+does not remove events from the recorded take.
 
 ## For agents
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
-and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+and `midi_events_dropped` for input queue drops. `midi_events_unplayed` counts live playback
+overflow losses, including pending events discarded on an affected port. See [control-protocol.md](control-protocol.md).

@@ -492,6 +492,7 @@ impl AudioState {
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = if record { input_lost } else { 0 };
         let mut unplayed = 0u64;
+        let mut rejected = 0;
         while let Some((stamp, e)) = feed.next() {
             let age = frames(stamp);
             let take_age = take_frames(stamp);
@@ -558,6 +559,7 @@ impl AudioState {
                 // More than one callback holds: this event is not played (it is recorded), and
                 // its port lets go of its notes.
                 unplayed |= midi_port_bit(e.port);
+                rejected += 1;
             }
         }
         if record {
@@ -575,7 +577,13 @@ impl AudioState {
         for bit in (0..64u8).filter(|b| input_lost & (1u64 << b) != 0) {
             flag_seen(&mut self.midi_flag_seen, 1u64 << bit, lost_time.get(usize::from(bit)).copied().unwrap_or(i64::MIN));
         }
-        self.midi_lost(unplayed);
+        if unplayed != 0 {
+            let pending = self.midi_pending.len();
+            self.midi_lost(unplayed);
+            if let Some(feed) = &self.midi {
+                feed.count_unplayed(rejected + (pending - self.midi_pending.len()));
+            }
+        }
     }
 
     /// Nothing plays live MIDI: let the queued events go, so that they do not sound late. Their
