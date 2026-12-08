@@ -914,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 Ok(_) => {}
                 Err(e) if cmd == "file.export_aaf" || cmd == "file.export_omf" => {
+                    let e = crate::localization::error_text(&e);
                     // Keep the form and its choices, and say there why it failed.
                     if let Dialog::AafExport(form) = &mut d {
                         form.error = Some(e.clone());

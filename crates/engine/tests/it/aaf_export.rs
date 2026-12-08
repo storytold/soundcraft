@@ -137,9 +137,12 @@ fn clips_keep_their_places_through_fades_crossfades_and_gaps() {
 fn stereo_becomes_two_mono_tracks_each_with_its_own_audio() {
     let dir = scratch("stereo");
     let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 10)]);
-    let (_, document) = export(&mut e, &dir.join("s.aaf"), json!({"audio": "embedded"}));
+    let (reply, document) = export(&mut e, &dir.join("s.aaf"), json!({"audio": "embedded"}));
     let tracks = &document.compositions[0].tracks;
     assert_eq!(tracks.len(), 2);
+    // The reply counts what the person exported, not the mono tracks it became.
+    assert!(reply["tracks"].as_u64().unwrap() < tracks.len() as u64, "{reply}");
+    assert!(reply["clips"].as_u64().unwrap() < tracks.len() as u64, "{reply}");
     let audio: Vec<&Vec<u8>> = (0..2).map(|t| document.sources[placed(&document, t)[0].3.source].embedded.as_ref().unwrap()).collect();
     // 24-bit mono, the whole file so the clip keeps its handles.
     assert_eq!(audio[0].len(), FRAMES * 3);
@@ -179,6 +182,9 @@ fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
     assert!(refused.is_err(), "an existing AAF is not replaced unasked: {refused:?}");
     let (second, _) = export(&mut e, &path, json!({"replace": true}));
     assert_ne!(first["audio_files"], second["audio_files"]);
+    // The earlier export's audio is kept, and the reply says so.
+    assert!(!notes(&first).contains("already held files"), "{first}");
+    assert!(notes(&second).contains("already held files"), "{second}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -301,5 +307,84 @@ fn what_aaf_cannot_place_or_name_is_refused() {
     let too_far = e.execute("file.export_aaf", &json!({"path": dir.join("f.aaf")}));
     assert!(too_far.is_err(), "{too_far:?}");
     assert!(!dir.join("f.aaf").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inactive_tracks_are_left_out_and_muted_tracks_named() {
+    let dir = scratch("inactive");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let (reply, document) = export(&mut e, &dir.join("a.aaf"), json!({}));
+    let active = document.compositions[0].tracks.len();
+    e.session_mut().tracks[0].mixer.mute = true;
+    let (muted, _) = export(&mut e, &dir.join("m.aaf"), json!({}));
+    assert!(!notes(&reply).contains("Muted tracks"), "{reply}");
+    assert!(notes(&muted).contains("Muted tracks were exported unmuted: Voice"), "{muted}");
+    e.session_mut().tracks[0].inactive = true;
+    e.execute("markers.add", &json!({"name": "Cue", "at": 0})).unwrap();
+    let (reply, document) = export(&mut e, &dir.join("i.aaf"), json!({}));
+    // Not heard in SoundCraft, so not handed on as a live track.
+    assert!(document.compositions[0].tracks.len() < active, "{reply}");
+    assert!(notes(&reply).contains("Inactive tracks were left out: Voice"), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn audio_files_keep_the_recording_time_stamp() {
+    let dir = scratch("bwf");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    // One hour after midnight, 7 samples past a frame.
+    let reference = 3_600 * RATE as u64 + 7;
+    e.session_mut().sources[0].time_reference = reference;
+    let (reply, document) = export(&mut e, &dir.join("t.aaf"), json!({}));
+    let relative = document.sources[placed(&document, 0)[0].3.source].path.clone().unwrap();
+    let info = craft_audio::probe(&std::fs::read(dir.join(relative)).unwrap(), Some("wav")).unwrap();
+    assert_eq!(info.bwf.map(|b| b.time_reference), Some(reference), "{reply}");
+    assert!(notes(&reply).contains("time stamps were rounded"), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn off_frame_starts_are_named() {
+    let dir = scratch("offframe");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    e.execute("markers.add", &json!({"name": "Early", "at": 0})).unwrap();
+    let (on_frame, _) = export(&mut e, &dir.join("a.aaf"), json!({}));
+    // A sample past the frame, and a marker before the timeline start.
+    e.session_mut().timecode_start = 1;
+    e.session_mut().markers[0].start = -100;
+    let (off_frame, _) = export(&mut e, &dir.join("b.aaf"), json!({}));
+    for expected in ["session start was rounded", "Markers before the timeline start were moved to the start: Early"] {
+        assert!(!notes(&on_frame).contains(expected), "{expected}: {on_frame}");
+        assert!(notes(&off_frame).contains(expected), "{expected}: {off_frame}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_stretched_mono_clip_on_a_stereo_track_is_rendered_once() {
+    let dir = scratch("stretch-stereo");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    clips_of(&mut e)[0].stretch = 2.0;
+    e.session_mut().tracks[0].format = ChannelFormat::Stereo;
+    let (reply, document) = export(&mut e, &dir.join("s.aaf"), json!({}));
+    assert_eq!(document.compositions[0].tracks.len(), 2, "{reply}");
+    let sources: Vec<usize> = (0..2).map(|t| placed(&document, t)[0].3.source).collect();
+    // Both sides play the one mono source: one render, one file.
+    assert_eq!(sources[0], sources[1], "{reply}");
+    assert_eq!(reply["audio_files"].as_array().unwrap().len(), 1, "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_export_takes_its_new_audio_folder_away() {
+    let dir = scratch("failed");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    // A folder where the AAF should go: the audio is written, then writing the AAF fails.
+    let path = dir.join("x.aaf");
+    std::fs::create_dir(&path).unwrap();
+    let failed = e.execute("file.export_aaf", &json!({"path": path, "replace": true}));
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(!dir.join("x Audio Files").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

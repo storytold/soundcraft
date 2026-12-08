@@ -7,7 +7,7 @@
 
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, MAX_TIME, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
-use soundcraft_model::{Clip, ClipContent, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
@@ -72,6 +72,8 @@ pub struct Export {
     pub media: Vec<Media>,
     /// What did not carry over, or carried over only approximately.
     pub notes: Vec<String>,
+    /// Session tracks and clips exported. One stereo track is two AAF tracks, and overlapping
+    /// clips add more, so these are not the document's counts.
     pub tracks: usize,
     pub clips: usize,
     pub markers: usize,
@@ -144,7 +146,11 @@ struct Builder<'a> {
     sources: Vec<Source>,
     media: Vec<Media>,
     by_channel: HashMap<(SourceId, usize), usize>,
+    /// Stretched renders by clip and source channel: a mono clip on a stereo track is rendered once.
+    rendered: HashMap<(ClipId, usize), usize>,
     notes: Notes,
+    tracks: usize,
+    clips: usize,
     /// Set when a time reached the writer's limit, where it would be moved.
     too_far: Cell<bool>,
 }
@@ -158,7 +164,23 @@ impl<'a> Builder<'a> {
         ticks
     }
 
-    fn add_source(&mut self, key: String, name: String, frames: usize, media: Media) -> usize {
+    /// The recording's original time stamp (BWF time reference, samples since midnight) as
+    /// timecode frames, or `None` for a file without one.
+    fn start_tc(&mut self, source: SourceId, name: &str) -> Option<i64> {
+        let reference = self.session.sources.iter().find(|s| s.id == source).map_or(0, |s| s.time_reference);
+        if reference == 0 {
+            return None;
+        }
+        let (num, den) = self.session.frame_rate.rational();
+        let scale = i128::from(den.max(1)) * i128::from(self.rate);
+        let units = i128::from(reference) * i128::from(num);
+        if units % scale != 0 {
+            self.notes.add("Original recording time stamps were rounded to the nearest timecode frame in the exported file", name);
+        }
+        i64::try_from((units + scale / 2) / scale).ok()
+    }
+
+    fn add_source(&mut self, key: String, name: String, frames: usize, media: Media, start_tc: Option<i64>) -> usize {
         self.sources.push(Source {
             key,
             name,
@@ -174,7 +196,7 @@ impl<'a> Builder<'a> {
             bits: 24,
             length: self.ticks(i64::try_from(frames).unwrap_or(i64::MAX)),
             offset: Tick::ZERO,
-            start_tc: None,
+            start_tc,
             tc_rate: frame_rate(self.session),
             embedded: None,
             markers: Vec::new(),
@@ -261,20 +283,29 @@ impl<'a> Builder<'a> {
         let channel = channel.checked_rem(count)?;
         let frames = audio.buffer.channels.get(channel)?.len();
         if p.stretched {
-            self.notes.add("Time-stretched clips were rendered into new audio", &p.clip.name);
+            self.notes.add(
+                "Time-stretched clips were rendered into new audio, exactly the clip's length (no handles) and without the original time stamp",
+                &p.clip.name,
+            );
+            if let Some(index) = self.rendered.get(&(p.clip.id, channel)) {
+                return Some((*index, 0));
+            }
             let frames = usize::try_from(p.length).ok()?;
             let media = Media::Stretched { source, channel, offset: p.offset, skip: p.skip, stretch: p.clip.stretch, frames };
             let name = suffixed(&p.clip.name, channel, count);
             let key = format!("rendered:{}:{channel}", p.clip.id.0);
-            return Some((self.add_source(key, name, frames, media), 0));
+            let index = self.add_source(key, name, frames, media, None);
+            self.rendered.insert((p.clip.id, channel), index);
+            return Some((index, 0));
         }
         if let Some(index) = self.by_channel.get(&(source, channel)) {
             return Some((*index, p.offset));
         }
         let name = self.session.sources.iter().find(|s| s.id == source).map_or(p.clip.name.as_str(), |s| s.name.as_str());
         let name = suffixed(name, channel, count);
+        let start_tc = self.start_tc(source, &name);
         // Each channel is its own mono media item.
-        let index = self.add_source(format!("source:{}:{channel}", source.0), name, frames, Media::Pool { source, channel });
+        let index = self.add_source(format!("source:{}:{channel}", source.0), name, frames, Media::Pool { source, channel }, start_tc);
         self.by_channel.insert((source, channel), index);
         Some((index, p.offset))
     }
@@ -359,6 +390,12 @@ impl<'a> Builder<'a> {
                 None => lanes.push(vec![p]),
             }
         }
+        self.tracks += 1;
+        self.clips += lanes.iter().map(Vec::len).sum::<usize>();
+        if track.mixer.mute {
+            // AAF has no track mute; the clips are delivered so the receiving editor can choose.
+            self.notes.add("Muted tracks were exported unmuted", &track.name);
+        }
         if lanes.len() > 1 {
             self.notes.add("Overlapping clips were spread over extra tracks", &track.name);
         }
@@ -400,6 +437,10 @@ impl<'a> Builder<'a> {
             }
             if m.track.is_some() {
                 self.notes.add("Track markers were moved to the timeline", &m.name);
+            }
+            if m.start < 0 {
+                // The AAF timeline starts at zero; a selection keeps its length, so its end moves too.
+                self.notes.add("Markers before the timeline start were moved to the start", &m.name);
             }
             // The shared writer counts markers in timecode frames, not samples.
             let (num, den) = session.frame_rate.rational();
@@ -445,19 +486,23 @@ pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Res
         sources: Vec::new(),
         media: Vec::new(),
         by_channel: HashMap::new(),
+        rendered: HashMap::new(),
         notes: Notes::default(),
+        tracks: 0,
+        clips: 0,
         too_far: Cell::new(false),
     };
     let mut tracks = Vec::new();
     for track in session.tracks.iter().filter(|t| only.is_none_or(|ids| ids.contains(&t.id))) {
         match track.kind {
+            // Inactive tracks are not heard here, and AAF cannot mark a track inactive.
+            TrackKind::Audio if track.inactive => b.notes.add("Inactive tracks were left out", &track.name),
             TrackKind::Audio => b.track(track, &mut tracks),
             TrackKind::Midi | TrackKind::Instrument | TrackKind::Video => b.notes.add("MIDI, instrument and video tracks were left out", &track.name),
             TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
         }
     }
     let markers = b.markers();
-    let clips = tracks.iter().flat_map(|t| &t.items).filter(|i| matches!(i, CItem::Clip(_))).count();
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
     if b.too_far.get() {
@@ -466,7 +511,7 @@ pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Res
     let start = i128::from(session.timecode_start.max(0));
     let scale = i128::from(den.max(1)) * i128::from(b.rate);
     let start_tc = i64::try_from((start * i128::from(num) + scale / 2) / scale).unwrap_or(0);
-    let counts = (tracks.len(), clips, markers.len());
+    let counts = (b.tracks, b.clips, markers.len());
     let composition = Composition {
         name: session.name.clone(),
         aaf_mob_id: None,
@@ -483,6 +528,10 @@ pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Res
     if session.timecode_start < 0 {
         // AAF readers differ on a start before zero; the clips keep their places from sample 0.
         notes.push(format!("The timeline starts before timecode 00:00:00:00; the {} starts at 00:00:00:00", format.name()));
+    } else if (start * i128::from(num)) % scale != 0 {
+        notes.push(
+            "The session start was rounded to the nearest timecode frame, which moves every clip by less than half a frame against picture".into(),
+        );
     }
     notes.extend(b.notes.lines());
     Ok(Export {

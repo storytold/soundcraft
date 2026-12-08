@@ -1,9 +1,11 @@
 //! Write the session as AAF or OMF: the interchange crate maps it, this module encodes the audio,
 //! either into the file or as WAV files beside it, and calls craft-aaf's writer.
 
-use super::{ClipNames, create_clip_file, make_dir, remove_created, sanitize_name, write_file, write_new_file, written_path};
+use super::{
+    ClipNames, create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name, write_file, write_new_file, written_path,
+};
 use crate::{Engine, EngineError, Result};
-use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_interchange::aaf_export::{Export, Format, Media, build, write};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
@@ -54,7 +56,13 @@ fn frames(session: &Session, media: &Media) -> usize {
 fn wav(session: &Session, media: &Media, bits: u16) -> Result<Vec<u8>> {
     let buffer = AudioBuffer { sample_rate: session.sample_rate.hz(), channels: vec![samples(session, media)?.into_owned()] };
     // No dither: audio already at this depth keeps its bits.
-    let options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(if bits == 16 { BitDepth::Int16 } else { BitDepth::Int24 });
+    let mut options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(if bits == 16 { BitDepth::Int16 } else { BitDepth::Int24 });
+    // A pool file keeps its recording's time stamp, which editors use to find alternate takes.
+    if let Media::Pool { source, .. } = media
+        && let Some(reference) = session.sources.iter().find(|s| s.id == *source).map(|s| s.time_reference).filter(|r| *r > 0)
+    {
+        options = options.with_bwf(BwfInfo::default().with_time_reference(reference));
+    }
     craft_audio::encode(&buffer, &options).map_err(|e| bad(e.to_string()))
 }
 
@@ -108,7 +116,7 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
 
-    let mut written: Vec<PathBuf> = Vec::new();
+    let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
     // Without `replace`, a file that appeared while the audio was written is left alone.
     let result = write_all(session, path, format, bits, embedded, &mut export, &mut written)
@@ -116,8 +124,12 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
-            // Leave no half an export behind: these files were all created just now.
-            remove_created(&written);
+            // Leave no half an export behind: these files, and the folder if it is new, were all
+            // created just now.
+            remove_created(&written.files);
+            if let Some(dir) = &written.new_dir {
+                remove_empty_dir(dir);
+            }
             return Err(error);
         }
     };
@@ -127,12 +139,20 @@ pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]
         "bytes": bytes,
         "audio": if embedded { "embedded" } else { "files" },
         "bit_depth": bits,
-        "audio_files": written.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(),
+        "audio_files": written.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(),
         "tracks": export.tracks,
         "clips": export.clips,
         "markers": export.markers,
         "notes": export.notes,
     }))
+}
+
+/// What an export has created so far, for removal if it fails.
+#[derive(Default)]
+struct Written {
+    files: Vec<PathBuf>,
+    /// The audio folder, when this export created it.
+    new_dir: Option<String>,
 }
 
 /// Writes the audio (embedded or as files) and serialises the document; the caller commits the bytes.
@@ -143,7 +163,7 @@ fn write_all(
     bits: u16,
     embedded: bool,
     export: &mut Export,
-    written: &mut Vec<PathBuf>,
+    written: &mut Written,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     if embedded {
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
@@ -156,12 +176,19 @@ fn write_all(
         let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Export");
         let folder = format!("{stem} Audio Files");
         let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder).to_string_lossy().into_owned();
-        make_dir(&dir)?;
+        let (created, occupied) = make_export_dir(&dir)?;
+        if created {
+            written.new_dir = Some(dir.clone());
+        }
+        if occupied {
+            // Never deleted: the files may be what an earlier AAF, or something else, still uses.
+            export.notes.push(format!("“{folder}” already held files; they were kept, and this export's audio was written beside them"));
+        }
         let mut names = ClipNames::default();
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
             let bytes = wav(session, media, bits)?;
             let (mut file, created) = create_clip_file(&dir, &sanitize_name(&source.name), &mut names)?;
-            written.push(created.clone());
+            written.files.push(created.clone());
             std::io::Write::write_all(&mut file, &bytes).map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             // Relative to the exported file, so the two can be moved together.
