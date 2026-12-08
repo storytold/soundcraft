@@ -207,7 +207,14 @@ fn bounce_refuses_formats_it_cannot_write() {
     assert!(std::fs::create_dir_all(&dir).is_ok());
     for name in ["mix.mp3", "mix.ogg", "mix.xyz"] {
         let path = dir.join(name);
-        let err = e.execute("file.bounce_mix", &json!({"path": path.to_string_lossy(), "start": 0, "end": 480})).map(|_| ()).unwrap_err();
+        let result = e.execute("file.bounce_mix", &json!({"path": path.to_string_lossy(), "start": 0, "end": 480}));
+        if name == "mix.mp3" && craft_audio::EncodeFormat::Mp3.is_built() {
+            result.unwrap();
+            let (info, _) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+            assert_eq!(info.codec, craft_audio::CodecId::Mp3);
+            continue;
+        }
+        let err = result.map(|_| ()).unwrap_err();
         assert!(err.to_string().contains("supported: wav"), "{name}: {err}");
         assert!(!path.exists(), "{name} must not be written");
     }

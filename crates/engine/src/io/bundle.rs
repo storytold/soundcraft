@@ -40,6 +40,7 @@ pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
         s.name = stem;
     }
     let (bytes, fresh) = session_bundle(&s)?;
+    let bytes = e.project_data.bundle(bytes, &fresh)?;
     let file = format!("{}.{BUNDLE_EXTENSION}", sanitize_name(&fresh.name));
     write_file(&file, &bytes)?;
     let written = fresh.sources.iter().filter(|x| fresh.pool.get(x.id).is_some()).count();
@@ -59,6 +60,7 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
         (super::session_bytes_text(name, bytes)?, std::collections::HashMap::new())
     };
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let data = Arc::new(crate::project_data::ProjectData::read(&text)?);
     let mut missing = Vec::new();
     // Several sources may share one file (native sessions do): decode each path once and share the result.
     let mut decoded: std::collections::HashMap<String, Option<Arc<SourceAudio>>> = std::collections::HashMap::new();
@@ -91,6 +93,8 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
     missing.extend(s.videos.iter().map(|v| v.path.clone()));
     let stem = Path::new(name).file_stem().and_then(OsStr::to_str).filter(|x| !x.is_empty()).unwrap_or("Untitled").to_string();
     e.replace_session(s);
+    e.project_data = data;
+    e.mark_clean();
     e.path = Some(format!("{}.{BUNDLE_EXTENSION}", sanitize_name(&stem)));
     for m in &missing {
         e.message(format!("missing media: {m}"));
