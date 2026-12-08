@@ -120,20 +120,38 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         }
         return;
     }
+    let mut picked = None;
     for (label, value) in &fixed {
-        if ui.button(label).clicked() {
-            let _ = app.run(cmd, json!({"track": id.0, key: value}));
-            ui.close();
+        if !input && value == "main" {
+            ui.menu_button(crate::localization::text("Output"), |ui| {
+                if ui.button(label).clicked() {
+                    picked = Some(value);
+                }
+            });
+        } else if ui.button(label).clicked() {
+            picked = Some(value);
         }
     }
     ui.separator();
-    ui.strong(crate::localization::text("Bus"));
-    if let Some(bus) = search
-        .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
-        .and_then(|i| busses.get(i))
-    {
-        let _ = app.run(cmd, json!({"track": id.0, key: bus}));
+    let bus_label = crate::localization::text("Bus");
+    let mut bus_rows = |ui: &mut Ui| {
+        if let Some(bus) = search
+            .rows(ui, busses.len(), 420.0, |ui, i, highlighted| busses.get(i).is_some_and(|b| menu_row(ui, highlighted, b)))
+            .and_then(|i| busses.get(i))
+        {
+            picked = Some(bus);
+        }
+    };
+    if input {
+        ui.strong(bus_label);
+        bus_rows(ui);
+    } else if !busses.is_empty() {
+        ui.menu_button(bus_label, bus_rows);
+    }
+    if let Some(value) = picked {
+        let _ = app.run(cmd, json!({"track": id.0, key: value}));
         ui.close();
+        return;
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;

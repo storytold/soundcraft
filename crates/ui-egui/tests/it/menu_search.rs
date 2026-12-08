@@ -170,6 +170,34 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus(&h, "Verb")));
 }
 
+/// Browsing categories keeps the route unchanged until an actual destination is chosen.
+#[test]
+fn output_menu_groups_destinations_without_changing_their_routes() {
+    let mut engine = vox();
+    engine.execute("mix.new_bus", &json!({"name": "Vocal Room"})).unwrap();
+    let bus = engine.session().bus_by_name("Vocal Room").unwrap().id;
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Output for Vox");
+    assert!(h.query_by_label("Vocal Room").is_none());
+    assert!(h.query_by_label(&main).is_none());
+    h.get_by_label("Bus").hover();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    h.get_by_label("Vocal Room").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus));
+
+    open(&mut h, "Output for Vox");
+    h.get_by_label("Output").hover();
+    h.run_steps(3);
+    h.get_by_label(&main).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    assert_eq!(h.state().engine.session().busses.len(), 1);
+}
+
 /// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.
 #[test]
 fn io_menus_search_every_route_not_just_buses() {
