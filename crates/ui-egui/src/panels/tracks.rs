@@ -127,7 +127,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
             // open, right while closed. It is a button named for the action and the folder.
             let bar_x = match folder {
                 Some(open) => {
-                    let arrow = Rect::from_center_size(pos2(x + 21.0, r.center().y), vec2(12.0, 15.0));
+                    // It starts where the dot's click area ends (x + 17), so a click beside the dot never toggles the folder.
+                    let arrow = Rect::from_center_size(pos2(x + 22.0, r.center().y), vec2(10.0, 15.0));
                     let aresp = ui.interact(arrow, ui.scope_id().with(("folder_arrow", id)), Sense::click());
                     let what = crate::localization::text(if open { "Close folder" } else { "Open folder" });
                     aresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, what));
