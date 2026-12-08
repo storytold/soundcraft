@@ -1,4 +1,3 @@
-use super::drag::drag_plan;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::scroll::{FollowFrame, follow_update};
@@ -85,12 +84,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         scroll_to = follow_to;
     }
     // Ghost of a clip move.
-    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture
-        && let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at)
-        && let Some(dest) = &plan.dest
+    if let Some(Gesture::MoveClips(drag)) = &app.gesture
+        && let Some(dest) = &drag.plan.dest
     {
-        for &(t, start, len) in &plan.moving {
-            let d = ops::lands(dest, t);
+        let (plan, delta) = (&drag.plan, drag.delta);
+        for clip in &plan.moving {
+            let (start, len) = (clip.start, clip.length);
+            let d = ops::lands(dest, clip.track);
             let start = plan
                 .groups
                 .iter()
