@@ -31,7 +31,13 @@ fn mix(size: Vec2, count: usize) -> Harness<'static, SoundApp> {
 fn wheel(h: &mut Harness<SoundApp>, at: Pos2, delta: Vec2) {
     h.hover_at(at);
     h.run_steps(2);
-    h.event(Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers: Modifiers::NONE });
+    h.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta,
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
     h.run_steps(25);
 }
 
