@@ -20,20 +20,17 @@ struct Opened {
     preview: Preview,
     token: Value,
     warnings: Vec<String>,
+    /// The file's size and modification time when it was opened, with a handle to check them again.
+    stamp: crate::io::AafStamp,
 }
 
 fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     let (file, path) = crate::io::open_aaf(path, media_dir)?;
-    let meta = file.metadata().map_err(|e| bad(e.to_string()))?;
-    let modified = meta.modified().map_err(|e| bad(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
-    let modified_ns = match modified {
-        Ok(value) => value.as_nanos().to_string(),
-        Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
-    };
+    let stamp = crate::io::AafStamp::new(&file)?;
     let mut report = craft_aaf::Report::default();
     let preview = match Preview::open(file, &Default::default(), &mut report) {
         Ok(reader) => reader,
-        Err(_) if meta.len() <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
+        Err(_) if stamp.bytes <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
         Err(e) => return Err(bad(e.to_string())),
     };
     if !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
@@ -43,7 +40,8 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     // The token carries the checked, canonical path as JSON text, so it must be UTF-8.
     let path =
         path.to_str().ok_or_else(|| bad("The AAF file's location contains characters that are not valid UTF-8; move or rename it and try again"))?;
-    Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
+    let token = json!({"path":path,"bytes":stamp.bytes,"modified_ns":stamp.modified_ns});
+    Ok(Some(Opened { preview, warnings, token, stamp }))
 }
 
 /// Notes what the import approximates on these sound tracks, only when they have it: transitions
@@ -261,13 +259,15 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     }
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
-    let preview = opened.preview;
+    let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {
             let buffer = decode(&preview, index)?;
             incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
         }
-        Ok(())
+        // A save in place during the reads changes the open file's size or modification time;
+        // the caller then discards the staged audio.
+        stamp.check_unchanged()
     });
     Ok((Imported { session, report: Report { warnings: opened.warnings, handles } }, read_audio))
 }

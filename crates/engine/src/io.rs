@@ -1183,6 +1183,43 @@ pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, Pa
     Ok((file, path))
 }
 
+/// An opened AAF's size in bytes and modification time (nanoseconds from the Unix epoch, signed),
+/// as the preview token records them, with a second handle on the same open file (not a new open)
+/// to look at them again after the import has read the file's audio.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AafStamp {
+    file: std::fs::File,
+    pub(crate) bytes: u64,
+    pub(crate) modified_ns: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AafStamp {
+    pub(crate) fn new(file: &std::fs::File) -> Result<Self> {
+        let (bytes, modified_ns) = Self::read(file)?;
+        Ok(Self { file: file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?, bytes, modified_ns })
+    }
+
+    fn read(file: &std::fs::File) -> Result<(u64, String)> {
+        let meta = file.metadata().map_err(|e| EngineError::Io(e.to_string()))?;
+        let modified = meta.modified().map_err(|e| EngineError::Io(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
+        let modified_ns = match modified {
+            Ok(value) => value.as_nanos().to_string(),
+            Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
+        };
+        Ok((meta.len(), modified_ns))
+    }
+
+    /// Refuses when the open file's size or modification time has changed since it was opened,
+    /// as after a save in place while its audio was read. The message does not name the file.
+    pub(crate) fn check_unchanged(&self) -> Result<()> {
+        if Self::read(&self.file)? != (self.bytes, self.modified_ns.clone()) {
+            return Err(EngineError::Io("The AAF file changed while its audio was read; analyze it again".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
 /// are opened; every referenced WAV must be named in that folder (exact name, no search).
 #[cfg(not(target_arch = "wasm32"))]
@@ -1425,6 +1462,32 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    /// An AAF saved in place after the import opened it (more bytes, or the same bytes with a new
+    /// modification time) is seen through the import's own handle and refused without its path.
+    #[test]
+    fn an_aaf_saved_in_place_after_it_was_opened_is_refused() {
+        use std::io::Write as _;
+        let dir = scratch("aaf-saved-in-place");
+        let path = dir.join("generated.aaf");
+        let mut pcm = craft_audio::pcm_wav_header(4, 1, 48_000, 16);
+        pcm.extend_from_slice(&[0, 0, 1, 0]);
+        std::fs::write(&path, &pcm).unwrap();
+        let stamp = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(stamp.bytes, pcm.len() as u64);
+        stamp.check_unchanged().unwrap();
+
+        let mut editor = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        editor.write_all(&[2, 0]).unwrap();
+        let refused = stamp.check_unchanged().unwrap_err().to_string();
+        assert!(!refused.contains("generated") && !refused.contains("aaf-saved-in-place"), "{refused}");
+
+        let resized = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        resized.check_unchanged().unwrap();
+        editor.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), resized.bytes, "only the modification time changed");
+        assert!(resized.check_unchanged().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn export_refuses_hard_links_before_truncating_and_refuses_nonfiles() {
