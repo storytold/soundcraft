@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
 use soundcraft_model::{Clip, ClipContent, ClipId, MarkerKind, Session};
 use soundcraft_time::{Samples, TICKS_PER_QUARTER};
+use std::cell::RefCell;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -64,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Double Length",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them; the clip grows to hold them and the result gives their new indices. past_end counts the notes this leaves starting past the clip's end, where they don't play.",
+            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them; the clip grows to hold them and the result gives their new indices. past_end counts the notes this moves past the clip's end, where they don't play.",
             has_selection,
             |e, p| time_scale(e, p, "event.double_length", 2, 1)
         ),
@@ -296,15 +297,16 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
 /// - With `indices`: only those notes of `clip`, from the earliest of them; the clip only grows,
 ///   to hold them.
 ///
-/// A clip never grows over the next clip on its track. `past_end` counts how many more notes than
-/// before start at or after the clip's end, where they don't play.
+/// A clip never grows over the next clip on its track. `past_end` counts the notes this moves from
+/// before the clip's end to at or after it, where they don't play.
 fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Result<Value> {
     if p.get("indices").is_some() {
         let id = clip_id(p, cmd)?;
-        let before = past_end(e.session(), id);
+        let was = clip_ticks(e.session(), id);
+        let starts = RefCell::new(Vec::new());
         let mut r = note_op(e, p, cmd, |notes| {
             let anchor = notes.iter().map(|n| n.start).min().unwrap_or(0);
-            scale_notes(notes, anchor, num, den);
+            starts.replace(scale_notes(notes, anchor, num, den));
         })?;
         let s = e.session_mut();
         let latest = match s.find_clip(id).map(|(_, c)| &c.content) {
@@ -314,8 +316,11 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
             }
             _ => None,
         };
-        fit_clip(s, id, |len| latest.map_or(len, |end| end.max(len)));
-        r["past_end"] = json!(past_end(s, id).saturating_sub(before));
+        // Only when a note needs it, so rounding the end to a tick can't move it.
+        if let Some(end) = latest.filter(|&end| end > was) {
+            fit_clip(s, id, end, false);
+        }
+        r["past_end"] = json!(silenced(s, id, was, &starts.into_inner()));
         return Ok(r);
     }
     let ids: Vec<ClipId> = clip_ids_param(e, p)
@@ -328,31 +333,34 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
     let s = e.session_mut();
     let (mut notes, mut past) = (0, 0);
     for id in ids {
-        let before = past_end(s, id);
+        let was = clip_ticks(s, id);
+        let mut starts = Vec::new();
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
             let tick = |t: i64| soundcraft_midi::ops::scale_tick(t, 0, num, den).clamp(-MAX_POSITION, MAX_POSITION);
-            scale_notes(&mut sequence.notes, 0, num, den);
+            starts = scale_notes(&mut sequence.notes, 0, num, den);
             sequence.ctrls.iter_mut().for_each(|c| c.tick = tick(c.tick));
             sequence.sysex.iter_mut().for_each(|x| x.tick = tick(x.tick));
             sequence.sort();
             notes += sequence.notes.len();
         }
-        fit_clip(s, id, |len| soundcraft_midi::ops::scale_tick(len, 0, num, den));
-        past += past_end(s, id).saturating_sub(before);
+        fit_clip(s, id, soundcraft_midi::ops::scale_tick(was, 0, num, den), true);
+        past += silenced(s, id, was, &starts);
     }
     Ok(json!({"notes": notes, "past_end": past}))
 }
 
 /// [`soundcraft_midi::ops::scale_time`], keeping positions within ±[`MAX_POSITION`] as other
-/// commands do.
-fn scale_notes(notes: &mut [soundcraft_midi::Note], anchor: i64, num: i64, den: i64) {
+/// commands do. Returns each note's start before and after.
+fn scale_notes(notes: &mut [soundcraft_midi::Note], anchor: i64, num: i64, den: i64) -> Vec<(i64, i64)> {
+    let before: Vec<i64> = notes.iter().map(|n| n.start).collect();
     soundcraft_midi::ops::scale_time(notes, anchor, num, den);
     for n in notes.iter_mut() {
         n.start = n.start.clamp(-MAX_POSITION, MAX_POSITION);
         n.length = n.length.clamp(1, MAX_POSITION);
     }
+    before.into_iter().zip(notes.iter().map(|n| n.start)).collect()
 }
 
 /// The clip's length in ticks, from its start's tick to its end's.
@@ -360,27 +368,31 @@ fn tick_length(s: &Session, c: &Clip) -> i64 {
     s.tempo.samples_to_ticks(c.end(), s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(c.start, s.sample_rate))
 }
 
-/// How many of a MIDI clip's notes start at or after its end, where they don't play.
-fn past_end(s: &Session, id: ClipId) -> usize {
-    match s.find_clip(id) {
-        Some((_, c @ Clip { content: ClipContent::Midi { sequence }, .. })) => {
-            let len = tick_length(s, c);
-            sequence.notes.iter().filter(|n| n.start >= len).count()
-        }
-        _ => 0,
-    }
+/// [`tick_length`] of the clip `id`, or 0 if there is none.
+fn clip_ticks(s: &Session, id: ClipId) -> i64 {
+    s.find_clip(id).map_or(0, |(_, c)| tick_length(s, c))
 }
 
-/// Moves the clip's end to `want(tick length)` ticks after its start. It grows only up to the next
-/// clip on its track; a clip that already reaches past that keeps its end.
-fn fit_clip(s: &mut Session, id: ClipId, want: impl FnOnce(i64) -> i64) {
+/// How many of the scaled notes, whose starts went from `.0` to `.1` in `starts`, started before
+/// the clip's end, `was` ticks in, and now start at or after it, where they don't play. Only these
+/// notes count, so one the clip has grown over can't cancel one this left behind.
+fn silenced(s: &Session, id: ClipId, was: i64, starts: &[(i64, i64)]) -> usize {
+    let len = clip_ticks(s, id);
+    starts.iter().filter(|&&(before, after)| before < was && after >= len).count()
+}
+
+/// Moves the clip's end to `ticks` after its start. It moves earlier only if `shrink`, and later
+/// only up to the next clip on its track: a clip that already reaches past that keeps its end.
+fn fit_clip(s: &mut Session, id: ClipId, ticks: i64, shrink: bool) {
     let Some((t, c)) = s.find_clip(id) else { return };
     let (start, old_end) = (c.start, c.end());
     let base = s.tempo.samples_to_ticks(start, s.sample_rate);
-    let mut end = s.tempo.tick_to_samples(base.saturating_add(want(tick_length(s, c))), s.sample_rate);
+    let mut end = s.tempo.tick_to_samples(base.saturating_add(ticks), s.sample_rate);
     if end > old_end {
         let next = s.track(t).and_then(|tr| tr.clips().iter().filter(|o| o.start > start && o.id != id).map(|o| o.start).min());
         end = end.min(next.unwrap_or(Samples::MAX)).max(old_end);
+    } else if !shrink {
+        return;
     }
     if end != old_end
         && let Some(c) = s.find_clip_mut(id)
@@ -880,5 +892,31 @@ mod tests {
         assert_eq!(scaled[1].start - scaled[0].start, 2 * (before[3].start - before[1].start), "the gap between them doubles");
         assert!(super::tick_length(e.session(), &after) >= scaled[1].end(), "the clip grows to hold the last note");
         assert_eq!(r["past_end"], 0);
+    }
+
+    #[test]
+    fn scaling_selected_notes_that_fit_leaves_a_clip_end_between_ticks_where_it_was() {
+        for nudge in [-1, 1] {
+            let (mut e, id) = one_bar_clip(&[(60, 0, 240), (62, 480, 240)]);
+            let end = clip(&e, id).end() + nudge;
+            e.session_mut().find_clip_mut(id).unwrap().trim_end_to(end);
+            for cmd in ["event.halve_length", "event.double_length"] {
+                e.execute(cmd, &json!({"clip": id.0, "indices": [0, 1]})).unwrap();
+                assert_eq!(clip(&e, id).end(), end, "{cmd} moved the end of a clip {nudge} sample off the bar");
+            }
+        }
+    }
+
+    #[test]
+    fn double_length_with_indices_reports_the_note_it_pushes_past_the_end_while_the_clip_grows_over_another() {
+        // The last note was left past the bar's end; the next clip starts 400 ticks after it.
+        let (mut e, id) = one_bar_clip(&[(60, 1920, 120), (62, 3600, 120), (64, 4000, 120)]);
+        let (track, first) = (e.session().tracks[0].id, clip(&e, id));
+        let s = e.session();
+        let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(first.start, s.sample_rate) + 4240, s.sample_rate);
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": next, "end": next + first.length})).unwrap();
+        let r = e.execute("event.double_length", &json!({"clip": id.0, "indices": [0, 1]})).unwrap();
+        assert!(super::tick_length(e.session(), &clip(&e, id)) > 4000, "the clip grows over the note left past its end");
+        assert_eq!(r["past_end"], 1, "the note pushed past the end is reported: {r}");
     }
 }
