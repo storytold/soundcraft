@@ -38,8 +38,10 @@ fn indices(p: &Value) -> BTreeSet<usize> {
 /// The notes at `p`'s indices, without changing the clip.
 fn chosen(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<Note>> {
     let id = clip_id(p, cmd)?;
-    let Some(ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
-        return Err(bad(cmd, "not a MIDI clip"));
+    let sequence = match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence,
+        Some(_) => return Err(bad(cmd, "not a MIDI clip")),
+        None => return Err(bad(cmd, "no such clip")),
     };
     let notes: Vec<Note> = indices(p).iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
     if notes.is_empty() {
@@ -89,7 +91,12 @@ fn moved(notes: &[Note], by: i64, cmd: &str) -> Result<Vec<Note>> {
 }
 
 fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
-    let notes = chosen(e, p, "midi.notes_copy")?;
+    copy_as(e, p, "midi.notes_copy")
+}
+
+/// `copy`, with errors naming the command that asked.
+fn copy_as(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
+    let notes = chosen(e, p, cmd)?;
     let (start, length) = span(&notes);
     let count = notes.len();
     e.note_clipboard = notes.into_iter().map(|n| Note { start: n.start.saturating_sub(start), ..n }).collect();
@@ -98,7 +105,7 @@ fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_cut";
-    let r = copy(e, p)?;
+    let r = copy_as(e, p, CMD)?;
     let idx = indices(p);
     let seq = seq_mut(e, p, CMD)?;
     let mut i = 0;
@@ -193,5 +200,12 @@ mod tests {
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
         e.execute("midi.notes_copy", &json!({"clip": clip, "indices": [0]})).unwrap();
         assert!(e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": i64::MAX})).is_err());
+    }
+
+    #[test]
+    fn a_failed_cut_names_itself_and_the_missing_clip() {
+        let (mut e, _) = clip_with(&[]);
+        let error = e.execute("midi.notes_cut", &json!({"clip": 999_999, "indices": [0]})).unwrap_err().to_string();
+        assert!(error.contains("midi.notes_cut") && error.contains("no such clip"), "{error}");
     }
 }
