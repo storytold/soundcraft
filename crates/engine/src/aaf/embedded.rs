@@ -67,6 +67,31 @@ fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrac
     }
 }
 
+/// Notes what the composition holds that no import carries over: its markers and its picture
+/// tracks. The counts are the reader's own.
+fn omissions(c: &Composition, warnings: &mut Vec<String>) {
+    if !c.markers.is_empty() {
+        warnings.push(format!("Composition markers are not imported ({} occurrences)", c.markers.len()));
+    }
+    let pictures = c.tracks.iter().filter(|t| t.kind == CKind::Picture).count();
+    if pictures > 0 {
+        warnings.push(format!("Picture tracks are not imported ({pictures} occurrences)"));
+    }
+}
+
+/// A sound track's name. The reader gives a slot without a name an empty one; like the external
+/// reader, the import calls it `Audio N` after its track number, and says so.
+fn track_name(t: &CTrack) -> String {
+    if t.name.trim().is_empty() { format!("Audio {}", t.number) } else { t.name.clone() }
+}
+
+/// Notes each of these sound tracks that [`track_name`] names.
+fn unnamed<'a>(tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
+    for t in tracks.into_iter().filter(|t| t.name.trim().is_empty()) {
+        warnings.push(format!("Unnamed AAF sound track {}: assigned {}", t.number, track_name(t)));
+    }
+}
+
 /// Whether the clip, or a nested clip it plays through, has varying gain.
 fn varying_gain(doc: &Document, outer: &CClip) -> bool {
     let mut clip = outer;
@@ -187,18 +212,21 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             used.extend(leaves.iter().copied());
             let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
             // The checks the import makes, from the file's metadata: no audio is read here.
+            let name = track_name(t);
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
-                Ok(_) => json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":true}),
+                Ok(_) => json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true}),
                 Err(e) => {
                     let problem = e.to_string();
-                    refused.push(format!("Track {} ({}) cannot be imported: {problem}", index + 1, t.name));
-                    json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
+                    refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
+                    json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
                 }
             }
         })
         .collect();
+    unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     opened.warnings.extend(refused);
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    omissions(c, &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"warnings":opened.warnings}),
@@ -254,7 +282,9 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
     let selected = selection(params, tracks.len())?;
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
+    unnamed(chosen.clone(), &mut opened.warnings);
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
+    omissions(c, &mut opened.warnings);
     let mut builder = Builder {
         reader: &opened.preview,
         session: session(c, &mut opened.warnings)?,
@@ -264,7 +294,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         limited: 0,
     };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
+        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     if builder.limited > 0 {
         opened.warnings.push(format!(
@@ -428,7 +458,7 @@ impl Builder<'_> {
         }
         let mut track = Track::new(
             TrackId(self.session.alloc()),
-            &t.name,
+            track_name(t),
             TrackKind::Audio,
             checked.layout.unwrap_or(ChannelFormat::Mono),
             self.session.next_track_color(),

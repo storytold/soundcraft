@@ -1089,3 +1089,59 @@ fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_repor
     assert!(clips.len() == 1 && !clips[0].0 && (clips[0].1 - half_db).abs() < 1e-3, "the outer static gain is kept: {clips:?}");
     assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
 }
+
+/// A sound slot with no name gets the name the external reader gives the same slot, in the preview
+/// and the session, and both say so; a named slot keeps its name. The composition's markers and
+/// picture tracks, which neither import brings in, are noted only when the composition has them.
+#[test]
+fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_markers_and_picture_are_noted() {
+    use craft_aaf::model::{CKind, CMarker, CTrack, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    // The preview's track names, the new session tracks' names, and the preview's and import's warnings.
+    let run = |embedded: bool, extras: bool| {
+        let f = DocAaf::new();
+        let mut c = sound_composition("Names", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+        c.tracks[0].name = "Dialogue".into();
+        c.tracks.push(CTrack { kind: CKind::Sound, name: String::new(), number: 2, channels: 1, items: vec![cut(0, 9600, 10)] });
+        let mut sources = vec![f.source("Sound.wav", 48000, embedded)];
+        if extras {
+            c.tracks.push(CTrack { kind: CKind::Picture, name: "V1".into(), number: 1, channels: 0, items: vec![cut(1, 0, 10)] });
+            let mut picture = f.source("Picture", 48000, true);
+            picture.kind = CKind::Picture;
+            sources.push(picture);
+            let marker =
+                |at: i64| CMarker { start: Tick::from_units(at, 25), duration: Tick::ZERO, name: "Fix".into(), comment: String::new(), color: None };
+            c.markers = vec![marker(2), marker(6)];
+        }
+        f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
+        let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+        let listed: Vec<_> = p["tracks"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let created: Vec<_> = e.session().tracks.iter().map(|t| t.name.clone()).collect();
+        (listed, created, strings(&p["warnings"]), strings(&imported["warnings"]))
+    };
+    let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
+
+    let (external, _, _, _) = run(false, false);
+    let (listed, created, preview, report) = run(true, false);
+    assert_eq!(listed, external, "the embedded preview names the tracks as the external one does");
+    assert_eq!(listed[0], "Dialogue", "a named slot keeps its name");
+    assert!(!listed[1].trim().is_empty() && listed[1] != listed[0], "{listed:?}");
+    assert_eq!(created, listed, "the session's tracks have the names the preview listed");
+    let assigned = format!("assigned {}", listed[1]);
+    assert!(has(&preview, &assigned) && has(&report, &assigned), "{preview:?} {report:?}");
+    for w in [&preview, &report] {
+        assert!(!has(w, "markers") && !has(w, "Picture tracks"), "nothing to note without them: {w:?}");
+    }
+
+    let (listed, created, preview, report) = run(true, true);
+    assert_eq!(listed.len(), 2, "only sound tracks are listed: {listed:?}");
+    assert_eq!(created, listed);
+    for w in [&preview, &report] {
+        assert!(has(w, "markers are not imported (2 occurrences)"), "{w:?}");
+        assert!(has(w, "Picture tracks are not imported (1 occurrences)"), "{w:?}");
+    }
+}
