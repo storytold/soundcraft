@@ -1,13 +1,31 @@
-//! SoundCraft session -> `craft_aaf::model::Document`. No filesystem access: the caller encodes
-//! each [`Media`] item and fills in the matching source's `path` or `embedded` bytes.
+//! SoundCraft session -> `craft_aaf::model::Document`, written as AAF or OMF. No filesystem
+//! access: the caller encodes each [`Media`] item and fills in the matching source's `path` or
+//! `embedded` bytes.
 //!
-//! Audio is written as mono media, one AAF track per track channel. Whatever AAF cannot say is
-//! named in [`Export::notes`], never dropped without a word.
+//! Audio is written as mono media, one track per track channel. Whatever the chosen format cannot
+//! say is named in [`Export::notes`], never dropped without a word.
 
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
 use soundcraft_model::{Clip, ClipContent, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
 use std::collections::{BTreeMap, HashMap};
+
+/// The file format an export is written in. Both take the same document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Aaf,
+    /// OMF Interchange 2.0: no markers, and positions must fit in 32 bits.
+    Omf,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Aaf => "AAF",
+            Format::Omf => "OMF",
+        }
+    }
+}
 
 /// The audio of one mono essence. `Export::media[i]` belongs to `Export::document.sources[i]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +101,7 @@ impl Placed<'_> {
 
 struct Builder<'a> {
     session: &'a Session,
+    format: Format,
     rate: i64,
     sources: Vec<Source>,
     media: Vec<Media>,
@@ -162,7 +181,12 @@ impl<'a> Builder<'a> {
         }
         let bent = |f: Fade, len: i64| len > 0 && (f.curvature != 0.0 || !matches!(f.shape, FadeShape::Linear | FadeShape::EqualPower));
         if bent(clip.fade_in, fade_in) || bent(clip.fade_out, fade_out) {
-            self.notes.add("Fade curves AAF cannot describe became plain dissolves", &clip.name);
+            self.notes.add("Fade curves AAF and OMF cannot describe became plain dissolves", &clip.name);
+        }
+        // OMF has one dissolve; only SoundCraft's own reader sees the curve's name.
+        let power = |f: Fade, len: i64| len > 0 && f.shape == FadeShape::EqualPower;
+        if self.format == Format::Omf && (power(clip.fade_in, fade_in) || power(clip.fade_out, fade_out)) {
+            self.notes.add("Equal-power fades are plain dissolves to other OMF readers", &clip.name);
         }
         let fx = format!("clip_fx.{}.", clip.id.0);
         if self.session.edit.values.keys().any(|k| k.starts_with(&fx)) {
@@ -309,6 +333,10 @@ impl<'a> Builder<'a> {
         let session = self.session;
         let mut markers = Vec::new();
         for m in &session.markers {
+            if self.format == Format::Omf {
+                self.notes.add("OMF holds no markers, so these were left out", &m.name);
+                continue;
+            }
             let duration = match m.kind {
                 MarkerKind::Marker => 0,
                 MarkerKind::Selection => m.end.saturating_sub(m.start).max(0),
@@ -353,11 +381,12 @@ fn frame_rate(session: &Session) -> FrameRate {
     FrameRate { num, den }
 }
 
-/// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto an
-/// AAF composition.
-pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
+/// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto a
+/// composition for `format`.
+pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Export {
     let mut b = Builder {
         session,
+        format,
         rate: i64::from(session.sample_rate.hz()).max(1),
         sources: Vec::new(),
         media: Vec::new(),
@@ -406,13 +435,22 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
 
 /// Serialise a built document with the shared writer: the file's bytes, and anything the writer
 /// had to change.
-pub fn write(document: &Document, version: &str, platform: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+pub fn write(document: &Document, format: Format, version: &str, platform: &str) -> Result<(Vec<u8>, Vec<String>), String> {
     let identity = craft_aaf::Identity { company: "ArtCraft", product: "SoundCraft", version, platform, product_id: *b"ArtCraftSoundCr1" };
-    let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
     let mut report = craft_aaf::Report::default();
-    let bytes = craft_aaf::aaf::write(document, &options, &mut report).map_err(|e| e.to_string())?;
-    // Sound is placed in whole samples. What the writer rounds is the length of its timecode track,
-    // which says nothing about the audio, and markers, which `build` names itself.
-    let changed = report.entries.into_iter().map(|e| e.message).filter(|m| !m.contains("not on whole edit units")).collect();
+    let bytes = match format {
+        Format::Aaf => {
+            let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
+            craft_aaf::aaf::write(document, &options, &mut report).map_err(|e| e.to_string())?
+        }
+        Format::Omf => craft_aaf::omf::write(document, &identity, &mut report).map_err(|e| e.to_string())?,
+    };
+    // A clamped position puts sound in the wrong place: refuse rather than write a wrong file.
+    if report.entries.iter().any(|e| e.message.contains("32-bit")) {
+        return Err("the session is too long for OMF, which counts samples in 32 bits (about 12 hours at 48 kHz): export AAF instead".into());
+    }
+    // Sound is placed in whole samples. What either writer rounds is the length of its timecode
+    // track, which says nothing about the audio, and markers, which `build` names itself.
+    let changed = report.entries.into_iter().map(|e| e.message).filter(|m| !m.contains("not on whole")).collect();
     Ok((bytes, changed))
 }

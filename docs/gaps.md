@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import and a first AAF export, not yet tried in another DAW; no OMF or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import and a first AAF and OMF export, not yet tried in another DAW; no OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -106,8 +106,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
   what did not carry over. Checked by reading the files back with craft-aaf; not yet opened in
   another DAW.
+- **Done (2026-12-08):** OMF 2.0 export (`file.export_omf`) from the same mapping, without markers,
+  which OMF cannot hold. Checked the same way; not yet opened in another DAW.
 - **Missing:** gain, fades, transitions, embedded essence, split channels and mixed sample rates in
-  AAF import; mixer settings and automation in AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+  AAF import; mixer settings and automation in AAF and OMF export; OMF import; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. Only the strict AAF subset can come in; other AAFs
   remain blocked, and the export still needs checking in the tools post-production uses.

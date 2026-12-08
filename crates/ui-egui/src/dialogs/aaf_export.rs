@@ -1,5 +1,5 @@
-//! File › Export › Selected Tracks as New AAF/OMF: the options of `file.export_aaf`, and then what
-//! the export could not carry over.
+//! File › Export › Selected Tracks as New AAF/OMF: the options of `file.export_aaf` and
+//! `file.export_omf`, and then what the export could not carry over.
 
 use super::{SoundApp, Value, json, unicode};
 use crate::theme::Tokens;
@@ -7,13 +7,15 @@ use crate::theme::Tokens;
 #[derive(Debug, Clone)]
 pub struct AafExport {
     pub path: String,
+    /// OMF 2.0 instead of AAF.
+    pub omf: bool,
     pub embedded: bool,
     pub bit_depth: u16,
     pub selected_only: bool,
 }
 
 impl AafExport {
-    pub(super) fn new(e: &soundcraft_engine::Engine, home: &str) -> Self {
+    pub(super) fn new(e: &soundcraft_engine::Engine, home: &str, omf: bool) -> Self {
         let dir = e
             .path
             .as_deref()
@@ -22,10 +24,24 @@ impl AafExport {
             .map_or_else(|| home.to_string(), |d| d.display().to_string());
         let session = e.session();
         Self {
-            path: format!("{dir}/{}.aaf", soundcraft_engine::io::sanitize_name(&session.name)),
+            path: format!("{dir}/{}.{}", soundcraft_engine::io::sanitize_name(&session.name), if omf { "omf" } else { "aaf" }),
+            omf,
             embedded: cfg!(target_arch = "wasm32"),
             bit_depth: if session.bit_depth == soundcraft_model::BitDepthSetting::Int16 { 16 } else { 24 },
             selected_only: !session.edit.selected_tracks.is_empty(),
+        }
+    }
+
+    fn command(&self) -> &'static str {
+        if self.omf { "file.export_omf" } else { "file.export_aaf" }
+    }
+
+    /// Give the path the chosen format's extension, when it has the other one.
+    fn match_extension(&mut self) {
+        let (from, to) = if self.omf { (".aaf", ".omf") } else { (".omf", ".aaf") };
+        if self.path.to_ascii_lowercase().ends_with(from) {
+            self.path.truncate(self.path.len() - from.len());
+            self.path.push_str(to);
         }
     }
 
@@ -46,6 +62,14 @@ impl AafExport {
     pub(super) fn show(&mut self, app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> Option<(String, Value)> {
         let web = cfg!(target_arch = "wasm32");
         ui.horizontal(|ui| {
+            ui.label(crate::localization::text("Format"));
+            let aaf = ui.radio_value(&mut self.omf, false, "AAF");
+            let omf = ui.radio_value(&mut self.omf, true, "OMF");
+            if aaf.changed() || omf.changed() {
+                self.match_extension();
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(crate::localization::text("File"));
             crate::widgets::named_text_field(
                 ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(420.0)),
@@ -53,7 +77,7 @@ impl AafExport {
             );
             if let Some(pick) = &app.services.pick_save
                 && ui.button(crate::localization::text("Browse…")).clicked()
-                && let Some(p) = pick("file.export_aaf", std::path::Path::new(&self.path))
+                && let Some(p) = pick(self.command(), std::path::Path::new(&self.path))
             {
                 match unicode(&p) {
                     Ok(text) => self.path = text.to_owned(),
@@ -64,7 +88,8 @@ impl AafExport {
         ui.horizontal(|ui| {
             ui.label(crate::localization::text("Audio"));
             ui.add_enabled_ui(!web, |ui| ui.radio_value(&mut self.embedded, false, crate::localization::text("Separate WAV files")));
-            ui.radio_value(&mut self.embedded, true, crate::localization::text("Inside the AAF file"));
+            let inside = if self.omf { crate::localization::text("Inside the OMF file") } else { crate::localization::text("Inside the AAF file") };
+            ui.radio_value(&mut self.embedded, true, inside);
         });
         egui::ComboBox::from_label(crate::localization::text("Bit Depth"))
             .selected_text(crate::localized_format!("{b}-bit", b = self.bit_depth))
@@ -78,7 +103,7 @@ impl AafExport {
             crate::widgets::checkbox(ui, &mut self.selected_only, crate::localization::text("Selected tracks only"));
         });
         let dim = |text: &str| egui::RichText::new(crate::localization::text(text)).small().color(Tokens::current().text_dim);
-        ui.label(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
+        ui.label(dim("Mixer settings, plugins and automation are not exported. OMF files hold no markers."));
         // The button says what it will do: replacing is never the quiet default.
         let exists = !web && std::path::Path::new(&self.path).is_file();
         if exists {
@@ -86,7 +111,7 @@ impl AafExport {
         }
         let ready = !self.path.trim().is_empty();
         super::buttons_enabled(ui, if exists { "Replace" } else { "Export" }, enter, ready)
-            .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))
+            .then(|| (self.command().to_string(), self.params(&selected, exists)))
     }
 }
 

@@ -2,6 +2,8 @@ use super::file::refuse_replacing;
 use super::{CommandSpec, always, bad, str_param, tracks_param};
 use crate::Engine;
 use crate::cmd;
+use serde_json::Value;
+use soundcraft_interchange::aaf_export::Format;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -17,12 +19,16 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{path, tracks?, audio?: files|embedded, bit_depth?: 16|24, replace?: false} — audio tracks, clips, clip gain, fades and markers; `notes` names what did not carry over",
             always,
-            |e, p| {
-                let path = str_param(p, "path").ok_or_else(|| bad("file.export_aaf", "`path` required"))?;
-                refuse_replacing(e, "file.export_aaf", std::path::Path::new(path), p)?;
-                let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_aaf", p)?) } else { None };
-                crate::io::export_aaf(e, path, only.as_deref(), p)
-            }
+            |e, p| export(e, "file.export_aaf", p, Format::Aaf)
+        ),
+        cmd!(noundo
+            "file.export_omf",
+            "Selected Tracks as New OMF...",
+            ["File", "Export"],
+            None,
+            "{path, tracks?, audio?: files|embedded, bit_depth?: 16|24, replace?: false} — OMF 2.0: audio tracks, clips, clip gain and fades (no markers); `notes` names what did not carry over",
+            always,
+            |e, p| export(e, "file.export_omf", p, Format::Omf)
         ),
         cmd!(
             "file.import_aaf",
@@ -42,4 +48,11 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 fn stopped(e: &Engine) -> std::result::Result<(), String> {
     if e.transport.playing || e.transport.recording { Err("Stop playback and recording before importing session data".into()) } else { Ok(()) }
+}
+
+fn export(e: &Engine, id: &str, p: &Value, format: Format) -> crate::Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?;
+    refuse_replacing(e, id, std::path::Path::new(path), p)?;
+    let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, id, p)?) } else { None };
+    crate::io::export_interchange(e, path, only.as_deref(), p, format)
 }

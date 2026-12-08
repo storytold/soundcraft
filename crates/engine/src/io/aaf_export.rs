@@ -1,15 +1,15 @@
-//! Write the session as AAF: the interchange crate maps it, this module encodes the audio, either
-//! into the AAF or as WAV files beside it, and calls craft-aaf's writer.
+//! Write the session as AAF or OMF: the interchange crate maps it, this module encodes the audio,
+//! either into the file or as WAV files beside it, and calls craft-aaf's writer.
 
 use super::{ClipNames, create_clip_file, make_dir, remove_created, sanitize_name, write_file};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
-use soundcraft_interchange::aaf_export::{Export, Media, build, write};
+use soundcraft_interchange::aaf_export::{Export, Format, Media, build, write};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
 use std::path::{Path, PathBuf};
 
-/// The most audio an AAF holds inside itself: it is assembled in memory.
+/// The most audio an AAF or OMF holds inside itself: it is assembled in memory.
 const MAX_EMBEDDED_BYTES: u64 = 2 << 30;
 
 fn bad(message: impl Into<String>) -> EngineError {
@@ -64,9 +64,10 @@ fn pcm(wav: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// `file.export_aaf`. `audio` is `files` (mono WAV files in a folder beside the AAF, the default)
-/// or `embedded` (the default in the browser, which can only hand over one file).
-pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &Value) -> Result<Value> {
+/// `file.export_aaf` and `file.export_omf`. `audio` is `files` (mono WAV files in a folder beside
+/// the exported file, the default) or `embedded` (the default in the browser, which can only hand
+/// over one file).
+pub(crate) fn export_interchange(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &Value, format: Format) -> Result<Value> {
     let web = cfg!(target_arch = "wasm32");
     let embedded = match p.get("audio") {
         None | Some(Value::Null) => web,
@@ -78,7 +79,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         },
     };
     let session = e.session();
-    let mut export = build(session, only);
+    let mut export = build(session, only, format);
     if export.clips == 0 && export.markers == 0 {
         return Err(bad("nothing to export: no audio clips or markers on the chosen tracks"));
     }
@@ -94,14 +95,14 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         total = total.saturating_add((audio.len() as u64).saturating_mul(u64::from(bits / 8)));
     }
     if embedded && total > MAX_EMBEDDED_BYTES {
-        return Err(bad("too much audio to embed in one AAF: export with audio files instead"));
+        return Err(bad(format!("too much audio to embed in one {}: export with audio files instead", format.name())));
     }
     if clipped {
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
 
     let mut written: Vec<PathBuf> = Vec::new();
-    let result = write_all(session, path, bits, embedded, &mut export, &mut written);
+    let result = write_all(session, path, format, bits, embedded, &mut export, &mut written);
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
@@ -127,6 +128,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
 fn write_all(
     session: &Session,
     path: &str,
+    format: Format,
     bits: u16,
     embedded: bool,
     export: &mut Export,
@@ -150,11 +152,11 @@ fn write_all(
             written.push(created.clone());
             std::io::Write::write_all(&mut file, &bytes).map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
-            // Relative to the AAF, so the two can be moved together.
+            // Relative to the exported file, so the two can be moved together.
             source.path = Some(format!("{folder}/{name}"));
         }
     }
-    let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
+    let (bytes, changed) = write(&export.document, format, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
     write_file(path, &bytes)?;
     Ok((bytes.len(), changed))
 }

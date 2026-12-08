@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod aaf_export;
-pub(crate) use aaf_export::export_aaf;
+pub(crate) use aaf_export::export_interchange;
 mod bundle;
 mod import;
 mod midi;
@@ -953,7 +953,9 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         "session.save" | "session.save_as" | "session.save_copy" => {
             file.exists() && !e.path.as_deref().is_some_and(|own| same_path(Path::new(own), file))
         }
-        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" | "file.export_aaf" => file.exists(),
+        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" | "file.export_aaf" | "file.export_omf" => {
+            file.exists()
+        }
         _ => false,
     }
 }
