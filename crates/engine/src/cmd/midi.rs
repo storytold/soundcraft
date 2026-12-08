@@ -26,12 +26,26 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
+fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
         Some(_) => Err(bad(cmd, "not a MIDI clip")),
         None => Err(bad(cmd, "no such clip")),
     }
+}
+
+/// Runs `edit` on a copy of MIDI clip `id`'s sequence and stores the copy only if it changed, so
+/// an edit that changes nothing leaves no undo step and keeps Redo. `None` if `id` is not a MIDI clip.
+pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<R> {
+    let ClipContent::Midi { sequence } = &e.session().find_clip(id)?.1.content else { return None };
+    let mut next = sequence.clone();
+    let r = edit(&mut next);
+    if next != *sequence
+        && let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content)
+    {
+        *sequence = next;
+    }
+    Some(r)
 }
 
 fn notes(e: &mut Engine, p: &Value) -> Result<Value> {
