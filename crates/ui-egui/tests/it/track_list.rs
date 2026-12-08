@@ -151,6 +151,79 @@ fn a_nested_rows_visibility_dot_moves_with_it_and_still_hides_the_track() {
     assert!(r.app.engine.session().track(child).unwrap().hidden, "clicking the drawn dot did not hide the track");
 }
 
+impl Rig {
+    /// Whether the Tracks list has a row naming `name`.
+    fn listed(&self, name: &str) -> bool {
+        self.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0))
+    }
+
+    /// Track names in session order.
+    fn names(&self) -> Vec<String> {
+        self.app.engine.session().tracks.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.press(at, true);
+        self.press(at, false);
+        self.frame(vec![]);
+    }
+}
+
+/// Puts the tracks at session indices 1 and 2 in "Inner", and "Inner" in "Outer", returning the
+/// two member names.
+fn nested_folders(r: &mut Rig) -> [String; 2] {
+    let names = r.names();
+    let members = [names[1].clone(), names[2].clone()];
+    r.app.run("track.move_to_new_folder", json!({"tracks": [members[0], members[1]], "name": "Inner"})).unwrap();
+    r.app.run("track.move_to_new_folder", json!({"tracks": ["Inner"], "name": "Outer"})).unwrap();
+    r.frame(vec![]);
+    members
+}
+
+/// The Tracks list follows the folder state the Edit window sets, and its own arrow sets it:
+/// a closed folder's members, at any depth, have no row, and the folder's row stays.
+#[test]
+fn the_tracks_list_leaves_out_closed_folder_members_and_its_arrow_opens_and_closes_folders() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    assert!(r.listed(&a) && r.listed(&b) && r.listed("Inner"), "open folders list their members");
+
+    // Closed from elsewhere (the Edit window header runs this same command): the list follows.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    assert!(!r.listed(&a) && !r.listed(&b), "a closed folder's members left the list");
+    assert!(r.listed("Inner") && r.listed("Outer"));
+
+    // The outer folder's arrow, just right of its visibility dot, closes it: its open subfolder
+    // goes too.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": true})).unwrap();
+    r.frame(vec![]);
+    let arrow = r.dot("Outer") + vec2(11.0, 0.0);
+    r.click(arrow);
+    let outer_open = |r: &Rig| r.app.engine.session().track_by_name("Outer").unwrap().folder_open;
+    assert!(!outer_open(&r), "the arrow closed the folder for every view");
+    assert!(!r.listed("Inner") && !r.listed(&a), "members of an open folder inside a closed one left the list");
+    r.click(arrow);
+    assert!(outer_open(&r) && r.listed("Inner") && r.listed(&a), "the arrow opened it again");
+}
+
+/// With a closed folder's members left out, a row dropped just below the folder lands after
+/// those members, not among them.
+#[test]
+fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let first = r.names()[0].clone();
+    let below_outer = r.dot("Outer") + vec2(30.0, 5.0);
+    r.drag(r.dot(&first) + vec2(30.0, 0.0), below_outer);
+    let names = r.names();
+    let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(at(&first) > at(&a) && at(&first) > at(&b), "the moved track landed among the hidden members: {names:?}");
+    assert!(at(&first) > at("Outer") && at(&first) > at("Inner"));
+}
+
 #[test]
 fn deeply_nested_tracks_keep_indenting_past_six_folders() {
     let mut r = Rig::new();
