@@ -43,7 +43,11 @@ fn a_new_session_has_the_clip_gain_fader_on_a_clip_without_gain() {
 
     app.engine.execute("edit.undo", &json!({})).unwrap();
     app.engine.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
-    assert!(edit_window::clip_gain_icon(app.engine.session(), tl, lane, &clip).is_none());
+    // The live clip, back at 0 dB after the undo, not the copy taken before the drag.
+    let s = app.engine.session();
+    let live = s.find_clip(clip.id).unwrap().1;
+    assert!(live.gain_db.abs() <= 0.01, "undo left the clip gain at {}", live.gain_db);
+    assert!(edit_window::clip_gain_icon(s, tl, lane, live).is_none(), "Clip Gain Info off still shows the fader");
 }
 
 #[test]
