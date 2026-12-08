@@ -33,7 +33,11 @@ sending. A new track sends nothing until you choose.
   keeps it apart; with that many already saved, a name newly used is not saved, so after a restart
   a port of the same name could take it.
 - Ports are listed by the names the MIDI input list uses: on Linux without the ALSA client prefix
-  and sequencer address ("UM-ONE MIDI 1", not "UM-ONE:UM-ONE MIDI 1 24:0").
+  and sequencer address ("UM-ONE MIDI 1", not "UM-ONE:UM-ONE MIDI 1 24:0"), and the kernel's
+  loopback port as "Midi Through" ("Midi Through 0", "Midi Through 1" when there are several).
+- On Linux, SoundCraft's own ALSA ports are in neither list: the port each open MIDI input
+  receives on (`SoundCraft:in`) and the port each open MIDI output sends from
+  (`SoundCraft MIDI output`). Sending to them would go straight back into SoundCraft.
 - A port that comes back with a new system identity (CoreMIDI gives a port that is created again a
   new one; ALSA a device that comes back as another client) keeps its tracks when no other port has
   its name. Ports that share a name are told

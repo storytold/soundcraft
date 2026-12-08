@@ -41,7 +41,10 @@ impl<'a> MidiOutput<'a> {
             .ok()
             .filter(|c| (1..=16).contains(c))
             .ok_or_else(|| format!("MIDI output channel `{channel}` is not 1-16 (an output names one channel)"))?;
-        if device.trim().is_empty() || device == "*" {
+        // Listed port names are trimmed (`tidy_port_name`), so a name is matched without the
+        // spaces around it.
+        let device = device.trim();
+        if device.is_empty() || device == "*" {
             return Err(format!("MIDI output device `{device}` must name one port"));
         }
         Ok(MidiOutput { device, channel: channel - 1 })
@@ -141,7 +144,8 @@ mod tests {
         MidiOutput::store(&mut edit, TrackId(12), None);
         assert_eq!(MidiOutput::of(&edit, TrackId(12)), None);
         assert_eq!(MidiOutput::parse(&keys.route()["MIDI:".len()..]), Ok(keys));
-        for bad in ["0:Pad", "17:Pad", "*:Pad", "x:Pad", "1:", "1:*", "Pad", "1: "] {
+        assert_eq!(MidiOutput::parse("2: DIN 1 "), Ok(MidiOutput { device: "DIN 1", channel: 1 }), "spaces around the port name go");
+        for bad in ["0:Pad", "17:Pad", "*:Pad", "x:Pad", "1:", "1:*", "Pad", "1: ", "1: * "] {
             assert!(MidiOutput::parse(bad).is_err(), "{bad}");
         }
     }

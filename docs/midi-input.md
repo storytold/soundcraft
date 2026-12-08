@@ -21,6 +21,8 @@ To see the devices, or to switch one off, open **Setup › Playback Engine…** 
 window.
 
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+  On Linux the ports SoundCraft itself makes to send MIDI out are not listed: listening to them
+  would bring back everything SoundCraft sends.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.

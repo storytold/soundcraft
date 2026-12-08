@@ -95,19 +95,33 @@ fn winmm_names(mut ports: PortNames, saved: &Bindings) -> PortNames {
     ports
 }
 
-/// The names the output list goes by: the system's, tidied as the MIDI input list tidies its own
-/// ([`crate::midi::tidy_port_name`]). An ALSA name carries the port's sequencer address
-/// (`UM-ONE:UM-ONE MIDI 1 24:0`), which changes when the device comes back as another client
-/// (plugged in after another device, or after a restart); without it the device keeps its label,
-/// which [`assign`] then moves to the new address as for any port back under a new ID. A CoreMIDI
-/// or WinMM name normally has neither part and is left as it is, as in the input list.
+/// The names the output list goes by: the system's, named as the MIDI input list names its own
+/// ([`crate::midi::port_base_names`]), so that one ALSA port in both lists has one name (the
+/// kernel's `Midi Through:Midi Through Port-0 14:0` is "Midi Through" in both). An ALSA name
+/// carries the port's sequencer address (`UM-ONE:UM-ONE MIDI 1 24:0`), which changes when the
+/// device comes back as another client (plugged in after another device, or after a restart);
+/// without it the device keeps its label, which [`assign`] then moves to the new address as for
+/// any port back under a new ID. A CoreMIDI or WinMM name normally has neither part and is left
+/// as it is, as in the input list.
 fn shown_names(ports: PortNames) -> PortNames {
-    ports.into_iter().map(|(name, id)| (name.map(|raw| if raw.trim().is_empty() { raw } else { crate::midi::tidy_port_name(&raw) }), id)).collect()
+    fn named(name: &Option<String>) -> Option<&str> {
+        name.as_deref().filter(|raw| !raw.trim().is_empty())
+    }
+    let mut bases = crate::midi::port_base_names(ports.iter().filter_map(|(name, _)| named(name))).into_iter();
+    ports.into_iter().map(|(name, id)| (if named(&name).is_some() { bases.next() } else { name }, id)).collect()
+}
+
+/// The listed ports (`(system name, port)`) the output list offers: on ALSA (`alsa`) not
+/// SoundCraft's own ([`crate::midi::own_alsa_port`]), such as the port an open MIDI input
+/// receives on (`SoundCraft:in`), which would send straight back into SoundCraft.
+fn offered<P>(ports: Vec<(Option<String>, P)>, alsa: bool) -> Vec<(Option<String>, P)> {
+    ports.into_iter().filter(|(name, _)| !(alsa && name.as_deref().is_some_and(crate::midi::own_alsa_port))).collect()
 }
 
 fn enumerate(midi: &MidiOutput, saved: &Bindings) -> (Vec<MidiOutputPort>, PortNames) {
-    let ports = midi.ports();
-    let names = shown_names(ports.iter().map(|p| (midi.port_name(p).ok(), p.id())).collect());
+    let listed = midi.ports().into_iter().map(|p| (midi.port_name(&p).ok(), p)).collect();
+    let (raw, ports): (Vec<_>, Vec<_>) = offered(listed, cfg!(target_os = "linux")).into_iter().map(|(name, p)| ((name, p.id()), p)).unzip();
+    let names = shown_names(raw);
     #[cfg(windows)]
     let names = winmm_names(names, saved);
     #[cfg(not(windows))]
@@ -117,7 +131,7 @@ fn enumerate(midi: &MidiOutput, saved: &Bindings) -> (Vec<MidiOutputPort>, PortN
 
 pub(super) fn available(saved: &Bindings) -> Result<Bindings, String> {
     std::panic::catch_unwind(|| {
-        let midi = MidiOutput::new("SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let midi = MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         Ok(assign(saved, enumerate(&midi, saved).1))
     })
     .map_err(|_| "MIDI output enumeration failed".to_owned())?
@@ -131,12 +145,12 @@ fn selected<'a>(available: &'a Bindings, label: &str) -> Result<&'a str, String>
 /// [`Registry::listed`]): that is an error here, so the worker retries a second later.
 fn open(label: &str, saved: &Bindings) -> Result<(MidiOutputConnection, String, PortNames), String> {
     std::panic::catch_unwind(|| {
-        let midi = MidiOutput::new("SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let midi = MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         let (ports, names) = enumerate(&midi, saved);
         let ids = assign(saved, names.iter().cloned());
         let id = selected(&ids, label)?;
         let index = names.iter().position(|(_, key)| key == id).ok_or_else(|| format!("MIDI output {label} unavailable"))?;
-        let conn = midi.connect(&ports[index], "SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let conn = midi.connect(&ports[index], crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         Ok((conn, id.to_owned(), names))
     })
     .map_err(|_| format!("MIDI output {label} unavailable"))?
@@ -234,7 +248,7 @@ impl Registry {
         // midir panics on a few failures of the MIDI system; a new scanner is made next time.
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if scanner.is_none() {
-                *scanner = MidiOutput::new("SoundCraft MIDI output").ok();
+                *scanner = MidiOutput::new(crate::midi::OUTPUT_CLIENT).ok();
             }
             scanner.as_ref().map(|midi| enumerate(midi, &saved).1)
         }))
@@ -325,6 +339,38 @@ mod tests {
             assert_eq!(shown_names(listed(&[(name, "x")])), listed(&[(name, "x")]));
         }
         assert_eq!(shown_names(vec![(None, "x".into())]), vec![(None, "x".into())]);
+    }
+
+    #[test]
+    fn an_alsa_port_has_the_same_name_in_the_output_list_as_in_the_input_list() {
+        // An ALSA port that both takes and gives MIDI (the kernel's Midi Through, a USB
+        // interface's port) is in both lists, under one name: the label a track's output saves
+        // and the input name the echo guard compares it with name one device.
+        let names = |raw: &[&str]| {
+            let found = raw.iter().enumerate().map(|(i, r)| (Some((*r).to_string()), i.to_string())).collect();
+            shown_names(found).into_iter().map(|(name, _)| name.unwrap_or_default()).collect::<Vec<_>>()
+        };
+        for raw in [
+            &["Midi Through:Midi Through Port-0 14:0"][..],
+            &["Midi Through:Midi Through Port-0 14:0", "UM-ONE:UM-ONE MIDI 1 20:0"],
+            &["Midi Through:Midi Through Port-0 14:0", "Midi Through:Midi Through Port-1 14:1"],
+        ] {
+            assert_eq!(names(raw), crate::midi::unique_names(raw.iter().map(|r| (*r).to_string())), "{raw:?}");
+        }
+        assert_eq!(names(&["Midi Through:Midi Through Port-0 14:0"]), ["Midi Through"]);
+    }
+
+    #[test]
+    fn soundcrafts_own_alsa_ports_are_not_offered_as_outputs() {
+        // What a Linux machine with only the kernel's Midi Through lists once SoundCraft has
+        // opened that input: the connection's own port "SoundCraft:in" is not a destination.
+        let found = listed(&[("Midi Through:Midi Through Port-0 14:0", "14:0"), ("SoundCraft:in 128:0", "128:0")]);
+        let kept: Vec<_> = offered(found, true).into_iter().map(|(name, _)| name.unwrap_or_default()).collect();
+        assert_eq!(kept, ["Midi Through:Midi Through Port-0 14:0"]);
+        // CoreMIDI and WinMM lists are kept whole.
+        let other = listed(&[("IAC Driver Bus 1", "1"), ("SoundCraft", "2"), ("MIDIOUT2 (Model 12)", "3")]);
+        assert_eq!(offered(other.clone(), false), other);
+        assert_eq!(offered(other.clone(), true), other);
     }
 
     #[test]
