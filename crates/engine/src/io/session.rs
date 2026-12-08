@@ -28,10 +28,13 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for src in s.sources.clone() {
-        if !s.pool.get(src.id).is_some_and(|a| soundcraft_mix::streamed(a).is_some()) {
+        let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
+        let Ok(abs) = stored_path(&src.path, saved) else { continue };
+        // A save that left the media where it was keeps the take that was opened, even when
+        // another program has replaced the file since; Save As plays the copy it wrote.
+        if super::same_path(st.path(), &abs) {
             continue;
         }
-        let Ok(abs) = stored_path(&src.path, saved) else { continue };
         if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
             s.pool.insert(src.id, audio);
         }
@@ -457,6 +460,26 @@ mod save_tests {
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
     }
+    #[test]
+    fn an_ordinary_save_keeps_the_streamed_take_that_was_opened() {
+        let dir = Scratch::new("stream-save");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let range = Range::new(0, frames as i64);
+        let want = soundcraft_mix::render_range(reopen(&path).session(), range, 1_024);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let file = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap().path().to_path_buf();
+        // Another program writes a new file over the take (a new file renamed into place).
+        let silence = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]; 2] };
+        let bytes = craft_audio::encode(&silence, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        let tmp = file.with_extension("new");
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        save_session(&mut e, &path).unwrap();
+        assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want, "the open take still plays");
+    }
+
     #[test]
     fn saving_never_replaces_audio_of_another_session() {
         let dir = std::env::temp_dir().join(format!("soundcraft-no-replace-{}", std::process::id()));
