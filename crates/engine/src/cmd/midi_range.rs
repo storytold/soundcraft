@@ -145,7 +145,9 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
-    let inside: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end).copied().collect();
+    // Moved back onto the last tick, an event that was past the clip's end would start to play.
+    let inside: Vec<CtrlEvent> =
+        seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold == resume || c.tick < length)).copied().collect();
     ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
     ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
@@ -300,5 +302,14 @@ mod tests {
         let (msb, program) = (CtrlKind::Cc(0), CtrlKind::Program);
         let events = [c(program, 5), c(msb, 1), c(program, 6), c(msb, 2)];
         assert_eq!(in_force(&events), events[1..]);
+    }
+
+    #[test]
+    fn a_controller_past_the_clips_end_is_not_moved_into_it() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length + 100, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length - 100, "end_ticks": length + 200})).unwrap();
+        assert!(seq(&mut e, clip).ctrls.iter().all(|c| c.tick >= length));
     }
 }
