@@ -607,6 +607,48 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
 }
 
 #[test]
+fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
+    use soundcraft_model::ChannelFormat;
+    let mut session = Session::default();
+    let target = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Target"));
+    let member = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Member"));
+    let other = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Other"));
+    let mut add_clip = |track, at, len| {
+        let id = session.new_clip_id();
+        let clip = Clip::midi(id, "Notes", at, len, soundcraft_midi::Sequence::default());
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        id
+    };
+    let a = add_clip(target, 40_000, 32_000);
+    let b = add_clip(member, 42_000, 28_000);
+    let later = add_clip(member, 110_000, 12_000);
+    let c = add_clip(other, 40_000, 32_000);
+    let mut engine = soundcraft_engine::Engine::new(session);
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+    let group = engine.execute("track.group", &json!({"tracks": [target.0, member.0], "name": "Pair", "edit": true, "mix": false})).unwrap();
+    let mut h = harness_with(engine);
+    let baseline = [40_000, 42_000, 110_000, 40_000];
+    let starts = |h: &Harness<SoundApp>| [a, b, later, c].map(|id| h.state().engine.session().find_clip(id).unwrap().1.start);
+    for (selection, moves) in
+        [(vec![], [true, true, false, false]), (vec![], [true, false, false, false]), (vec![a.0, c.0], [true, false, false, true])]
+    {
+        h.state_mut().run("edit.select", json!({"tracks": [target.0], "clips": selection, "exact": true})).unwrap();
+        h.run_steps(2);
+        let tl = timeline(&h);
+        let s = h.state().engine.session();
+        let grab = pos2(x_of(s, tl, 56_000), row(&h, 0).center().y);
+        let by = sample_at(s, tl, grab.x + 60.0) - sample_at(s, tl, grab.x);
+        quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        assert_eq!(starts(&h), std::array::from_fn(|i| baseline[i] + if moves[i] { by } else { 0 }));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(starts(&h), baseline);
+        h.state_mut().run("track.group_toggle", json!({"group": group["group"]})).unwrap();
+    }
+}
+
+#[test]
 fn fade_drag_ranges_handle_empty_short_and_saturated_clips() {
     let mut c = Clip::audio(ClipId(1), "test", soundcraft_model::SourceId(1), 0, 100, 1);
     for side in [true, false] {

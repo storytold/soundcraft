@@ -4,6 +4,7 @@ use super::layout::{lane_rect, rect, sample_at};
 use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
 };
+use std::borrow::Cow;
 
 /// The same bounded range drives the preview and the committed fade.
 pub(super) fn fade_drag_range(clip: &Clip, fade_in: bool, to: Samples) -> Option<Range> {
@@ -232,6 +233,32 @@ pub(super) struct DragPlan {
     grabbed: Option<Clip>,
 }
 
+/// A single horizontal Slip or Grid drag carries whole clips in the grabbed time span
+/// on other visible tracks in its active edit groups.
+fn horizontal_move_clips<'a>(s: &Session, clips: &'a [ClipId], from: TrackId, to: TrackId) -> Cow<'a, [ClipId]> {
+    let [anchor] = clips else { return Cow::Borrowed(clips) };
+    if from != to || !matches!(s.edit.edit_mode, EditMode::Slip | EditMode::Grid | EditMode::GridRelative) {
+        return Cow::Borrowed(clips);
+    }
+    let Some((_, grabbed)) = s.find_clip(*anchor).filter(|(t, c)| *t == from && !ops::locked(c)) else { return Cow::Borrowed(clips) };
+    let members: HashSet<TrackId> =
+        s.groups.iter().filter(|g| g.active && g.edit && g.members.contains(&from)).flat_map(|g| g.members.iter().copied()).collect();
+    if members.is_empty() {
+        return Cow::Borrowed(clips);
+    }
+    let mut companions = s
+        .tracks
+        .iter()
+        .filter(|t| t.id != from && members.contains(&t.id) && super::tracks::in_edit_window(s, t))
+        .flat_map(|t| t.clips())
+        .filter(|c| c.start >= grabbed.start && c.end() <= grabbed.end() && !ops::locked(c))
+        .map(|c| c.id);
+    let Some(first) = companions.next() else { return Cow::Borrowed(clips) };
+    let mut moved = vec![*anchor, first];
+    moved.extend(companions);
+    Cow::Owned(moved)
+}
+
 /// The [`DragPlan`] for `clips` grabbed at `grab_at` on track `from` and dragged onto `to`, kept
 /// until the document, the Edit mode or the target changes.
 pub(super) fn drag_plan(
@@ -250,6 +277,8 @@ pub(super) fn drag_plan(
     {
         return plan;
     }
+    let clips = horizontal_move_clips(s, clips, from, to);
+    let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
     let groups = match &dest {
         Some(d) if s.edit.edit_mode == EditMode::Shuffle => {
@@ -302,6 +331,7 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
 
 fn drop_clips(app: &mut SoundApp, clips: Vec<ClipId>, delta: Samples, from: TrackId, to: TrackId) {
     let s = app.engine.session();
+    let clips = horizontal_move_clips(s, &clips, from, to);
     let spot = Spot::clips(s, grabbed_first(s, &clips, from), (to != from).then_some(to), delta);
     spot_or_run(app, spot);
 }
