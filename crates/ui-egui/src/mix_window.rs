@@ -551,6 +551,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
@@ -566,6 +569,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
@@ -654,14 +660,11 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
-    ui.painter().rect(
-        nr,
-        CornerRadius::same(2),
-        if selected { t.name_field_sel } else { t.name_field },
-        Stroke::new(1.0, Color32::BLACK),
-        StrokeKind::Inside,
-    );
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
+    let name_face = if selected { t.name_field_sel } else { t.name_field };
+    ui.painter().rect(nr, CornerRadius::same(2), name_face, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+    let name_color = if track.inactive { t.text_dark.lerp_to_gamma(name_face, 0.35) } else { t.text_dark };
+    let galley = crate::widgets::track_name_galley(ui.painter(), &track.name, 12.0, name_color, track.inactive);
+    ui.painter().with_clip_rect(nr).galley(Align2::CENTER_CENTER.anchor_size(nr.center(), galley.size()).min, galley, name_color);
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     if nresp.clicked() {
         crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| !t.hidden && t.kind != TrackKind::Video);

@@ -1,6 +1,6 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::{AutoParam, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
@@ -88,6 +88,60 @@ fn header_keys_freeze_silence_and_show_automation() {
     click(&mut h, at(HEADER_W + 81.5, 29.5));
     assert_eq!(h.state().ui.output_window, Some(kick_id));
     assert_eq!(h.state().ui.window, MainWindow::Edit);
+}
+
+#[test]
+fn inactive_tracks_disable_mixer_buttons_and_slots_until_reactivated() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb", "level_db": -12.0, "pre_fader": true}));
+    run("mix.mute", json!({"track": id.0, "value": true}));
+    let before = serde_json::to_value(kick(&h).mixer).unwrap();
+    let labels = [
+        "Mute for Kick",
+        "Solo for Kick",
+        "Record enable for Kick",
+        "Input monitoring for Kick",
+        "Insert A for Kick",
+        "Insert C for Kick",
+        "Send A for Kick",
+        "Send A level for Kick",
+        "Send B for Kick",
+    ];
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.state_mut().ui.plugin_windows.push((id, 0));
+        h.state_mut().ui.send_window = Some((id, 0));
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+        h.run_steps(4);
+        assert!(kick(&h).inactive);
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        for label in labels {
+            let node = h.get_by_label(label);
+            assert!(node.accesskit_node().is_disabled(), "{window:?}: {label}");
+            let at = node.rect().center();
+            click(&mut h, at);
+        }
+        assert!(h.query_by_label("DESTINATION").is_none());
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+        assert!(!h.get_by_label("Mute for Snare").accesskit_node().is_disabled());
+
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+        h.run_steps(4);
+        for label in labels {
+            assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{window:?}: {label}");
+        }
+        assert!(!kick(&h).inactive);
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+    }
+    let mute = h.get_by_label("Mute for Kick").rect().center();
+    click(&mut h, mute);
+    assert!(!kick(&h).mixer.mute);
 }
 
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or

@@ -66,7 +66,9 @@ impl SoundApp {
     /// plugin, no audio engine, or an editor that can't open here) its plugin window.
     pub(super) fn open_inserted(&mut self) {
         let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin) else {
+        let Some(plugin) =
+            self.engine.session().track(track).filter(|t| !t.inactive).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin)
+        else {
             return;
         };
         if soundcraft_mix::is_third_party(&plugin)

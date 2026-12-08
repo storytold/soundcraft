@@ -1,14 +1,14 @@
 use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
 use std::io::Write as _;
 
-/// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from the list.
+/// Draw plugin windows for active tracks, removing closed windows and slots that no longer exist.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let wins = app.ui.plugin_windows.clone();
     let mut keep = Vec::new();
     for (tid, slot) in wins {
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
-        let Some((tname, ins)) = app.engine.session().track(tid).and_then(|t| {
+        let Some((tname, ins)) = app.engine.session().track(tid).filter(|t| !t.inactive).and_then(|t| {
             let ins = if instrument { t.instrument.clone() } else { t.mixer.inserts.get(slot).cloned().flatten() };
             ins.map(|i| (t.name.clone(), i))
         }) else {

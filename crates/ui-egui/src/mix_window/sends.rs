@@ -10,33 +10,43 @@ use super::{
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
+    let enabled = ui.is_enabled() && !track.inactive;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
     // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
     // destination. A short track's square has no icon, so all of it is the level.
     let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    let route_sense = if enabled { Sense::click() } else { Sense::hover() };
+    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     route_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
     });
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&route_resp));
+    }
     let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
     match &snd {
         Some(s) => {
             let name = route_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
-            let color = if s.mute { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            let (faces, color) = if !enabled { ([t.slot_empty; 2], t.text_dim) } else { (t.slot_face, if s.mute { t.mute } else { t.text }) };
+            used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));
-            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
+            let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), level_sense);
             level_resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Button,
-                    true,
+                    enabled,
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name),
                 )
             });
+            if !enabled {
+                egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&level_resp));
+                return;
+            }
             if shown {
                 ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
@@ -67,10 +77,12 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             ));
             level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
         }
-        None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
     }
-    let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
-    send_route_menu(app, ui, &route_resp, id, slot, current);
+    if enabled {
+        let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
+        send_route_menu(app, ui, &route_resp, id, slot, current);
+    }
 }
 
 /// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
@@ -88,10 +100,12 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(busy_id, busy));
 }
 
-/// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
+/// Draw the floating send window while the track is active and the send still exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     let Some((id, slot)) = app.ui.send_window else { return };
-    let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
+    let Some((name, send)) =
+        app.engine.session().track(id).filter(|t| !t.inactive).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?)))
+    else {
         app.ui.send_window = None;
         return;
     };
