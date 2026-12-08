@@ -194,7 +194,7 @@ fn convert_input_and_output_errors() {
     assert_fails(&invoke(&dir, &["convert", "nope.wav", "o.wav"]), &format!("nope.wav: {}", not_found()));
     assert_fails(
         &invoke(&dir, &["convert", "in.wav", "o.xyz"]),
-        "o.xyz: cannot write `.xyz` files (supported: wav, wave, bwf, aif, aiff, aifc, flac)",
+        &format!("o.xyz: cannot write `.xyz` files (supported: {})", craft_audio::ENCODE_EXTENSIONS.join(", ")),
     );
 }
 

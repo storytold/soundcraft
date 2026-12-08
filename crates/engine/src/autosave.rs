@@ -361,6 +361,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
+    e.project_data = r.project_data;
     e.path = left.origin.clone();
     if let Some((plan, takes)) = unfinished {
         crate::io::place_recording(e, &plan, takes);
@@ -980,6 +981,7 @@ mod tests {
         backdate(Path::new(&path));
         record(&mut e, 0.5);
         let mut a = Autosave::create(&root, "Song").unwrap();
+        a.data = Arc::new(crate::project_data::ProjectData::read(r#"{"extensions":{"wingman.conversations":{"draft":"recover me"}}}"#).unwrap());
         a.write(e.session(), e.path.as_deref(), None).unwrap();
         assert!(leftovers(&root).is_empty());
         drop(a);
@@ -987,6 +989,7 @@ mod tests {
         assert_eq!((left.len(), left[0].name.as_str(), left[0].origin.as_deref()), (1, "Song", Some(path.as_str())));
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
+        assert_eq!(r.project_data.extensions["wingman.conversations"]["draft"], "recover me");
         assert!(r.is_dirty());
         r.execute("session.save", &json!({})).unwrap();
         assert!(leftovers(&root).is_empty());
