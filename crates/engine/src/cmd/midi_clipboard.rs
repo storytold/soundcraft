@@ -393,8 +393,8 @@ mod tests {
     #[test]
     fn a_pasted_program_gives_back_the_old_one_in_its_own_bank() {
         let ctrl = |tick, kind, value| CtrlEvent { tick, channel: 0, kind, value };
-        let mut seq = Sequence::default();
-        seq.ctrls = vec![ctrl(0, CtrlKind::Cc(0), 1), ctrl(1, CtrlKind::Program, 5), ctrl(2, CtrlKind::Cc(0), 2)];
+        let mut seq =
+            Sequence { ctrls: vec![ctrl(0, CtrlKind::Cc(0), 1), ctrl(1, CtrlKind::Program, 5), ctrl(2, CtrlKind::Cc(0), 2)], ..Default::default() };
         paste_ctrls(&mut seq, &[ctrl(0, CtrlKind::Program, 6)], 100, 200, 1000);
         let back: Vec<(CtrlKind, i32)> = seq.ctrls.iter().filter(|c| c.tick == 200).map(|c| (c.kind, c.value)).collect();
         assert_eq!(back, [(CtrlKind::Cc(0), 1), (CtrlKind::Program, 5), (CtrlKind::Cc(0), 2)]);
@@ -403,8 +403,7 @@ mod tests {
     #[test]
     fn a_press_past_the_clips_end_is_not_restored_inside_it() {
         let pedal = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
-        let mut seq = Sequence::default();
-        seq.ctrls = vec![pedal(1000, 127)];
+        let mut seq = Sequence { ctrls: vec![pedal(1000, 127)], ..Default::default() };
         paste_ctrls(&mut seq, &[pedal(0, 127)], 900, 1000, 1000);
         assert_eq!(seq.ctrls.iter().rfind(|c| c.tick < 1000).map(|c| c.value), Some(0));
     }
