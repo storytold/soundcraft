@@ -39,9 +39,48 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     if !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
         return Ok(None);
     }
-    let mut warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
-    warnings.push("Sound transitions use equal-power fades. Pan, plugins and varying gain are bypassed.".into());
+    let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
     Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
+}
+
+/// Notes what the import approximates on these sound tracks, only when they have it: transitions
+/// become equal-power fades and varying clip gain is bypassed. Pan and plugins are effects, which
+/// the reader already reports.
+fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
+    let (mut transitions, mut varying) = (0usize, 0usize);
+    for item in tracks.into_iter().flat_map(|t| &t.items) {
+        match item {
+            CItem::Transition(_) => transitions += 1,
+            CItem::Clip(c) if varying_gain(doc, c) => varying += 1,
+            _ => {}
+        }
+    }
+    if transitions > 0 {
+        warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
+    }
+    if varying > 0 {
+        warnings.push(format!("Varying clip gain is bypassed; static clip gain is kept ({varying} occurrences)"));
+    }
+}
+
+/// Whether the clip, or a nested clip it plays through, has varying gain.
+fn varying_gain(doc: &Document, outer: &CClip) -> bool {
+    let mut clip = outer;
+    for _ in 0..=16 {
+        if matches!(clip.gain, Some(Gain::Varying { .. })) {
+            return true;
+        }
+        let inner = doc.sources.get(clip.source).and_then(|s| s.nested).and_then(|n| doc.nested.get(n)).and_then(|nc| match nc.tracks.as_slice() {
+            [track] => match track.items.as_slice() {
+                [CItem::Clip(inner)] => Some(inner),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some(inner) = inner else { return false };
+        clip = inner;
+    }
+    false
 }
 
 fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Composition> {
@@ -155,6 +194,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         })
         .collect();
     opened.warnings.extend(refused);
+    approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"warnings":opened.warnings}),
@@ -209,6 +249,8 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     }
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
     let selected = selection(params, tracks.len())?;
+    let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
+    approximations(opened.preview.document(), chosen, &mut opened.warnings);
     let mut builder =
         Builder { reader: &opened.preview, session: session(c, &mut opened.warnings)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {

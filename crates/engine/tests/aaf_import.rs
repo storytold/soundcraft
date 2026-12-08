@@ -799,6 +799,47 @@ fn a_clip_whose_two_transitions_overlap_is_refused() {
     assert_eq!(tracks, 0, "nothing is imported");
 }
 
+/// The preview and the import say a transition becomes an equal-power fade, or varying gain is
+/// bypassed, only for tracks that have one: hard cuts with static gain get neither notice.
+#[test]
+fn approximation_notices_appear_only_for_the_transitions_and_varying_gain_a_file_has() {
+    use craft_aaf::model::{CItem, CTransition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let notices = |items: Vec<CItem>| {
+        let f = DocAaf::new();
+        let doc = craft_aaf::model::Document {
+            compositions: vec![sound_composition("Notices", FrameRate::FPS_25, items)],
+            sources: vec![f.source("Embedded", 96000, true)],
+            ..Default::default()
+        };
+        f.write(&doc);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+        let preview = strings(&p["warnings"]);
+        let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
+        let report = strings(&imported["warnings"]);
+        let found = |text: &str| (has(&preview, text), has(&report, text));
+        (found("equal-power"), found("Varying clip gain"))
+    };
+    let with_gain = |item: CItem, gain: Gain| match item {
+        CItem::Clip(c) => CItem::Clip(craft_aaf::model::CClip { gain: Some(gain), ..c }),
+        other => other,
+    };
+    let fade = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
+    let ramp = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.5), (Tick::from_units(10, 25), 1.0)] };
+
+    let plain = notices(vec![with_gain(cut(0, 0, 10), Gain::Constant(0.5)), CItem::Filler(Tick::from_units(5, 25)), cut(0, 19200, 10)]);
+    assert_eq!(plain, ((false, false), (false, false)), "hard cuts, a gap and static gain need no notice");
+
+    let faded = notices(vec![cut(0, 0, 10), fade, cut(0, 19200, 10)]);
+    assert_eq!(faded, ((true, true), (false, false)));
+
+    let ramped = notices(vec![with_gain(cut(0, 0, 10), ramp)]);
+    assert_eq!(ramped, ((false, false), (true, true)));
+}
+
 /// A file that shares nested compositions among many clips previews promptly: the reader shares a
 /// nested composition among every clip that uses it, so the embedded-media check must not walk
 /// every path (20 clips per level over 8 levels is 20^8 of them).
