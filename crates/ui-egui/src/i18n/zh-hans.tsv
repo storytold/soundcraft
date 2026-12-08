@@ -693,6 +693,9 @@
 	Remove from Folder	从文件夹中移除
 	Remove send	移除发送
 	Remove	移除
+	Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.	移除会删除循环迭代并保留源片段。展平会将每个循环迭代保留为单独的片段。
+	Flatten	展平
+	Unloop	取消循环
 	Rename bus…	重命名总线…
 	Renders and AudioSuite processes run to completion before returning.	渲染与 AudioSuite 处理会执行完毕后再返回。
 	Reopen the audio devices with these settings	使用这些设置重新打开音频设备
@@ -1423,3 +1426,6 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	AI Agents	AI 代理
+	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
+	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
