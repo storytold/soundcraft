@@ -1,5 +1,5 @@
-//! Clicks on a track's Solo and Mute buttons, shared by the Edit window track headers and the Mix
-//! window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
+//! Clicks on a track's Solo and Mute buttons, shared by the Edit window track headers, the Mix
+//! window strips and the Output window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
 //! (Command on macOS) on Solo toggles the track's Solo Safe.
@@ -24,7 +24,9 @@ pub(crate) fn mark_solo_safe(ui: &Ui, resp: &Response, lit: bool) {
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
 }
 
-/// Every track a Solo or Mute button can change: all but the master.
+/// Every track a Solo or Mute button can change: all but the master. Hidden and inactive tracks are
+/// included, so Alt-clicking a lit Solo clears a solo nobody can see, which would otherwise keep every
+/// other track silent.
 fn all_tracks(app: &SoundApp) -> Vec<u64> {
     app.engine.session().tracks.iter().filter(|t| t.kind != TrackKind::Master).map(|t| t.id.0).collect()
 }
