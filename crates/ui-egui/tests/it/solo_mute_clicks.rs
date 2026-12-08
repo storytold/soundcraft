@@ -2,7 +2,7 @@
 
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::TrackKind;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -94,6 +94,11 @@ fn shift_click_adds_a_solo_in_x_or_mode() {
     assert_eq!(soloed(&h), ["Bass"]);
 }
 
+/// Whether the button named `label` says it is Solo Safe to assistive technology.
+fn says_solo_safe(h: &Harness<'_, SoundApp>, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.contains("Solo Safe"))
+}
+
 #[test]
 fn command_click_on_solo_toggles_solo_safe_only() {
     let mut h = harness(false);
@@ -101,8 +106,11 @@ fn command_click_on_solo_toggles_solo_safe_only() {
     click(&mut h, "Solo for Kick", CMD);
     assert_eq!(safe(&h), ["Kick"]);
     assert!(soloed(&h).is_empty());
+    assert!(says_solo_safe(&h, "Solo for Kick"), "a Solo Safe track's Solo button says so");
+    assert!(!says_solo_safe(&h, "Solo for Snare"));
     click(&mut h, "Solo for Kick", CMD);
     assert!(safe(&h).is_empty());
+    assert!(!says_solo_safe(&h, "Solo for Kick"), "the mark goes with Solo Safe");
 }
 
 #[test]

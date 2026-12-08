@@ -239,7 +239,14 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
         ];
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
-            if shown && header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied).clicked() {
+            if !shown {
+                continue;
+            }
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            if key == HeaderKey::Solo && m.solo_safe {
+                crate::solo_mute::mark_solo_safe(ui, &resp, lit);
+            }
+            if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),

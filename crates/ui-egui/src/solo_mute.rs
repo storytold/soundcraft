@@ -4,11 +4,25 @@
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
 //! (Command on macOS) on Solo toggles the track's Solo Safe.
 
-use egui::Modifiers;
+use egui::{Modifiers, Response, Stroke, Ui, pos2};
 use serde_json::json;
 use soundcraft_model::{TrackId, TrackKind};
 
-use crate::SoundApp;
+use crate::{SoundApp, theme::Tokens};
+
+/// Marks a Solo button whose track is Solo Safe: a bar under the badge, in the badge's own ink (so
+/// it shows lit or unlit, and colour is not the signal), and "Solo Safe" as the button's
+/// accessible description. `lit` is whether the button is drawn lit.
+pub(crate) fn mark_solo_safe(ui: &Ui, resp: &Response, lit: bool) {
+    let t = Tokens::current();
+    let r = resp.rect;
+    let y = r.center().y + r.height() * 0.32;
+    let half = (r.width() * 0.22).max(3.5);
+    let ink = if lit { t.text_dark } else { t.text };
+    ui.painter().line_segment([pos2(r.center().x - half, y), pos2(r.center().x + half, y)], Stroke::new(1.5, ink));
+    let safe = crate::localization::text("Solo Safe");
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
+}
 
 /// Every track a Solo or Mute button can change: all but the master.
 fn all_tracks(app: &SoundApp) -> Vec<u64> {
