@@ -40,6 +40,9 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
         return Ok(None);
     }
     let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
+    // The token carries the checked, canonical path as JSON text, so it must be UTF-8.
+    let path =
+        path.to_str().ok_or_else(|| bad("The AAF file's location contains characters that are not valid UTF-8; move or rename it and try again"))?;
     Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
 }
 
