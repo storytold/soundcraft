@@ -706,7 +706,7 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, data: &crate::project_data::ProjectData, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -790,15 +790,10 @@ fn write_session(session: &Session, data: &crate::project_data::ProjectData, pat
     // audio to write, the text checked is the text saved.
     let checked = if pending.is_empty() {
         let label = p.display().to_string();
-        let text = data.write(&s)?;
-        session_size(&label, text.len() as u64, true)?;
+        let text = craft_scraft_format::write_session_named(&s, &label, session_limit()).map_err(|error| EngineError::Io(error.to_string()))?;
         Some(text)
     } else {
-        let size = if data.is_empty() {
-            craft_scraft_format::session_json_len(&s).map_err(|error| EngineError::Io(error.to_string()))?
-        } else {
-            data.write(&s)?.len() as u64
-        };
+        let size = craft_scraft_format::session_json_len(&s).map_err(|error| EngineError::Io(error.to_string()))?;
         session_size(p.display(), size, true)?;
         None
     };
@@ -822,9 +817,7 @@ fn write_session(session: &Session, data: &crate::project_data::ProjectData, pat
         Some(text) => text,
         None => {
             let label = p.display().to_string();
-            let text = data.write(&s)?;
-            session_size(&label, text.len() as u64, true)?;
-            text
+            craft_scraft_format::write_session_named(&s, &label, session_limit()).map_err(|error| EngineError::Io(error.to_string()))?
         }
     };
     make_dir(&dir)?;

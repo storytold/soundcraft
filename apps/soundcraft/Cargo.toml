@@ -11,6 +11,8 @@ default-run = "soundcraft"
 workspace = true
 
 [features]
+default = ["wingman"]
+wingman = []
 # ASIO audio devices on Windows (see soundcraft-playback's `asio` feature).
 asio = ["soundcraft-playback/asio"]
 

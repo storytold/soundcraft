@@ -56,7 +56,7 @@ impl SoundApp {
             autosave_dir: None,
             fallback_take_dir: None,
             autosaver: None,
-            autosaved_rev: (0, 0),
+            autosaved_rev: 0,
             leftovers: Vec::new(),
             panic_rev: 0,
             preset_dir: None,

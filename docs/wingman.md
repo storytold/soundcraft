@@ -13,3 +13,5 @@ Enable **Preferences → Display → Show Wingman pane**, then select **Wingman*
 This branch preserves authored Muz source and opaque project extensions through stock saves, bundles and recovery copies; retaining them does not require Wingman. The MIDI remains independently editable. Keep the original `.muz` when exchanging files with older builds that lack this preservation support.
 
 [SoundCraft tool guide](https://github.com/CommanderTurtle/craft-ai-integrations/blob/feat/wingman/integrations/wingman/editors/soundcraft/docs/wingman.md)
+
+`cargo build --release --features wingman` explicitly selects the default-enabled integration; `--all-features` includes it too. The adjacent checkout is still required: no Wingman code is downloaded or bundled when it is absent, and Cargo reports that the feature was skipped. Plain `cargo build --release` continues to include it automatically when present.

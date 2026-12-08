@@ -41,3 +41,7 @@ zip.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["wingman"]
+wingman = []

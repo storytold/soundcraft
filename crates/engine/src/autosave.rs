@@ -29,7 +29,7 @@ pub struct Autosaver {
 }
 
 enum Job {
-    Write(Arc<Session>, Option<String>, Option<Recording>, Arc<crate::project_data::ProjectData>),
+    Write(Arc<Session>, Option<String>, Option<Recording>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -51,12 +51,7 @@ impl Autosaver {
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
-        self.send(Job::Write(session, origin, recording, Arc::default()));
-    }
-
-    /// Capture the document and its opaque extensions in the same recovery job.
-    pub fn write_engine(&self, engine: &Engine, recording: Option<Recording>) {
-        self.send(Job::Write(engine.session_arc(), engine.path.clone(), recording, Arc::clone(&engine.project_data)));
+        self.send(Job::Write(session, origin, recording));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -105,7 +100,7 @@ struct Writer {
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
-    pending: Option<(Arc<Session>, Option<String>, Option<Recording>, Arc<crate::project_data::ProjectData>)>,
+    pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
@@ -119,7 +114,7 @@ impl Writer {
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
             match jobs.recv_timeout(wait) {
-                Ok(Job::Write(session, origin, recording, data)) => self.pending = Some((session, origin, recording, data)),
+                Ok(Job::Write(session, origin, recording)) => self.pending = Some((session, origin, recording)),
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
@@ -146,16 +141,13 @@ impl Writer {
     }
 
     fn write_pending(&mut self) {
-        let Some((session, origin, recording, data)) = self.pending.take() else { return };
+        let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
             }
-            self.folder.as_mut().map_or(Ok(()), |a| {
-                a.data = data;
-                a.write(&session, origin.as_deref(), recording.as_ref())
-            })
+            self.folder.as_mut().map_or(Ok(()), |a| a.write(&session, origin.as_deref(), recording.as_ref()))
         }));
         self.written = match written {
             Ok(written) => written.map_err(|e| e.to_string()),
@@ -175,7 +167,6 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
 /// An open session's autosave folder, locked while the session is open so a later launch can tell
 /// it from one a crash left behind.
 struct Autosave {
-    data: Arc<crate::project_data::ProjectData>,
     dir: PathBuf,
     lock: Option<std::fs::File>,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
@@ -210,7 +201,7 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { data: Arc::default(), dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -251,7 +242,7 @@ impl Autosave {
             written.insert(Arc::as_ptr(audio), name.clone());
             copies.insert(src.id, (Arc::downgrade(audio), name));
         }
-        let text = self.data.write(&s)?;
+        let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
@@ -361,7 +352,6 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
-    e.project_data = r.project_data;
     e.path = left.origin.clone();
     if let Some((plan, takes)) = unfinished {
         crate::io::place_recording(e, &plan, takes);
@@ -908,7 +898,7 @@ mod tests {
             }
             // The writer thread reports it as it reports any failed autosave.
             let failure = Arc::new(Mutex::new(None));
-            let pending = Some((e.session_arc(), None, None, Arc::clone(&e.project_data)));
+            let pending = Some((e.session_arc(), None, None));
             let mut w = Writer { root: dir.0.join("Writer"), failure: Arc::clone(&failure), folder: None, pending, last: None, written: Ok(()) };
             w.write_pending();
             let reported = failure.lock().unwrap().take().unwrap_or_default();
@@ -981,7 +971,6 @@ mod tests {
         backdate(Path::new(&path));
         record(&mut e, 0.5);
         let mut a = Autosave::create(&root, "Song").unwrap();
-        a.data = Arc::new(crate::project_data::ProjectData::read(r#"{"extensions":{"wingman.conversations":{"draft":"recover me"}}}"#).unwrap());
         a.write(e.session(), e.path.as_deref(), None).unwrap();
         assert!(leftovers(&root).is_empty());
         drop(a);
@@ -989,7 +978,6 @@ mod tests {
         assert_eq!((left.len(), left[0].name.as_str(), left[0].origin.as_deref()), (1, "Song", Some(path.as_str())));
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
-        assert_eq!(r.project_data.extensions["wingman.conversations"]["draft"], "recover me");
         assert!(r.is_dirty());
         r.execute("session.save", &json!({})).unwrap();
         assert!(leftovers(&root).is_empty());

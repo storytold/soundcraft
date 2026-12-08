@@ -33,3 +33,7 @@ same-file.workspace = true
 [dev-dependencies]
 clap_complete.workspace = true
 clap_mangen.workspace = true
+
+[features]
+default = ["wingman"]
+wingman = []

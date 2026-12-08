@@ -4,9 +4,9 @@
 //! CLI, the JSON control channel and MCP all dispatch the same commands by id with JSON params.
 //! The engine owns the [`Session`] behind an `Arc` (copy-on-write), so undo snapshots are cheap.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)] // wingman:macro-exports
 ::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
-
 pub mod aaf;
 pub mod autosave;
 pub mod catalog;
@@ -21,7 +21,6 @@ pub mod file_access;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
-mod project_data;
 pub mod score;
 
 use serde_json::{Value, json};
@@ -202,9 +201,6 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
     doc: Arc<Session>,
-    pub(crate) project_data: Arc<project_data::ProjectData>,
-    saved_project_data: Arc<project_data::ProjectData>,
-    project_data_revision: u64,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     pub history_limit: usize,
@@ -247,11 +243,7 @@ impl Engine {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
         let doc = Arc::new(session);
-        let project_data = Arc::new(project_data::ProjectData::default());
         Engine {
-            saved_project_data: Arc::clone(&project_data),
-            project_data,
-            project_data_revision: 0,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -304,32 +296,6 @@ impl Engine {
         Arc::clone(&self.doc)
     }
 
-    /// Non-executable project extensions, saved alongside the session and outside edit Undo.
-    pub fn project_extension(&self, name: &str) -> Option<&Value> {
-        self.project_data.extensions.get(name).map(AsRef::as_ref)
-    }
-
-    /// Includes opaque metadata changes without invalidating content-edit targets or audio caches.
-    pub fn autosave_revision(&self) -> (u64, u64) {
-        (self.revision, self.project_data_revision)
-    }
-
-    pub fn set_project_extension(&mut self, name: &str, value: Value) -> Result<()> {
-        if self.project_extension(name) == Some(&value) || (value.is_null() && self.project_extension(name).is_none()) {
-            return Ok(());
-        }
-        let mut data = (*self.project_data).clone();
-        if value.is_null() {
-            data.extensions.remove(name);
-        } else {
-            data.extensions.insert(name.to_owned(), Arc::new(value));
-        }
-        data.check_size()?;
-        self.project_data = if data == *self.saved_project_data { Arc::clone(&self.saved_project_data) } else { Arc::new(data) };
-        self.project_data_revision = self.project_data_revision.wrapping_add(1);
-        Ok(())
-    }
-
     /// Mutable access (copy-on-write). Callers outside commands should prefer `execute`.
     pub fn session_mut(&mut self) -> &mut Session {
         self.revision = self.revision.wrapping_add(1);
@@ -358,9 +324,6 @@ impl Engine {
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
-        self.project_data = Arc::default();
-        self.project_data_revision = self.project_data_revision.wrapping_add(1);
-        self.saved_project_data = Arc::clone(&self.project_data);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
@@ -372,9 +335,6 @@ impl Engine {
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
     /// don't count, and undoing back to the saved state makes it clean again.
     pub fn is_dirty(&self) -> bool {
-        if !Arc::ptr_eq(&self.project_data, &self.saved_project_data) {
-            return true;
-        }
         if !self.dirty {
             return false;
         }
@@ -389,7 +349,6 @@ impl Engine {
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.saved = Arc::clone(&self.doc);
-        self.saved_project_data = Arc::clone(&self.project_data);
     }
 
     pub fn can_undo(&self) -> bool {

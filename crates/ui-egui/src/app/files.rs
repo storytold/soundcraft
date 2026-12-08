@@ -40,10 +40,10 @@ impl SoundApp {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
             self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
         }
-        if self.autosave_dir.is_none() || self.engine.autosave_revision() == self.autosaved_rev {
+        if self.autosave_dir.is_none() || self.engine.revision == self.autosaved_rev {
             return;
         }
-        self.autosaved_rev = self.engine.autosave_revision();
+        self.autosaved_rev = self.engine.revision;
         if !self.engine.is_dirty() {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
@@ -53,9 +53,9 @@ impl SoundApp {
 
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
-        self.autosaved_rev = self.engine.autosave_revision();
+        self.autosaved_rev = self.engine.revision;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
-        w.write_engine(&self.engine, self.take_plan.clone());
+        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
     }
 
     /// Write the session to its own folder under `root` and wait for it; false when that failed.
