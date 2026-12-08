@@ -360,6 +360,15 @@ Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They ar
 | x86_64 | `soundcraft-<ver>-freebsd-x86_64.tar.gz` |
 | aarch64 (ARM64) | `soundcraft-<ver>-freebsd-aarch64.tar.gz` |
 
+The `soundcraft` program links `libasound.so.2`, which the FreeBSD base system does not include. It
+does not start until the `alsa-lib` package is installed. Install the package, then unpack the
+archive into `/usr/local`:
+
+```sh
+pkg install alsa-lib
+tar -xzf soundcraft-<ver>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
+```
+
 ### Web (WebAssembly)
 
 | Build | File | Notes |

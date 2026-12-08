@@ -181,7 +181,8 @@ GitHub has no FreeBSD runners, so the `freebsd` job builds inside a FreeBSD 15.1
 (`vmactions/freebsd-vm`, pinned by commit) and runs `packaging/freebsd/package.sh`, which stages
 a `/usr/local`-style tree (binaries, desktop entry, MIME type, metainfo, icons, docs, and
 `soundcraft-cli`'s man pages and shell completions) as a
-`.tar.gz`. Install with `tar -xzf soundcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
+`.tar.gz`. Install with `pkg install alsa-lib` (`bin/soundcraft` links `libasound.so.2`, which base FreeBSD
+lacks) and `tar -xzf soundcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
 `.github/workflows/freebsd.yml` builds and tests the workspace there on every push to `main`.
 
 ### Web
