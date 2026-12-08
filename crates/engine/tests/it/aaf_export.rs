@@ -1,0 +1,189 @@
+//! `file.export_aaf`, read back with craft-aaf's reader. This shows the file says what the session
+//! says; it does not show that another workstation opens it.
+
+use craft_aaf::model::{CClip, CItem, Document, Gain, ticks_to_units};
+use craft_aaf::time::Tick;
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Source, SourceAudio, SourceId, TrackKind};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const RATE: i64 = 48_000;
+const FRAMES: usize = 20_000;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("soundcraft-aaf-export-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A ramp, so a sample says where in the file it came from.
+fn ramp(channel: usize) -> Vec<f32> {
+    (0..FRAMES).map(|i| (i as f32 + channel as f32 * 7.0) / (FRAMES as f32 * 2.0)).collect()
+}
+
+/// An engine with one track of `format` playing `clips` (start, length, source offset) of a ramp.
+fn engine(format: ChannelFormat, clips: &[(i64, i64, i64)]) -> Engine {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let source = SourceId(s.alloc());
+    let channels: Vec<Vec<f32>> = (0..format.channels()).map(ramp).collect();
+    s.sources.push(Source {
+        id: source,
+        name: "ramp".into(),
+        path: "ramp.wav".into(),
+        channels: channels.len() as u16,
+        frames: FRAMES as u64,
+        sample_rate: RATE as u32,
+        format: FileFormat::Wav,
+        time_reference: 0,
+        unsaved: true,
+    });
+    s.pool.insert(source, Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: RATE as u32, channels })));
+    let track = s.add_track(TrackKind::Audio, format, Some("Voice"));
+    let clips: Vec<Clip> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, length, offset))| Clip::audio(ClipId(s.alloc()), format!("take {i}"), source, offset, start, length))
+        .collect();
+    let track = s.tracks.iter_mut().find(|t| t.id == track).unwrap();
+    track.playlists[track.active_playlist].clips = clips;
+    e
+}
+
+fn clips_of(e: &mut Engine) -> &mut Vec<Clip> {
+    let track = &mut e.session_mut().tracks[0];
+    &mut track.playlists[track.active_playlist].clips
+}
+
+fn export(e: &mut Engine, path: &std::path::Path, extra: Value) -> (Value, Document) {
+    let mut params = json!({"path": path});
+    params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let reply = e.execute("file.export_aaf", &params).unwrap();
+    let mut report = craft_aaf::Report::default();
+    let document = craft_aaf::aaf::read(&std::fs::read(path).unwrap(), &mut report).unwrap();
+    (reply, document)
+}
+
+fn samples(t: Tick) -> i64 {
+    ticks_to_units(t, RATE, 1).0
+}
+
+/// The clips of one track as (timeline start, length, source offset), placed as a reader places
+/// them: a transition overlaps its neighbours.
+fn placed(document: &Document, track: usize) -> Vec<(i64, i64, i64, CClip)> {
+    let mut cursor = 0;
+    let mut out = Vec::new();
+    for item in &document.compositions[0].tracks[track].items {
+        match item {
+            CItem::Filler(len) => cursor += samples(*len),
+            CItem::Transition(t) => cursor -= samples(t.len),
+            CItem::Clip(c) => {
+                out.push((cursor, samples(c.len), samples(c.start), c.clone()));
+                cursor += samples(c.len);
+            }
+        }
+    }
+    out
+}
+
+fn positions(document: &Document, track: usize) -> Vec<(i64, i64, i64)> {
+    placed(document, track).iter().map(|p| (p.0, p.1, p.2)).collect()
+}
+
+fn notes(reply: &Value) -> String {
+    reply["notes"].to_string()
+}
+
+#[test]
+fn clips_keep_their_places_through_fades_crossfades_and_gaps() {
+    let dir = scratch("places");
+    // Adjacent, then a crossfade, then a gap.
+    let layout = [(100, 4_000, 0), (4_100, 4_000, 5_000), (7_100, 3_000, 9_000), (15_000, 2_000, 200)];
+    let mut e = engine(ChannelFormat::Mono, &layout);
+    let clips = clips_of(&mut e);
+    clips[0].fade_in.len = 300;
+    clips[0].fade_out.len = 200;
+    clips[1].fade_in.len = 500;
+    clips[1].fade_out.len = 1_000;
+    clips[2].fade_in.len = 1_000;
+    clips[2].fade_out.len = 400;
+    clips[3].gain_db = -6.0;
+    let (reply, document) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    assert_eq!(positions(&document, 0), layout.to_vec(), "{reply}");
+    let items = &document.compositions[0].tracks[0].items;
+    // The overlap is one transition between the two clips, not a fade into silence and back.
+    assert!(items.windows(3).any(|w| matches!(w, [CItem::Clip(_), CItem::Transition(t), CItem::Clip(_)] if samples(t.len) == 1_000)), "{items:?}");
+    let gains: Vec<bool> = placed(&document, 0).iter().map(|p| matches!(p.3.gain, Some(Gain::Constant(g)) if g < 0.9)).collect();
+    assert_eq!(gains, [false, false, false, true]);
+    assert!(!notes(&reply).contains("extra tracks"), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stereo_becomes_two_mono_tracks_each_with_its_own_audio() {
+    let dir = scratch("stereo");
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 10)]);
+    let (_, document) = export(&mut e, &dir.join("s.aaf"), json!({"audio": "embedded"}));
+    let tracks = &document.compositions[0].tracks;
+    assert_eq!(tracks.len(), 2);
+    let audio: Vec<&Vec<u8>> = (0..2).map(|t| document.sources[placed(&document, t)[0].3.source].embedded.as_ref().unwrap()).collect();
+    // 24-bit mono, the whole file so the clip keeps its handles.
+    assert_eq!(audio[0].len(), FRAMES * 3);
+    assert_ne!(audio[0], audio[1]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_one_track_cannot_hold_is_spread_or_named() {
+    let dir = scratch("notes");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 4_000, 0), (1_000, 1_000, 100), (6_000, 1_000, 0), (8_000, 1_000, 0)]);
+    let clips = clips_of(&mut e);
+    clips[2].muted = true;
+    clips[3].stretch = 2.0;
+    let (reply, document) = export(&mut e, &dir.join("n.aaf"), json!({}));
+    assert_eq!(positions(&document, 0), [(0, 4_000, 0), (8_000, 1_000, 0)], "{reply}");
+    assert_eq!(positions(&document, 1), [(1_000, 1_000, 100)], "{reply}");
+    let notes = notes(&reply);
+    for expected in ["extra tracks", "Muted clips were left out: take 2", "Time-stretched clips were rendered", "Mixer settings"] {
+        assert!(notes.contains(expected), "{expected}: {notes}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
+    let dir = scratch("files");
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let path = dir.join("My Mix.aaf");
+    let (first, document) = export(&mut e, &path, json!({}));
+    let relative = document.sources[placed(&document, 0)[0].3.source].path.clone().unwrap();
+    assert!(dir.join(&relative).is_file(), "{relative}: {first}");
+    // SoundCraft's own (strict) importer finds the audio and puts the clip back.
+    let preview = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": dir.join("My Mix Audio Files")})).unwrap();
+    assert_eq!(preview["tracks"][0]["clips"], 1, "{preview}");
+    let refused = e.execute("file.export_aaf", &json!({"path": path}));
+    assert!(refused.is_err(), "an existing AAF is not replaced unasked: {refused:?}");
+    let (second, _) = export(&mut e, &path, json!({"replace": true}));
+    assert_ne!(first["audio_files"], second["audio_files"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn markers_and_a_chosen_track_are_exported() {
+    let dir = scratch("markers");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+    // 3200 samples is two frames of the session's 30 fps timecode; 2400 falls between frames.
+    e.execute("markers.add", &json!({"name": "Verse", "at": 3_200})).unwrap();
+    e.execute("markers.add", &json!({"name": "Drop", "at": 2_400})).unwrap();
+    let (reply, document) = export(&mut e, &dir.join("m.aaf"), json!({"tracks": ["Voice"]}));
+    let composition = &document.compositions[0];
+    assert_eq!(composition.tracks.len(), 1, "{reply}");
+    let at: Vec<(&str, i64)> = composition.markers.iter().map(|m| (m.name.as_str(), samples(m.start))).collect();
+    assert!(at.contains(&("Verse", 3_200)), "{at:?}");
+    assert!(notes(&reply).contains("rounded to the nearest timecode frame: Drop"), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

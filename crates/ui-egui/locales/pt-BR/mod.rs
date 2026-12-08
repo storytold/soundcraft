@@ -49,6 +49,15 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "BED" => "CAMADA BASE",
         "Big Counter" => "Contador grande",
         "Bit Depth" => "Profundidade de bits",
+        "A file with this name already exists." => "Já existe um arquivo com este nome.",
+        "Inside the AAF file" => "Dentro do arquivo AAF",
+        "Not carried over, or only approximately:" => "Não exportado, ou apenas aproximadamente:",
+        "Selected tracks only" => "Somente as faixas selecionadas",
+        "Separate WAV files" => "Arquivos WAV separados",
+        "Export AAF" => "Exportar AAF",
+        "Mixer settings, plugins and automation are not exported. OMF export is not available yet." => {
+            "Ajustes do mixer, plugins e automação não são exportados. A exportação OMF ainda não está disponível."
+        }
         "Bounces the edit selection, or the whole session when nothing is selected." => {
             "Renderiza a seleção de edição ou a sessão inteira quando nada está selecionado."
         }
@@ -1028,6 +1037,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} for {}" => "{} para {}",
         "{} @ {} Hz" => "{} a {} Hz",
         "{} samples" => "{} amostras",
+        "Exported {} track(s), {} clip(s) and {} marker(s)." => "Exportados {} faixa(s), {} clipe(s) e {} marcador(es).",
         "{} · {} Hz · {} ch · {}" => "{} · {} Hz · {} canais · {}",
         "{} · {} Hz · {} ch" => "{} · {} Hz · {} canais",
         "{} audio clips checked · {} issues" => "{} clipes de áudio verificados · {} problemas",

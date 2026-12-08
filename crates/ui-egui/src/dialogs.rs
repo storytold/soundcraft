@@ -11,6 +11,7 @@ use soundcraft_model::{ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 mod files;
 mod strip_silence;
@@ -58,6 +59,8 @@ pub enum Dialog {
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -101,6 +104,8 @@ impl Dialogs {
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
@@ -211,6 +216,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -521,6 +527,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::RenameMarker { .. } => "Rename Marker",
@@ -655,6 +662,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     });
                 }
+                Dialog::AafExport(form) => action = form.show(app, ui, enter),
+                Dialog::AafExported(done) => keep &= !done.show(ui, enter),
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                         action = Some(c);
@@ -895,6 +904,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             match run_then(app, &cmd, params) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+                }
+                Ok(v) if cmd == "file.export_aaf" => {
+                    let done = aaf_export::AafExported::new(&v);
+                    app.ui.status = done.summary.clone();
+                    d = Dialog::AafExported(done);
+                    keep = true;
                 }
                 Ok(_) => {}
                 Err(e) => app.ui.status = e,

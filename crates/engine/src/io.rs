@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod aaf_export;
+pub(crate) use aaf_export::export_aaf;
 mod bundle;
 mod import;
 mod midi;
@@ -657,24 +659,36 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
             write_file(&path.to_string_lossy(), &bytes)?;
             continue;
         }
-        // The name is taken by creating the file, so whatever entry already has it (a link
-        // to elsewhere included) is left alone rather than written through. An occupied name is
-        // taken whatever it is (a link whose target is outside the write root too): it is only
-        // looked at, never resolved, so the root check does not stop the search for a free name.
-        // The folder itself was checked above.
-        let (mut file, path) = loop {
-            let path = clip_file(dir, &stem, &mut names, |p| std::fs::symlink_metadata(p).is_ok())?;
-            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => break (f, path),
-                // taken since it was looked at: `names` has it now, so the next name is tried
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
-            }
-        };
+        let (mut file, path) = create_clip_file(dir, &stem, &mut names)?;
         std::io::Write::write_all(&mut file, &bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     }
     Ok(names.taken.len())
+}
+
+/// Best-effort removal of files this process has just created, after a failed export.
+fn remove_created(files: &[PathBuf]) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Create the next free `<stem>.wav` in `dir`.
+fn create_clip_file(dir: &str, stem: &str, names: &mut ClipNames) -> Result<(std::fs::File, PathBuf)> {
+    // The name is taken by creating the file, so whatever entry already has it (a link
+    // to elsewhere included) is left alone rather than written through. An occupied name is
+    // taken whatever it is (a link whose target is outside the write root too): it is only
+    // looked at, never resolved, so the root check does not stop the search for a free name.
+    // The folder itself was checked above.
+    loop {
+        let path = clip_file(dir, stem, names, |p| std::fs::symlink_metadata(p).is_ok())?;
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            // taken since it was looked at: `names` has it now, so the next name is tried
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        }
+    }
 }
 
 /// The files an export has named so far, and for each name the suffix to try next, so a run of
@@ -939,7 +953,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         "session.save" | "session.save_as" | "session.save_copy" => {
             file.exists() && !e.path.as_deref().is_some_and(|own| same_path(Path::new(own), file))
         }
-        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" => file.exists(),
+        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" | "file.export_aaf" => file.exists(),
         _ => false,
     }
 }

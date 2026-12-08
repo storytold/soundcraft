@@ -1429,3 +1429,11 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	A file with this name already exists.	同名文件已存在。
+	Inside the AAF file	嵌入 AAF 文件
+	Not carried over, or only approximately:	未导出或仅近似导出：
+	Selected tracks only	仅所选轨道
+	Separate WAV files	单独的 WAV 文件
+	Export AAF	导出 AAF
+	Mixer settings, plugins and automation are not exported. OMF export is not available yet.	不导出混音器设置、插件和自动化。尚不支持导出 OMF。
+	Exported {} track(s), {} clip(s) and {} marker(s).	已导出 {} 条轨道、{} 个片段和 {} 个标记。

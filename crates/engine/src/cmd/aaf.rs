@@ -1,4 +1,5 @@
-use super::{CommandSpec, always, bad, str_param};
+use super::file::refuse_replacing;
+use super::{CommandSpec, always, bad, str_param, tracks_param};
 use crate::Engine;
 use crate::cmd;
 
@@ -9,6 +10,20 @@ pub fn specs() -> Vec<CommandSpec> {
             let media = str_param(p,"media_dir").ok_or_else(|| bad("file.preview_aaf","media_dir required"))?;
             crate::aaf::preview(path,media,str_param(p,"composition"))
         }),
+        cmd!(noundo
+            "file.export_aaf",
+            "Selected Tracks as New AAF...",
+            ["File", "Export"],
+            None,
+            "{path, tracks?, audio?: files|embedded, bit_depth?: 16|24, replace?: false} — audio tracks, clips, clip gain, fades and markers; `notes` names what did not carry over",
+            always,
+            |e, p| {
+                let path = str_param(p, "path").ok_or_else(|| bad("file.export_aaf", "`path` required"))?;
+                refuse_replacing(e, "file.export_aaf", std::path::Path::new(path), p)?;
+                let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_aaf", p)?) } else { None };
+                crate::io::export_aaf(e, path, only.as_deref(), p)
+            }
+        ),
         cmd!(
             "file.import_aaf",
             "Session Data (AAF)...",
