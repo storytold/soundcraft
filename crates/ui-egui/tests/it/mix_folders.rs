@@ -71,3 +71,38 @@ fn the_folder_band_opens_and_closes_its_folder_from_the_keyboard() {
     assert_eq!(open(&h), Some(Toggled::True), "Space opened it again");
     assert!(strips(&h).contains(&"Kick".to_owned()));
 }
+
+/// Moves `track` to just before `before` in the track order; membership is left as it is.
+fn move_before(h: &mut Harness<'_, SoundApp>, track: &str, before: &str) {
+    let index = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().tracks.iter().position(|t| t.name == name).unwrap();
+    let (from, to) = (index(h, track), index(h, before));
+    h.state_mut().run("track.move", json!({"track": track, "to": if from < to { to - 1 } else { to }})).unwrap();
+    h.run_steps(3);
+}
+
+/// The centre of a strip's fader, which sits inside that strip's column.
+fn fader_x(h: &Harness<'_, SoundApp>, track: &str) -> f32 {
+    h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().center().x
+}
+
+#[test]
+fn a_folder_moved_after_its_members_keeps_its_toggle_over_its_own_strip() {
+    let mut h = mix();
+    move_before(&mut h, "Drums", "Bass");
+    assert_eq!(strips(&h), ["Rhythm", "Kick", "Snare", "Drums", "Bass", "Keys"], "Drums now follows its members");
+
+    let toggle = h.get_by_role_and_label(Role::Button, "Drums folder").rect();
+    assert!(toggle.x_range().contains(fader_x(&h, "Drums")), "the toggle is over the folder's strip");
+    assert!(!toggle.x_range().contains(fader_x(&h, "Kick")), "not over the first member's");
+}
+
+#[test]
+fn a_track_between_a_folders_members_splits_its_band_into_two_named_bands() {
+    let mut h = mix();
+    move_before(&mut h, "Keys", "Snare");
+    assert_eq!(strips(&h), ["Rhythm", "Drums", "Kick", "Keys", "Snare", "Bass"]);
+
+    for name in ["Drums folder: Kick", "Drums folder: Snare", "Rhythm folder: Drums, Kick", "Rhythm folder: Snare, Bass"] {
+        assert!(h.query_by_role_and_label(Role::Group, name).is_some(), "no band named {name:?}");
+    }
+}

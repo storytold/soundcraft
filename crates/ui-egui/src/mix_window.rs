@@ -118,10 +118,14 @@ struct BandRun {
     folder: TrackId,
     first: Rect,
     last: Rect,
+    /// The first strip the band covers: tells apart two bands of one folder at one level, when a track outside the
+    /// folder sits between its members.
+    first_id: TrackId,
     /// The member strips the band covers, the folder's own strip left out.
     members: Vec<TrackId>,
-    /// Whether the band starts on the folder's own strip (not when the folder track is hidden).
-    on_folder: bool,
+    /// The folder's own strip, when the band covers it (not when the folder track is hidden, nor on a band split off
+    /// from it). Usually the first, but a moved track can leave it after its members.
+    folder_column: Option<Rect>,
 }
 
 /// The bands of row `level`: each run of neighbouring strips under the same folder at that depth.
@@ -139,13 +143,15 @@ fn band_runs(ids: &[TrackId], bands: &[Vec<TrackId>], columns: &[Rect], level: u
             i += 1;
         }
         let strips = ids.get(start..i).unwrap_or_default();
-        let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
+        let (Some(first), Some(last), Some(first_id)) = (columns.get(start), columns.get(i - 1), strips.first()) else { continue };
+        let folder_column = strips.iter().position(|id| *id == folder).and_then(|k| columns.get(start + k)).copied();
         runs.push(BandRun {
             folder,
             first: *first,
             last: *last,
+            first_id: *first_id,
             members: strips.iter().copied().filter(|id| *id != folder).collect(),
-            on_folder: strips.first() == Some(&folder),
+            folder_column,
         });
     }
     runs
@@ -166,13 +172,18 @@ fn folder_band(app: &mut SoundApp, ui: &mut Ui, run: &BandRun, level: usize) {
     if !run.members.is_empty() {
         let names: Vec<&str> = run.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
         let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
-        let resp = ui.interact(band, ui.scope_id().with(("folder_band", run.folder.0, level)), Sense::hover());
+        let resp = ui.interact(band, ui.scope_id().with(("folder_band", run.folder.0, level, run.first_id.0)), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
     }
     let mut text_x = row.min.x + 4.0;
-    if run.on_folder {
+    let mut text_end = row.max.x;
+    if let Some(column) = run.folder_column {
         let open = folder.folder_open;
-        let tr = Rect::from_min_max(row.min, pos2(run.first.max.x - 2.0, row.max.y));
+        let tr = Rect::from_min_max(pos2(row.min.x.max(column.min.x + 2.0), row.min.y), pos2(column.max.x - 2.0, row.max.y));
+        if tr.min.x > row.min.x {
+            // The folder's strip comes after members: the name stays at the band's start, clear of the toggle.
+            text_end = tr.min.x - 2.0;
+        }
         let resp = ui.interact(tr, ui.scope_id().with(("folder_toggle", run.folder.0)), Sense::click());
         let name = crate::localized_format!("{} folder", folder.name);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
@@ -180,13 +191,15 @@ fn folder_band(app: &mut SoundApp, ui: &mut Ui, run: &BandRun, level: usize) {
             ui.painter().rect_stroke(tr.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
         disclosure(ui.painter(), pos2(tr.min.x + 7.0, tr.center().y), open, t.section_label);
-        text_x = tr.min.x + 13.0;
+        if tr.min.x <= row.min.x {
+            text_x = tr.min.x + 13.0;
+        }
         let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
         if resp.on_hover_text(tip).clicked() {
             let _ = app.run("track.folder_toggle", json!({"track": run.folder.0, "open": !open}));
         }
     }
-    let p = ui.painter().with_clip_rect(row.shrink2(vec2(1.0, 0.0)));
+    let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(row.min.x + 1.0, row.min.y), pos2(text_end - 1.0, row.max.y)));
     p.text(pos2(text_x, row.center().y), Align2::LEFT_CENTER, &folder.name, bold(10.0), t.section_label);
 }
 
