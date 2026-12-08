@@ -179,7 +179,7 @@ mod tests {
         if close {
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
         }
-        ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             if app.quit_requested {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -187,7 +187,9 @@ mod tests {
             app.close_path(ui.ctx());
             crate::shortcuts::handle(app, ui.ctx());
             crate::dialogs::show(app, ui.ctx());
-        })
+        });
+        out.textures_delta.clear();
+        out
     }
 
     fn submit(ctx: &egui::Context, app: &mut SoundApp, dir: &Path) {
@@ -258,7 +260,7 @@ mod tests {
         let dir = root.join("outside");
         file_access::confine(Some(&file_access::AutomationRoots::none()), || submit(&ctx, &mut app, &dir));
         settle(&ctx, &mut app);
-        assert!(app.ui.status.contains("outside the write roots"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("write authority is absent"), "{}", app.ui.status);
         assert!(!dir.exists(), "the worker wrote outside the client's roots");
 
         submit(&ctx, &mut app, &dir);
