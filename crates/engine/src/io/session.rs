@@ -399,12 +399,11 @@ mod save_tests {
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
         let ids: Vec<_> = e.session().tracks.iter().map(|t| t.id.0).collect();
-        std::fs::remove_dir_all(dir.0.join("Long/Audio Files")).unwrap();
         let (tracks, sources) = (e.session().tracks.len(), e.session().sources.len());
         let _budget = crate::cmd::track::SplitBudget::set(frames * 4);
         for id in &ids {
-            let alone = e.execute("track.split_into_mono", &json!({"track": id})).unwrap_err().to_string();
-            assert!(!alone.contains("too much audio"), "one take fits the budget alone and only fails to read: {alone}");
+            e.execute("track.split_into_mono", &json!({"track": id})).expect("one take fits the budget alone");
+            e.execute("edit.undo", &json!({})).unwrap();
         }
         let err = e.execute("track.split_into_mono", &json!({"tracks": ids})).unwrap_err().to_string();
         assert!(err.contains("too much audio"), "{err}");
