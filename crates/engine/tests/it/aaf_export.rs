@@ -5,7 +5,7 @@ use craft_aaf::model::{CClip, CItem, Document, Gain, ticks_to_units};
 use craft_aaf::time::Tick;
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Source, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FadeShape, FileFormat, Source, SourceAudio, SourceId, TrackKind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -250,5 +250,56 @@ fn omf_refuses_a_session_its_32_bit_positions_cannot_reach() {
     // AAF has 64-bit positions and takes it.
     let (reply, document) = export(&mut e, &dir.join("long.aaf"), json!({"audio": "embedded"}));
     assert_eq!(positions(&document, 0), [(3_000_000_000, 1_000, 0)], "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_clip_cut_at_the_timeline_start_keeps_its_audio_and_fade_in_place() {
+    let dir = scratch("head");
+    // Both start 100 samples before zero; the second plays its file at half speed.
+    let mut e = engine(ChannelFormat::Mono, &[(-100, 2_000, 500), (5_000, 2_000, 200)]);
+    let clips = clips_of(&mut e);
+    clips[0].fade_in.len = 300;
+    clips[1].start = -100;
+    clips[1].stretch = 2.0;
+    let (reply, document) = export(&mut e, &dir.join("h.aaf"), json!({"audio": "embedded"}));
+    // The fade still ends where it ended, 200 samples into the timeline.
+    let fade = document.compositions[0].tracks[0].items.iter().find_map(|i| if let CItem::Transition(t) = i { Some(samples(t.len)) } else { None });
+    assert_eq!(fade, Some(200), "{reply}");
+    // Timeline zero is 100 samples into the stretched clip: 50 source samples, not 100.
+    let stretched = placed(&document, 1)[0].3.source;
+    let first = document.sources[stretched].embedded.as_ref().unwrap();
+    let value = (i32::from_le_bytes([0, first[0], first[1], first[2]]) >> 8) as f32 / 8_388_608.0;
+    let (wanted, wrong) = (ramp(0)[250], ramp(0)[300]);
+    assert!((value - wanted).abs() < (value - wrong).abs(), "{value} vs {wanted}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn crossfades_of_two_shapes_keep_both_fades() {
+    let dir = scratch("shapes");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 4_000, 0), (3_000, 4_000, 5_000)]);
+    let clips = clips_of(&mut e);
+    clips[0].fade_out.len = 1_000;
+    clips[1].fade_in.len = 1_000;
+    clips[0].fade_out.shape = FadeShape::Linear;
+    clips[1].fade_in.shape = FadeShape::EqualPower;
+    let (reply, document) = export(&mut e, &dir.join("x.aaf"), json!({"audio": "embedded"}));
+    // One transition has one curve, so the two fades go on two tracks, each from or to silence.
+    assert_eq!(document.compositions[0].tracks.len(), 2, "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_aaf_cannot_place_or_name_is_refused() {
+    let dir = scratch("refused");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let bad_filter = e.execute("file.export_aaf", &json!({"path": dir.join("t.aaf"), "tracks": "Voice"}));
+    assert!(bad_filter.is_err(), "{bad_filter:?}");
+    // Four days in: past what an AAF time can hold.
+    clips_of(&mut e)[0].start = 4 * 24 * 3_600 * RATE;
+    let too_far = e.execute("file.export_aaf", &json!({"path": dir.join("f.aaf")}));
+    assert!(too_far.is_err(), "{too_far:?}");
+    assert!(!dir.join("f.aaf").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

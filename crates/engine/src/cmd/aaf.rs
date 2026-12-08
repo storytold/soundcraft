@@ -53,6 +53,10 @@ fn stopped(e: &Engine) -> std::result::Result<(), String> {
 fn export(e: &Engine, id: &str, p: &Value, format: Format) -> crate::Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?;
     refuse_replacing(e, id, std::path::Path::new(path), p)?;
+    // `tracks_param` reads a non-array `tracks` as the current selection: refuse it here.
+    if p.get("tracks").is_some_and(|t| !t.is_array()) {
+        return Err(bad(id, "`tracks` must be a list of track names or ids"));
+    }
     let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, id, p)?) } else { None };
     crate::io::export_interchange(e, path, only.as_deref(), p, format)
 }
