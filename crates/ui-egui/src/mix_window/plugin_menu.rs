@@ -156,8 +156,8 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 }
 
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
-/// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
-/// button to scan each of the others. Returns the id picked.
+/// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with the
+/// scan state or retry for each missing cache. Returns the id picked.
 fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<String> {
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
         soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
@@ -189,17 +189,32 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     }
     if clap.is_none() || vst3.is_none() {
         ui.separator();
+        let scan_running = HOSTED_SCAN.load(std::sync::atomic::Ordering::Relaxed) == 1;
+        hosted_search_scan_state(ui, clap.is_none(), vst3.is_none(), scan_running);
+    }
+    picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
+}
+
+/// The scan state under Search's results. While the worker runs this is progress, never a dead
+/// retry; once it stops, a missing cache is an incomplete search and gets its retry back.
+fn hosted_search_scan_state(ui: &mut Ui, clap_missing: bool, vst3_missing: bool, scan_running: bool) {
+    if scan_running {
+        if clap_missing {
+            scan_menu_state(ui, crate::localization::text("Scan CLAP"), true);
+        }
+        if vst3_missing {
+            scan_menu_state(ui, crate::localization::text("Scan VST3"), true);
+        }
+    } else {
         ui.horizontal(|ui| {
-            let retry = |ui: &mut Ui| retry_hosted_scan(ui);
-            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
-                retry(ui);
+            if clap_missing && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
+                retry_hosted_scan(ui);
             }
-            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
-                retry(ui);
+            if vst3_missing && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
+                retry_hosted_scan(ui);
             }
         });
     }
-    picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
 }
 
 /// A picker menu's search field. It has the keyboard as soon as the menu opens and starts empty
@@ -468,6 +483,30 @@ mod tests {
         h.run_steps(3);
         h.key_press(egui::Key::ArrowRight);
         h.run_steps(4);
+    }
+
+    fn search_state_harness(clap_missing: bool, vst3_missing: bool, scan_running: bool) -> Harness<'static> {
+        Harness::builder()
+            .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+            .build_ui(move |ui| hosted_search_scan_state(ui, clap_missing, vst3_missing, scan_running))
+    }
+
+    #[test]
+    fn running_search_scan_shows_progress_not_retry() {
+        let mut h = search_state_harness(true, false, true);
+        h.run_steps(2);
+
+        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_some(), "search does not show the running CLAP scan");
+        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_none(), "a running scan must not offer retry in search");
+    }
+
+    #[test]
+    fn stopped_search_scan_offers_retry_without_progress() {
+        let mut h = search_state_harness(true, false, false);
+        h.run_steps(2);
+
+        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_some(), "a stopped scan lost its search retry");
+        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_none(), "a stopped scan must not look busy in search");
     }
 
     #[test]
