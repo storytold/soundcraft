@@ -1,0 +1,240 @@
+//! Only confirmations from the native clip export dialog run in the background.
+
+use crate::SoundApp;
+use serde_json::Value;
+use soundcraft_engine::{file_access, io};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+const LABEL: &str = "Export Clips as Files...";
+
+#[derive(Default)]
+pub(crate) struct ClipExportState {
+    running: Option<Receiver<soundcraft_engine::Result<(usize, String)>>>,
+    close_after_export: bool,
+    #[cfg(test)]
+    worker_gate: Option<Receiver<()>>,
+}
+
+impl ClipExportState {
+    pub(crate) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Let a confirmed export finish before going through the usual close path.
+    pub(crate) fn defer_close(&mut self) -> bool {
+        if !self.busy() {
+            return false;
+        }
+        self.close_after_export = true;
+        true
+    }
+}
+
+pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
+    if app.clip_export.busy() {
+        return;
+    }
+    let export = match io::ClipExport::prepare(&app.engine, params) {
+        Ok(export) => export,
+        Err(e) => {
+            app.ui.status = crate::localization::error_text(&e.to_string());
+            return;
+        }
+    };
+    // GUI events queued by an automation client retain its file roots on the worker.
+    let roots = file_access::current();
+    let (tx, rx) = mpsc::channel();
+    let wake = ctx.clone();
+    #[cfg(test)]
+    let gate = app.clip_export.worker_gate.take();
+    let worker = std::thread::Builder::new().name("clip-export".into()).spawn(move || {
+        #[cfg(test)]
+        if let Some(gate) = gate
+            && gate.recv_timeout(std::time::Duration::from_secs(5)).is_err()
+        {
+            return;
+        }
+        let run = || export.run().map(|written| (written, export.dir().to_owned()));
+        let result = match roots.as_ref() {
+            Some(roots) => file_access::confine(Some(roots), run),
+            None => file_access::unconfined(run),
+        };
+        let _ = tx.send(result);
+        wake.request_repaint();
+    });
+    match worker {
+        Ok(_) => {
+            app.clip_export.running = Some(rx);
+            app.ui.status = crate::localization::text(LABEL).into();
+            ctx.request_repaint();
+        }
+        Err(e) => app.ui.status = format!("{}: {e}", crate::localization::text(LABEL)),
+    }
+}
+
+pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(rx) = &app.clip_export.running else { return };
+    app.ui.status = match rx.try_recv() {
+        Ok(Ok((written, dir))) => crate::localized_format!("Exported {} clip(s) to {}", written, dir),
+        Ok(Err(e)) => crate::localization::error_text(&e.to_string()),
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            let error = soundcraft_engine::EngineError::Internal("file.export_clips".into(), "worker stopped unexpectedly".into());
+            crate::localization::error_text(&error.to_string())
+        }
+    };
+    app.clip_export.running = None;
+    if std::mem::take(&mut app.clip_export.close_after_export) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+pub(crate) fn show(app: &SoundApp, ctx: &egui::Context) {
+    if !app.clip_export.busy() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("clip_export_progress")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0)).interactable(false).show(
+        ctx,
+        |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    let label = ui.label(crate::localization::text(LABEL));
+                    label.ctx.accesskit_node_builder(label.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                });
+            });
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use serde_json::json;
+    use soundcraft_engine::{Engine, io};
+    use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Tool, TrackKind};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    fn test_app() -> (egui::Context, SoundApp, ClipId, ClipId) {
+        // In-memory synthetic tone, offset and scaled differently in two clips.
+        let frames = (0..960).map(|i| (i as f32 * 0.08).sin() * 0.25).collect();
+        let tone = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![frames] };
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Export track"));
+        let source = io::add_source(&mut session, "Synthetic tone", tone, None, FileFormat::Wav);
+        let selected = session.new_clip_id();
+        let first_clip = Clip::audio(selected, "Selected", source, 0, 0, 480);
+        let other = session.new_clip_id();
+        let mut clip = Clip::audio(other, "Neighbor", source, 400, 240, 480);
+        clip.gain_db = -6.0;
+        let playlist = session.track_mut(track).unwrap().playlist_mut().unwrap();
+        playlist.clips.extend([first_clip, clip]);
+        playlist.sort();
+        session.edit.selected_clips = vec![selected];
+        session.edit.tool = Tool::Selector;
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        (ctx, SoundApp::new(Engine::new(session), None, crate::Services::default()), selected, other)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("soundcraft-clip-export-{}-{name}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut SoundApp, key: Option<Key>) {
+        let events = key
+            .into_iter()
+            .flat_map(|key| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            events: events.collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            crate::shortcuts::handle(app, ui.ctx());
+            crate::dialogs::show(app, ui.ctx());
+        });
+    }
+
+    fn submit(ctx: &egui::Context, app: &mut SoundApp, dir: &Path) {
+        assert!(app.dialogs.open_for_command(&app.engine, "file.export_clips"));
+        let Some(crate::dialogs::Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("expected the folder dialog") };
+        *path = dir.to_str().unwrap().into();
+        frame(ctx, app, None);
+        frame(ctx, app, Some(Key::Enter));
+    }
+
+    fn settle(ctx: &egui::Context, app: &mut SoundApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.clip_export.running.is_some() {
+            assert!(Instant::now() < deadline, "clip export never returned");
+            frame(ctx, app, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn native_dialog_keeps_taking_input_and_exports_its_original_snapshot_once() {
+        let (ctx, mut app, selected, other) = test_app();
+        let root = scratch("snapshot");
+        let sync = root.join("sync");
+        let gui = root.join("gui");
+        let control = app.run("file.export_clips", json!({"dir": sync, "clips": [selected.0]})).unwrap();
+        assert_eq!(control, json!({"dir": sync, "written": 1}));
+        let synchronous_wav = std::fs::read(sync.join("Selected.wav")).unwrap();
+
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &gui);
+        assert!(app.dialogs.open.is_none());
+        assert!(app.clip_export.running.is_some());
+        assert!(!gui.exists(), "the export wrote before the gate was released");
+
+        // A real tool shortcut and document changes land before the worker is released.
+        frame(&ctx, &mut app, None);
+        frame(&ctx, &mut app, Some(Key::F8));
+        assert_eq!(app.engine.session().edit.tool, Tool::Grabber);
+        let doc = app.engine.session_mut();
+        doc.edit.selected_clips = vec![other];
+        let clip = doc.find_clip_mut(selected).unwrap();
+        clip.name = "Changed while exporting".into();
+        clip.gain_db = -24.0;
+        submit(&ctx, &mut app, &gui);
+        assert!(app.dialogs.open.is_some(), "a second confirmation was accepted while busy");
+        assert!(!gui.exists(), "a second confirmation started a write");
+        frame(&ctx, &mut app, Some(Key::Escape));
+        assert!(app.dialogs.open.is_none());
+
+        release.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert!(app.ui.status.starts_with("Exported 1"), "{}", app.ui.status);
+        assert_eq!(std::fs::read_dir(&gui).unwrap().count(), 1);
+        assert_eq!(std::fs::read(gui.join("Selected.wav")).unwrap(), synchronous_wav);
+        assert_eq!(app.engine.session().edit.selected_clips, vec![other]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_dialog_export_keeps_the_confirming_clients_write_roots() {
+        let (ctx, mut app, _, _) = test_app();
+        let root = scratch("confined");
+        let dir = root.join("outside");
+        file_access::confine(Some(&file_access::AutomationRoots::none()), || submit(&ctx, &mut app, &dir));
+        settle(&ctx, &mut app);
+        assert!(app.ui.status.contains("outside the write roots"), "{}", app.ui.status);
+        assert!(!dir.exists(), "the worker wrote outside the client's roots");
+
+        submit(&ctx, &mut app, &dir);
+        settle(&ctx, &mut app);
+        assert!(dir.join("Selected.wav").exists(), "a prior failure held the job slot or the client's roots");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

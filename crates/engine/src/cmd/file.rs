@@ -142,17 +142,9 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"text": text}))
         }),
         cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav}", always, |e, p| {
-            let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
-            let ids = clip_ids_param(e, p);
-            if ids.is_empty() {
-                return Err(bad("file.export_clips", "no clips selected"));
-            }
-            for (t, c) in ids.iter().filter_map(|id| e.session().find_clip(*id)) {
-                let channels = e.session().track(t).map_or(1, |x| x.channels());
-                crate::io::refuse_longer(e.session(), "file.export_clips", &c.name, "export", c.length, crate::io::render_limit(channels))?;
-            }
-            let n = crate::io::export_clips(e, &ids, &dir)?;
-            Ok(json!({"written": n, "dir": dir}))
+            let export = crate::io::ClipExport::prepare(e, p)?;
+            let written = export.run()?;
+            Ok(json!({"written": written, "dir": export.dir()}))
         }),
         cmd!(noundo "file.export_selected_tracks_as_session", "Selected Tracks as New Session...", ["File", "Export"], None, "{path, tracks?, replace?: false}", has_selection, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_selected_tracks_as_session", "`path` required"))?.to_string();

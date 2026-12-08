@@ -425,7 +425,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
-    if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
+    #[cfg(target_arch = "wasm32")]
+    let ready = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = cmd != "file.export_clips" || !app.clip_export.busy();
+    if buttons_enabled(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces, ready) {
         let mut v = json!({});
         v[key] = json!(path);
         if replaces {
@@ -494,6 +498,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::clip_export::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -884,6 +890,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     {
         keep = false;
         action = None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if action.as_ref().is_some_and(|(cmd, _)| cmd == "file.export_clips")
+        && let Some((_, params)) = action.take()
+    {
+        keep = false;
+        crate::clip_export::start(app, ctx, &params);
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {

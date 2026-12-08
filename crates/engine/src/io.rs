@@ -4,7 +4,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, ClipId, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, Samples};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -640,10 +640,47 @@ impl From<StripNames> for soundcraft_model::AutoName {
     }
 }
 
+/// The selected clips and render inputs at confirmation, independent of later session edits.
+/// The shared document keeps the audio and same-track overlapping clips the renderer needs.
+pub struct ClipExport {
+    session: Arc<Session>,
+    ids: Vec<ClipId>,
+    dir: String,
+}
+
+impl ClipExport {
+    /// Resolve the command's selection and destination without rendering or touching files.
+    pub fn prepare(e: &Engine, params: &Value) -> Result<Self> {
+        let dir = crate::cmd::str_param(params, "dir").ok_or_else(|| crate::cmd::bad("file.export_clips", "`dir` required"))?;
+        let ids = crate::cmd::clip_ids_param(e, params);
+        if ids.is_empty() {
+            return Err(crate::cmd::bad("file.export_clips", "no clips selected"));
+        }
+        Ok(Self { session: e.session_arc(), ids, dir: dir.to_owned() })
+    }
+
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// Check all render limits before creating anything, then write the WAVs one at a time.
+    pub fn run(&self) -> Result<usize> {
+        let s = &self.session;
+        for (track, clip) in self.ids.iter().filter_map(|id| s.find_clip(*id)) {
+            let channels = s.track(track).map_or(1, |t| t.channels());
+            refuse_longer(s, "file.export_clips", &clip.name, "export", clip.length, render_limit(channels))?;
+        }
+        write_clips(s, &self.ids, &self.dir)
+    }
+}
+
 /// Write each clip as a WAV file named after it into `dir` (in the browser, delivered by name
 /// through [`write_file`]). Returns how many were written.
-pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> Result<usize> {
-    let s = e.session();
+pub fn export_clips(e: &Engine, ids: &[ClipId], dir: &str) -> Result<usize> {
+    write_clips(e.session(), ids, dir)
+}
+
+fn write_clips(s: &Session, ids: &[ClipId], dir: &str) -> Result<usize> {
     make_dir(dir)?;
     let mut names = ClipNames::default();
     for id in ids {

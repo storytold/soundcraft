@@ -136,6 +136,8 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -226,11 +228,13 @@ impl SoundApp {
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
-        // A multi-pass frame runs this logic once per pass; bounce slices and background-import
-        // polling are per host frame.
+        // A multi-pass frame runs this logic once per pass; bounce slices and background job
+        // polling run once per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
