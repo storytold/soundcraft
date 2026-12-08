@@ -225,42 +225,66 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
 }
 
 /// The header toolbar: MIDI operations on the whole clip, or on the selected notes for Reverse
-/// Notes and Invert Pitches. Returns the left edge of its buttons.
+/// Notes, Invert Pitches, Double Length and Halve Length. It sits at the header's right end and,
+/// when the header is too narrow for its buttons, scrolls sideways as the Edit window's toolbar
+/// does (#264), so none of them slides under the title. Returns the left edge of its buttons.
 fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
-    // The buttons take what they need from the right, so longer translations still fit.
-    let bar = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
-    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    tb.spacing_mut().item_spacing.x = 4.0;
+    // The buttons' width from the last frame places the bar; a frame without it isn't shown.
+    let width_id = egui::Id::unique("soundcraft-midi-toolbar-width");
+    let width = ui.data(|d| d.get_temp::<f32>(width_id));
+    let right = header.max.x - 6.0;
+    let left = (right - width.unwrap_or(f32::INFINITY)).max(header.min.x + 110.0);
+    let bar = Rect::from_min_max(pos2(left, header.min.y + 1.0), pos2(right, header.max.y - 1.0));
+    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let mut op: Option<(&str, serde_json::Value)> = None;
     let mut note_op = None;
-    if tb.small_button(crate::localization::text("Legato")).clicked() {
-        op = Some(("event.change_duration", json!({"legato": 0})));
+    let shown = egui::ScrollArea::horizontal().id_salt("midi-toolbar").show(&mut tb, |tb| {
+        tb.spacing_mut().item_spacing.x = 4.0;
+        // Literal `localization::text` calls, so the catalog checks see each string.
+        let notes = [
+            (
+                crate::localization::text("Reverse Notes"),
+                crate::localization::text("Play the selected notes (or the whole clip) backwards"),
+                "event.reverse_notes",
+            ),
+            (
+                crate::localization::text("Invert Pitches"),
+                crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"),
+                "event.invert_pitches",
+            ),
+            (
+                crate::localization::text("Double Length"),
+                crate::localization::text("Make the selected notes (or the whole clip) take twice as long"),
+                "event.double_length",
+            ),
+            (
+                crate::localization::text("Halve Length"),
+                crate::localization::text("Make the selected notes (or the whole clip) take half as long"),
+                "event.halve_length",
+            ),
+        ];
+        for (label, hover, id) in notes {
+            if tool_button(tb, label, Some(hover)) {
+                note_op = Some(id);
+            }
+        }
+        if tool_button(tb, crate::localization::text("Quantize"), Some(crate::localization::text("Quantize to the grid"))) {
+            op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
+        }
+        if tool_button(tb, crate::localization::text("Vel +10"), None) {
+            op = Some(("event.change_velocity", json!({"add": 10})));
+        }
+        if tool_button(tb, crate::localization::text("Vel −10"), None) {
+            op = Some(("event.change_velocity", json!({"add": -10})));
+        }
+        if tool_button(tb, crate::localization::text("Legato"), None) {
+            op = Some(("event.change_duration", json!({"legato": 0})));
+        }
+    });
+    if width.is_none_or(|w| (w - shown.content_size.x).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(width_id, shown.content_size.x));
+        ui.ctx().request_discard("MIDI Editor toolbar width");
     }
-    if tb.small_button(crate::localization::text("Vel −10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": -10})));
-    }
-    if tb.small_button(crate::localization::text("Vel +10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": 10})));
-    }
-    if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
-        op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
-    }
-    // Right to left, so on screen they read Reverse Notes, Invert Pitches, Quantize.
-    if tb
-        .small_button(crate::localization::text("Invert Pitches"))
-        .on_hover_text(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))
-        .clicked()
-    {
-        note_op = Some("event.invert_pitches");
-    }
-    if tb
-        .small_button(crate::localization::text("Reverse Notes"))
-        .on_hover_text(crate::localization::text("Play the selected notes (or the whole clip) backwards"))
-        .clicked()
-    {
-        note_op = Some("event.reverse_notes");
-    }
-    let left = tb.min_rect().min.x;
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
@@ -271,22 +295,44 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     left
 }
 
+/// A toolbar button that scrolls itself into view when it takes the keyboard focus. Returns
+/// whether it was clicked.
+fn tool_button(ui: &mut Ui, label: &str, hover: Option<&str>) -> bool {
+    let mut r = ui.small_button(label);
+    if let Some(hover) = hover {
+        r = r.on_hover_text(hover);
+    }
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
+    r.clicked()
+}
+
 /// The notes selected in the MIDI Editor, as `{clip, indices}`, while it shows them.
 fn selected_notes(app: &SoundApp) -> Option<serde_json::Value> {
     let cid = app.midi.clip.filter(|_| !app.midi.selected.is_empty() && crate::shortcuts::midi_editor_drawn(app))?;
     (target_clip(app) == Some(cid)).then(|| json!({"clip": cid.0, "indices": app.midi.selected}))
 }
 
-/// Runs `event.reverse_notes` or `event.invert_pitches` on the notes selected in the MIDI Editor,
-/// keeping them selected, or else with `otherwise`: the editor's clip from its toolbar, the
-/// selected clips from the menu. An error shows in the status bar, as for any command.
+/// Runs a MIDI operation that takes `{clip, indices}` (Reverse Notes, Invert Pitches, Double
+/// Length, Halve Length) on the notes selected in the MIDI Editor, keeping them selected, or else
+/// with `otherwise`: the editor's clip from its toolbar, the selected clips from the menu. An
+/// error shows in the status bar, as for any command, and so do notes left past a clip's end.
 pub fn run_note_op(app: &mut SoundApp, id: &str, otherwise: serde_json::Value) {
     let params = selected_notes(app).unwrap_or(otherwise);
     if let Ok(r) = app.run(id, params) {
         // Without `indices` it ran on whole clips. Their notes are re-sorted by start and pitch,
-        // so both operations can reorder them and the old indices would name other notes.
+        // so these operations can reorder them and the old indices would name other notes.
         let moved = r.get("indices").and_then(serde_json::Value::as_array);
         app.midi.selected = moved.map(|m| m.iter().filter_map(serde_json::Value::as_u64).map(|i| i as usize).collect()).unwrap_or_default();
+        // Double Length stops at the next clip on the track, which leaves these notes silent.
+        if let Some(count) = r.get("past_end").and_then(serde_json::Value::as_u64).filter(|&n| n > 0) {
+            app.ui.status = if count == 1 {
+                crate::localized_format!("1 note now starts past the clip's end and won't play: the next clip is in the way")
+            } else {
+                crate::localized_format!("{count} notes now start past the clip's end and won't play: the next clip is in the way", count = count)
+            };
+        }
     }
 }
 

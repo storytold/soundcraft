@@ -272,7 +272,7 @@ pub fn tree() -> Vec<MenuNode> {
     {
         let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
         let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
-        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches")]);
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches"), leaf("Double Length"), leaf("Halve Length")]);
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
@@ -626,7 +626,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
-    if matches!(id, "event.reverse_notes" | "event.invert_pitches") {
+    if matches!(id, "event.reverse_notes" | "event.invert_pitches" | "event.double_length" | "event.halve_length") {
         crate::midi_editor::run_note_op(app, id, json!({}));
         return;
     }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 /// A MIDI clip open in the MIDI Editor with notes of `(pitch, start, length)` in ticks.
-fn editor(notes: &[(u8, i64, i64)]) -> (Harness<'static, SoundApp>, Value) {
+pub(crate) fn editor(notes: &[(u8, i64, i64)]) -> (Harness<'static, SoundApp>, Value) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Melody", "kind": "midi"})).unwrap();
     let clip = app.run("midi.new_clip", json!({"track": "Melody", "start": 0, "end": 192_000})).unwrap()["clip"].clone();

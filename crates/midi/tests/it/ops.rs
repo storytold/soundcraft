@@ -177,6 +177,53 @@ proptest! {
         reverse(&mut notes);
         invert(&mut notes);
     }
+
+    #[test]
+    fn doubling_then_halving_restores_the_notes(notes in proptest::collection::vec(any_realistic_note(), 0..32), anchor in -1_000_000i64..1_000_000) {
+        let mut scaled = notes.clone();
+        scale_time(&mut scaled, anchor, 2, 1);
+        scale_time(&mut scaled, anchor, 1, 2);
+        prop_assert_eq!(&scaled, &notes);
+    }
+
+    #[test]
+    fn halving_makes_no_note_overlap_one_it_did_not(
+        notes in proptest::collection::vec(any_realistic_note().prop_map(|n| Note { length: n.length.max(2), ..n }), 0..32),
+        anchor in -1_000_000i64..1_000_000,
+    ) {
+        let mut halved = notes.clone();
+        scale_time(&mut halved, anchor, 1, 2);
+        for (i, j) in (0..notes.len()).flat_map(|i| (0..notes.len()).map(move |j| (i, j))) {
+            if notes[i].end() <= notes[j].start {
+                prop_assert!(halved[i].end() <= halved[j].start, "{:?} and {:?} became {:?} and {:?}", notes[i], notes[j], halved[i], halved[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn scale_time_never_panics(
+        raw in proptest::collection::vec((any::<i64>(), any::<i64>()), 0..8),
+        anchor in any::<i64>(),
+        num in any::<i64>(),
+        den in any::<i64>(),
+    ) {
+        let mut notes: Vec<Note> = raw.into_iter().map(|(start, length)| n(60, start, length)).collect();
+        scale_time(&mut notes, anchor, num, den);
+        prop_assert!(notes.iter().all(|n| n.length >= 1));
+    }
+}
+
+#[test]
+fn doubling_makes_the_notes_take_twice_as_long_from_the_anchor() {
+    let before = vec![n(60, 480, 240), n(62, 720, 480), n(64, 1440, 120)];
+    let mut after = before.clone();
+    scale_time(&mut after, 480, 2, 1);
+    assert_eq!(after[0].start, 480, "the note at the anchor stays put");
+    let (b, a) = (span(&before), span(&after));
+    assert_eq!(a.1 - a.0, 2 * (b.1 - b.0), "the span doubles");
+    for (b, a) in before.iter().zip(&after) {
+        assert_eq!(a.length, 2 * b.length);
+    }
 }
 
 #[test]

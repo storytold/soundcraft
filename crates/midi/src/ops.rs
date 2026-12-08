@@ -1,4 +1,4 @@
-//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration, split.
+//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, time scale, velocity, duration, split.
 //!
 //! All operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
@@ -148,6 +148,33 @@ pub fn invert(notes: &mut [Note]) {
     for n in notes.iter_mut() {
         // `high - pitch` and the sum both stay within low..=high, so neither can overflow.
         n.pitch = low + (high - n.pitch);
+    }
+}
+
+/// Where `tick` lands when its distance from `anchor` is scaled by `num / den`, rounded to the
+/// nearest tick (halves round up). The result saturates at the ends of the `i64` range; a `den`
+/// of 0 or less leaves the tick where it is.
+pub fn scale_tick(tick: i64, anchor: i64, num: i64, den: i64) -> i64 {
+    if den <= 0 {
+        return tick;
+    }
+    let (offset, den) = (i128::from(tick) - i128::from(anchor), i128::from(den));
+    // `offset * num / den` rounded half up is `floor((2 * offset * num + den) / (2 * den))`.
+    let scaled = offset.checked_mul(i128::from(num)).and_then(|x| x.checked_mul(2)).and_then(|x| x.checked_add(den)).map(|x| x.div_euclid(2 * den));
+    let scaled = scaled.unwrap_or(if (offset < 0) == (num < 0) { i128::MAX } else { i128::MIN });
+    let at = i128::from(anchor).saturating_add(scaled);
+    i64::try_from(at).unwrap_or(if at < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Scales the notes' timing by `num / den`, measured from `anchor`: with 2/1 they take twice as
+/// long, with 1/2 half as long. Each note's start and end move with [`scale_tick`], so notes
+/// that touched still touch and none of at least 2 ticks starts to overlap the next. A note keeps
+/// at least 1 tick. Doubling then halving restores the notes. The caller re-sorts.
+pub fn scale_time(notes: &mut [Note], anchor: i64, num: i64, den: i64) {
+    for n in notes.iter_mut() {
+        let start = scale_tick(n.start, anchor, num, den);
+        n.length = scale_tick(n.end(), anchor, num, den).saturating_sub(start).max(1);
+        n.start = start;
     }
 }
 

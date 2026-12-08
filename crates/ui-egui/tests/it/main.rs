@@ -35,6 +35,7 @@ mod midi_inputs;
 mod midi_note_ops;
 mod midi_panel;
 mod midi_quantize;
+mod midi_toolbar;
 mod mix_narrow_headers;
 mod mix_separate;
 mod new_midi_clip;
