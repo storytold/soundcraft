@@ -9,6 +9,7 @@ mod auto_rename;
 mod bounce;
 mod bounce_dialog;
 mod clip_gain_fader;
+mod clip_gain_line;
 mod clip_looping;
 mod clip_menu;
 mod command_reachability;

@@ -45,6 +45,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let Some(p) = p else { return };
     let at = sample_at(&s, tl, p.x).max(0);
+    if super::gain_line::drive(app, &s, tl, p, at) {
+        return;
+    }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
     let rows = &app.edit_layout.rows;
     let gap = |r: &[f32; 4]| (r[1] - inside.y).max(inside.y - r[3]).max(0.0);

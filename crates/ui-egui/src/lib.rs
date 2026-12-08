@@ -297,6 +297,9 @@ impl MeterDisplay {
 }
 
 /// An in-progress mouse gesture in the Edit window.
+///
+/// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
+/// clip gain line away from its breakpoints, so the clip gain follows the pointer from `start_db`.
 #[derive(Debug, Clone)]
 pub enum Gesture {
     Select { track: TrackId, anchor: Samples, tracks: Vec<TrackId> },
@@ -311,6 +314,8 @@ pub enum Gesture {
     ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
     Pencil { track: TrackId, points: Vec<(Samples, f32)> },
     Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples },
+    GainPoint { clip: soundcraft_model::ClipId, track: TrackId, at: Samples },
+    GainLine { clip: soundcraft_model::ClipId, track: TrackId, start_db: f32, anchor_y: f32 },
     MidiClip { track: TrackId, from: Samples, to: Samples },
     ZoomBox { start: f32 },
 }
