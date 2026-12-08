@@ -325,12 +325,13 @@ pub fn run_note_op(app: &mut SoundApp, id: &str, otherwise: serde_json::Value) {
         // so these operations can reorder them and the old indices would name other notes.
         let moved = r.get("indices").and_then(serde_json::Value::as_array);
         app.midi.selected = moved.map(|m| m.iter().filter_map(serde_json::Value::as_u64).map(|i| i as usize).collect()).unwrap_or_default();
-        // Double Length stops at the next clip on the track, which leaves these notes silent.
+        // Notes moved to or past a clip's end don't play. Double Length stops at the next clip on
+        // the track, and the track's MIDI delay can carry a note past the end, so no cause is named.
         if let Some(count) = r.get("past_end").and_then(serde_json::Value::as_u64).filter(|&n| n > 0) {
             app.ui.status = if count == 1 {
-                crate::localized_format!("1 note now starts past the clip's end and won't play: the next clip is in the way")
+                crate::localized_format!("1 note now starts past the clip's end and won't play")
             } else {
-                crate::localized_format!("{count} notes now start past the clip's end and won't play: the next clip is in the way", count = count)
+                crate::localized_format!("{count} notes now start past the clip's end and won't play", count = count)
             };
         }
     }

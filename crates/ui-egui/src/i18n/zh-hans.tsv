@@ -1355,8 +1355,8 @@ automation	trim	微调
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
 	1 track	1 条轨道
-	1 note now starts past the clip's end and won't play: the next clip is in the way	1 个音符现在从片段结尾之后开始，不会播放：下一个片段挡住了它
-	{count} notes now start past the clip's end and won't play: the next clip is in the way	{count} 个音符现在从片段结尾之后开始，不会播放：下一个片段挡住了它们
+	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
+	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}

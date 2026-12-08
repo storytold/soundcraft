@@ -302,7 +302,7 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
 fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Result<Value> {
     if p.get("indices").is_some() {
         let id = clip_id(p, cmd)?;
-        let (was, ended) = (clip_ticks(e.session(), id), clip_end(e.session(), id));
+        let ended = clip_end(e.session(), id);
         let starts = RefCell::new(Vec::new());
         let mut r = note_op(e, p, cmd, |notes| {
             let anchor = notes.iter().map(|n| n.start).min().unwrap_or(0);
@@ -316,8 +316,8 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
             }
             _ => None,
         };
-        // Only when a note needs it, so rounding the end to a tick can't move it.
-        if let Some(end) = latest.filter(|&end| end > was) {
+        // `fit_clip` compares in samples, so the end moves only for a note-off past it.
+        if let Some(end) = latest {
             fit_clip(s, id, end, false);
         }
         r["past_end"] = json!(silenced(s, id, ended, &starts.into_inner()));
@@ -380,12 +380,13 @@ fn clip_end(s: &Session, id: ClipId) -> Samples {
 
 /// How many of the scaled notes, whose starts went from `.0` to `.1` in `starts`, started before
 /// the clip's end, which was at sample `ended`, and now start at or after it, where they don't
-/// play. Compared in samples, as playback does, since a clip can end between ticks. Only these
-/// notes count, so one the clip has grown over can't cancel one this left behind.
+/// play. Compared where playback puts the note-on: in samples, since a clip can end between ticks,
+/// and moved by the track's MIDI delay. Only these notes count, so one the clip has grown over
+/// can't cancel one this left behind.
 fn silenced(s: &Session, id: ClipId, ended: Samples, starts: &[(i64, i64)]) -> usize {
-    let Some((_, c)) = s.find_clip(id) else { return 0 };
-    let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-    let on = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate);
+    let Some((t, c)) = s.find_clip(id) else { return 0 };
+    let (base, delay) = (s.tempo.samples_to_ticks(c.start, s.sample_rate), super::track_more::rtp_of(s, t).delay_ticks);
+    let on = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), s.sample_rate);
     starts.iter().filter(|&&(before, after)| on(before) < ended && on(after) >= c.end()).count()
 }
 
@@ -944,5 +945,40 @@ mod tests {
             let r = e.execute("event.double_length", &json!({"clip": id.0, "indices": [0, 1]})).unwrap();
             assert_eq!(r["past_end"], silenced, "note at {last}, next clip at tick {next_tick} + {nudge} samples: {r}");
         }
+    }
+
+    #[test]
+    fn double_length_with_indices_grows_a_clip_that_ends_a_sample_before_the_new_note_off() {
+        // Doubled from tick 0, the note ends on the bar line, a sample after the clip.
+        let (mut e, id) = one_bar_clip(&[(60, 0, 1920)]);
+        let bar = clip(&e, id).end();
+        e.session_mut().find_clip_mut(id).unwrap().trim_end_to(bar - 1);
+        e.execute("event.double_length", &json!({"clip": id.0, "indices": [0]})).unwrap();
+        let (s, c) = (e.session(), clip(&e, id));
+        let off = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(c.start, s.sample_rate) + sequence(&c).notes[0].end(), s.sample_rate);
+        assert!(c.end() >= off, "the clip ends at sample {}, before the note-off at {off}", c.end());
+    }
+
+    #[test]
+    fn past_end_counts_notes_where_the_track_delay_plays_them() {
+        let delayed = |notes: &[(u8, i64, i64)], delay: i64| {
+            let (mut e, id) = one_bar_clip(notes);
+            let track = e.session().tracks[0].id;
+            e.execute("event.midi_rtp", &json!({"track": track.0, "delay": delay})).unwrap();
+            (e, id)
+        };
+        // Doubled from 1920, the note at 3360 moves to 4800, past the next clip at 4240, but a
+        // delay of -960 plays it at 3840, inside the clip.
+        let (mut e, id) = delayed(&[(60, 1920, 120), (62, 3360, 120)], -960);
+        let (track, first, s) = (e.session().tracks[0].id, clip(&e, id), e.session());
+        let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(first.start, s.sample_rate) + 4240, s.sample_rate);
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": next, "end": next + first.length})).unwrap();
+        let r = e.execute("event.double_length", &json!({"clip": id.0, "indices": [0, 1]})).unwrap();
+        assert_eq!(r["past_end"], 0, "the delay still plays the note inside the clip: {r}");
+        // Halved, the clip ends at 1920 and the note at 3000 moves to 1500, but a delay of 480
+        // plays it at 1980, past the end.
+        let (mut e, id) = delayed(&[(60, 3000, 120)], 480);
+        let r = e.execute("event.halve_length", &json!({"clips": [id.0]})).unwrap();
+        assert_eq!(r["past_end"], 1, "the delay plays the note past the halved clip's end: {r}");
     }
 }

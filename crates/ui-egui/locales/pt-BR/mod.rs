@@ -2088,12 +2088,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
         "1 track" => "1 faixa",
         "{n} tracks" => "{n} faixas",
-        "1 note now starts past the clip's end and won't play: the next clip is in the way" => {
-            "1 nota agora começa depois do fim do clipe e não vai tocar: o próximo clipe está no caminho"
-        }
-        "{count} notes now start past the clip's end and won't play: the next clip is in the way" => {
-            "{count} notas agora começam depois do fim do clipe e não vão tocar: o próximo clipe está no caminho"
-        }
+        "1 note now starts past the clip's end and won't play" => "1 nota agora começa depois do fim do clipe e não vai tocar",
+        "{count} notes now start past the clip's end and won't play" => "{count} notas agora começam depois do fim do clipe e não vão tocar",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",
         "{seconds:.2} s" => "{seconds:.2} s",
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
