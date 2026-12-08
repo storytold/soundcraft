@@ -1592,6 +1592,32 @@ mod tests {
     }
 
     #[test]
+    fn an_alsa_port_echo_is_known_by_the_names_the_two_lists_give_it() {
+        // A Linux machine with the kernel's loopback and a USB interface: both are in the input
+        // list and the output list, under the names each list gives them, and what goes out on
+        // one comes back on the input of the same port.
+        let raw = ["Midi Through:Midi Through Port-0 14:0", "UM-ONE:UM-ONE MIDI 1 20:0"];
+        let inputs = unique_names(raw.map(String::from));
+        let outputs = port_base_names(raw);
+        assert_eq!(inputs, ["Midi Through", "UM-ONE MIDI 1"]);
+        let feed = MidiFeed::default();
+        let ports: Vec<u8> = inputs.iter().map(|name| feed.ports().assign(name)).collect();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for (output, &port) in outputs.iter().zip(&ports) {
+            feed.sent(output, &[0x92, 60, 100], SentBy::Thru);
+            feed.receive(port, &[0x92, 60, 100]);
+        }
+        assert_eq!(feed.thru_echoes(), 2, "{inputs:?} {outputs:?}");
+        assert!(feed.next().is_none() && feed.next_thru().is_none());
+        // What goes out on one port and comes in on the other is not an echo.
+        feed.sent(&outputs[0], &[0x92, 61, 100], SentBy::Thru);
+        feed.receive(ports[1], &[0x92, 61, 100]);
+        assert_eq!(feed.thru_echoes(), 2);
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
     fn a_closed_connection_does_not_use_up_the_echo_the_new_one_brings() {
         let feed = MidiFeed::default();
         let bus = feed.ports().assign("IAC Driver Bus 1");
