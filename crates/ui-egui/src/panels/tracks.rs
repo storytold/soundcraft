@@ -33,6 +33,12 @@ fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dro
     let spacing = ui.spacing().item_spacing.y;
     let pitch = row.height() + spacing;
     let gap = (from_row as f32 + ((p.y - row.center().y) / pitch).floor() + 1.0).clamp(0.0, rows.len() as f32);
+    // The gaps just above and just below the dragged row leave it where it is. Mapping the one below to
+    // the next listed row would put a closed folder after its own hidden members.
+    let stays = gap as usize == from_row || gap as usize == from_row + 1;
+    if dropped && stays {
+        return;
+    }
     if dropped {
         let to = match rows.get(gap as usize) {
             Some(next) => s.track_index(soundcraft_model::TrackId(*next)).unwrap_or(from),

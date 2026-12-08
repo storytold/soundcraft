@@ -231,6 +231,20 @@ fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
     assert!(at(&first) > at("Outer") && at(&first) > at("Inner"));
 }
 
+/// Dropping a closed folder's row in the gap just below itself leaves the session as it was, rather
+/// than moving the folder after its own hidden members.
+#[test]
+fn dropping_a_closed_folder_just_below_itself_moves_nothing() {
+    let mut r = Rig::new();
+    nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let before = r.order();
+    let outer = r.row(r.names().iter().position(|n| n == "Outer").unwrap());
+    r.drag(outer, outer + vec2(0.0, 8.0));
+    assert_eq!(r.order(), before, "the drop moved a track");
+}
+
 /// A Shift-click range in the list covers only the rows it lists: the hidden members of a closed
 /// folder between the two rows are not selected.
 #[test]
