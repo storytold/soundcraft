@@ -581,6 +581,27 @@ fn double_clicking_a_selected_tracks_strip_keeps_the_selection() {
     assert!(h.state().ui.show_color_palette, "a Cmd double click on the strip opens the palette");
 }
 
+/// #2020: a nested track's colour strip shifts right past its folder's band, and it still opens
+/// the Color Palette where it is drawn, past where an unnested strip ends.
+#[test]
+fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
+    let mut h = harness(2);
+    let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+    h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap();
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+    h.run_steps(2);
+    let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+    let (s, head) = (h.state().engine.session(), row(&h, i));
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
+    assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
+    assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
 #[test]
 fn a_quick_drag_from_a_clip_edge_trims_it() {
     let mut h = smart_demo();

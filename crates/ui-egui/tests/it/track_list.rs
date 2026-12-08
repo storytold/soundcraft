@@ -61,6 +61,25 @@ impl Rig {
             .expect("text not in the Tracks list")
     }
 
+    /// The visibility dot on `name`'s row of the Tracks list.
+    fn dot(&self, name: &str) -> Pos2 {
+        let y = self
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0 => Some(t.galley.rect.translate(t.pos.to_vec2()).center().y),
+                _ => None,
+            })
+            .expect("text not in the Tracks list");
+        self.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Circle(dot) if dot.center.x < 150.0 && (dot.center.y - y).abs() < 2.0 => Some(dot.center),
+                _ => None,
+            })
+            .expect("no visibility dot on the row")
+    }
+
     fn press(&mut self, at: Pos2, pressed: bool) {
         self.frame(vec![
             Event::PointerMoved(at),
@@ -112,6 +131,24 @@ fn a_track_inside_a_folder_is_indented_in_the_track_list() {
     let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap();
 
     assert!(r.text_x(&child_name) > r.text_x(&folder.name), "child is not indented under the folder");
+}
+
+/// #2020: a nested row shifts as a whole, its visibility dot with its name, and a click on the dot
+/// where it is drawn still hides the track.
+#[test]
+fn a_nested_rows_visibility_dot_moves_with_it_and_still_hides_the_track() {
+    let mut r = Rig::new();
+    let child = r.order()[1];
+    let child_name = r.app.engine.session().track(child).unwrap().name.clone();
+    r.app.run("track.move_to_new_folder", json!({"tracks": [child.0], "name": "Folder"})).unwrap();
+    r.frame(vec![]);
+    let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap().name.clone();
+
+    let at = r.dot(&child_name);
+    assert!(at.x > r.dot(&folder).x, "the nested row's dot is not indented under the folder's");
+    r.press(at, true);
+    r.press(at, false);
+    assert!(r.app.engine.session().track(child).unwrap().hidden, "clicking the drawn dot did not hide the track");
 }
 
 #[test]

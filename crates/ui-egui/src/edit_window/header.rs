@@ -1,5 +1,5 @@
-use super::layout::{HEADER_W, METER_W, STRIP_W, meter_channels, meter_width};
-use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, track_context_menu, view_label, view_menu};
+use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
+use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu};
 use super::{
     Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
@@ -15,9 +15,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
     bg.context_menu(|ui| track_context_menu(app, ui, id));
-    color_strip(app, ui, id, head);
+    // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
+    let strip = strip_rect(app.engine.session(), track, head);
+    color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
-    strip_buttons(app, ui, track, head);
+    strip_buttons(app, ui, track, strip);
     name_plate(app, ui, track, head, selected);
     playlist_menu(app, ui, track, head, head_bg);
     toggle_keys(app, ui, track, head);
@@ -37,8 +39,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
 /// selection, so double-clicking one of several selected tracks colours them all. Registered after
 /// the header background, so it sits on top of it, and before the strip's own buttons and the
 /// resize edge, which stay on top of it.
-fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, head: Rect) {
-    let strip = Rect::from_min_size(head.min, vec2(STRIP_W, head.height()));
+fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     let resp = ui.interact(strip, ui.scope_id().with(("color_strip", id.0)), Sense::click());
     let mods = ui.input(|i| i.modifiers);
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
@@ -87,10 +88,10 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// The strip's round options/folder button and the automation-lane toggle.
-fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
-    let h = head.height();
-    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
+    let h = strip_r.height();
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(strip_r.min.x + x, strip_r.min.y + y), vec2(w, h));
     let strip = rgb(track.color);
     let ink = shade(strip, -0.8);
     let round = at(2.0, 2.0, 10.0, 10.0);

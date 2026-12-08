@@ -81,16 +81,19 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
             if sel {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
             }
-            let dot = Rect::from_center_size(pos2(r.min.x + 10.0, r.center().y), vec2(8.0, 8.0));
+            // The dot, colour bar and name shift together, one step per folder level, so a nested
+            // row reads as nested. The indent stops growing at eight levels so a deep name keeps
+            // room in the column.
+            let x = r.min.x + depth.min(8) as f32 * 10.0;
+            let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
-            ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 20.0, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
+            ui.painter().rect_filled(Rect::from_min_size(pos2(x + 20.0, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
             ui.painter().with_clip_rect(r).text(
-                // Indent stops growing at eight levels so a deep name keeps room in the column.
-                pos2(r.min.x + 30.0 + depth.min(8) as f32 * 10.0, r.center().y),
+                pos2(x + 30.0, r.center().y),
                 Align2::LEFT_CENTER,
                 &name,
                 regular(11.5),
