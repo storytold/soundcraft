@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import only; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -104,10 +104,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- OMF 2.0 files with embedded PCM (up to 1 GiB) go through the same import (#1503).
 - **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
-  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
@@ -274,6 +275,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | G-03: OMF import of embedded PCM through the embedded AAF import (#1503); OMF external media and export remain; estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |

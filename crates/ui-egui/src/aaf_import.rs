@@ -164,7 +164,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).changed();
                 if edited { state.path_edited(&before); }
                 if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
-                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
+                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf","omf"])) {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
                 if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx); }
@@ -195,7 +195,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else {"Type: AAF • external PCM WAV"}));
+                            ui.label(crate::localization::text(if !embedded {"Type: AAF • external PCM WAV"} else if state.path.to_ascii_lowercase().ends_with(".omf") {"OMF with embedded audio"} else {"AAF with embedded audio"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));

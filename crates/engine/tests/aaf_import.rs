@@ -1027,3 +1027,65 @@ fn an_embedded_import_into_a_session_at_another_rate_is_refused() {
     assert!(err.contains("sample rates differ"), "{err}");
     assert_eq!(e.session().to_json().unwrap(), before);
 }
+
+/// Writes `doc` as an OMF with the shared writer (the one OMF export uses) and returns its path.
+fn write_omf(f: &DocAaf, doc: &craft_aaf::model::Document) -> PathBuf {
+    let identity =
+        craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: *b"soundcraft-test." };
+    let path = f.dir.join("Doc.omf");
+    std::fs::write(&path, craft_aaf::omf::write(doc, &identity, &mut craft_aaf::Report::default()).unwrap()).unwrap();
+    path
+}
+
+/// An OMF with embedded audio comes in through the same import as an embedded AAF: the edits keep
+/// their timeline position, source offset, static gain and transitions (as fades), and share one
+/// complete source whose samples are the embedded ones.
+#[test]
+fn an_omf_with_embedded_audio_imports_its_edits_gain_and_fades() {
+    use craft_aaf::model::{CItem, CTransition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let CItem::Clip(mut quiet) = cut(0, 73, 10) else { unreachable!() };
+    quiet.gain = Some(Gain::Constant(0.5));
+    let fade = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
+    let items = vec![CItem::Filler(Tick::from_units(4, 25)), CItem::Clip(quiet), fade, cut(0, 19200, 10)];
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Omf", FrameRate::FPS_25, items)],
+        sources: vec![f.source("Embedded", 96000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    assert_eq!(p["tracks"].as_array().unwrap().len(), 1, "{p}");
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let t = &e.session().tracks[0];
+    let [first, second] = t.clips() else { panic!("two clips expected, got {}", t.clips().len()) };
+    assert!(first.start > 0, "the filler before the first edit is kept");
+    assert_eq!(first.source_offset(), 73);
+    assert!(second.start > first.start && second.source_offset() > first.source_offset());
+    assert!(first.gain_db < second.gain_db, "the first edit's lower gain is kept");
+    assert!(first.fade_out.len > 0 && second.fade_in.len > 0, "the transition becomes fades");
+    assert_eq!(second.source(), first.source(), "both edits share one source");
+    let pcm = e.session().pool.get(first.source().unwrap()).unwrap().channel(0).unwrap();
+    assert_eq!(pcm.len(), 96000);
+    assert!(pcm.iter().enumerate().all(|(i, s)| *s == f32::from(i as i16) / 32768.0), "the embedded samples come in unchanged");
+}
+
+/// An OMF whose edits use media files beside it, not embedded audio, is refused with a message that
+/// says so, before anything is imported.
+#[test]
+fn an_omf_with_external_media_is_refused_clearly() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("External", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("External.wav", 48000, false)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let mut e = Engine::default();
+    let err = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(err.contains("OMF") && err.contains("embedded"), "{err}");
+    assert!(e.session().tracks.is_empty());
+}

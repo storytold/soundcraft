@@ -3,7 +3,7 @@
 use super::{bad, selection};
 use crate::Result;
 use craft_aaf::{
-    aaf::preview::Preview,
+    aaf::preview::{Pcm, Preview},
     model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain, ticks_to_units},
     time::Tick,
 };
@@ -16,8 +16,87 @@ use std::{
     sync::Arc,
 };
 
+/// The largest OMF file read: the reader takes the whole file in memory and the embedded audio is
+/// copied out of it once more.
+pub(crate) const MAX_OMF_BYTES: u64 = 1 << 30;
+
+/// Where the embedded audio comes from: an AAF read by seeking, or an OMF read whole.
+enum Media {
+    Aaf(Box<Preview>),
+    Omf(Document),
+}
+
+/// Whether the file ends with a Bento container label, as OMF files do (AAF is a compound file).
+fn is_omf(mut f: impl std::io::Read + std::io::Seek, len: u64) -> Result<bool> {
+    use std::io::{Read, SeekFrom};
+    let tail = len.min(64);
+    let mut bytes = Vec::with_capacity(tail as usize);
+    f.seek(SeekFrom::Start(len - tail)).and_then(|_| f.by_ref().take(tail).read_to_end(&mut bytes)).map_err(|e| bad(e.to_string()))?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| bad(e.to_string()))?;
+    Ok(craft_aaf::omf::sniff(&bytes))
+}
+
+impl Media {
+    fn omf(file: impl std::io::Read, len: u64, report: &mut craft_aaf::Report) -> Result<Self> {
+        use std::io::Read;
+        if len > MAX_OMF_BYTES {
+            return Err(bad(format!("OMF files larger than {} MiB cannot be imported", MAX_OMF_BYTES >> 20)));
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(MAX_OMF_BYTES + 1).read_to_end(&mut bytes).map_err(|e| bad(e.to_string()))?;
+        let doc = craft_aaf::omf::read(&bytes, report).map_err(|e| bad(format!("not a readable OMF file: {e}")))?;
+        Ok(Media::Omf(doc))
+    }
+
+    fn document(&self) -> &Document {
+        match self {
+            Media::Aaf(p) => p.document(),
+            Media::Omf(d) => d,
+        }
+    }
+
+    fn is_embedded(&self, source: usize) -> bool {
+        match self {
+            Media::Aaf(p) => p.is_embedded(source),
+            Media::Omf(d) => d.sources.get(source).is_some_and(|s| s.embedded.is_some()),
+        }
+    }
+
+    /// The OMF reader converts embedded WAVE and AIFF audio to little-endian PCM. 8-bit is left
+    /// out: WAVE stores it unsigned and AIFF signed, and the decoder reads it as WAVE.
+    fn pcm(&self, source: usize) -> Option<Pcm> {
+        match self {
+            Media::Aaf(p) => p.pcm(source),
+            Media::Omf(d) => {
+                let s = d.sources.get(source)?;
+                let data = s.embedded.as_ref()?;
+                let block_align = u16::try_from(s.file_channels.checked_mul(u32::from(s.bits / 8))?).ok()?;
+                (matches!(s.bits, 16 | 24 | 32) && block_align > 0).then(|| Pcm { frames: data.len() as u64 / u64::from(block_align), block_align })
+            }
+        }
+    }
+
+    fn copy_pcm(&self, source: usize, first: u64, frames: u64, sink: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Media::Aaf(p) => p.copy_pcm(source, first, frames, sink).map_err(|e| bad(e.to_string())),
+            Media::Omf(d) => {
+                let pcm = self.pcm(source).ok_or_else(|| bad("unsupported embedded PCM layout"))?;
+                let data = d.sources[source].embedded.as_deref().unwrap_or_default();
+                let block = u64::from(pcm.block_align);
+                let range = first
+                    .checked_add(frames)
+                    .filter(|end| *end <= pcm.frames)
+                    .map(|end| (first * block) as usize..(end * block) as usize)
+                    .ok_or_else(|| bad("frame interval outside embedded PCM"))?;
+                sink.extend_from_slice(&data[range]);
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Opened {
-    preview: Preview,
+    preview: Media,
     token: Value,
     warnings: Vec<String>,
 }
@@ -31,12 +110,16 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
         Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
     };
     let mut report = craft_aaf::Report::default();
-    let preview = match Preview::open(file, &Default::default(), &mut report) {
-        Ok(reader) => reader,
-        Err(_) if meta.len() <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
-        Err(e) => return Err(bad(e.to_string())),
+    let preview = if is_omf(&file, meta.len())? {
+        Media::omf(file, meta.len(), &mut report)?
+    } else {
+        match Preview::open(file, &Default::default(), &mut report) {
+            Ok(reader) => Media::Aaf(Box::new(reader)),
+            Err(_) if meta.len() <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
+            Err(e) => return Err(bad(e.to_string())),
+        }
     };
-    if !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
+    if matches!(preview, Media::Aaf(_)) && !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
         return Ok(None);
     }
     let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
@@ -103,13 +186,13 @@ fn composition<'a>(doc: &'a Document, id: Option<&str>) -> Result<&'a Compositio
 /// composition in the same file embeds its media.
 /// Each nested composition is looked at once per depth: the reader shares a nested composition
 /// among every clip that uses it, so walking every path could take exponential time.
-fn uses_embedded(preview: &Preview, c: &Composition) -> bool {
+fn uses_embedded(preview: &Media, c: &Composition) -> bool {
     type Seen = HashMap<(usize, u8), bool>;
-    fn clip(preview: &Preview, clip: &CClip, depth: u8, seen: &mut Seen) -> bool {
+    fn clip(preview: &Media, clip: &CClip, depth: u8, seen: &mut Seen) -> bool {
         preview.is_embedded(clip.source)
             || depth < 16 && preview.document().sources.get(clip.source).and_then(|s| s.nested).is_some_and(|n| nested(preview, n, depth, seen))
     }
-    fn nested(preview: &Preview, n: usize, depth: u8, seen: &mut Seen) -> bool {
+    fn nested(preview: &Media, n: usize, depth: u8, seen: &mut Seen) -> bool {
         if let Some(&known) = seen.get(&(n, depth)) {
             return known;
         }
@@ -165,6 +248,9 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     let doc = opened.preview.document();
     let c = composition(doc, id)?;
     if !uses_embedded(&opened.preview, c) {
+        if matches!(opened.preview, Media::Omf(_)) {
+            return Err(bad("this OMF composition uses external media files; only OMF files with embedded media can be imported"));
+        }
         return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
     let s = session(c, &mut opened.warnings)?;
@@ -293,7 +379,7 @@ struct CheckedTrack<'a> {
 /// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
 /// a track this refuses, and the import checks each selected track with it before reading audio, so
 /// the two agree.
-fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
+fn check_track<'a>(reader: &Media, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
     let mut pos = Tick::ZERO;
     let mut edits = Vec::new();
@@ -358,7 +444,7 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
 /// in frames. `len` is the edit's length between its rounded timeline edges and `exact_len` its
 /// length before rounding. When the window goes past the source's end only because of that
 /// rounding, `leaf.first` is moved back so the window ends at the source's end.
-fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len: Tick) -> Result<i64> {
+fn source_window(reader: &Media, sr: u32, leaf: &mut Leaf, len: i64, exact_len: Tick) -> Result<i64> {
     let s = &reader.document().sources[leaf.index];
     let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
     let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
@@ -378,7 +464,7 @@ fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len
 }
 
 struct Builder<'a> {
-    reader: &'a Preview,
+    reader: &'a Media,
     session: Session,
     sources: HashMap<usize, SourceId>,
     handles: Vec<HandleReport>,
@@ -445,7 +531,7 @@ impl Builder<'_> {
 }
 
 /// Decodes one embedded source in bounded blocks.
-fn decode(reader: &Preview, index: usize) -> Result<craft_audio::AudioBuffer> {
+fn decode(reader: &Media, index: usize) -> Result<craft_audio::AudioBuffer> {
     let s = &reader.document().sources[index];
     let pcm = reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
     let frames = pcm.frames;
@@ -456,7 +542,7 @@ fn decode(reader: &Preview, index: usize) -> Result<craft_audio::AudioBuffer> {
     while done < frames {
         let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
         let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
-        reader.copy_pcm(index, done, count, &mut wav).map_err(|e| bad(e.to_string()))?;
+        reader.copy_pcm(index, done, count, &mut wav)?;
         if !wav.len().is_multiple_of(2) {
             wav.push(0);
         }

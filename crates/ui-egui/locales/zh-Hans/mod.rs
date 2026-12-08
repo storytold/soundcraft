@@ -80,6 +80,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "A bounce is already running" => "已有导出任务正在进行",
         "A browser with WebGPU or WebGL2 is required." => "需要支持 WebGPU 或 WebGL2 的浏览器。",
         "AAF with embedded audio" => "带内嵌音频的 AAF",
+        "OMF with embedded audio" => "带内嵌音频的 OMF",
         "AFL (After Fader Listen)" => "推子后监听 (AFL)",
         "ARA Note Overlay" => "ARA 音符叠加",
         "ARA Plugins" => "ARA 插件",

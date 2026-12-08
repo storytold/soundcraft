@@ -2,6 +2,7 @@
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
         "AAF with embedded audio" => "AAF com áudio incorporado",
+        "OMF with embedded audio" => "OMF com áudio incorporado",
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
         "Cannot import: {}" => "Não é possível importar: {}",
         "Copy full sources when saving" => "Copiar as fontes completas ao salvar",

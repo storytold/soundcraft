@@ -20,7 +20,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | Pro Tools session `.ptx` (and `.ptf` from 7–9) | native | ❌ | ❌ | Proprietary, undocumented. Owner decision needed on black-box format study (G-03) |
 | Session templates `.ptxt` | read/write | ❌ | ❌ | We have no templates at all (G-16) |
 | AAF (Advanced Authoring Format) | import/export | 🟡 | ❌ | #40, #1952. External mono/stereo PCM WAV edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with static gain and equal-power transition fades. Both support timecode mapping. Plugin processing, mixed sample rates and export remain open (G-03). |
-| OMF | import/export | ❌ | ❌ | Legacy, still delivered by some editors |
+| OMF | import/export | 🟡 | ❌ | Legacy, still delivered by some editors. #1503: OMF 2.0 with embedded PCM (WAVE/AIFF, 16/24/32-bit) imports through the embedded AAF path (positions, source handles, static gain, transitions as fades), up to 1 GiB. External media files are refused |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
 | SoundCraft session `.scraft` + `Audio Files/` | — | ✅ | ✅ | JSON (serde); mutated-file property test loads or fails cleanly; plugin state embedded. Fades save optional `curvature` (-1..1); missing values default to 0 and preserve legacy envelopes |
@@ -89,6 +89,7 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | OMF import of embedded PCM through the embedded AAF import (#1503); OMF with external media and OMF export remain |
 | 2026-11-18 | minor | Retain SMF SysEx packets through MIDI import/export and session saves, including SysEx-only tracks; playback forwarding remains unsupported |
 | 2026-11-14 | minor | Strict external-WAV AAF import with editable clips, relink and timecode mapping; export and the wider AAF/OMF feature set remain unsupported; readiness estimate unchanged |
 | 2026-11-11 | minor | Audio formats come from `craft-audio` (craft-libs); `crates/audio-io` is gone. New on import: Opus, AC-3/E-AC-3, `.mov`/`.mka` audio; AAC, ALAC and MP2 no longer go through symphonia; `.aifc` is a writable name |
