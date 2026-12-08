@@ -340,6 +340,22 @@ mod save_tests {
     }
 
     #[test]
+    fn a_room_tone_is_set_and_filled_from_a_streamed_take() {
+        // A streamed take holds no samples in the pool: room tone must measure it by its file.
+        let dir = Scratch::new("stream-room-tone");
+        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = reopen(&path);
+        assert_eq!(sample_bytes(&e), 0, "the take plays from disk");
+        let (t, clip) = e.session().tracks.iter().find_map(|t| Some((t.id, t.clips().first()?.clone()))).unwrap();
+        e.session_mut().edit.selected_tracks = vec![t];
+        e.execute("edit.room_tone_set", &json!({"clip": clip.id.0})).unwrap();
+        let after = clip.end();
+        let r = e.execute("edit.room_tone_fill", &json!({"start": after, "end": after + 48_000})).unwrap();
+        assert!(r["clips"].as_u64() > Some(0), "{r}");
+    }
+
+    #[test]
     fn a_sampler_sample_stays_in_memory_when_a_stream_eligible_session_reopens() {
         let dir = Scratch::new("stream-sampler");
         let tone: Vec<f32> = (0..48_000).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
