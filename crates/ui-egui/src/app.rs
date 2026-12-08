@@ -399,7 +399,7 @@ impl SoundApp {
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
-        palette::show(self, &ctx);
+        palette::show(self, ui);
         dialogs::show(self, &ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
