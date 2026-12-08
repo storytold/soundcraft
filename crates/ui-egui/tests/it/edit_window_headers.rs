@@ -106,7 +106,8 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert!(h.state().ui.plugin_windows.is_empty());
 
     press(&mut h, slot(1), PointerButton::Secondary, Modifiers::NONE);
-    let remove = h.get_by_label("no insert").rect().center();
+    assert!(h.query_by_label("Replace").is_some());
+    let remove = h.get_by_label("Remove Insert").rect().center();
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
