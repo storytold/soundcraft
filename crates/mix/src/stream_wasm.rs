@@ -54,9 +54,11 @@ pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>
     Ok(None)
 }
 
-pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64) -> bool {
+pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64, _: i64) -> bool {
     false
 }
+
+pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip, _: i64) {}
 
 pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
     0

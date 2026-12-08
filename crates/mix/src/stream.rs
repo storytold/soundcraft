@@ -14,13 +14,17 @@ pub const OVERVIEW_FRAMES: usize = 256;
 const MAX_STREAM_CHANNELS: u16 = 64;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
-/// Playback positions read ahead of, one per clip being played (the latest ones).
-const HINTS: usize = 3;
+/// Playback positions read ahead of in one render round: one per clip of the source that plays
+/// (or starts) in the block being rendered. A source played by more clips at once than this
+/// reads ahead for the first ones only.
+const HINTS: usize = 8;
 /// Cue positions kept cached at once: two clips on one source can cue different places at a loop
-/// start. With the playback hints this keeps `HINTS * (AHEAD + 2) + CUES * (CUED + 1)` = 30 blocks
-/// wanted, inside [`STREAM_CACHE_BLOCKS`].
+/// start.
 const CUES: usize = 2;
-const _: () = assert!(HINTS * (AHEAD as usize + 2) + CUES * (CUED as usize + 1) <= STREAM_CACHE_BLOCKS);
+/// Blocks shared by the playback hints of one round: each hint reads its block, the one behind
+/// and up to [`AHEAD`] ahead, fewer when more clips play the source at once.
+const HINT_BUDGET: usize = STREAM_CACHE_BLOCKS - CUES * (CUED as usize + 1);
+const _: () = assert!(HINTS * 3 <= HINT_BUDGET);
 const IDLE: u64 = u64::MAX;
 const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 
@@ -73,7 +77,13 @@ pub struct StreamedAudio {
     frames: u64,
     reader: Mutex<Option<Decoder<'static>>>,
     cache: Mutex<Cache>,
+    /// Frames the clips of the latest render rounds play from, each with the round it was
+    /// written in ([`StreamedAudio::hint`]).
     hints: [AtomicU64; HINTS],
+    hint_rounds: [AtomicU64; HINTS],
+    /// Count of render rounds seen, and the block position of the latest one.
+    round: AtomicU64,
+    round_pos: AtomicU64,
     next_hint: AtomicUsize,
     cues: [AtomicU64; CUES],
     next_cue: AtomicUsize,
@@ -186,24 +196,48 @@ impl StreamedAudio {
         Some(b)
     }
 
-    fn hint(&self, frame: u64) {
-        let slot = self.next_hint.fetch_add(1, Ordering::Relaxed) % HINTS;
-        if let Some(h) = self.hints.get(slot) {
-            h.store(frame, Ordering::Relaxed);
+    /// Asks the worker to read ahead from `frame` for a clip rendered in the block at `pos`. The
+    /// first hint for a new `pos` starts a new round, so every clip of one block keeps its own
+    /// slot (up to [`HINTS`]) instead of overwriting the others. Only the audio thread writes.
+    fn hint(&self, pos: i64, frame: u64) {
+        let pos = pos as u64;
+        let mut round = self.round.load(Ordering::Relaxed);
+        if self.round_pos.swap(pos, Ordering::Relaxed) != pos || round == 0 {
+            round += 1;
+            self.next_hint.store(0, Ordering::Relaxed);
+            self.round.store(round, Ordering::Relaxed);
         }
+        let slot = self.next_hint.fetch_add(1, Ordering::Relaxed);
+        if let (Some(h), Some(r)) = (self.hints.get(slot), self.hint_rounds.get(slot)) {
+            h.store(frame, Ordering::Relaxed);
+            r.store(round, Ordering::Relaxed);
+        }
+    }
+
+    /// The playback hints of the latest round, completed by the slots the round has not
+    /// rewritten yet, so a worker pass in the middle of a round still sees every clip.
+    fn playing(&self) -> impl Iterator<Item = u64> + '_ {
+        let round = self.round.load(Ordering::Relaxed);
+        let next = self.next_hint.load(Ordering::Relaxed);
+        self.hints.iter().zip(&self.hint_rounds).enumerate().filter_map(move |(i, (h, r))| {
+            let r = r.load(Ordering::Relaxed);
+            let live = round > 0 && (r == round || (r + 1 == round && i >= next));
+            Some(h.load(Ordering::Relaxed)).filter(|&f| live && f != IDLE)
+        })
     }
 
     fn wanted(&self) -> Vec<u64> {
         let blocks = self.frames.div_ceil(STREAM_BLOCK as u64);
         let mut want = Vec::with_capacity(STREAM_CACHE_BLOCKS);
-        let playing = self.hints.iter().map(|h| (h, false));
-        for (h, cued) in playing.chain(self.cues.iter().map(|h| (h, true))) {
-            let frame = h.load(Ordering::Relaxed);
+        let playing: Vec<u64> = self.playing().collect();
+        let per_hint = (AHEAD as usize).min((HINT_BUDGET / playing.len().max(1)).saturating_sub(2)).max(1) as u64;
+        let cued = self.cues.iter().map(|h| (h.load(Ordering::Relaxed), true));
+        for (frame, cued) in playing.iter().map(|&f| (f, false)).chain(cued) {
             if frame == IDLE {
                 continue;
             }
             let at = frame / STREAM_BLOCK as u64;
-            let ahead = if cued { CUED } else { AHEAD };
+            let ahead = if cued { CUED } else { per_hint };
             let behind = if cued { None } else { at.checked_sub(1) };
             for idx in (at..=at.saturating_add(ahead)).chain(behind) {
                 if idx < blocks && !want.contains(&idx) && want.len() < STREAM_CACHE_BLOCKS {
@@ -545,6 +579,9 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         reader: Mutex::new(Some(dec)),
         cache: Mutex::new(Cache { blocks: Vec::with_capacity(STREAM_CACHE_BLOCKS + 1), tick: 0 }),
         hints: std::array::from_fn(|_| AtomicU64::new(IDLE)),
+        hint_rounds: std::array::from_fn(|_| AtomicU64::new(0)),
+        round: AtomicU64::new(0),
+        round_pos: AtomicU64::new(IDLE),
         next_hint: AtomicUsize::new(0),
         cues: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_cue: AtomicUsize::new(0),
@@ -574,7 +611,23 @@ pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
 }
 
-pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64) -> bool {
+/// Lets the worker read the first blocks of `clip` before it starts playing: called on the
+/// audio thread for a clip that starts within a block after the one at `pos`.
+pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip, pos: i64) {
+    let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
+    let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
+    if !crate::on_audio_thread() {
+        return;
+    }
+    let Ok(streams) = STREAMS.try_read() else { return };
+    if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
+        st.hint(pos, u64::try_from(offset).unwrap_or(0));
+    }
+}
+
+/// Plays `audio` from its stream when it has one; `pos` is the block being rendered, which
+/// groups the read-ahead hints of its clips ([`StreamedAudio::hint`]).
+pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64, pos: i64) -> bool {
     if !is_stub(audio) {
         return false;
     }
@@ -596,7 +649,7 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
         return false;
     };
     if live {
-        st.hint(u64::try_from(first).unwrap_or(0));
+        st.hint(pos, u64::try_from(first).unwrap_or(0));
     }
     let mut r = st.reader(live);
     each(&mut |ch, x| r.at(ch, x));
@@ -640,6 +693,15 @@ mod tests {
                 (x as f32 / u32::MAX as f32) * 1.8 - 0.9
             })
             .collect()
+    }
+
+    /// A silent mono file of `blocks` stream blocks.
+    fn write_long(dir: &Path, blocks: usize) -> PathBuf {
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; blocks * STREAM_BLOCK]] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Int16)).unwrap();
+        let path = dir.join("long.wav");
+        std::fs::write(&path, &bytes).unwrap();
+        path
     }
 
     /// Runs `f` as the audio thread until a run sees no stream registry miss: another test that
@@ -913,5 +975,56 @@ mod tests {
         drop(stub);
         reap(&registry);
         assert!(registry.read().unwrap().is_empty(), "a dropped source is released");
+    }
+
+    fn one_clip_tracks(s: &mut Session, clips: &[(i64, i64)]) -> Vec<TrackId> {
+        clips
+            .iter()
+            .map(|&(start, offset)| {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let clip = Clip::audio(s.new_clip_id(), "clip", SourceId(7), offset, start, 1_000);
+                if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+                    pl.clips = vec![clip];
+                }
+                t
+            })
+            .collect()
+    }
+
+    /// Clips of one source playing in the same block each keep their read-ahead: one clip's
+    /// hint does not push another's out.
+    #[test]
+    fn every_clip_playing_a_shared_source_is_read_ahead() {
+        let dir = Scratch::new("hints");
+        let stub = open_streamed(&write_long(&dir.0, 2 * HINTS + 1), 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let mut s = Session::default();
+        s.pool.insert(SourceId(7), Arc::clone(&stub));
+        let at: Vec<u64> = (0..6).map(|k| 2 * k).collect();
+        let tracks = one_clip_tracks(&mut s, &at.iter().map(|&b| (0, (b * STREAM_BLOCK as u64) as i64)).collect::<Vec<_>>());
+        on_audio_thread(move || tracks.iter().for_each(|&t| drop(render_clips(&s, t, Range::new(0, 512)))));
+        let want = st.wanted();
+        for b in at {
+            assert!(want.contains(&(b + 1)), "the clip playing block {b} has its next block wanted: {want:?}");
+        }
+        assert!(want.len() <= STREAM_CACHE_BLOCKS);
+    }
+
+    /// A clip that starts in the next block gets its first block read before it plays, not on its
+    /// first (silent) buffer.
+    #[test]
+    fn a_clip_about_to_start_is_read_ahead_before_it_plays() {
+        let dir = Scratch::new("upcoming");
+        let stub = open_streamed(&write_long(&dir.0, 6), 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let mut s = Session::default();
+        s.pool.insert(SourceId(7), Arc::clone(&stub));
+        one_clip_tracks(&mut s, &[(2_000, 4 * STREAM_BLOCK as i64)]);
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, 0, 512, &mut out);
+        });
+        assert!(st.wanted().contains(&4), "{:?}", st.wanted());
     }
 }
