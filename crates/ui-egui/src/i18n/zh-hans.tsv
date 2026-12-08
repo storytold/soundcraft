@@ -1433,3 +1433,4 @@ automation	trim	微调
 	not reported	未报告
 	{:.1} ms ({} samples)	{:.1} ms（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
+	not open	未打开

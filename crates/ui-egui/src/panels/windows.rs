@@ -833,11 +833,18 @@ fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) 
 
 /// The Playback Engine's latency row: output and input as the audio backend reports them.
 fn latency_line(app: &SoundApp) -> String {
+    let (output, input) = reported_latency(app);
+    latency_text(output, app.recorder.is_some(), input)
+}
+
+/// The latency row's text. An input that is not open yet (it opens on the first record or
+/// monitor) reads "not open"; an open stream that reported nothing reads "not reported".
+fn latency_text(output: Option<(u64, f64)>, input_open: bool, input: Option<(u64, f64)>) -> String {
     let show = |m: Option<(u64, f64)>| {
         m.map_or(crate::localization::text("not reported").to_string(), |(frames, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, frames))
     };
-    let (output, input) = reported_latency(app);
-    crate::localized_format!("output {} · input {}", show(output), show(input))
+    let input = if input_open { show(input) } else { crate::localization::text("not open").to_string() };
+    crate::localized_format!("output {} · input {}", show(output), input)
 }
 
 /// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
@@ -1111,5 +1118,25 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn the_latency_row_says_the_input_is_not_open_before_one_is_opened() {
+        // No recorder yet: the input opens on the first record or monitor, so there is no input
+        // stream that could have reported anything.
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(latency_line(&app), "output not reported · input not open");
+    }
+
+    #[test]
+    fn an_open_input_that_reports_nothing_reads_not_reported() {
+        assert_eq!(latency_text(None, true, None), "output not reported · input not reported");
+        assert_eq!(latency_text(Some((321, 6.6875)), true, Some((302, 6.2917))), "output 6.7 ms (321 samples) · input 6.3 ms (302 samples)");
+        assert_eq!(latency_text(Some((321, 6.6875)), false, None), "output 6.7 ms (321 samples) · input not open");
     }
 }

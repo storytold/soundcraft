@@ -1306,6 +1306,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "no output" => "无输出",
         "nogrp" => "无编组",
         "none" => "无",
+        "not open" => "未打开",
         "not reported" => "未报告",
         "off" => "关闭",
         "opened on first record or monitor" => "首次录音或监听时打开",
