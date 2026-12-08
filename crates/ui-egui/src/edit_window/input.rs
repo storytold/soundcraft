@@ -463,7 +463,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
     let gain_blocked = fade_corner.is_some() || gain_icon_at(origin).is_some();
-    let gain = gain_hit_at(&inp, &hits, gain_blocked, mods.command);
+    let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
     if resp.hovered() {
         let icon = match eff {

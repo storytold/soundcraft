@@ -31,6 +31,32 @@ fn line_db(clip: &Clip, rel: Samples) -> f32 {
     clip.gain_db + clip.env_db_at(rel)
 }
 
+/// dB per point of vertical pointer travel in a clip body.
+fn db_per_point(body: Rect) -> f32 {
+    2.0 * SHOWN_DB / (body.height() - 6.0).max(1.0)
+}
+
+/// The gain line as drawn over `body`: from the clip's left edge through each breakpoint to its right edge.
+/// Levels past the shown range sit at its edge, so a segment that crosses it bends there on screen.
+pub(super) fn line_points(s: &Session, tl: Rect, clip: &Clip, body: Rect) -> Vec<Pos2> {
+    let y = |db: f32| gain_y(body, clip.gain_db + db);
+    let mut pts = vec![pos2(body.min.x, y(clip.gain_env.first().map_or(0.0, |p| p.1)))];
+    pts.extend(clip.gain_env.iter().map(|&(at, db)| pos2(x_of(s, tl, clip.start.saturating_add(at)), y(db))));
+    pts.push(pos2(body.max.x, y(clip.gain_env.last().map_or(0.0, |p| p.1))));
+    pts
+}
+
+/// The height of the drawn line `pts` at `x`.
+fn drawn_y(pts: &[Pos2], x: f32) -> Option<f32> {
+    let i = pts.iter().position(|q| q.x >= x).unwrap_or(pts.len());
+    match (i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i)) {
+        (Some(a), Some(b)) if b.x > a.x => Some(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)),
+        (_, Some(b)) => Some(b.y),
+        (Some(a), None) => Some(a.y),
+        (None, None) => None,
+    }
+}
+
 /// Whether `track`'s lane edits the gain line: the Clip Gain view, with View › Clip › Clip Gain Line on.
 pub(super) fn editable(s: &Session, track: &Track) -> bool {
     track.view == "clip_gain" && s.edit.flag("view.clip.gain_line")
@@ -72,11 +98,18 @@ pub(super) fn hit(gl: &GainLane<'_>, p: Pos2) -> Option<GainHit> {
     if !editable(gl.s, gl.track) {
         return None;
     }
+    let clips = gl.track.clips();
     let mut best: Option<(f32, GainHit)> = None;
-    for c in gl.track.clips() {
+    for (i, c) in clips.iter().enumerate() {
         let Some(b) = gl.body(c).filter(|b| b.expand(POINT_GRAB).contains(p)) else { continue };
+        // As in `clip_at`, a later clip in the playlist is drawn over an earlier one and hides its points.
+        let later = clips.get(i + 1..).unwrap_or_default();
         for &(at, db) in &c.gain_env {
-            let d = pos2(x_of(gl.s, gl.tl, c.start.saturating_add(at)), gain_y(b, c.gain_db + db)).distance(p);
+            let pos = c.start.saturating_add(at);
+            if later.iter().any(|o| o.start < pos && pos < o.end()) {
+                continue;
+            }
+            let d = pos2(x_of(gl.s, gl.tl, pos), gain_y(b, c.gain_db + db)).distance(p);
             if d <= POINT_GRAB && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, GainHit::Point { clip: c.id, at }));
             }
@@ -86,8 +119,8 @@ pub(super) fn hit(gl: &GainLane<'_>, p: Pos2) -> Option<GainHit> {
         return Some(h);
     }
     let (c, b) = gl.clip_under(p)?;
-    let rel = sample_at(gl.s, gl.tl, p.x).saturating_sub(c.start);
-    ((gain_y(b, line_db(c, rel)) - p.y).abs() <= LINE_GRAB).then_some(GainHit::Line { clip: c.id })
+    let y = drawn_y(&line_points(gl.s, gl.tl, c, b), p.x)?;
+    ((y - p.y).abs() <= LINE_GRAB).then_some(GainHit::Line { clip: c.id })
 }
 
 /// Whether a Ctrl/Cmd-click at `p` would add a breakpoint: over an audio clip, not on a breakpoint.
@@ -122,7 +155,9 @@ pub(super) fn click(app: &mut SoundApp, gl: &GainLane<'_>, hit: Option<GainHit>,
 pub(super) fn start_drag(app: &mut SoundApp, gl: &GainLane<'_>, hit: GainHit, origin: Pos2) {
     let track = gl.track.id;
     app.gesture = match hit {
-        GainHit::Point { clip, at } => Some(Gesture::GainPoint { clip, track, at }),
+        GainHit::Point { clip, at } => {
+            gl.s.find_clip(clip).map(|(_, c)| Gesture::GainPoint { clip, track, at, start_db: line_db(c, at), anchor_y: origin.y })
+        }
         GainHit::Line { clip } => {
             // `clip.gain` refuses to run with nothing selected.
             if gl.s.edit.selected_tracks.is_empty() && gl.s.edit.selected_clips.is_empty() {
@@ -147,13 +182,15 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
     })();
     let Some((c, body)) = body else { return true };
     match &mut app.gesture {
-        Some(Gesture::GainPoint { at: from, .. }) => {
+        Some(Gesture::GainPoint { at: from, start_db, anchor_y, .. }) => {
             let env = &c.gain_env;
             let Some(i) = env.iter().position(|pt| pt.0 == *from) else { return true };
             let lo = i.checked_sub(1).and_then(|j| env.get(j)).map_or(0, |pt| pt.0.saturating_add(1));
             let hi = env.get(i + 1).map_or(c.length, |pt| pt.0.saturating_sub(1));
             let to = snap(s, at).saturating_sub(c.start).clamp(lo, hi.max(lo));
-            let db = db_at_y(body, p.y);
+            // Only vertical travel changes the level: a point below the shown range keeps its level
+            // when it is dragged sideways, rather than jumping to the height it is drawn at.
+            let db = (*start_db + (*anchor_y - p.y) * db_per_point(body)).clamp(-144.0, 36.0);
             if to != *from || (line_db(c, *from) - db).abs() > 1e-3 {
                 let params = json!({"clip": clip.0, "from": c.start.saturating_add(*from), "at": c.start.saturating_add(to), "db": db});
                 if app.engine.execute_merged("clip.gain_point", &params, &format!("gain_point:{}", clip.0)).is_ok() {
@@ -162,7 +199,7 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
             }
         }
         Some(Gesture::GainLine { start_db, anchor_y, .. }) => {
-            let db = *start_db + (*anchor_y - p.y) * 2.0 * SHOWN_DB / (body.height() - 6.0).max(1.0);
+            let db = *start_db + (*anchor_y - p.y) * db_per_point(body);
             if (c.gain_db - db.clamp(-144.0, 36.0)).abs() > 1e-3 {
                 let _ = app.engine.execute_merged("clip.gain", &json!({"clips": [clip.0], "db": db}), &format!("gain_line:{}", clip.0));
             }
@@ -170,4 +207,70 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
         _ => {}
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GainHit, GainLane, gain_y, hit, line_points};
+    use egui::{Rect, pos2};
+    use soundcraft_model::{Clip, ClipId, Session, TrackId};
+
+    /// The demo's Kick track in the Clip Gain view, its clips replaced by `clips` (built from its first clip),
+    /// at 10 samples per point from the session start.
+    fn lane(clips: impl FnOnce(&Clip) -> Vec<Clip>) -> (Session, TrackId) {
+        let mut s = soundcraft_engine::demo::demo_engine().session().clone();
+        let id = s.track_by_name("Kick").unwrap().id;
+        let base = s.track(id).unwrap().clips()[0].clone();
+        let t = s.track_mut(id).unwrap();
+        t.view = "clip_gain".into();
+        t.playlist_mut().unwrap().clips = clips(&base);
+        s.edit.set_flag("view.clip.gain_line", true);
+        s.edit.zoom.scroll = 0;
+        s.edit.zoom.samples_per_px = 10.0;
+        (s, id)
+    }
+
+    fn clip(base: &Clip, id: u64, start: i64, length: i64) -> Clip {
+        let mut c = base.clone();
+        (c.id, c.start, c.length, c.gain_db, c.gain_env) = (ClipId(id), start, length, 0.0, Vec::new());
+        c.fade_in.len = 0;
+        c.fade_out.len = 0;
+        c
+    }
+
+    const TL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(2000.0, 400.0) };
+    const LANE: Rect = Rect { min: pos2(0.0, 100.0), max: pos2(2000.0, 200.0) };
+
+    fn press(s: &Session, track: TrackId, p: egui::Pos2) -> Option<GainHit> {
+        hit(&GainLane { s, track: s.track(track).unwrap(), tl: TL, lane: LANE }, p)
+    }
+
+    #[test]
+    fn a_point_hidden_under_a_later_clip_loses_to_that_clips_line() {
+        // A runs 0..10 000 with a point at 5 000; B, later in the playlist, covers 2 000..8 000 and hides it.
+        let (s, t) = lane(|base| {
+            let mut a = clip(base, 901, 0, 10_000);
+            a.gain_env = vec![(5_000, 0.0)];
+            vec![a, clip(base, 902, 2_000, 6_000)]
+        });
+        let p = pos2(500.0, LANE.center().y);
+        assert_eq!(press(&s, t, p), Some(GainHit::Line { clip: ClipId(902) }), "the press edits the clip that is drawn there");
+    }
+
+    #[test]
+    fn the_line_is_grabbed_where_it_is_drawn_past_the_shown_range() {
+        // From far below the shown range at the start up to 0 dB at the end: on screen the line bends at the
+        // range's floor, so its middle is drawn well above where the true level would sit.
+        let (s, t) = lane(|base| {
+            let mut a = clip(base, 901, 0, 10_000);
+            a.gain_env = vec![(0, -100.0), (10_000, 0.0)];
+            vec![a]
+        });
+        let c = s.track(t).unwrap().clips()[0].clone();
+        let body = super::clip_rect(&s, TL, LANE, &c);
+        let pts = line_points(&s, TL, &c, body);
+        let mid = pos2(500.0, (pts[1].y + pts[2].y) / 2.0);
+        assert!(mid.y < gain_y(body, -50.0), "the drawn middle is above the true level's height");
+        assert_eq!(press(&s, t, mid), Some(GainHit::Line { clip: ClipId(901) }));
+    }
 }

@@ -101,3 +101,118 @@ fn the_gain_line_takes_clicks_drags_and_alt_clicks_in_the_clip_gain_view() {
     click(&ctx, &mut app, at - vec2(0.0, 30.0), Modifiers::ALT);
     assert!(breakpoints(&app, clip.id) < count, "Alt-click removed the breakpoint");
 }
+
+/// The Kick track in the Clip Gain view, laid out: the app, its context, Kick's first clip, the lane, and
+/// the clip's visible left and right edges on screen.
+struct Kick {
+    app: SoundApp,
+    ctx: egui::Context,
+    clip: soundcraft_model::Clip,
+    lane: Rect,
+    tl: Rect,
+    x0: f32,
+    x1: f32,
+}
+
+fn kick() -> Kick {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("track.height", json!({"tracks": ["Kick"], "height": "large"})).unwrap();
+    app.run("track.view", json!({"tracks": ["Kick"], "view": "clip_gain"})).unwrap();
+    app.run("view.clip_gain_line", json!({"value": true})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    frame(&ctx, &mut app, Modifiers::NONE, vec![]);
+    frame(&ctx, &mut app, Modifiers::NONE, vec![]);
+    let s = app.engine.session().clone();
+    let track = s.track_by_name("Kick").unwrap();
+    let clip = track.clips()[0].clone();
+    let [x0, y0, x1, y1] = app.edit_layout.timeline;
+    let tl = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let row = app.edit_layout.rows.iter().find(|(id, _)| *id == track.id.0).unwrap().1;
+    let lane = Rect::from_min_max(pos2(tl.min.x, row[1]), pos2(tl.max.x, row[1] + track.height.points()));
+    let (cx0, cx1) = (edit_window::x_of(&s, tl, clip.start).max(tl.min.x), edit_window::x_of(&s, tl, clip.end()).min(tl.max.x));
+    assert!(cx1 - cx0 > 80.0, "the clip is wide enough on screen to work on");
+    Kick { app, ctx, clip, lane, tl, x0: cx0, x1: cx1 }
+}
+
+impl Kick {
+    /// Press at `from`, move through `path` (offsets from `from`) and release at its last offset, all with
+    /// `modifiers` held.
+    fn drag(&mut self, from: Pos2, path: &[egui::Vec2], modifiers: Modifiers) {
+        let (ctx, app) = (&self.ctx, &mut self.app);
+        frame(ctx, app, modifiers, vec![Event::PointerMoved(from)]);
+        frame(ctx, app, modifiers, vec![button(from, true, modifiers)]);
+        for d in path {
+            frame(ctx, app, modifiers, vec![Event::PointerMoved(from + *d)]);
+        }
+        let end = from + *path.last().unwrap();
+        frame(ctx, app, modifiers, vec![button(end, false, modifiers)]);
+        frame(ctx, app, Modifiers::NONE, vec![]);
+    }
+
+    fn gain(&self) -> f32 {
+        self.app.engine.session().find_clip(self.clip.id).unwrap().1.gain_db
+    }
+
+    /// The lowest breakpoint's level.
+    fn lowest(&self) -> f32 {
+        let c = self.app.engine.session().find_clip(self.clip.id).unwrap().1;
+        c.gain_db + c.gain_env.iter().map(|p| p.1).fold(f32::INFINITY, f32::min)
+    }
+
+    /// Add a breakpoint `k` of the way across the clip, at `db`; returns its session position.
+    fn point(&mut self, k: f64, db: f64) -> i64 {
+        let at = self.clip.start + (self.clip.length as f64 * k) as i64;
+        self.app.run("clip.gain_point", json!({"clip": self.clip.id.0, "at": at, "db": db})).unwrap();
+        frame(&self.ctx, &mut self.app, Modifiers::NONE, vec![]);
+        at
+    }
+
+    fn x_at(&self, at: i64) -> f32 {
+        edit_window::x_of(self.app.engine.session(), self.tl, at)
+    }
+}
+
+#[test]
+fn a_breakpoint_below_the_shown_range_keeps_its_level_when_dragged_sideways() {
+    let mut k = kick();
+    let at = k.point(0.5, -100.0);
+    let before = k.lowest();
+    // The point is drawn at the bottom of the shown range, 3 points above the clip body's bottom edge.
+    let drawn = pos2(k.x_at(at), k.lane.max.y - 4.0);
+    k.drag(drawn, &[vec2(3.0, 0.0), vec2(6.0, 0.0), vec2(20.0, 0.0), vec2(40.0, 0.0)], Modifiers::NONE);
+    assert!((k.lowest() - before).abs() < 1e-3, "{} vs {before}: a sideways drag changed the level", k.lowest());
+}
+
+#[test]
+fn a_gain_line_drag_lands_where_the_pointer_is_released() {
+    let mut k = kick();
+    let on_line = pos2(k.x0 + (k.x1 - k.x0) * 0.3, k.lane.center().y);
+    let start = k.gain();
+    let (ctx, app) = (&k.ctx, &mut k.app);
+    frame(ctx, app, Modifiers::NONE, vec![Event::PointerMoved(on_line)]);
+    frame(ctx, app, Modifiers::NONE, vec![button(on_line, true, Modifiers::NONE)]);
+    for dy in [3.0, 6.0, 10.0, 15.0, 20.0] {
+        frame(ctx, app, Modifiers::NONE, vec![Event::PointerMoved(on_line - vec2(0.0, dy))]);
+    }
+    let mid = k.gain();
+    assert!(mid > start);
+    let end = on_line - vec2(0.0, 40.0);
+    frame(&k.ctx, &mut k.app, Modifiers::NONE, vec![Event::PointerMoved(end), button(end, false, Modifiers::NONE)]);
+    frame(&k.ctx, &mut k.app, Modifiers::NONE, vec![]);
+    assert!(k.gain() > mid, "{} vs {mid}: the move in the release frame was dropped", k.gain());
+    k.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(k.gain(), start, "the whole drag is one undo step");
+}
+
+#[test]
+fn a_command_drag_with_the_selector_leaves_breakpoints_alone() {
+    let mut k = kick();
+    k.app.run("edit.tool", json!({"tool": "selector"})).unwrap();
+    let at = k.point(0.6, 0.0);
+    let p = pos2(k.x_at(at), k.lane.center().y);
+    let rel = at - k.clip.start;
+    let before = level(&k.app, k.clip.id, rel);
+    k.drag(p, &[vec2(0.0, -3.0), vec2(0.0, -6.0), vec2(0.0, -30.0)], Modifiers::COMMAND);
+    assert!((level(&k.app, k.clip.id, rel) - before).abs() < 1e-3, "the Selector's Command-drag moved a breakpoint");
+}

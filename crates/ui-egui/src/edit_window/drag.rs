@@ -40,6 +40,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
     if !ctx.input(|i| i.pointer.any_down()) {
+        // A gain-line drag applies where the pointer was released, in the same undo step, before it ends.
+        if let Some(p) = p {
+            super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
+        }
         finish_drag(app, &s, tl, p);
         return;
     }
