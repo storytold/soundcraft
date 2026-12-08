@@ -10,6 +10,10 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 /// Keys and Bass at the top level; Drums (Kick, Snare) inside Rhythm with Bass.
 fn mix() -> Harness<'static, SoundApp> {
+    mix_sized(900.0)
+}
+
+fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
@@ -17,13 +21,14 @@ fn mix() -> Harness<'static, SoundApp> {
     app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
     app.run("track.move_to_new_folder", json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
     app.run("window.mix", json!({})).unwrap();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, height)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
@@ -105,4 +110,23 @@ fn a_track_between_a_folders_members_splits_its_band_into_two_named_bands() {
     for name in ["Drums folder: Kick", "Drums folder: Snare", "Rhythm folder: Drums, Kick", "Rhythm folder: Snare, Bass"] {
         assert!(h.query_by_role_and_label(Role::Group, name).is_some(), "no band named {name:?}");
     }
+}
+
+/// Folder bands make the strips taller; in a window too short for them, the Mix scrolls down to
+/// their bottom rows instead of cutting them off.
+#[test]
+fn a_mix_window_shorter_than_its_strips_scrolls_down_to_them() {
+    let mut h = mix_sized(520.0);
+    let fader = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Slider, "Keys level").rect();
+    let before = fader(&h);
+    h.event(egui::Event::PointerMoved(egui::pos2(before.center().x, 250.0)));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(30);
+    assert!(fader(&h).center().y < before.center().y - 10.0, "the strips did not scroll up: {before:?} then {:?}", fader(&h));
 }

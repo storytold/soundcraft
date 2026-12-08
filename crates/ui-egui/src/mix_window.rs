@@ -65,6 +65,8 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 
 /// The height of one row of folder bands over the strips.
 const BAND_H: f32 = 18.0;
+/// The height a strip's controls need, folder bands aside.
+const MIN_STRIP_H: f32 = 560.0;
 /// The most band rows drawn: folders nested deeper still close and open from the Edit window.
 const MAX_BAND_ROWS: usize = 8;
 
@@ -96,10 +98,14 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
     // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
-    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+    // Strips fill the window's height, but never less than their controls need: folder bands make them
+    // taller, so a window too short for them scrolls down to the bottom row rather than cutting it off.
+    let tall = ui.available_height() < MIN_STRIP_H + rows as f32 * BAND_H;
+    egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
+        let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let columns: Vec<Rect> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H)).collect();
+            let columns: Vec<Rect> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill)).collect();
             for level in 0..rows {
                 for run in band_runs(&ids, &bands, &columns, level) {
                     folder_band(app, ui, &run, level);
@@ -299,14 +305,15 @@ impl StripCtx<'_> {
     }
 }
 
-/// Returns the strip's whole column, `band_h` of folder-band rows at its top included.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32) -> Rect {
+/// Returns the strip's whole column, `band_h` of folder-band rows at its top included. It is `fill` tall
+/// (the window's height) when that leaves room for every control.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32) -> Rect {
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return Rect::NOTHING };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = ui.available_height().max(560.0 + band_h);
+    let h = fill.max(MIN_STRIP_H + band_h);
     let (column, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let r = Rect::from_min_max(pos2(column.min.x, column.min.y + band_h), column.max);
     if scroll_here {
