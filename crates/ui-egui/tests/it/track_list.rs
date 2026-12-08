@@ -204,6 +204,52 @@ fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
 }
 
 #[test]
+fn dragging_down_at_the_edit_wheel_limit_does_not_scroll_back_up() {
+    let mut r = Rig::with_tracks(54);
+    let order = r.order();
+    let (view, _) = r.visible_rows(Surface::Nameplate);
+    let wheel_down = || {
+        vec![
+            Event::PointerMoved(view.center()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]
+    };
+    for _ in 0..8 {
+        r.frame(wheel_down());
+    }
+    let bottom = r.app.edit_layout.scroll_y;
+    r.frame(wheel_down());
+    assert_eq!(r.app.edit_layout.scroll_y, bottom, "the wheel has reached the bottom");
+    assert!(bottom > 0.0 && r.app.edit_layout.rows.last().unwrap().1[3] < view.max.y, "the wheel reached the padding below the last track");
+
+    let (view, rows) = r.visible_rows(Surface::Nameplate);
+    let (track, grab) = rows[rows.len() - 2];
+    let undo_before = r.app.engine.undo_history().len();
+    let drop = pos2(grab.x, view.max.y + 8.0);
+    r.press(grab, true);
+    r.frame(vec![Event::PointerMoved(drop)]);
+    for _ in 0..4 {
+        assert_eq!(r.app.edit_layout.scroll_y, bottom, "downward edge dragging must stay at the wheel's bottom");
+        r.frame(vec![]);
+    }
+    r.assert_drop_marker_inside(view);
+    assert_eq!(r.order(), order);
+
+    r.press(drop, false);
+    r.frame(vec![]);
+    assert_eq!(r.order().last(), Some(&track));
+    assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+    assert!(r.app.engine.undo());
+    assert_eq!(r.order(), order);
+}
+
+#[test]
 fn clicking_a_track_list_row_still_selects_the_track() {
     let mut r = Rig::new();
     let at = r.row(2);

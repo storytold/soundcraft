@@ -185,7 +185,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
             track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
         }
     }
-    let scroll = (app.edit_layout.scroll_y, (content_h - tl.height()).max(0.0));
+    let scroll = (app.edit_layout.scroll_y, app.edit_layout.max_scroll_y(tl.height()));
     let bounds = Rect::from_min_max(clip_rect.min, tl.max);
     let gaps = rows.iter().map(|(id, r)| (TrackId(*id), r[1], r[3]));
     if let Some(offset) = crate::track_reorder::update(app, ui.ctx(), crate::track_reorder::View::Edit, bounds, gaps, scroll) {
