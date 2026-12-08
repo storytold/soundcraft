@@ -14,7 +14,13 @@ pub const OVERVIEW_FRAMES: usize = 256;
 const MAX_STREAM_CHANNELS: u16 = 64;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
-const HINTS: usize = 4;
+/// Playback positions read ahead of, one per clip being played (the latest ones).
+const HINTS: usize = 3;
+/// Cue positions kept cached at once: two clips on one source can cue different places at a loop
+/// start. With the playback hints this keeps `HINTS * (AHEAD + 2) + CUES * (CUED + 1)` = 30 blocks
+/// wanted, inside [`STREAM_CACHE_BLOCKS`].
+const CUES: usize = 2;
+const _: () = assert!(HINTS * (AHEAD as usize + 2) + CUES * (CUED as usize + 1) <= STREAM_CACHE_BLOCKS);
 const IDLE: u64 = u64::MAX;
 const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 
@@ -69,6 +75,8 @@ pub struct StreamedAudio {
     cache: Mutex<Cache>,
     hints: [AtomicU64; HINTS],
     next_hint: AtomicUsize,
+    cues: [AtomicU64; CUES],
+    next_cue: AtomicUsize,
     misses: AtomicU64,
     failed: AtomicU64,
     overview: Vec<Vec<(f32, f32)>>,
@@ -168,7 +176,7 @@ impl StreamedAudio {
     }
 
     fn hint(&self, frame: u64) {
-        let slot = 1 + self.next_hint.fetch_add(1, Ordering::Relaxed) % (HINTS - 1);
+        let slot = self.next_hint.fetch_add(1, Ordering::Relaxed) % HINTS;
         if let Some(h) = self.hints.get(slot) {
             h.store(frame, Ordering::Relaxed);
         }
@@ -177,14 +185,15 @@ impl StreamedAudio {
     fn wanted(&self) -> Vec<u64> {
         let blocks = self.frames.div_ceil(STREAM_BLOCK as u64);
         let mut want = Vec::with_capacity(STREAM_CACHE_BLOCKS);
-        for (n, h) in self.hints.iter().enumerate().skip(1).chain(self.hints.iter().enumerate().take(1)) {
+        let playing = self.hints.iter().map(|h| (h, false));
+        for (h, cued) in playing.chain(self.cues.iter().map(|h| (h, true))) {
             let frame = h.load(Ordering::Relaxed);
             if frame == IDLE {
                 continue;
             }
             let at = frame / STREAM_BLOCK as u64;
-            let ahead = if n == 0 { CUED } else { AHEAD };
-            let behind = if n == 0 { None } else { at.checked_sub(1) };
+            let ahead = if cued { CUED } else { AHEAD };
+            let behind = if cued { None } else { at.checked_sub(1) };
             for idx in (at..=at.saturating_add(ahead)).chain(behind) {
                 if idx < blocks && !want.contains(&idx) && want.len() < STREAM_CACHE_BLOCKS {
                     want.push(idx);
@@ -217,8 +226,10 @@ impl StreamedAudio {
 
     /// Reads the block at `frame` now and keeps the blocks from there cached while the stream
     /// plays elsewhere: where playback starts, or a loop starts again.
+    /// Each cue takes the next of [`CUES`] slots; [`cue_streams`] clears them before a new round.
     pub fn cue(&self, frame: u64) {
-        if let Some(h) = self.hints.first() {
+        let slot = self.next_cue.fetch_add(1, Ordering::Relaxed) % CUES;
+        if let Some(h) = self.cues.get(slot) {
             h.store(frame, Ordering::Relaxed);
         }
         let _ = self.load(frame / STREAM_BLOCK as u64);
@@ -418,6 +429,11 @@ pub fn cue_streams(s: &soundcraft_model::Session, pos: soundcraft_time::Samples)
     if streams.is_empty() {
         return;
     }
+    // A new round replaces the cues of the last one.
+    for (_, st) in streams.iter() {
+        st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
+        st.next_cue.store(0, Ordering::Relaxed);
+    }
     for t in &s.tracks {
         for c in t.clips() {
             let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
@@ -505,6 +521,8 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         cache: Mutex::new(Cache { blocks: Vec::with_capacity(STREAM_CACHE_BLOCKS + 1), tick: 0 }),
         hints: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_hint: AtomicUsize::new(0),
+        cues: std::array::from_fn(|_| AtomicU64::new(IDLE)),
+        next_cue: AtomicUsize::new(0),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         overview,
@@ -755,6 +773,33 @@ mod tests {
         };
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         assert!(registry_misses() >= before + 512, "each silent sample of the clip is counted");
+    }
+
+    /// Two clips that start a loop from different places of one source both keep their cued
+    /// blocks wanted, so neither can be evicted before the loop comes round; a new round of cues
+    /// replaces the old one.
+    #[test]
+    fn each_clip_cueing_a_shared_source_keeps_its_cue_until_the_next_round() {
+        let dir = Scratch::new("cues");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let mut s = Session::default();
+        s.pool.insert(SourceId(7), Arc::clone(&stub));
+        for offset in [0, 3 * STREAM_BLOCK as i64] {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            let clip = Clip::audio(s.new_clip_id(), "cue", SourceId(7), offset, 0, 500);
+            if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+                pl.clips = vec![clip];
+            }
+        }
+        cue_streams(&s, 0);
+        let want = st.wanted();
+        assert!(want.contains(&0) && want.contains(&3), "both cued blocks are kept: {want:?}");
+        let mut later = s.clone();
+        later.tracks.truncate(1);
+        cue_streams(&later, 0);
+        assert!(!st.wanted().contains(&3), "a new round drops the old cue");
     }
 
     #[test]
