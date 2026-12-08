@@ -52,10 +52,10 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
                         if text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo")).clicked() {
-                            let _ = app.run("mix.solo", json!({"track": id.0}));
+                            crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
                         if text_toggle(ui, vec2(22.0, 18.0), "M", track.mixer.mute, t.mute, &format!("{name} output mute")).clicked() {
-                            let _ = app.run("mix.mute", json!({"track": id.0}));
+                            crate::solo_mute::mute_click(app, id, ui.input(|i| i.modifiers));
                         }
                     });
                 }

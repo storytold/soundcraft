@@ -570,11 +570,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label).clicked() {
-            let _ = app.run("mix.solo", json!({"track": id.0}));
+            crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
         }
         let mute_label = crate::localized_format!("Mute for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
-            let _ = app.run("mix.mute", json!({"track": id.0}));
+            crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));
         }
     }
     y += 26.0;
