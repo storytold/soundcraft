@@ -1392,6 +1392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{rate} Hz (resampled to the device rate)" => "{rate} Hz（已重采样至设备采样率）",
         "{seconds:.2} s" => "{seconds:.2} 秒",
         "{sr} Hz{note}" => "{sr} Hz{note}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} 条新轨道 • {sources} 个音频源",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/帧",
         "{value} sec" => "{value} 秒",
         "{v} {unit}" => "{v} {unit}",

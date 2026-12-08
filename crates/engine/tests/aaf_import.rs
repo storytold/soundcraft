@@ -720,7 +720,7 @@ fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_
     assert!(clip.source_offset() >= 0 && clip.source_offset() + clip.length <= source as i64, "{} + {}", clip.source_offset(), clip.length);
     let (overrun, clips) = import(source - 1);
     let err = overrun.unwrap_err();
-    assert!(err.contains("out-of-range edit"), "{err}");
+    assert!(err.contains("outside its source's audio"), "{err}");
     assert!(clips.is_empty(), "nothing is imported");
 }
 
@@ -968,7 +968,7 @@ fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_i
     assert_eq!(tracks[0]["importable"], json!(true), "{p}");
     assert!(tracks[0].get("problem").is_none(), "{p}");
     let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    let expected = ["nested sequence", "requires supported embedded PCM", "different sample rate", "mixed channel layouts"];
+    let expected = ["nested sequence", "requires supported embedded PCM", "not the composition's", "mixed channel layouts"];
     for (t, reason) in tracks[1..].iter().zip(expected) {
         assert_eq!(t["importable"], json!(false), "{t}");
         let problem = t["problem"].as_str().unwrap();
@@ -1144,4 +1144,25 @@ fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_m
         assert!(has(w, "markers are not imported (2 occurrences)"), "{w:?}");
         assert!(has(w, "Picture tracks are not imported (1 occurrences)"), "{w:?}");
     }
+}
+
+/// A source at another rate than the composition is refused for its rate, not as an edit outside
+/// its audio, and the preview says the two rates differ.
+#[test]
+fn a_source_at_another_rate_is_refused_for_its_rate_and_the_preview_names_both_rates() {
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut source = f.source("Embedded", 96000, true);
+    (source.sample_rate, source.length) = (96000, Tick::from_units(96000, 96000));
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Other rate", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![source],
+        ..Default::default()
+    };
+    f.write(&doc);
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let problem = p["tracks"][0]["problem"].as_str().unwrap_or_default();
+    assert!(problem.contains("96000 Hz") && !problem.contains("outside"), "{problem}");
+    let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.contains("its audio is 96000 Hz")), "{warnings:?}");
 }

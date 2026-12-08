@@ -36,7 +36,8 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     if !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
         return Ok(None);
     }
-    let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
+    // The reader reports what it skips over the whole file, not only the chosen composition's tracks.
+    let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences in the whole file)", e.message, e.count)).collect();
     // The token carries the checked, canonical path as JSON text, so it must be UTF-8.
     let path =
         path.to_str().ok_or_else(|| bad("The AAF file's location contains characters that are not valid UTF-8; move or rename it and try again"))?;
@@ -225,6 +226,18 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         .collect();
     unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     opened.warnings.extend(refused);
+    // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
+    // the composition. Audio all at one other rate then has every track refused for its rate.
+    let mut rates = used.iter().map(|&i| doc.sources[i].sample_rate);
+    if let Some(rate) = rates.next()
+        && rate != c.sample_rate
+        && rates.all(|r| r == rate)
+    {
+        opened.warnings.push(format!(
+            "The composition's sample rate reads as {} Hz but its audio is {rate} Hz; the file may not state the composition's rate",
+            c.sample_rate
+        ));
+    }
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     omissions(c, &mut opened.warnings);
     Ok(Analysis::Embedded(
@@ -410,6 +423,9 @@ fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len
     let s = &reader.document().sources[leaf.index];
     let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
     let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
+    if s.sample_rate != sr {
+        return Err(bad(format!("{} is {} Hz, not the composition's {sr} Hz", s.name, s.sample_rate)));
+    }
     let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
     // The offset and the two timeline edges are rounded to samples separately. At a frame rate
     // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
@@ -419,8 +435,8 @@ fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len
         leaf.first -= end - frames;
         end = frames;
     }
-    if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != sr {
-        return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
+    if len <= 0 || leaf.first < 0 || end > frames {
+        return Err(bad(format!("{} has an edit outside its source's audio", s.name)));
     }
     Ok(frames)
 }

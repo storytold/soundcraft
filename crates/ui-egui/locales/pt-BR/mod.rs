@@ -4,6 +4,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "AAF with embedded audio" => "AAF com áudio incorporado",
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
         "Cannot import: {}" => "Não é possível importar: {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
         "Multichannel" => "Multicanal",
         "Unspecified" => "Não especificado",
         "Copy full sources when saving" => "Copiar as fontes completas ao salvar",

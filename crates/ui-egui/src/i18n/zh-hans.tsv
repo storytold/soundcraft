@@ -1437,3 +1437,4 @@ automation	trim	微调
 	Cannot import: {}	无法导入：{}
 	Multichannel	多声道
 	Unspecified	未指定
+	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
