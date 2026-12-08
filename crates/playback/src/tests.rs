@@ -848,6 +848,76 @@ fn sysex_played_while_recording_is_in_the_take_at_its_position_and_is_not_played
     assert_eq!((feed.take_recorded_lost(), feed.take_sysex_dropped()), (0, 0));
 }
 
+/// Microseconds the playhead takes for `frames` at 48 kHz, as the feed's clock counts them
+/// (rounded up: an age is rounded down to whole frames).
+fn micros(frames: i64) -> i64 {
+    (frames * 1_000_000 + 47_999) / 48_000
+}
+
+#[test]
+fn a_long_sysex_is_in_the_take_where_it_began_not_where_it_ended() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    // The dump begins as the playhead is at 1024 and takes four callbacks to arrive (over a
+    // 5-pin cable a 4 KiB dump takes about 1.3 s); a note comes with its last piece.
+    feed.receive(0, &[0xF0, 0x41, 0x10]);
+    feed.set_clock(1 + micros(4096));
+    (0..4).for_each(|_| st.fill(&mut out, 2));
+    feed.receive(0, &[0x42, 0x12, 0x00, 0xF7]);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let (mut rec, mut sysex) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut sysex);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0xF0, 1024), (0x90, 1024 + 4096)]);
+    assert_eq!(sysex.messages, [vec![0xF0, 0x41, 0x10, 0x42, 0x12, 0x00, 0xF7]]);
+}
+
+#[test]
+fn a_sysex_begun_before_the_loop_went_round_is_in_the_round_it_began_in() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.begin_pass();
+    // The loop is four callbacks long. A pre-roll of one callback leads into it.
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    // Begun at 2048 in the first round, ended a whole round later, at 2048 in the second.
+    feed.receive(0, &[0xF0, 0x7E, 0x7F]);
+    feed.set_clock(1 + micros(4096));
+    (0..4).for_each(|_| st.fill(&mut out, 2));
+    feed.receive(0, &[0x09, 0x01, 0xF7]);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let (mut rec, mut bytes) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut bytes);
+    let sysex = rec.iter().find(|e| e.status == midi::RecordedMidi::SYSEX);
+    let note = rec.iter().find(|e| e.status == 0x90);
+    assert_eq!((sysex.map(|e| e.at), note.map(|e| e.at)), (Some(2048), Some(2048)), "{rec:?}");
+    assert_eq!(rec.iter().filter(|e| e.is_wrap()).count(), 1, "{rec:?}");
+    // In the pre-roll nothing went round: a message begun there stays before the loop.
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(2048, 6144)) }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0xF0, 0x7E, 0x7F]);
+    feed.set_clock(1 + micros(2048));
+    (0..2).for_each(|_| st.fill(&mut out, 2));
+    feed.receive(0, &[0x09, 0x01, 0xF7]);
+    st.fill(&mut out, 2);
+    rec.clear();
+    feed.take_recorded_sysex(&mut rec, &mut bytes);
+    assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0xF0, 1024)]);
+}
+
 #[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own

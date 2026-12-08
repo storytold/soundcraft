@@ -171,6 +171,10 @@ pub(crate) struct AudioState {
     /// Times loop recording went back to the start of the loop since the take was last written
     /// to. A short loop goes round several times in one callback.
     midi_wraps: u8,
+    /// When loop recording last went back to the start of the loop, on the clock of the MIDI
+    /// stamps (`i64::MIN`: not in this pass). A SysEx message is stamped with when it began,
+    /// which may be rounds ago by the time its last byte arrives.
+    midi_wrapped_at: i64,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
     midi_ended: Option<u64>,
@@ -251,6 +255,7 @@ impl AudioState {
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
             midi_wraps: 0,
+            midi_wrapped_at: i64::MIN,
             midi_ended: None,
             midi_stopped: None,
             midi_started: false,
@@ -290,6 +295,7 @@ impl AudioState {
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
                     self.midi_wraps = 0;
+                    self.midi_wrapped_at = i64::MIN;
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
@@ -330,6 +336,7 @@ impl AudioState {
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
+                    self.midi_wrapped_at = i64::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
                     self.pending_len = 0;
@@ -488,6 +495,7 @@ impl AudioState {
             begun: pass.begun,
             until: pass.until,
             stopped: pass.stopped,
+            wrapped_at: pass.wrapped_at,
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = if record { input_lost } else { 0 };
@@ -542,12 +550,13 @@ impl AudioState {
                     marks &= !bit;
                 }
             }
-            // Asked for every event: a pass may begin while the queue is being read.
-            take.event(stamp, take_age, &e);
-            // A SysEx message is recorded, not played.
+            // A SysEx message is recorded, not played. It is stamped with when it began.
             if e.status == midi::RecordedMidi::SYSEX {
+                take.sysex(stamp, take_age, &e);
                 continue;
             }
+            // Asked for every event: a pass may begin while the queue is being read.
+            take.event(stamp, take_age, &e);
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -624,6 +633,7 @@ impl AudioState {
             self.pos = l.start;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
+                self.midi_wrapped_at = self.midi.as_ref().map_or(i64::MIN, |f| f.clock());
             }
         }
         if let Some(l) = self.looped {
@@ -715,6 +725,7 @@ impl AudioState {
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
             looped: self.looped,
+            wrapped_at: self.midi_wrapped_at,
         };
         #[cfg(test)]
         if let Some(hook) = &mut self.before_capture {
@@ -843,6 +854,8 @@ struct Pass {
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,
+    /// When loop recording last went round ([`AudioState::midi_wrapped_at`]).
+    wrapped_at: i64,
 }
 
 /// Writes one callback's MIDI into the take: gives each entry its timeline position and says
@@ -864,6 +877,8 @@ struct TakeWriter<'a> {
     until: i64,
     /// The playhead stands where the pass ends.
     stopped: bool,
+    /// When loop recording last went round, on the clock of the stamps.
+    wrapped_at: i64,
 }
 
 impl TakeWriter<'_> {
@@ -883,6 +898,29 @@ impl TakeWriter<'_> {
             let at = self.at(age);
             self.feed.record(at, e);
         }
+    }
+
+    /// Write down the SysEx placeholder `e`, whose message began at the time `stamp`, `age`
+    /// session frames ago. Its last byte came now, so it may be older than entries already
+    /// written, also from rounds of a loop ago: it is placed where it began without the
+    /// bookkeeping of the loop's rounds, which follows the order of the queue. In loop
+    /// recording a message begun before the loop last went round is placed in the round it
+    /// began in (the take lays SysEx of all rounds over the loop in time order).
+    fn sysex(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
+        if !self.within(stamp) {
+            return;
+        }
+        let at = self.pos.saturating_sub(age.max(0));
+        let at = match self.looped {
+            Some(l) => {
+                let len = l.len().max(1);
+                let at = if stamp < self.wrapped_at && at < l.start { l.start + (at - l.start).rem_euclid(len) } else { at };
+                if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at }
+            }
+            None if self.stopped || self.feed.record_until() != i64::MAX => at.min(self.pos.saturating_sub(1)),
+            None => at,
+        };
+        self.feed.record(at, e);
     }
 
     /// Write down that the ports in `bits` lost input at the time `stamp`, `age` session frames

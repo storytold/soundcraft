@@ -20,7 +20,8 @@ window.
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
-  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
+  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*. A SysEx
+  message (a patch dump) reads *System Exclusive (SysEx)*.
 
 On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
 a device open, another program may not be able to use it: untick the device here to give it up.
@@ -81,10 +82,13 @@ from the start of the range.
 One **Undo** removes the take.
 
 System Exclusive (SysEx) messages are recorded too: a patch dump, a GM/GS/XG reset or a SysEx
-parameter change sent during the pass goes into the clip at the place it arrived, with its bytes
-as they came. A SysEx message has no channel, so a track takes the SysEx of the device its input
-listens to (of every device when the input is *All*), whatever channel it is set to. A pass that
-received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
+parameter change sent during the pass goes into the clip at the place it began, with its bytes
+as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
+1.3 s): it is placed where its first byte arrived, not where its last one did, as in Pro Tools,
+where a dump recorded with Wait for Note starts at the insertion point (Reference Guide p.1057).
+In loop recording that is in the round it began in. A SysEx message has no channel, so a track
+takes the SysEx of the device its input listens to (of every device when the input is *All*),
+whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
 recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
 delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
 back to an instrument or device on playback is not there yet.
@@ -115,5 +119,5 @@ Notes are not affected.
 
 ## For agents
 
-`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
-and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so
+far; each delivery of a SysEx message counts, so the number keeps moving during a long dump) and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
