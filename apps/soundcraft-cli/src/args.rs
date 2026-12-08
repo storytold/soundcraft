@@ -14,6 +14,7 @@ use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, 
 use craft_audio::{DECODE_EXTENSIONS, ENCODE_EXTENSIONS};
 use serde_json::{Value, json};
 use soundcraft_automation::ControlTarget;
+use soundcraft_automation::agents::WhenAppClosed;
 use soundcraft_automation::args::{AutomationArgs, ControlClientArgs, blank_env_is_unset, control_target, long_version, name_env_vars};
 
 /// Help text that names the extensions in `list`, built once from craft-audio's
@@ -207,22 +208,46 @@ pub(crate) struct AppArgs {
 
 /// Serve MCP on stdin and stdout
 ///
+/// Plain `mcp` works in the open SoundCraft window while the ArtCraft Launcher's Settings › AI
+/// agents switch lets agents in, and otherwise in an in-process engine (headless). While SoundCraft
+/// is closed, a call follows the choice on Preferences › AI Agents (start SoundCraft, work headless
+/// in the agent folders, or say SoundCraft isn't running) unless --when-closed overrides it. In the
+/// window, files stay inside the agent folders set on that page.
+///
 /// The automation roots confine every file the agent's commands read (open, import, presets) and
-/// write (save, bounce, export) to those folders, links followed. Each root flag may be given more
-/// than once, a path inside any of its folders being allowed, and a kind left out grants none of
-/// its access. The roots confine the in-process server, so they, like --demo, conflict with --connect.
+/// write (save, bounce, export) in the in-process engine to those folders, links followed, and
+/// imply --headless. Each root flag may be given more than once, a path inside any of its folders
+/// being allowed, and a kind left out grants none of its access. The roots, like --demo, --headless and --when-closed,
+/// conflict with --connect.
 #[derive(Args)]
 pub(crate) struct McpArgs {
-    /// Serve a running app's control channel at this port or host:port instead of an in-process
-    /// engine; conflicts with --demo, which starts only that engine
-    #[arg(long, value_name = "PORT", value_parser = control_target, conflicts_with_all = ["demo", "automation_read_root", "automation_write_root"])]
-    pub(crate) connect: Option<ControlTarget>,
-    /// Start the in-process engine from the demo session
+    /// Always serve an in-process engine, never the open window
     #[arg(long)]
+    pub(crate) headless: bool,
+    /// What a call does while SoundCraft is closed: launch (start it), headless or error; overrides
+    /// the choice on Preferences › AI Agents
+    #[arg(long, value_name = "WHAT", value_parser = when_closed, conflicts_with = "headless")]
+    pub(crate) when_closed: Option<WhenAppClosed>,
+    /// Deprecated, removed in a later release: serve a running app's --control channel at this port
+    /// or host:port. Plain `mcp` finds the open window itself
+    #[arg(long, value_name = "PORT", value_parser = control_target, conflicts_with_all = ["demo", "headless", "when_closed", "automation_read_root", "automation_write_root"])]
+    pub(crate) connect: Option<ControlTarget>,
+    /// Start the in-process engine from the demo session (implies --headless)
+    #[arg(long, conflicts_with = "when_closed")]
     pub(crate) demo: bool,
     #[command(flatten)]
     pub(crate) automation: AutomationArgs,
 }
+
+/// `launch`, `headless` or `error`, for `mcp --when-closed`.
+fn when_closed(s: &str) -> Result<WhenAppClosed, NotAWhenClosed> {
+    WhenAppClosed::parse(s.trim()).ok_or(NotAWhenClosed)
+}
+
+/// A `mcp --when-closed` value that is none of the three.
+#[derive(Debug, thiserror::Error)]
+#[error("expected launch, headless or error")]
+pub(crate) struct NotAWhenClosed;
 
 /// Print the parity report (markdown)
 #[derive(Args)]
