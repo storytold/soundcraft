@@ -797,6 +797,63 @@ mod tests {
         }
     }
 
+    /// Two layouts `craft_audio::encode` does not write: WAVE_FORMAT_EXTENSIBLE with the PCM
+    /// subtype, and AIFF-C with little-endian `sowt` samples. Both stream and play what the
+    /// whole-file decoder reads from them.
+    #[test]
+    fn extensible_wav_and_little_endian_aiff_c_stream_what_they_hold() {
+        let dir = Scratch::new("formats");
+        let frames = 2 * STREAM_BLOCK + 77;
+        let le: Vec<u8> = noise(3, frames * 2).iter().flat_map(|v| ((v * 30_000.0) as i16).to_le_bytes()).collect();
+        let len = u32::try_from(le.len()).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((4 + 8 + 40 + 8 + len).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(40u32.to_le_bytes());
+        for v in [0xFFFE_u16, 2] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(192_000u32.to_le_bytes());
+        for v in [4_u16, 16, 22, 16] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(3u32.to_le_bytes());
+        wav.extend([1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+        wav.extend(b"data");
+        wav.extend(len.to_le_bytes());
+        wav.extend(&le);
+        // 48 kHz as an 80-bit extended float, then `sowt` with an empty (padded) name.
+        let rate = [0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0];
+        let comm = [&2u16.to_be_bytes()[..], &u32::try_from(frames).unwrap().to_be_bytes(), &16u16.to_be_bytes(), &rate, b"sowt", &[0, 0]].concat();
+        let mut aifc = b"FORM".to_vec();
+        aifc.extend((4 + 12 + 8 + 24 + 16 + len).to_be_bytes());
+        aifc.extend(b"AIFCFVER");
+        aifc.extend(4u32.to_be_bytes());
+        aifc.extend(0xA280_5140_u32.to_be_bytes());
+        aifc.extend(b"COMM");
+        aifc.extend(u32::try_from(comm.len()).unwrap().to_be_bytes());
+        aifc.extend(&comm);
+        aifc.extend(b"SSND");
+        aifc.extend((8 + len).to_be_bytes());
+        aifc.extend([0; 8]);
+        aifc.extend(&le);
+        for (ext, bytes) in [("wav", wav), ("aif", aifc)] {
+            let path = dir.0.join(format!("hand.{ext}"));
+            std::fs::write(&path, &bytes).unwrap();
+            let (_, decoded) = craft_audio::decode(&bytes, Some(ext)).unwrap();
+            let decoded = Arc::new(SourceAudio::new(decoded));
+            assert!(decoded.buffer.channels[1].iter().any(|v| v.abs() > 0.1), "{ext}: the decoder reads samples");
+            let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap_or_else(|| panic!("{ext} streams"));
+            assert_eq!(source_frames(&stub), frames, "{ext}");
+            let (full, t) = session(decoded.clone());
+            let (disk, _) = session(Arc::clone(&stub));
+            let range = Range::new(0, 4 * STREAM_BLOCK as i64);
+            assert_eq!(render_clips(&disk, t, range), render_clips(&full, t, range), "{ext}: render");
+            assert_eq!(whole(&stub).unwrap().buffer.channels, decoded.buffer.channels, "{ext}: whole");
+        }
+    }
+
     /// A file replaced at the same path after it was opened (as an editor saving over it does) does
     /// not change what whole-file and span decodes return: they read the take that plays.
     #[test]
@@ -1028,10 +1085,18 @@ mod tests {
         let mut s = Session::default();
         s.pool.insert(SourceId(7), Arc::clone(&stub));
         one_clip_tracks(&mut s, &[(2_000, 4 * STREAM_BLOCK as i64)]);
+        // A hint is skipped while another test's dropped source has the registry locked; the
+        // blocks before the clip each hint again, as playback renders them.
+        let hinted = Arc::clone(&st);
         on_audio_thread(move || {
             let mut eng = crate::MixEngine::new(48_000.0, 512);
             let mut out = vec![vec![0.0; 512]; 2];
-            eng.render(&s, 0, 512, &mut out);
+            for pos in (0..1_536).step_by(512).cycle().take(300) {
+                eng.render(&s, pos, 512, &mut out);
+                if hinted.wanted().contains(&4) {
+                    break;
+                }
+            }
         });
         assert!(st.wanted().contains(&4), "{:?}", st.wanted());
     }
