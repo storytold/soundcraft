@@ -158,9 +158,15 @@ pub(super) fn click(app: &mut SoundApp, gl: &GainLane<'_>, hit: Option<GainHit>,
 pub(super) fn start_drag(app: &mut SoundApp, gl: &GainLane<'_>, hit: GainHit, origin: Pos2) {
     let track = gl.track.id;
     app.gesture = match hit {
-        GainHit::Point { clip, at } => {
-            gl.s.find_clip(clip).map(|(_, c)| Gesture::GainPoint { clip, track, at, start_db: line_db(c, at), anchor_y: origin.y })
-        }
+        GainHit::Point { clip, at } => gl.s.find_clip(clip).map(|(_, c)| Gesture::GainPoint {
+            clip,
+            track,
+            at,
+            start_db: line_db(c, at),
+            anchor_x: origin.x,
+            anchor_y: origin.y,
+            slid: false,
+        }),
         GainHit::Line { clip } => {
             // `clip.gain` refuses to run with nothing selected.
             if gl.s.edit.selected_tracks.is_empty() && gl.s.edit.selected_clips.is_empty() {
@@ -170,6 +176,9 @@ pub(super) fn start_drag(app: &mut SoundApp, gl: &GainLane<'_>, hit: GainHit, or
         }
     };
 }
+
+/// How far the pointer moves sideways before a dragged breakpoint follows it in time.
+const SLIDE: f32 = 3.0;
 
 /// Follow the pointer at `p` (session position `at`) with a gain-line drag. Returns whether the gesture is one.
 pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samples) -> bool {
@@ -185,12 +194,15 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
     })();
     let Some((c, body)) = body else { return true };
     match &mut app.gesture {
-        Some(Gesture::GainPoint { at: from, start_db, anchor_y, .. }) => {
+        Some(Gesture::GainPoint { at: from, start_db, anchor_x, anchor_y, slid, .. }) => {
             let env = &c.gain_env;
             let Some(i) = env.iter().position(|pt| pt.0 == *from) else { return true };
             let lo = i.checked_sub(1).and_then(|j| env.get(j)).map_or(0, |pt| pt.0.saturating_add(1));
             let hi = env.get(i + 1).map_or(c.length, |pt| pt.0.saturating_sub(1));
-            let to = snap(s, at).saturating_sub(c.start).clamp(lo, hi.max(lo));
+            // A straight-up or -down drag only changes the level: the point keeps its time, unsnapped,
+            // until the pointer moves sideways, and then follows it.
+            *slid |= (p.x - *anchor_x).abs() >= SLIDE;
+            let to = if *slid { snap(s, at).saturating_sub(c.start).clamp(lo, hi.max(lo)) } else { *from };
             // Only vertical travel changes the level: a point below the shown range keeps its level
             // when it is dragged sideways, rather than jumping to the height it is drawn at.
             let db = (*start_db + (*anchor_y - p.y) * db_per_point(body)).clamp(-144.0, 36.0);

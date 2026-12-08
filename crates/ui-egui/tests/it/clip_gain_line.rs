@@ -230,3 +230,19 @@ fn a_command_click_on_a_smart_tool_trim_edge_adds_no_breakpoint() {
     click(&k.ctx, &mut k.app, pos2(start + 30.0, y), Modifiers::COMMAND);
     assert!(breakpoints(&k.app, k.clip.id) > 0, "inside the clip, away from the edge, Ctrl/Cmd-click adds a breakpoint");
 }
+
+#[test]
+fn dragging_a_breakpoint_straight_up_in_grid_mode_keeps_its_time() {
+    let mut k = kick();
+    k.app.run("edit.mode", json!({"mode": "grid"})).unwrap();
+    // A point off the grid, at 0 dB, so it is drawn on the lane's centre line.
+    let at = k.clip.start + (k.clip.length as f64 * 0.37) as i64 + 7;
+    k.app.run("clip.gain_point", json!({"clip": k.clip.id.0, "at": at, "db": 0.0})).unwrap();
+    frame(&k.ctx, &mut k.app, Modifiers::NONE, vec![]);
+    let rel = at - k.clip.start;
+    let before = level(&k.app, k.clip.id, rel);
+    k.drag(pos2(k.x_at(at), k.lane.center().y), &[vec2(0.0, -3.0), vec2(0.0, -6.0), vec2(0.0, -20.0)], Modifiers::NONE);
+    let env = k.app.engine.session().find_clip(k.clip.id).unwrap().1.gain_env.clone();
+    assert!(env.iter().any(|p| p.0 == rel), "a straight-up drag moved the point in time: {env:?}");
+    assert!(level(&k.app, k.clip.id, rel) > before, "the drag raised the point");
+}
