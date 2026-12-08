@@ -12,6 +12,7 @@ impl SoundApp {
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        self.ops.identify_meter_sel = None;
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't

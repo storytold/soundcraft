@@ -468,6 +468,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_session_reloads_the_identify_meter_fields() {
+        fn key(app: &SoundApp) -> (i64, u32, u32) {
+            let s = app.engine.session();
+            let sel_start = s.edit.selection.start;
+            let t0 = s.tempo.samples_to_ticks(sel_start.max(0), s.sample_rate);
+            let m = s.tempo.meter_at_tick(t0);
+            (sel_start, m.numerator, m.denominator)
+        }
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let first = key(&app);
+        sync_identify_meter_fields(&mut app.ops, first.0, first.1, first.2);
+        app.ops.identify_meter_num = 6;
+        app.ops.identify_meter_den = 8;
+
+        app.run("session.new", json!({})).unwrap();
+        let replacement = key(&app);
+        assert_eq!(replacement, first, "the regression needs the same selection and meter across the replacement");
+        assert_eq!(app.ops.identify_meter_sel, None);
+
+        sync_identify_meter_fields(&mut app.ops, replacement.0, replacement.1, replacement.2);
+        assert_eq!((app.ops.identify_meter_num, app.ops.identify_meter_den), (replacement.1, replacement.2));
+    }
+
+    #[test]
     fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
         let (id, p) = tempo_ops_apply("stretch", 120.0, 60.0);
         assert_eq!(id, "event.tempo_stretch");
