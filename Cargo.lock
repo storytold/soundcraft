@@ -6400,6 +6400,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "asio-sys",
  "cpal",
  "craft-audio",
  "log",

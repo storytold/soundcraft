@@ -448,6 +448,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // The audio device choice is a per-machine preference, and the device open now stays open.
+    st.audio = app.ui.audio.clone();
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -457,14 +459,21 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
 /// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+fn audio_systems(ctx: &egui::Context, app: &SoundApp, refresh: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
     if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
         return s;
     }
-    let s = Arc::new(soundcraft_playback::devices::audio_systems());
+    let s = Arc::new(soundcraft_playback::devices::audio_systems(system_in_use(app)));
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&s)));
     s
+}
+
+/// The audio system the open output or input runs on, when one is open on a system that was
+/// chosen (the default system needs no name: it is never one that lists only while idle).
+fn system_in_use(app: &SoundApp) -> Option<&str> {
+    let open = app.player.as_ref().is_some_and(|p| !p.silent) || app.recorder.is_some();
+    app.ui.audio.system.as_deref().filter(|_| open)
 }
 
 /// The system a config means (its own, else the default one) in an enumeration.
@@ -488,7 +497,9 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            // A driver known by name only (ASIO, while another one is open) has no channel count yet.
+            let label = if d.name_only { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
+            ui.selectable_value(value, Some(d.name.clone()), label);
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
@@ -639,7 +650,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let systems = audio_systems(ctx, app, false);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -752,10 +763,18 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, app, true);
     }
-    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+    if apply {
+        match app.apply_audio_config(draft.clone()) {
+            // A driver listed by name only may be the one opened now: what it offers is known
+            // since it opened, so the list is read again (once, not every frame).
+            Ok(()) if systems.iter().flat_map(|s| s.outputs.iter().chain(&s.inputs)).any(|d| d.name_only) => {
+                audio_systems(ctx, app, true);
+            }
+            Ok(()) => {}
+            Err(e) => app.ui.status = e,
+        }
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
@@ -804,7 +823,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     });
     let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        out["systems"] = json!(soundcraft_playback::devices::audio_systems(system_in_use(app)));
     }
     Ok(out)
 }
