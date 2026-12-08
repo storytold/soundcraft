@@ -602,6 +602,47 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
     assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
 }
 
+/// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
+/// clear of the controls beside them: clicks where they are drawn reach them, not Freeze or the
+/// track view selector.
+#[test]
+fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_beside_them() {
+    let mut h = harness(2);
+    let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.height", &json!({"tracks": [child.0], "height": 80})).unwrap();
+    let mut inner = child;
+    for _ in 0..3 {
+        let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap();
+        inner = TrackId(folder);
+    }
+    e.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+    h.run_steps(2);
+    let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+    let (s, head) = (h.state().engine.session(), row(&h, i));
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    assert!(head.height() >= 76.0, "the track is too short to show Freeze");
+
+    // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
+    // under Freeze before the controls beside it moved over.
+    let toggle = pos2(strip.min.x + 10.0, head.max.y - 10.0);
+    click(&mut h, toggle);
+    let track = h.state().engine.session().track(child).unwrap();
+    assert!(!track.frozen, "a click on the lane toggle froze the track");
+    assert_eq!(track.view, "volume", "a click on the lane toggle did not show automation");
+
+    // The strip's right edge, at the height of the view selector and of Freeze.
+    for y in [47.0, 65.0] {
+        h.state_mut().ui.show_color_palette = false;
+        h.run_steps(30);
+        let at = pos2(strip.max.x - 1.5, head.min.y + y);
+        click(&mut h, at);
+        click(&mut h, at);
+        assert!(!h.state().engine.session().track(child).unwrap().frozen, "a double click on the strip at y {y} froze the track");
+        assert!(h.state().ui.show_color_palette, "a double click on the strip at y {y} did not open the palette");
+    }
+}
+
 #[test]
 fn a_quick_drag_from_a_clip_edge_trims_it() {
     let mut h = smart_demo();

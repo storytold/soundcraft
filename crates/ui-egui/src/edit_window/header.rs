@@ -23,9 +23,12 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     name_plate(app, ui, track, head, selected);
     playlist_menu(app, ui, track, head, head_bg);
     toggle_keys(app, ui, track, head);
-    view_selector(app, ui, track, head);
-    voice_row(app, ui, track, head);
-    field_row(app, ui, track, head, head_bg);
+    // The controls that start just right of the strip move with it, keeping their right edges, so
+    // none of them covers the shifted strip or its automation-lane toggle.
+    let inset = strip.min.x - head.min.x;
+    view_selector(app, ui, track, head, inset);
+    voice_row(app, ui, track, head, inset);
+    field_row(app, ui, track, head, head_bg, inset);
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let channels = meter_channels(app.engine.session(), track);
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
@@ -248,7 +251,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// The track view selector.
-fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
     let t = Tokens::current();
     let id = track.id;
     let h = head.height();
@@ -259,7 +262,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= view_min_h {
         let vresp = header_selector(
             ui,
-            at(17.0, view_y, 105.0, 17.0),
+            at(17.0 + inset, view_y, 105.0 - inset, 17.0),
             ui.scope_id().with(("view", id.0)),
             crate::localization::text(&view_label(&track.view)),
             t.text,
@@ -280,7 +283,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
         let aresp = header_selector(
             ui,
-            at(17.0, 39.0, 105.0, 17.0),
+            at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
             ui.scope_id().with(("auto_mode", id.0)),
             crate::localization::text(mode.label()),
             col,
@@ -298,7 +301,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// Freeze, voice and automation mode.
-fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
     if track.kind == TrackKind::Master {
         return;
     }
@@ -309,7 +312,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let m = &track.mixer;
     if h >= 76.0 {
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Aux) {
-            let r = at(17.0, 57.0, 13.0, 17.0);
+            let r = at(17.0 + inset, 57.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
             raised_key(ui.painter(), r, if track.frozen { t.slot_bypassed } else { t.slot_face }, resp.hovered());
             for a in [0.0f32, 60.0, 120.0] {
@@ -325,7 +328,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             let voice_name = crate::localized_format!("Voice for {}", track.name);
             let resp = header_selector(
                 ui,
-                at(31.0, 57.0, 31.0, 17.0),
+                at(31.0 + inset, 57.0, 31.0 - inset, 17.0),
                 ui.scope_id().with(("voice", id.0)),
                 crate::localization::text(voice),
                 color,
@@ -369,14 +372,14 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// Timebase key and the instrument or elastic field.
-fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg: Color32) {
+fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg: Color32, inset: f32) {
     let t = Tokens::current();
     let id = track.id;
     let h = head.height();
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     if h >= 94.0 {
         if track.kind.has_playlist() {
-            let r = at(17.0, 75.0, 13.0, 17.0);
+            let r = at(17.0 + inset, 75.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
             raised_key(ui.painter(), r, t.slot_face, resp.hovered());
             let c = r.center();
@@ -402,7 +405,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 }
             });
         }
-        let field = at(30.0, 75.0, 92.0, 17.0);
+        let field = at(30.0 + inset, 75.0, 92.0 - inset, 17.0);
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
             let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
             ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
