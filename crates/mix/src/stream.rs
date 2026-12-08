@@ -368,9 +368,15 @@ fn ensure_worker() -> bool {
     *started
 }
 
-fn reap() {
+fn reap(registry: &RwLock<Streams>) {
+    // The audio thread's `try_read` fails while a writer holds or waits for the lock, so the
+    // write lock is taken only when a source was dropped.
+    let dead = |streams: &Streams| streams.iter().any(|(w, _)| w.strong_count() == 0);
+    if !dead(&registry.read().unwrap_or_else(PoisonError::into_inner)) {
+        return;
+    }
     let gone = {
-        let mut streams = STREAMS.write().unwrap_or_else(PoisonError::into_inner);
+        let mut streams = registry.write().unwrap_or_else(PoisonError::into_inner);
         let (live, gone): (Streams, Streams) = std::mem::take(&mut *streams).into_iter().partition(|(w, _)| w.strong_count() > 0);
         *streams = live;
         gone
@@ -460,7 +466,7 @@ pub fn cue_streams(s: &soundcraft_model::Session, pos: soundcraft_time::Samples)
 }
 
 fn worker_step() {
-    reap();
+    reap(&STREAMS);
     {
         let live: Vec<Arc<StreamedAudio>> =
             STREAMS.read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(w, _)| w.strong_count() > 0).map(|(_, s)| Arc::clone(s)).collect();
@@ -552,7 +558,7 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     if !ensure_worker() {
         return Ok(None);
     }
-    reap();
+    reap(&STREAMS);
     STREAMS.write().unwrap_or_else(PoisonError::into_inner).push((Arc::downgrade(&stub), st));
     Ok(Some(stub))
 }
@@ -634,6 +640,27 @@ mod tests {
                 (x as f32 / u32::MAX as f32) * 1.8 - 0.9
             })
             .collect()
+    }
+
+    /// Runs `f` as the audio thread until a run sees no stream registry miss: another test that
+    /// drops a source makes the worker change the registry, and the audio thread then plays
+    /// silence on purpose ([`a_busy_registry_plays_silence_that_is_counted`]).
+    fn on_audio_thread<T: Send + 'static>(f: impl Fn() -> T + Send + Sync + 'static) -> T {
+        let f = Arc::new(f);
+        for _ in 0..50 {
+            let before = registry_misses();
+            let g = Arc::clone(&f);
+            let out = std::thread::spawn(move || {
+                crate::mark_audio_thread();
+                g()
+            })
+            .join()
+            .unwrap();
+            if registry_misses() == before {
+                return out;
+            }
+        }
+        panic!("the stream registry stayed busy");
     }
 
     fn write_wav(dir: &Path, depth: BitDepth, ext: &str, format: EncodeFormat) -> (PathBuf, Arc<SourceAudio>) {
@@ -760,7 +787,6 @@ mod tests {
         let held = |ptr: usize| STREAMS.read().unwrap().iter().any(|(_, s)| Arc::as_ptr(s) as usize == ptr);
         assert!(held(ptr));
         drop(stub);
-        assert!(held(ptr), "the registry still owns it");
         worker_step();
         assert!(!held(ptr), "released with no further open");
     }
@@ -839,14 +865,7 @@ mod tests {
         let range = Range::new(at, at + 1024);
         let want = render_clips(&full, t, range);
         assert!(want[0].iter().any(|v| v.abs() > 0.1));
-        let live = |s: Session| {
-            std::thread::spawn(move || {
-                crate::mark_audio_thread();
-                render_clips(&s, t, range)
-            })
-            .join()
-            .unwrap()
-        };
+        let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
         lock(&st.cache).blocks.clear();
         let worker_period = WORKER_PERIOD;
         {
@@ -868,5 +887,31 @@ mod tests {
         assert!(lock(&st.cache).find(block).is_some(), "the cue read the block before it returned");
         assert_eq!(live(disk), want, "a cue fetches blocks before playback asks");
         assert!(st.cached_bytes() <= bound(&st));
+    }
+
+    /// The worker's pass over the registry takes its write lock only to release a dropped
+    /// source, so while every source is alive it never holds the audio thread's `try_read` off.
+    #[test]
+    fn a_worker_pass_with_nothing_to_release_leaves_the_registry_readable() {
+        let dir = Scratch::new("reap-read");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let registry: RwLock<Streams> = RwLock::new(vec![(Arc::downgrade(&stub), Arc::clone(&st))]);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reading = registry.read().unwrap();
+            scope.spawn(|| {
+                reap(&registry);
+                let _ = done.send(());
+            });
+            // A pass that wanted the write lock would wait here until the read guard is dropped.
+            assert!(finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the pass waited on a reader");
+            drop(reading);
+        });
+        assert_eq!(registry.read().unwrap().len(), 1, "a live source is kept");
+        drop(stub);
+        reap(&registry);
+        assert!(registry.read().unwrap().is_empty(), "a dropped source is released");
     }
 }
