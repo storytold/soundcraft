@@ -1,6 +1,4 @@
-//! SoundCraft / Setup › Preferences: the complete settings surface, including placeholders for features whose
-//! underlying behaviour does not exist yet. A placeholder is never interactive: enabling a row
-//! requires a real command and persistence policy first.
+//! SoundCraft / Setup › Preferences: working settings with optional disabled placeholders.
 
 use crate::SoundApp;
 use crate::theme::{ThemeMode, Tokens};
@@ -168,6 +166,10 @@ impl PreferencesPage {
             Self::Agents => &[],
         }
     }
+
+    fn visible(self, show_unavailable: bool, agents_shown: bool) -> bool {
+        if self == Self::Agents { agents_shown } else { self.sections().iter().any(|section| section.visible(show_unavailable)) }
+    }
 }
 
 /// Values edited in the window before the user applies or cancels them.
@@ -272,10 +274,25 @@ impl Control {
         }
     }
 
+    /// Only settings with working behaviour have a description.
+    const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::Theme => Some("Choose the app's light or dark appearance, or follow the system setting."),
+            Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
+            Self::UndoLevels => Some("Set how many recent edits can be undone."),
+            Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            _ => None,
+        }
+    }
+
+    const fn visible(self, show_unavailable: bool) -> bool {
+        show_unavailable || self.description().is_some()
+    }
+
     /// Builds the searchable text from a control's label, value and available choices.
     fn search_text(self) -> String {
         let both = bilingual;
-        match self {
+        let mut text = match self {
             Self::Choice(label, value) | Self::Value(label, value) => format!("{} {}", both(label), both(value)),
             Self::ChoiceOptions(label, value, values) => {
                 format!("{} {} {}", both(label), both(value), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" "))
@@ -290,7 +307,12 @@ impl Control {
                 format!("{} {levels}", both(self.label()))
             }
             _ => both(self.label()),
+        };
+        if let Some(description) = self.description() {
+            text.push(' ');
+            text.push_str(&both(description));
         }
+        text
     }
 }
 
@@ -299,6 +321,12 @@ impl Control {
 struct Section {
     title: &'static str,
     controls: &'static [Control],
+}
+
+impl Section {
+    fn visible(&self, show_unavailable: bool) -> bool {
+        self.controls.iter().any(|control| control.visible(show_unavailable))
+    }
 }
 
 const DISPLAY: &[Section] = &[
@@ -786,12 +814,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut search = std::mem::take(&mut app.preferences.search);
     let agents_shown = agents_page_shown(app);
     let mut page = app.ui.preferences_page;
-    // A saved AI Agents page while the window doesn't list it shows the first page.
-    if page == PreferencesPage::Agents && !agents_shown {
-        page = PreferencesPage::Display;
-    }
+    let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut page);
+    select_page_from_keyboard(ctx, &mut page, show_unavailable);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
     // ownership before drawing so Enter in Search cannot also apply and close the window.
     let typing = crate::framework::widget_has_keyboard(ctx);
@@ -803,7 +828,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // the window body is drawn. The Preferences window itself is on the foreground layer.
     let screen = ctx.content_rect();
     let window_height = preferences_window_height(screen.height());
-    let body_height = (PREFERENCES_BODY_HEIGHT - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(160.0);
+    let body_height = (PREFERENCES_BODY_HEIGHT - 24.0 - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(136.0);
     egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
     });
@@ -833,8 +858,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 search.clear();
             }
         });
-        ui.add_space(4.0);
-        tabs(ui, &mut page, &search, agents_shown);
+        ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
+        if !page.visible(show_unavailable, agents_shown) {
+            page = PreferencesPage::Display;
+        }
+        tabs(ui, &mut page, &search, agents_shown, show_unavailable);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
@@ -855,9 +883,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
-                .show(ui, |ui| page_body(ui, page, &search, &mut draft));
+                .show(ui, |ui| page_body(ui, page, &search, show_unavailable, &mut draft));
         } else {
-            page_body(ui, page, &search, &mut draft);
+            page_body(ui, page, &search, show_unavailable, &mut draft);
         }
         let used_height = ui.cursor().top() - body_top;
         ui.add_space((body_height - used_height).max(0.0));
@@ -910,6 +938,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.preferences_page = page;
+    app.ui.show_unavailable_preferences = show_unavailable;
     app.ui.show_preferences = open;
 }
 
@@ -971,12 +1000,15 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 
 /// Draws the fixed-order page tabs and highlights pages containing a search match; the AI Agents
 /// page follows them when `agents` is set.
-fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
+fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) {
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
             for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                let hit = page_matches(candidate, search);
+                if !candidate.visible(show_unavailable, agents) {
+                    continue;
+                }
+                let hit = page_matches(candidate, search, show_unavailable);
                 let text = if !search.is_empty() && hit {
                     RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
                 } else {
@@ -991,17 +1023,17 @@ fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: boo
 }
 
 /// Draws one page using its standard two-column section layout.
-fn page_body(ui: &mut egui::Ui, page: PreferencesPage, search: &str, draft: &mut PreferencesDraft) {
-    if page == PreferencesPage::Mixing {
+fn page_body(ui: &mut egui::Ui, page: PreferencesPage, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
+    if page == PreferencesPage::Mixing && show_unavailable {
         mixing_page_body(ui, search, draft);
         return;
     }
 
     let sections = page.sections();
     ui.columns(2, |columns| {
-        for (index, section) in sections.iter().enumerate() {
+        for (index, section) in sections.iter().copied().filter(|section| section.visible(show_unavailable)).enumerate() {
             let column = index % 2;
-            section_ui(&mut columns[column], page, *section, search, draft);
+            section_ui(&mut columns[column], page, section, search, show_unavailable, draft);
             columns[column].add_space(6.0);
         }
     });
@@ -1010,8 +1042,8 @@ fn page_body(ui: &mut egui::Ui, page: PreferencesPage, search: &str, draft: &mut
 /// Draws the Mixing page whose larger sections use explicit column splits.
 fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraft) {
     ui.columns(2, |columns| {
-        section_ui(&mut columns[0], PreferencesPage::Mixing, MIXING[0], search, draft);
-        section_ui(&mut columns[1], PreferencesPage::Mixing, MIXING[1], search, draft);
+        section_ui(&mut columns[0], PreferencesPage::Mixing, MIXING[0], search, true, draft);
+        section_ui(&mut columns[1], PreferencesPage::Mixing, MIXING[1], search, true, draft);
     });
     ui.add_space(6.0);
     section_ui_columns(ui, PreferencesPage::Mixing, MIXING[2], 11, search, draft);
@@ -1022,10 +1054,12 @@ fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraf
 }
 
 /// Draws every control in one section inside its shared frame.
-fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, draft: &mut PreferencesDraft) {
+fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
         for (index, control) in section.controls.iter().copied().enumerate() {
-            control_ui(ui, page, section.title, index, control, search, draft);
+            if control.visible(show_unavailable) {
+                control_ui(ui, page, section.title, index, control, search, draft);
+            }
         }
     });
 }
@@ -1093,8 +1127,8 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
-                ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64));
+                let caption = ui.label(label("Levels of Undo"));
+                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
             });
         }
         Control::SendsDefault => {
@@ -1148,10 +1182,13 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
     }
+    if let Some(description) = control.description() {
+        ui.label(crate::localization::text(description));
+    }
 }
 
 /// Selects a page from the platform's primary-modifier plus number shortcuts.
-fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage) {
+fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, show_unavailable: bool) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
     let selected = ctx.input(|input| {
@@ -1162,8 +1199,10 @@ fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage) {
             _ => None,
         })
     });
-    if let Some(index) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied()) {
-        *page = index;
+    if let Some(candidate) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied())
+        && candidate.visible(show_unavailable, false)
+    {
+        *page = candidate;
     }
 }
 
@@ -1173,11 +1212,16 @@ fn page_modifiers(modifiers: Modifiers, mac: bool) -> bool {
 }
 
 /// Reports whether a page title, section or control matches the search terms.
-fn page_matches(page: PreferencesPage, search: &str) -> bool {
+fn page_matches(page: PreferencesPage, search: &str, show_unavailable: bool) -> bool {
     text_matches(&bilingual(page.label()), search)
-        || page.sections().iter().any(|section| {
+        || page.sections().iter().filter(|section| section.visible(show_unavailable)).any(|section| {
             text_matches(&bilingual(section.title), search)
-                || section.controls.iter().copied().any(|control| text_matches(&control.search_text(), search))
+                || section
+                    .controls
+                    .iter()
+                    .copied()
+                    .filter(|control| control.visible(show_unavailable))
+                    .any(|control| text_matches(&control.search_text(), search))
         })
 }
 
@@ -1274,11 +1318,38 @@ mod tests {
     /// Search includes page, section, control, choice and value text.
     #[test]
     fn search_matches_pages_sections_labels_and_values() {
-        assert!(page_matches(PreferencesPage::Display, "theme"));
-        assert!(page_matches(PreferencesPage::Editing, "zoom selection"));
-        assert!(page_matches(PreferencesPage::Metering, "K-20"));
-        assert!(page_matches(PreferencesPage::Synchronization, "linked systems"));
-        assert!(!page_matches(PreferencesPage::Midi, "waveform cache"));
+        assert!(page_matches(PreferencesPage::Display, "theme", false));
+        assert!(!page_matches(PreferencesPage::Display, "function tool tips", false));
+        assert!(!page_matches(PreferencesPage::Display, "general color", false));
+        assert!(page_matches(PreferencesPage::Display, "function tool tips", true));
+        assert!(page_matches(PreferencesPage::Editing, "zoom selection", true));
+        assert!(page_matches(PreferencesPage::Metering, "K-20", true));
+        assert!(page_matches(PreferencesPage::Synchronization, "linked systems", true));
+        assert!(!page_matches(PreferencesPage::Midi, "waveform cache", true));
+    }
+
+    #[test]
+    fn placeholder_visibility_is_shared_between_the_window_and_ui_set() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.run_steps(4);
+        assert!(harness.query_by_label("UI Theme").is_some());
+        assert!(harness.query_by_label("Function Tool Tips").is_none());
+        assert!(harness.query_by_label("General Color").is_none());
+        assert!(harness.query_by_label("Metering").is_none());
+
+        harness.get_by_label("Show unavailable settings").click();
+        harness.run_steps(2);
+        assert!(harness.state().ui.show_unavailable_preferences);
+        assert!(harness.get_by_label("Function Tool Tips").accesskit_node().is_disabled());
+        harness.get_by_label("Metering").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+
+        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false})).unwrap();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
+        assert!(harness.query_by_label("Metering").is_none());
+        assert!(!harness.state().engine.is_dirty());
     }
 
     /// Implemented preferences use commands without becoming document edits.

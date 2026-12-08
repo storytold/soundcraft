@@ -444,6 +444,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.language = app.ui.language;
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
+    st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);

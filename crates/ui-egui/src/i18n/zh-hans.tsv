@@ -1429,3 +1429,8 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Show unavailable settings	显示不可用的设置
+	Choose the app's light or dark appearance, or follow the system setting.	选择应用的浅色或深色外观，或跟随系统设置。
+	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
+	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
+	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。
