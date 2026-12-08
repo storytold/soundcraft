@@ -304,15 +304,16 @@ struct MenuPlugin {
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
     let scan_running = HOSTED_SCAN.load(std::sync::atomic::Ordering::Relaxed) == 1;
-    let clap = soundcraft_clap_host::cached().map(|list| {
-        list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
-    });
     let (p, retry) = hosted_format_menu(
         ui,
         crate::localization::text("CLAP"),
         crate::localization::text("Scan CLAP"),
         "No CLAP plugins found",
-        clap,
+        || {
+            soundcraft_clap_host::cached().map(|list| {
+                list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
+            })
+        },
         scan_running,
     );
     if retry {
@@ -321,15 +322,16 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     if p.is_some() {
         picked = p;
     }
-    let vst3 = soundcraft_vst3_host::cached().map(|list| {
-        list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
-    });
     let (p, retry) = hosted_format_menu(
         ui,
         crate::localization::text("VST3"),
         crate::localization::text("Scan VST3"),
         "No VST3 plugins found",
-        vst3,
+        || {
+            soundcraft_vst3_host::cached().map(|list| {
+                list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
+            })
+        },
         scan_running,
     );
     if retry {
@@ -358,12 +360,12 @@ fn hosted_format_menu(
     format_label: &str,
     scan_label: &str,
     none: &str,
-    cached: Option<Vec<MenuPlugin>>,
+    cached: impl FnOnce() -> Option<Vec<MenuPlugin>>,
     scan_running: bool,
 ) -> (Option<String>, bool) {
     let mut picked = None;
     let mut retry = false;
-    ui.menu_button(format_label, |ui| match cached {
+    ui.menu_button(format_label, |ui| match cached() {
         Some(list) => picked = vendor_menus(ui, list, none),
         None => retry = scan_menu_state(ui, scan_label, scan_running),
     });
@@ -382,9 +384,9 @@ fn scan_menu_state(ui: &mut Ui, scan_label: &str, scan_running: bool) -> bool {
         });
         false
     } else {
-        let stopped = crate::localization::text("the scan was stopped");
-        let status = ui.weak(stopped);
-        live_status(&status, stopped);
+        let stopped = format!("{} {}", scan_label, crate::localization::text("is unavailable"));
+        let status = ui.weak(&stopped);
+        live_status(&status, &stopped);
         ui.button(scan_label).clicked()
     }
 }
@@ -449,7 +451,8 @@ mod tests {
     fn scan_harness(cached: Option<Vec<MenuPlugin>>, scan_running: bool, retries: Arc<AtomicUsize>) -> Harness<'static> {
         Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(move |ui| {
             ui.menu_button("Menu", |ui| {
-                let (_picked, retry) = hosted_format_menu(ui, "CLAP", "Scan CLAP", "No CLAP plugins found", cached.clone(), scan_running);
+                let frame_cached = cached.clone();
+                let (_picked, retry) = hosted_format_menu(ui, "CLAP", "Scan CLAP", "No CLAP plugins found", move || frame_cached, scan_running);
                 if retry {
                     retries.fetch_add(1, Ordering::Relaxed);
                 }
@@ -465,6 +468,39 @@ mod tests {
         h.run_steps(3);
         h.key_press(egui::Key::ArrowRight);
         h.run_steps(4);
+    }
+
+    #[test]
+    fn closed_format_submenu_defers_the_cache_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_in_ui = reads.clone();
+        let mut h = Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(move |ui| {
+            ui.menu_button("Menu", |ui| {
+                let reads = reads_in_ui.clone();
+                let (_picked, _retry) = hosted_format_menu(
+                    ui,
+                    "CLAP",
+                    "Scan CLAP",
+                    "No CLAP plugins found",
+                    move || {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        None
+                    },
+                    false,
+                );
+            });
+        });
+
+        h.run();
+        h.get_by_label("Menu").click();
+        h.run_steps(3);
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "the parent menu read the format cache before its submenu opened");
+
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(4);
+        assert!(reads.load(Ordering::Relaxed) > 0, "opening the format submenu did not read its cache");
     }
 
     #[test]
@@ -485,7 +521,7 @@ mod tests {
         let mut h = scan_harness(None, false, retries.clone());
         open_clap_submenu(&mut h);
 
-        let status = h.get_by_role_and_label(Role::Status, "the scan was stopped");
+        let status = h.get_by_role_and_label(Role::Status, "Scan CLAP is unavailable");
         assert_eq!(status.accesskit_node().live(), Live::Polite);
         assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_none(), "a stopped scan must not look busy");
 
@@ -503,7 +539,7 @@ mod tests {
         open_clap_submenu(&mut h);
 
         assert!(h.query_by_label("No CLAP plugins found").is_some(), "a completed empty scan lost its empty state");
-        assert!(h.query_by_role_and_label(Role::Status, "the scan was stopped").is_none(), "an empty result is not a stopped scan");
+        assert!(h.query_by_role_and_label(Role::Status, "Scan CLAP is unavailable").is_none(), "an empty result is not a stopped scan");
         assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_none(), "a completed empty scan must not offer retry");
     }
 }
