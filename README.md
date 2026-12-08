@@ -216,7 +216,9 @@ The realtime audio thread never writes a record itself: the logger keeps the fir
 Everything you can click is also a command with an id and JSON parameters, and the same commands
 are reachable from the menus, the keyboard, the command line, a JSON control channel and an
 [MCP](https://modelcontextprotocol.io) server. Programmatic calls never open dialogs, and
-`session.inspect` reports exactly what changed, so an agent can check its own work.
+`session.inspect` returns the session's current state (tracks, clips, mixer, markers) and the
+last undo and redo step labels, so an agent can check its own work by comparing inspections from
+before and after.
 
 ```sh
 # Headless: load the demo, turn the kick down, add an EQ, bounce.
@@ -332,7 +334,7 @@ DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcom
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `soundcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `SoundCraft.app/Contents/MacOS/soundcraft-cli` |
 
 ### Linux
 
@@ -350,6 +352,8 @@ RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 (glibc 2.39+, e.g. Ubuntu 24.04).
 
 ### FreeBSD
+
+Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They are built using the shared FreeBSD 15.1-STABLE release target; older FreeBSD releases are not supported by these binaries.
 
 | Build | File |
 |---|---|
