@@ -8,13 +8,23 @@ use std::io::{BufRead, Write};
 
 pub use craft_mcp_server::PROTOCOL_VERSION;
 const MAX_BATCH_CALLS: usize = 1000;
+/// The tool that says which folders this session may open and save files in (the shared name and
+/// description of every Craft app's MCP server).
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_TOOL: &str = craft_control::agents::FOLDERS_TOOL;
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_DESCRIPTION: &str = craft_control::agents::FOLDERS_TOOL_DESCRIPTION;
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_TOOL: &str = "agent_folders";
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_DESCRIPTION: &str = "The folders this session may open and save files in.";
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the desktop app (`soundcraft --control 0` + `soundcraft-cli mcp --connect PORT`).";
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while the ArtCraft Launcher's Settings › AI agents switch lets agents in). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,
@@ -80,6 +90,7 @@ pub fn tool_definitions() -> Vec<Value> {
             &["path"],
         ),
         tool("parity", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[]),
+        tool(AGENT_FOLDERS_TOOL, AGENT_FOLDERS_DESCRIPTION, json!({}), &[]),
         tool("screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[]),
         tool("ui_inspect", "APP_ONLY. UI state: front window, panels, layout rectangles of tracks, dialogs.", json!({}), &[]),
         tool("ui_set", "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.", json!({"state": {"type": "object"}}), &["state"]),
@@ -174,6 +185,7 @@ impl<B: Backend> SoundcraftTools<B> {
             "import_audio" => self.exec("file.import_audio", args.clone()),
             "bounce_mix" => self.exec("file.bounce_mix", args.clone()),
             "parity" => self.backend.call("engine.parity", json!({})),
+            AGENT_FOLDERS_TOOL => self.backend.call("agent.folders", json!({})),
             "screenshot" => {
                 let r = self.backend.call("ui.screenshot", args.clone());
                 if let Ok(v) = &r
@@ -289,5 +301,73 @@ mod tests {
         assert_eq!(reply(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), "");
         let v: Value = serde_json::from_str(reply(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).trim()).unwrap();
         assert_eq!(v["id"], 1);
+    }
+
+    #[test]
+    fn stdio_initialize_negotiation_transcript() {
+        let mut lines: Vec<Value> = craft_mcp_server::SUPPORTED_VERSIONS
+            .iter()
+            .enumerate()
+            .map(|(i, version)| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "parity-client", "version": "1.0"}},
+                })
+            })
+            .collect();
+        lines.push(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01", "capabilities": {}, "clientInfo": {"name": "parity-client", "version": "1.0"}},
+        }));
+        lines.push(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        lines.push(json!({"jsonrpc": "2.0", "id": 100, "method": "ping", "params": {}}));
+        let input: String = lines.iter().map(|v| v.to_string() + "\n").collect();
+
+        let mut server = Server::new(Headless::new(Engine::default()));
+        let mut out = Vec::new();
+        server.serve(input.as_bytes(), &mut out).unwrap();
+
+        let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), craft_mcp_server::SUPPORTED_VERSIONS.len() + 2);
+        for (i, version) in craft_mcp_server::SUPPORTED_VERSIONS.iter().enumerate() {
+            assert_eq!(replies[i]["id"], i + 1);
+            assert_eq!(replies[i]["result"]["protocolVersion"], *version);
+            assert_eq!(replies[i]["result"]["serverInfo"]["name"], "soundcraft");
+        }
+        let fallback = &replies[craft_mcp_server::SUPPORTED_VERSIONS.len()];
+        assert_eq!(fallback["id"], 99);
+        assert_eq!(fallback["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let ping = &replies[craft_mcp_server::SUPPORTED_VERSIONS.len() + 1];
+        assert_eq!(ping["id"], 100);
+        assert_eq!(ping["result"], json!({}));
+    }
+
+    #[test]
+    fn stdio_cancel_and_batch_transcript() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":\"client\"}}\n",
+            "[]\n",
+            "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":9}}]\n",
+            "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}]\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n"
+        );
+        let mut server = Server::new(Headless::new(Engine::default()));
+        let mut out = Vec::new();
+        server.serve(input.as_bytes(), &mut out).unwrap();
+
+        let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "soundcraft");
+        assert_eq!(replies[1]["id"], Value::Null);
+        assert_eq!(replies[1]["error"]["code"], -32600);
+        assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
+        assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
     }
 }

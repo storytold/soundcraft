@@ -2,7 +2,9 @@
 //!
 //! - [`Backend`]: something that answers control-protocol methods (`engine.execute`,
 //!   `session.inspect`, `ui.*`…). [`Headless`] runs an in-process engine; [`Remote`] talks to a
-//!   running app's `--control` port.
+//!   running app's `--control` port, or the agents channel of the open window ([`Remote::agents`]).
+//! - [`agents::Live`]: plain `soundcraft-cli mcp`. Before every call it looks for the open window
+//!   the ArtCraft Launcher's switch lets agents into, and otherwise uses a [`Headless`] engine.
 //! - [`mcp::Server`]: a Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0)
 //!   exposing SoundCraft as tools and resources.
 //! - [`args`]: the control and automation launch flags and their environment variables, as clap
@@ -10,8 +12,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod args;
 pub mod mcp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod profile;
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
@@ -34,11 +40,27 @@ pub trait Backend {
 pub struct Headless {
     pub engine: Engine,
     roots: Option<Arc<AutomationRoots>>,
+    /// Plain `soundcraft-cli mcp` went headless: a method that needs the window says there is none
+    /// here rather than how to start one by hand.
+    no_window: bool,
 }
+
+/// What a `ui.*` method answers headless.
+const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft and turn on the ArtCraft Launcher's \
+Settings › AI agents switch, then run plain `soundcraft-cli mcp`";
+/// The same for plain `mcp`'s headless session, which looked for the window and found none.
+const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has none: open SoundCraft and turn on \
+the ArtCraft Launcher's Settings › AI agents switch, or start `soundcraft-cli mcp --when-closed launch`";
 
 impl Headless {
     pub fn new(engine: Engine) -> Self {
-        Headless { engine, roots: None }
+        Headless { engine, roots: None, no_window: false }
+    }
+
+    /// Plain `mcp`'s headless session: the window's methods say this session has none.
+    pub fn without_window(mut self) -> Self {
+        self.no_window = true;
+        self
     }
 
     /// Confine every file the session's commands read and write to `roots`
@@ -63,9 +85,9 @@ impl Headless {
             "session.inspect" | "document.inspect" => {
                 Ok(soundcraft_engine::inspect::session(&self.engine, params.get("detail").and_then(Value::as_str) == Some("full")))
             }
-            m if m.starts_with("ui.") => {
-                Err(format!("`{m}` needs the desktop app: start `soundcraft --control 0` and use `soundcraft-cli mcp --connect PORT`"))
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            agents::FOLDERS_METHOD => Ok(agents::folders_answer(self.roots.as_deref())),
+            m if m.starts_with("ui.") => Err(format!("`{m}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP })),
             other => Err(format!("unknown method `{other}`")),
         }
     }
@@ -80,7 +102,10 @@ impl Backend for Headless {
         false
     }
     fn describe(&self) -> String {
-        format!("headless engine, session `{}`", self.engine.session().name)
+        match &self.roots {
+            Some(roots) => format!("headless engine, session `{}`, files: {}", self.engine.session().name, roots.describe()),
+            None => format!("headless engine, session `{}`", self.engine.session().name),
+        }
     }
 }
 
@@ -139,6 +164,12 @@ pub enum RemoteError {
     /// The reply answers another request, so it isn't returned.
     #[error("the reply does not answer this request (its id is {got}, not {expected})")]
     OutOfStep { expected: u64, got: String },
+    /// The request is longer than the agents channel accepts; it wasn't sent.
+    #[error("the request is larger than the {max} bytes the SoundCraft window accepts from agents; nothing was sent: split it into smaller calls")]
+    TooLarge { max: usize },
+    /// The challenge sign-in on the agents channel failed; the request wasn't sent.
+    #[error("{0}")]
+    SignIn(String),
 }
 
 impl RemoteError {
@@ -173,6 +204,10 @@ pub struct Remote {
     next_id: u64,
     /// How long a request waits for its reply.
     read_timeout: Duration,
+    /// The agent token of the window's agents channel; `None` for `--control`, which has none.
+    token: Option<String>,
+    /// The longest request line the app accepts; `None`: the app's own limit decides.
+    max_request: Option<usize>,
 }
 
 /// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
@@ -182,15 +217,38 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
     pub fn new(target: &ControlTarget) -> Self {
-        Remote { addr: target.to_string(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT }
+        Remote { addr: target.to_string(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT, token: None, max_request: None }
     }
 
-    /// The open connection, connecting first when there is none.
+    /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
+    /// connection file's token file) through the challenge handshake, now and on every reconnect.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(port: u16, token: String) -> Result<Self, RemoteError> {
+        let mut r = Remote {
+            addr: format!("127.0.0.1:{port}"),
+            conn: None,
+            next_id: 1,
+            read_timeout: READ_TIMEOUT,
+            token: Some(token),
+            max_request: Some(craft_automation::security::MAX_REQUEST_BYTES),
+        };
+        r.connection()?;
+        Ok(r)
+    }
+
+    /// The open connection, connecting (and on the agents channel signing in) first when there is
+    /// none.
     fn connection(&mut self) -> Result<&mut Connection, RemoteError> {
-        match self.conn {
-            Some(ref mut conn) => Ok(conn),
-            None => Ok(self.conn.insert(connect(&self.addr, self.read_timeout)?)),
+        if self.conn.is_none() {
+            #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+            let mut conn = connect(&self.addr, self.read_timeout)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(token) = &self.token {
+                sign_in(&mut conn, &self.addr, token)?;
+            }
+            self.conn = Some(conn);
         }
+        self.conn.as_mut().ok_or(RemoteError::Closed)
     }
 
     /// One request/reply exchange. On failure the flag says whether the request line was already
@@ -199,6 +257,9 @@ impl Remote {
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
+        if let Some(max) = self.max_request.filter(|max| line.len() > *max) {
+            return Err((RemoteError::TooLarge { max }, false));
+        }
         let (w, r) = self.connection().map_err(|e| (e, false))?;
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
@@ -273,9 +334,51 @@ fn connect(addr: &str, read_timeout: Duration) -> Result<Connection, RemoteError
     })
 }
 
+/// The challenge handshake on a fresh agents-channel connection: `auth.challenge` with our nonce,
+/// check the app's proof, then send ours. Nothing derived from the token goes to a listener that
+/// can't prove it holds it.
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_in(conn: &mut Connection, addr: &str, token: &str) -> Result<(), RemoteError> {
+    use craft_automation::security::{self, ProofRole};
+    let failed = |e: security::AutomationError| RemoteError::SignIn(e.to_string());
+    let client_nonce = security::generate_nonce().map_err(failed)?;
+    let challenge = handshake_step(conn, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}))?
+        .map_err(|e| RemoteError::SignIn(format!("{addr} refused challenge authentication ({e}); the agent token was not used")))?;
+    let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
+    let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
+        return Err(RemoteError::SignIn(format!("{addr} answered the challenge without a proof; the agent token was not used")));
+    };
+    if !security::proof_matches(token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
+        return Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's agent token; nothing was sent to it")));
+    }
+    let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce).map_err(failed)?;
+    handshake_step(conn, security::AUTH_METHOD, json!({"proof": proof}))?
+        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the agent token: {e}")))?;
+    Ok(())
+}
+
+/// One handshake request (id 0) and its reply: `Err` when the connection failed, `Ok(Err)` when
+/// the app answered with an error.
+#[cfg(not(target_arch = "wasm32"))]
+fn handshake_step(conn: &mut Connection, method: &str, params: Value) -> Result<Result<Value, String>, RemoteError> {
+    let (w, r) = conn;
+    writeln!(w, "{}", json!({"id": 0, "method": method, "params": params}))?;
+    let mut buf = String::new();
+    r.read_line(&mut buf)?;
+    if buf.is_empty() {
+        return Err(RemoteError::Closed);
+    }
+    let v: Value = serde_json::from_str(&buf)?;
+    Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(v.get("error").and_then(Value::as_str).unwrap_or("error").to_string())
+    })
+}
+
 /// Methods that only read state, so repeating them after a lost reply is harmless.
 fn is_read_only(method: &str) -> bool {
-    matches!(method, "session.inspect" | "document.inspect" | "engine.commands" | "engine.parity" | "ui.inspect" | "ui.menu.list")
+    matches!(method, "session.inspect" | "document.inspect" | "engine.commands" | "engine.parity" | "ui.inspect" | "ui.menu.list" | "agent.folders")
 }
 
 impl Backend for Remote {
@@ -286,7 +389,11 @@ impl Backend for Remote {
         true
     }
     fn describe(&self) -> String {
-        format!("SoundCraft app at {}", self.addr)
+        if self.token.is_some() {
+            format!("the open SoundCraft window (agents channel at {})", self.addr)
+        } else {
+            format!("SoundCraft app at {}", self.addr)
+        }
     }
 }
 
@@ -613,13 +720,23 @@ mod tests {
         });
         let (stream, _) = remote.connection().unwrap();
         writeln!(stream, "bytes the app never reads").unwrap();
-        // Wait until the reset has arrived (the read stops timing out).
+        // Wait until the reset has arrived (the read stops timing out) and a write on
+        // this socket fails, so the call below cannot be counted as already sent on it.
+        // On some stacks (FreeBSD among them) a read can see the close while a later
+        // write still succeeds, which made the client report the mutation unconfirmed
+        // without opening the second connection the test is checking.
         let mut byte = [0u8; 1];
         for _ in 0..20 {
             match stream.read(&mut byte) {
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {}
                 _ => break,
             }
+        }
+        for _ in 0..20 {
+            if writeln!(stream, "probe").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         let error = remote.call("engine.execute", json!({"command": "track.new"})).unwrap_err();
         assert_eq!(seen.load(Ordering::SeqCst), 1, "the call went out once, on the second connection: {error}");
