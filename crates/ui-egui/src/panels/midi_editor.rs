@@ -206,6 +206,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
 fn empty_state(app: &mut SoundApp, ui: &mut Ui, full: Rect, header: Rect) {
+    // With no roll on screen, its shortcuts go back to the Edit window.
+    ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("soundcraft-midi-roll")));
     let t = Tokens::current();
     let track = {
         let s = app.engine.session();
@@ -451,11 +453,16 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
+/// A held drag names its note by index, which an edit from the keyboard would make stale.
+fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
+    app.midi.drag.is_some() && ui.input(|i| i.pointer.primary_down())
+}
+
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {
+    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (

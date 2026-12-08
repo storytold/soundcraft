@@ -172,11 +172,20 @@ fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64, clip
     let back = if at_clip_end { clip - 1 } else { end };
     let mut restore: Vec<CtrlEvent> = Vec::new();
     seq.ctrls.sort_by_key(|c| c.tick);
+    // At the clip's end, only what was played counts as the value to go back to.
+    let held = |x: &&CtrlEvent| x.tick <= end && (!at_clip_end || x.tick < clip);
+    // A program only means something with its banks, so those three go back together.
+    let bank_or_program = |kind| matches!(kind, CtrlKind::Cc(0 | 32) | CtrlKind::Program);
+    let programs: BTreeSet<u8> = copied.iter().filter(|c| c.kind == CtrlKind::Program).map(|c| c.channel).collect();
+    for &channel in &programs {
+        let events: Vec<CtrlEvent> = seq.ctrls.iter().filter(held).filter(|x| x.channel == channel && bank_or_program(x.kind)).copied().collect();
+        restore.extend(in_force(&events).into_iter().map(|c| CtrlEvent { tick: back, ..c }));
+    }
     for c in copied {
-        if restore.iter().any(|r| r.channel == c.channel && r.kind == c.kind) {
+        if (bank_or_program(c.kind) && programs.contains(&c.channel)) || restore.iter().any(|r| r.channel == c.channel && r.kind == c.kind) {
             continue;
         }
-        let before = seq.ctrls.iter().rev().find(|x| x.tick <= end && x.channel == c.channel && x.kind == c.kind).map(|x| x.value);
+        let before = seq.ctrls.iter().rev().filter(held).find(|x| x.channel == c.channel && x.kind == c.kind).map(|x| x.value);
         // With nothing to go back to, only pedals and the bend wheel have an obvious rest.
         let rest = matches!(c.kind, CtrlKind::Cc(64..=69) | CtrlKind::PitchBend).then_some(0);
         if let Some(value) = before.or(rest) {
@@ -225,10 +234,19 @@ fn range_copy(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut sorted = seq.ctrls.clone();
     sorted.sort_by_key(|c| c.tick);
     let earlier: Vec<CtrlEvent> = sorted.iter().filter(|c| c.tick < start).copied().collect();
-    let mut ctrls: Vec<CtrlEvent> = in_force(&earlier)
-        .into_iter()
-        .filter(|c| !sorted.iter().any(|x| x.tick == start && x.channel == c.channel && x.kind == c.kind))
-        .map(|c| CtrlEvent { tick: 0, ..c })
+    let held = in_force(&earlier);
+    let mut ctrls: Vec<CtrlEvent> = held
+        .iter()
+        .enumerate()
+        // All Sound Off and All Notes Off are actions, not state: replayed, they cut the pasted notes.
+        .filter(|(_, c)| !matches!(c.kind, CtrlKind::Cc(120 | 123..=127)))
+        .filter(|&(i, c)| {
+            // A bank select stays with the program change that follows it.
+            let banks_a_program =
+                matches!(c.kind, CtrlKind::Cc(0 | 32)) && held.iter().skip(i + 1).any(|x| x.channel == c.channel && x.kind == CtrlKind::Program);
+            banks_a_program || !sorted.iter().any(|x| x.tick == start && x.channel == c.channel && x.kind == c.kind)
+        })
+        .map(|(_, c)| CtrlEvent { tick: 0, ..*c })
         .collect();
     ctrls.extend(sorted.iter().filter(|c| c.tick >= start && c.tick < end).map(|c| CtrlEvent { tick: c.tick - start, ..*c }));
     let counts = json!({"copied": notes.len(), "controllers": ctrls.len(), "length_ticks": end - start});
@@ -358,5 +376,36 @@ mod tests {
         let (mut e, _) = clip_with(&[]);
         let error = e.execute("midi.notes_cut", &json!({"clip": 999_999, "indices": [0]})).unwrap_err().to_string();
         assert!(error.contains("midi.notes_cut") && error.contains("no such clip"), "{error}");
+    }
+
+    #[test]
+    fn a_range_copy_keeps_a_programs_bank_and_drops_all_notes_off() {
+        let (mut e, clip) = clip_with(&[]);
+        let params = json!({"clip": clip});
+        let ctrl = |tick, kind, value| CtrlEvent { tick, channel: 0, kind, value };
+        seq_mut(&mut e, &params, "test").unwrap().ctrls =
+            vec![ctrl(10, CtrlKind::Cc(0), 1), ctrl(20, CtrlKind::Program, 6), ctrl(30, CtrlKind::Cc(123), 0), ctrl(50, CtrlKind::Cc(0), 2)];
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
+        let copied: Vec<(CtrlKind, i32)> = e.note_clipboard.ctrls.iter().map(|c| (c.kind, c.value)).collect();
+        assert_eq!(copied, [(CtrlKind::Cc(0), 1), (CtrlKind::Program, 6), (CtrlKind::Cc(0), 2)]);
+    }
+
+    #[test]
+    fn a_pasted_program_gives_back_the_old_one_in_its_own_bank() {
+        let ctrl = |tick, kind, value| CtrlEvent { tick, channel: 0, kind, value };
+        let mut seq = Sequence::default();
+        seq.ctrls = vec![ctrl(0, CtrlKind::Cc(0), 1), ctrl(1, CtrlKind::Program, 5), ctrl(2, CtrlKind::Cc(0), 2)];
+        paste_ctrls(&mut seq, &[ctrl(0, CtrlKind::Program, 6)], 100, 200, 1000);
+        let back: Vec<(CtrlKind, i32)> = seq.ctrls.iter().filter(|c| c.tick == 200).map(|c| (c.kind, c.value)).collect();
+        assert_eq!(back, [(CtrlKind::Cc(0), 1), (CtrlKind::Program, 5), (CtrlKind::Cc(0), 2)]);
+    }
+
+    #[test]
+    fn a_press_past_the_clips_end_is_not_restored_inside_it() {
+        let pedal = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
+        let mut seq = Sequence::default();
+        seq.ctrls = vec![pedal(1000, 127)];
+        paste_ctrls(&mut seq, &[pedal(0, 127)], 900, 1000, 1000);
+        assert_eq!(seq.ctrls.iter().rfind(|c| c.tick < 1000).map(|c| c.value), Some(0));
     }
 }

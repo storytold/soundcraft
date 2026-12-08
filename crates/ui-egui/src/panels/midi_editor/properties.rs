@@ -32,8 +32,10 @@ struct Values {
 /// Open the window on the selection, showing its first note's values.
 pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
     let Some(n) = app.midi.selected.iter().min().and_then(|&i| g.sequence.notes.get(i)) else { return };
+    // A loaded clip may be unsorted, so the first index need not be the earliest note.
+    let start = app.midi.selected.iter().filter_map(|&i| g.sequence.notes.get(i)).map(|n| n.start).min().unwrap_or(n.start);
     let shown = Values {
-        start: n.start,
+        start,
         pitch: n.pitch,
         velocity: n.velocity,
         release_velocity: n.release_velocity,

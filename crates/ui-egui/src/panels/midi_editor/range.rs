@@ -109,6 +109,7 @@ fn select(app: &mut SoundApp, cid: ClipId, a: i64, b: i64) {
     let sample = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate).clamp(clip.start, clip.end());
     let (start, end) = (sample(a), sample(b));
     // The track stays selected, so the editor keeps showing this clip.
-    let params = json!({"tracks": [track.0], "start": start, "end": end.max(start)});
+    // `exact`: an edit group would add tracks, and the editor could move to one of their clips.
+    let params = json!({"tracks": [track.0], "start": start, "end": end.max(start), "exact": true});
     let _ = app.run("edit.select", params);
 }
