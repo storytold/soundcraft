@@ -442,3 +442,39 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     h.get_by_label("transport.stop").click();
     h.run_steps(3);
 }
+
+/// A device whose port is called exactly "MIDI Keyboard" is a source of its own, apart from the
+/// MIDI Keyboard window: what the window plays comes from another port, a track that listens to
+/// the device does not hear the window, and the device's events do not count as the window's.
+#[test]
+fn a_device_called_midi_keyboard_is_not_the_midi_keyboard_window() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), names(&["MIDI Keyboard"])));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let at = keyboard_c3(&h);
+    h.event(Event::PointerMoved(at));
+    h.event(pointer(at, true));
+    h.run_steps(2);
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    let played = feed.activity().1.expect("the window played a note");
+    let device = feed.ports().assign("MIDI Keyboard");
+    assert_ne!(played.port, device, "the window plays through a port of its own");
+    let window = feed.ports().name(played.port);
+    assert_ne!(window, Some("MIDI Keyboard"), "the window's port is not named like a device");
+    // A track saved as listening to the device ("MIDI:*:MIDI Keyboard") hears the device only.
+    let route = soundcraft_model::Route::Hardware("MIDI:*:MIDI Keyboard".into());
+    let listens = soundcraft_model::MidiInput::of(&route);
+    assert!(listens.accepts(Some("MIDI Keyboard"), 0));
+    assert!(!listens.accepts(window, 0), "a track on the device does not hear the window");
+    h.event(pointer(at, false));
+    h.run_steps(2);
+}

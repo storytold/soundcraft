@@ -69,7 +69,8 @@ the track's instrument, with the transport stopped or running.
 Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
 across the keys. It counts as a MIDI device called *MIDI Keyboard* while it is open, so the
 instrument is heard and a record pass takes what it plays even when no device is connected.
-Closing the window ends the notes it holds.
+Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
+stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
 
 The window also plays from the computer keyboard while its **Computer Keyboard** switch is on (it
 is on when the window opens; **Shift+K** opens and closes the window). The switch is lit while it

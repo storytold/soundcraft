@@ -323,6 +323,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
         "MIDI Keyboard keys" => "Teclas do teclado MIDI",
+        "MIDI Keyboard window" => "Janela do teclado MIDI",
         "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point." => {
             "Clique e segure as teclas, ou digite-as com Teclado do computador ativado, para tocar os instrumentos habilitados para gravação ou monitorados; fora de uma gravação, uma tecla também insere a nota no clipe MIDI selecionado, no ponto de inserção."
         }

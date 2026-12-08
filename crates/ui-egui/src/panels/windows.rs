@@ -325,9 +325,9 @@ fn keyboard_key_at(keys: &[(u8, egui::Rect)], pos: egui::Pos2) -> Option<u8> {
     keys.iter().rev().find(|(_, r)| r.contains(pos)).map(|(n, _)| *n)
 }
 
-/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device called
-/// "MIDI Keyboard" (#1752): record-enabled and monitored instruments play it, a record pass
-/// captures it, MIDI Thru and the input filter apply.
+/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device of its own
+/// (#1752): record-enabled and monitored instruments play it, a record pass captures it, MIDI
+/// Thru and the input filter apply. Its port is [`KEYBOARD_PORT`], which no device port goes by.
 pub(crate) fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
     if let Some(m) = &app.midi_inputs {
         let feed = m.feed();
@@ -335,8 +335,9 @@ pub(crate) fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
     }
 }
 
-/// The port name the MIDI Keyboard window plays as.
-pub(crate) const KEYBOARD_PORT: &str = "MIDI Keyboard";
+/// The port the MIDI Keyboard window plays through: an id no device port goes by, shown as the
+/// window's localized name in the track input menu and selector.
+pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 
 /// How long a step-entered note is: an eighth note.
 const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 2;
