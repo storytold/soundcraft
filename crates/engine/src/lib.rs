@@ -18,6 +18,7 @@ pub mod feature_names;
 pub mod file_access;
 pub mod inspect;
 pub mod io;
+pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
@@ -112,6 +113,9 @@ pub struct TransportStatus {
 pub struct Clipboard {
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
+    /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
+    /// whereas merging materializes only its selected MIDI events, even after a tempo change.
+    pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Copy Special › Clip Gain: per track, (offset from the copied range start, dB) breakpoints.
     pub clip_gain: Vec<Vec<(Samples, f32)>>,
@@ -130,6 +134,19 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// Store one track of range-relative clips and capture the source tempo before a paste.
+    pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
+        for clip in &clips {
+            if matches!(clip.content, soundcraft_model::ClipContent::Midi { .. }) {
+                let start = range_start.saturating_add(clip.start);
+                let end = start.saturating_add(clip.length);
+                let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
+                self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+            }
+        }
+        self.tracks.push(clips);
+    }
+
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
@@ -220,8 +237,9 @@ impl Default for Engine {
 }
 
 impl Engine {
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
         install_panic_hook();
+        no_input::upgrade_legacy_inputs(&mut session);
         let doc = Arc::new(session);
         Engine {
             saved: Arc::clone(&doc),
@@ -296,8 +314,10 @@ impl Engine {
         &mut Arc::make_mut(&mut self.doc).edit.zoom
     }
 
-    /// Replace the whole document (open / new); clears history.
-    pub fn replace_session(&mut self, s: Session) {
+    /// Replace the whole document (open / new); clears history. A session saved before "no
+    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
+    pub fn replace_session(&mut self, mut s: Session) {
+        no_input::upgrade_legacy_inputs(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
