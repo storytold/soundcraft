@@ -53,6 +53,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Inside the AAF file" => "Dentro do arquivo AAF",
         "Not carried over, or only approximately:" => "Não exportado, ou apenas aproximadamente:",
         "Selected tracks only" => "Somente as faixas selecionadas",
+        "No tracks are selected." => "Nenhuma faixa está selecionada.",
         "Separate WAV files" => "Arquivos WAV separados",
         "Export AAF" => "Exportar AAF",
         "Mixer settings, plugins and automation are not exported. OMF export is not available yet." => {

@@ -10,6 +10,8 @@ pub struct AafExport {
     pub embedded: bool,
     pub bit_depth: u16,
     pub selected_only: bool,
+    /// Why the last export failed; the form stays open with its choices.
+    pub error: Option<String>,
 }
 
 impl AafExport {
@@ -26,6 +28,7 @@ impl AafExport {
             embedded: cfg!(target_arch = "wasm32"),
             bit_depth: if session.bit_depth == soundcraft_model::BitDepthSetting::Int16 { 16 } else { 24 },
             selected_only: !session.edit.selected_tracks.is_empty(),
+            error: None,
         }
     }
 
@@ -36,7 +39,7 @@ impl AafExport {
             "bit_depth": self.bit_depth,
             "replace": replace,
         });
-        if self.selected_only && !selected.is_empty() {
+        if self.selected_only {
             params["tracks"] = json!(selected.iter().map(|t| t.0).collect::<Vec<_>>());
         }
         params
@@ -74,18 +77,27 @@ impl AafExport {
                 }
             });
         let selected = app.engine.session().edit.selected_tracks.clone();
-        ui.add_enabled_ui(!selected.is_empty(), |ui| {
+        // Still enabled while checked, so it can be cleared after the selection empties.
+        ui.add_enabled_ui(!selected.is_empty() || self.selected_only, |ui| {
             crate::widgets::checkbox(ui, &mut self.selected_only, crate::localization::text("Selected tracks only"));
         });
+        let nothing_selected = self.selected_only && selected.is_empty();
+        if nothing_selected {
+            ui.label(crate::localization::text("No tracks are selected."));
+        }
         let dim = |text: &str| egui::RichText::new(crate::localization::text(text)).small().color(Tokens::current().text_dim);
         ui.label(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
         // The button says what it will do: replacing is never the quiet default.
-        let exists = !web && std::path::Path::new(&self.path).is_file();
+        let exists = !web && std::path::Path::new(&self.path).exists();
         if exists {
             ui.label(crate::localization::text("A file with this name already exists."));
         }
-        let ready = !self.path.trim().is_empty();
-        super::buttons_enabled(ui, if exists { "Replace" } else { "Export" }, enter, ready)
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+        let ready = !self.path.trim().is_empty() && !nothing_selected;
+        // Enter exports to a new file only; replacing takes a click on Replace.
+        super::buttons_enabled(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready)
             .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))
     }
 }

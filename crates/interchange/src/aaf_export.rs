@@ -4,9 +4,10 @@
 //! Audio is written as mono media, one AAF track per track channel. Whatever AAF cannot say is
 //! named in [`Export::notes`], never dropped without a word.
 
-use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, Source, units_to_ticks};
+use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, MAX_TIME, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
 use soundcraft_model::{Clip, ClipContent, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 /// The audio of one mono essence. `Export::media[i]` belongs to `Export::document.sources[i]`.
@@ -14,8 +15,37 @@ use std::collections::{BTreeMap, HashMap};
 pub enum Media {
     /// One channel of a file in the session's audio pool.
     Pool { source: SourceId, channel: usize },
-    /// Audio made for this export (a time-stretched clip).
-    Rendered(Vec<f32>),
+    /// A time-stretched clip, rendered for this export by [`Media::render`] when it is written,
+    /// so building the document holds no rendered audio.
+    Stretched {
+        source: SourceId,
+        channel: usize,
+        /// The clip's source offset.
+        offset: i64,
+        /// Timeline samples of the clip cut from its head (before the timeline start).
+        skip: i64,
+        stretch: f64,
+        frames: usize,
+    },
+}
+
+impl Media {
+    /// The samples of a [`Media::Stretched`] item, with the same linear interpolation the mixer
+    /// plays; `None` for pool audio or audio that went offline.
+    pub fn render(&self, session: &Session) -> Option<Vec<f32>> {
+        let Media::Stretched { source, channel, offset, skip, stretch, frames } = *self else { return None };
+        let samples = session.pool.get(source)?.buffer.channels.get(channel)?;
+        let at = |i: i64| usize::try_from(i).ok().and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
+        let rendered = (0..frames)
+            .map(|rel| {
+                let f = offset as f64 + skip.saturating_add(i64::try_from(rel).unwrap_or(i64::MAX)) as f64 / stretch;
+                let x = f.floor();
+                let (a, b) = (at(x as i64), at((x as i64).saturating_add(1)));
+                a + (b - a) * (f - x) as f32
+            })
+            .collect();
+        Some(rendered)
+    }
 }
 
 #[derive(Debug)]
@@ -62,8 +92,10 @@ struct Placed<'a> {
     clip: &'a Clip,
     start: i64,
     length: i64,
-    /// First sample read from the media.
+    /// First sample read from the media (for a stretched clip, the clip's source offset).
     offset: i64,
+    /// Timeline samples cut from the head of a stretched clip; its source moves by `skip / stretch`.
+    skip: i64,
     fade_in: i64,
     fade_out: i64,
     stretched: bool,
@@ -77,7 +109,13 @@ impl Placed<'_> {
     /// Whether `next` crossfades out of this clip: both fades cover exactly the overlap.
     fn crossfades_into(&self, next: &Placed<'_>) -> bool {
         let overlap = self.end().saturating_sub(next.start);
-        overlap > 0 && next.start > self.start && next.end() > self.end() && self.fade_out == overlap && next.fade_in == overlap
+        // One AAF transition has one curve: fades of different shapes stay apart, on two lanes.
+        overlap > 0
+            && next.start > self.start
+            && next.end() > self.end()
+            && self.fade_out == overlap
+            && next.fade_in == overlap
+            && self.clip.fade_out.shape == next.clip.fade_in.shape
     }
 }
 
@@ -88,11 +126,17 @@ struct Builder<'a> {
     media: Vec<Media>,
     by_channel: HashMap<(SourceId, usize), usize>,
     notes: Notes,
+    /// Set when a time reached the writer's limit, where it would be moved.
+    too_far: Cell<bool>,
 }
 
 impl<'a> Builder<'a> {
     fn ticks(&self, samples: i64) -> Tick {
-        units_to_ticks(samples, self.rate, 1)
+        let ticks = units_to_ticks(samples, self.rate, 1);
+        if ticks.0.abs() >= MAX_TIME.0 {
+            self.too_far.set(true);
+        }
+        ticks
     }
 
     fn add_source(&mut self, key: String, name: String, frames: usize, media: Media) -> usize {
@@ -136,7 +180,7 @@ impl<'a> Builder<'a> {
             return None;
         };
         let stretched = clip.stretch.is_finite() && clip.stretch > 0.0 && (clip.stretch - 1.0).abs() >= 1e-9;
-        let (mut start, mut length, mut offset) = (clip.start, clip.length, offset);
+        let (mut start, mut length, mut offset, mut skip) = (clip.start, clip.length, offset, 0);
         if !stretched {
             // A clip may reach past its file, where it is silent; an AAF source clip may not.
             if offset < 0 {
@@ -147,7 +191,11 @@ impl<'a> Builder<'a> {
             length = length.min(frames.saturating_sub(offset));
         }
         if start < 0 {
-            offset = offset.saturating_sub(start);
+            if stretched {
+                skip = start.saturating_neg();
+            } else {
+                offset = offset.saturating_sub(start);
+            }
             length = length.saturating_add(start);
             start = 0;
         }
@@ -155,9 +203,18 @@ impl<'a> Builder<'a> {
             self.notes.add("Clips with no audio inside their file were left out", &clip.name);
             return None;
         }
-        let fade_in = clip.fade_in.len.clamp(0, length);
-        let fade_out = clip.fade_out.len.clamp(0, length - fade_in);
-        if fade_in != clip.fade_in.len.max(0) || fade_out != clip.fade_out.len.max(0) {
+        // What was cut from either end takes its part of the fade along: a fade keeps its place on
+        // the timeline instead of starting again over audible audio.
+        let head = start.saturating_sub(clip.start);
+        let tail = clip.start.saturating_add(clip.length).saturating_sub(start.saturating_add(length)).max(0);
+        let wanted_in = clip.fade_in.len.max(0).saturating_sub(head).max(0);
+        let wanted_out = clip.fade_out.len.max(0).saturating_sub(tail).max(0);
+        if (head > 0 && wanted_in > 0) || (tail > 0 && wanted_out > 0) {
+            self.notes.add("Fades cut by the file's end or the timeline start were shortened and now reach silence", &clip.name);
+        }
+        let fade_in = wanted_in.min(length);
+        let fade_out = wanted_out.min(length - fade_in);
+        if fade_in != wanted_in || fade_out != wanted_out {
             self.notes.add("Fades longer than their clip were shortened", &clip.name);
         }
         let bent = |f: Fade, len: i64| len > 0 && (f.curvature != 0.0 || !matches!(f.shape, FadeShape::Linear | FadeShape::EqualPower));
@@ -168,7 +225,7 @@ impl<'a> Builder<'a> {
         if self.session.edit.values.keys().any(|k| k.starts_with(&fx)) {
             self.notes.add("Clip effects were not applied", &clip.name);
         }
-        Some(Placed { clip, start, length, offset, fade_in, fade_out, stretched })
+        Some(Placed { clip, start, length, offset, skip, fade_in, fade_out, stretched })
     }
 
     /// The media index and the first sample to read for one channel of a placed clip.
@@ -178,31 +235,20 @@ impl<'a> Builder<'a> {
         let count = audio.buffer.channels.len();
         // The mixer feeds a track channel from the source channel of the same index, wrapping.
         let channel = channel.checked_rem(count)?;
-        let samples = audio.buffer.channels.get(channel)?;
+        let frames = audio.buffer.channels.get(channel)?.len();
         if p.stretched {
             self.notes.add("Time-stretched clips were rendered into new audio", &p.clip.name);
-            let stretch = p.clip.stretch;
-            let at = |i: i64| usize::try_from(i).ok().and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
-            // The same linear interpolation the mixer plays.
-            let rendered: Vec<f32> = (0..p.length)
-                .map(|rel| {
-                    let f = p.offset as f64 + rel as f64 / stretch;
-                    let x = f.floor();
-                    let (a, b) = (at(x as i64), at((x as i64).saturating_add(1)));
-                    a + (b - a) * (f - x) as f32
-                })
-                .collect();
-            let frames = rendered.len();
+            let frames = usize::try_from(p.length).ok()?;
+            let media = Media::Stretched { source, channel, offset: p.offset, skip: p.skip, stretch: p.clip.stretch, frames };
             let name = suffixed(&p.clip.name, channel, count);
             let key = format!("rendered:{}:{channel}", p.clip.id.0);
-            return Some((self.add_source(key, name, frames, Media::Rendered(rendered)), 0));
+            return Some((self.add_source(key, name, frames, media), 0));
         }
         if let Some(index) = self.by_channel.get(&(source, channel)) {
             return Some((*index, p.offset));
         }
         let name = self.session.sources.iter().find(|s| s.id == source).map_or(p.clip.name.as_str(), |s| s.name.as_str());
         let name = suffixed(name, channel, count);
-        let frames = samples.len();
         // Each channel is its own mono media item.
         let index = self.add_source(format!("source:{}:{channel}", source.0), name, frames, Media::Pool { source, channel });
         self.by_channel.insert((source, channel), index);
@@ -236,7 +282,9 @@ impl<'a> Builder<'a> {
         let mut rest = lane.iter().peekable();
         while let Some(p) = rest.next() {
             let Some((source, offset)) = self.essence(p, channel) else { continue };
-            let transition = |b: &Self, len: i64, cut: i64, fade: Fade| {
+            let transition = |b: &mut Self, len: i64, cut: i64, fade: Fade| {
+                // The writer stores the curve in an ArtCraft tag; the AAF operation is a plain dissolve.
+                b.notes.add("Fade curves are kept for ArtCraft apps; other apps may play their own default curve", &p.clip.name);
                 let effect = if fade.shape == FadeShape::EqualPower { "constant_power" } else { "linear" };
                 CItem::Transition(CTransition { len: b.ticks(len), cut: b.ticks(cut), effect: effect.into() })
             };
@@ -317,6 +365,9 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
+            if m.color.is_some() {
+                self.notes.add("Marker colours were left out", &m.name);
+            }
             if m.track.is_some() {
                 self.notes.add("Track markers were moved to the timeline", &m.name);
             }
@@ -354,8 +405,9 @@ fn frame_rate(session: &Session) -> FrameRate {
 }
 
 /// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto an
-/// AAF composition.
-pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
+/// AAF composition. Refused when a clip or marker lies past what AAF times can hold (about 3.3
+/// days), where the writer would move it.
+pub fn build(session: &Session, only: Option<&[TrackId]>) -> Result<Export, String> {
     let mut b = Builder {
         session,
         rate: i64::from(session.sample_rate.hz()).max(1),
@@ -363,6 +415,7 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
         media: Vec::new(),
         by_channel: HashMap::new(),
         notes: Notes::default(),
+        too_far: Cell::new(false),
     };
     let mut tracks = Vec::new();
     for track in session.tracks.iter().filter(|t| only.is_none_or(|ids| ids.contains(&t.id))) {
@@ -376,6 +429,9 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
     let clips = tracks.iter().flat_map(|t| &t.items).filter(|i| matches!(i, CItem::Clip(_))).count();
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
+    if b.too_far.get() {
+        return Err("the session reaches past what AAF can place (about 3.3 days): export a shorter range of tracks or move the clips".into());
+    }
     let start = i128::from(session.timecode_start.max(0));
     let scale = i128::from(den.max(1)) * i128::from(b.rate);
     let start_tc = i64::try_from((start * i128::from(num) + scale / 2) / scale).unwrap_or(0);
@@ -393,15 +449,19 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Export {
         markers,
     };
     let mut notes = vec!["Mixer settings, plugins, sends, automation and the tempo map are not exported".to_string()];
+    if session.timecode_start < 0 {
+        // AAF readers differ on a start before zero; the clips keep their places from sample 0.
+        notes.push("The timeline starts before timecode 00:00:00:00; the AAF starts at 00:00:00:00".into());
+    }
     notes.extend(b.notes.lines());
-    Export {
+    Ok(Export {
         document: Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() },
         media: b.media,
         notes,
         tracks: counts.0,
         clips: counts.1,
         markers: counts.2,
-    }
+    })
 }
 
 /// Serialise a built document with the shared writer: the file's bytes, and anything the writer

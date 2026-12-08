@@ -20,6 +20,10 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.export_aaf", "`path` required"))?;
                 refuse_replacing(e, "file.export_aaf", std::path::Path::new(path), p)?;
+                // `tracks_param` reads a non-array `tracks` as the current selection: refuse it here.
+                if p.get("tracks").is_some_and(|t| !t.is_array()) {
+                    return Err(bad("file.export_aaf", "`tracks` must be a list of track names or ids"));
+                }
                 let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_aaf", p)?) } else { None };
                 crate::io::export_aaf(e, path, only.as_deref(), p)
             }

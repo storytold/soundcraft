@@ -1433,6 +1433,7 @@ automation	trim	微调
 	Inside the AAF file	嵌入 AAF 文件
 	Not carried over, or only approximately:	未导出或仅近似导出：
 	Selected tracks only	仅所选轨道
+	No tracks are selected.	未选择任何轨道。
 	Separate WAV files	单独的 WAV 文件
 	Export AAF	导出 AAF
 	Mixer settings, plugins and automation are not exported. OMF export is not available yet.	不导出混音器设置、插件和自动化。尚不支持导出 OMF。
