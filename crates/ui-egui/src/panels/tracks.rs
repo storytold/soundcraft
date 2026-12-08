@@ -15,7 +15,8 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
         }
         folder = parent.folder;
     }
-    false
+    // Past 64 levels `Session::track_shown` hides the track, so the list leaves it out too.
+    true
 }
 
 /// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in. `rows` are
@@ -152,7 +153,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
                 if shown { t.text } else { t.text_dim },
             );
             if resp.clicked() {
-                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |_, _| true);
+                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
             if resp.dragged() || resp.drag_stopped() {
                 drag_track(app, ui, r, &rows, id, resp.drag_stopped());

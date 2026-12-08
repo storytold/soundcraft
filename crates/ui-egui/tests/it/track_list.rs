@@ -9,13 +9,19 @@ struct Rig {
     ctx: egui::Context,
     app: SoundApp,
     shapes: Vec<ClippedShape>,
+    modifiers: egui::Modifiers,
 }
 
 impl Rig {
     fn new() -> Rig {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 6})).unwrap();
-        let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new() };
+        let mut r = Rig {
+            ctx: egui::Context::default(),
+            app: SoundApp::new(engine, None, Services::default()),
+            shapes: Vec::new(),
+            modifiers: Default::default(),
+        };
         soundcraft_ui_egui::framework::install_headless(&r.ctx);
         for _ in 0..4 {
             r.frame(vec![]);
@@ -82,8 +88,9 @@ impl Rig {
 
     fn press(&mut self, at: Pos2, pressed: bool) {
         self.frame(vec![
+            Event::ModifiersChanged(self.modifiers),
             Event::PointerMoved(at),
-            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: self.modifiers },
         ]);
     }
 
@@ -222,6 +229,26 @@ fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
     let at = |n: &str| names.iter().position(|x| x == n).unwrap();
     assert!(at(&first) > at(&a) && at(&first) > at(&b), "the moved track landed among the hidden members: {names:?}");
     assert!(at(&first) > at("Outer") && at(&first) > at("Inner"));
+}
+
+/// A Shift-click range in the list covers only the rows it lists: the hidden members of a closed
+/// folder between the two rows are not selected.
+#[test]
+fn a_shift_click_range_in_the_tracks_list_skips_closed_folder_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    let names = r.names();
+    let (first, last) = (names[0].clone(), names.last().unwrap().clone());
+    r.click(r.dot(&first) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::SHIFT;
+    r.click(r.dot(&last) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::NONE;
+    let s = r.app.engine.session();
+    let selected: Vec<&str> = s.edit.selected_tracks.iter().filter_map(|t| s.track(*t)).map(|t| t.name.as_str()).collect();
+    assert!(selected.contains(&first.as_str()) && selected.contains(&last.as_str()) && selected.contains(&"Inner"), "{selected:?}");
+    assert!(!selected.contains(&a.as_str()) && !selected.contains(&b.as_str()), "hidden members were selected: {selected:?}");
 }
 
 #[test]
