@@ -8,7 +8,7 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod output;
 mod plugin_menu;
@@ -57,18 +57,53 @@ pub fn separate_closed(app: &mut SoundApp) {
     app.ui.window = crate::MainWindow::Mix;
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, scroll one requested strip into view and open
-/// New Tracks when the space past the last strip is double-clicked.
+/// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
+/// less video tracks, which have no mixer.
+pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
+    t.kind != TrackKind::Video && s.track_shown(t)
+}
+
+/// The height of one row of folder bands over the strips.
+const BAND_H: f32 = 18.0;
+/// The most band rows drawn: folders nested deeper still close and open from the Edit window.
+const MAX_BAND_ROWS: usize = 8;
+
+/// The folders whose bands run over a strip, outermost first: the folders the track sits in, then the track itself
+/// when it is a folder, so a folder's band starts on its own strip.
+fn band_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
+    let mut chain = Vec::new();
+    let mut current = s.track(id).and_then(|t| t.folder);
+    // The cap guards against a cyclic folder chain in a hostile session file, as `track_shown` does.
+    for _ in 0..64 {
+        let Some(folder) = current.and_then(|f| s.track(f)) else { break };
+        chain.push(folder.id);
+        current = folder.folder;
+    }
+    chain.reverse();
+    if s.track(id).is_some_and(Track::is_folder) {
+        chain.push(id);
+    }
+    chain
+}
+
+/// Draw the horizontal Mix window strips for visible non-video tracks, with folder bands over them, scroll one
+/// requested strip into view and open New Tracks when the space past the last strip is double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
-    let ids: Vec<TrackId> = app.engine.session().tracks.iter().filter(|x| !x.hidden && x.kind != TrackKind::Video).map(|x| x.id).collect();
-    // Taken for this frame only: a strip that isn't drawn (hidden track) must not scroll the Mix
-    // whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
+    let s = app.engine.session();
+    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
+    let bands: Vec<Vec<TrackId>> = ids.iter().map(|id| band_folders(s, *id)).collect();
+    let rows = bands.iter().map(Vec::len).max().unwrap_or(0).min(MAX_BAND_ROWS);
+    // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
+    // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
     egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            for id in ids {
-                strip(app, ui, id, scroll_to == Some(id));
+            let columns: Vec<Rect> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H)).collect();
+            for level in 0..rows {
+                for run in band_runs(&ids, &bands, &columns, level) {
+                    folder_band(app, ui, &run, level);
+                }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
@@ -76,6 +111,93 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// One folder's band at one row: from the first strip it covers to the last.
+struct BandRun {
+    folder: TrackId,
+    first: Rect,
+    last: Rect,
+    /// The member strips the band covers, the folder's own strip left out.
+    members: Vec<TrackId>,
+    /// Whether the band starts on the folder's own strip (not when the folder track is hidden).
+    on_folder: bool,
+}
+
+/// The bands of row `level`: each run of neighbouring strips under the same folder at that depth.
+fn band_runs(ids: &[TrackId], bands: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<BandRun> {
+    let at = |i: usize| bands.get(i).and_then(|b| b.get(level)).copied();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        let Some(folder) = at(i) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        while at(i) == Some(folder) {
+            i += 1;
+        }
+        let strips = ids.get(start..i).unwrap_or_default();
+        let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
+        runs.push(BandRun {
+            folder,
+            first: *first,
+            last: *last,
+            members: strips.iter().copied().filter(|id| *id != folder).collect(),
+            on_folder: strips.first() == Some(&folder),
+        });
+    }
+    runs
+}
+
+/// A folder's band over its strip and its members': a stripe in the folder's colour and its name, so the colour is
+/// not the only sign of who belongs. Over the folder's own strip it opens and closes the folder.
+fn folder_band(app: &mut SoundApp, ui: &mut Ui, run: &BandRun, level: usize) {
+    let t = Tokens::current();
+    let session = app.engine.session_arc();
+    let Some(folder) = session.track(run.folder) else { return };
+    let y = run.first.min.y + level as f32 * BAND_H;
+    let band = Rect::from_min_max(pos2(run.first.min.x + 2.0, y + 1.0), pos2(run.last.max.x - 2.0, y + BAND_H - 1.0));
+    inset(ui.painter(), band, t.strip_section);
+    let stripe = Rect::from_min_size(band.min, vec2(band.width(), 4.0));
+    ui.painter().rect_filled(stripe, 1.0, rgb(folder.color));
+    let row = Rect::from_min_max(pos2(band.min.x, stripe.max.y), band.max);
+    if !run.members.is_empty() {
+        let names: Vec<&str> = run.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
+        let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
+        let resp = ui.interact(band, ui.scope_id().with(("folder_band", run.folder.0, level)), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
+    }
+    let mut text_x = row.min.x + 4.0;
+    if run.on_folder {
+        let open = folder.folder_open;
+        let tr = Rect::from_min_max(row.min, pos2(run.first.max.x - 2.0, row.max.y));
+        let resp = ui.interact(tr, ui.scope_id().with(("folder_toggle", run.folder.0)), Sense::click());
+        let name = crate::localized_format!("{} folder", folder.name);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        }
+        disclosure(ui.painter(), pos2(tr.min.x + 7.0, tr.center().y), open, t.section_label);
+        text_x = tr.min.x + 13.0;
+        let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+        if resp.on_hover_text(tip).clicked() {
+            let _ = app.run("track.folder_toggle", json!({"track": run.folder.0, "open": !open}));
+        }
+    }
+    let p = ui.painter().with_clip_rect(row.shrink2(vec2(1.0, 0.0)));
+    p.text(pos2(text_x, row.center().y), Align2::LEFT_CENTER, &folder.name, bold(10.0), t.section_label);
+}
+
+/// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
+fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
+    } else {
+        vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 /// Format of the destination a track's output feeds (the main mix, a bus, or stereo).
@@ -164,24 +286,26 @@ impl StripCtx<'_> {
     }
 }
 
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool) {
+/// Returns the strip's whole column, `band_h` of folder-band rows at its top included.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32) -> Rect {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return };
+    let Some(track) = session.track(id) else { return Rect::NOTHING };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = ui.available_height().max(560.0);
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let h = ui.available_height().max(560.0 + band_h);
+    let (column, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let r = Rect::from_min_max(pos2(column.min.x, column.min.y + band_h), column.max);
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
         let margin = ui.ctx().global_style().spacing.item_spacing.x;
-        ui.scroll_to_rect(r.translate(vec2(margin, 0.0)), Some(egui::Align::Min));
+        ui.scroll_to_rect(column.translate(vec2(margin, 0.0)), Some(egui::Align::Min));
     }
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
     let bg = if selected { t.strip_selected } else { t.strip_bg };
-    vgradient(ui.painter(), r, shade(bg, 0.06), bg);
-    ui.painter().vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, t.edge_light));
+    vgradient(ui.painter(), column, shade(bg, 0.06), bg);
+    ui.painter().vline(r.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
     let mut y = r.min.y + 4.0;
     let inner_w = w - 8.0;
     let x0 = r.min.x + 4.0;
@@ -202,6 +326,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool) {
     y = toggle_rows(app, ui, &cx, y);
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
+    column
 }
 
 /// Input gain stage ahead of the inserts (the track's trim).
@@ -664,7 +789,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| !t.hidden && t.kind != TrackKind::Video);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
