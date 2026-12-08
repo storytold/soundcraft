@@ -553,6 +553,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI Input Filter..." => "MIDI 输入过滤器...",
         "MIDI Keyboard" => "MIDI 键盘",
         "MIDI Keyboard keys" => "MIDI 键盘琴键",
+        "MIDI Keyboard window" => "MIDI 键盘窗口",
         "MIDI Live Mode" => "MIDI 实时模式",
         "MIDI Merge" => "MIDI 合并",
         "MIDI Operations" => "MIDI 操作",

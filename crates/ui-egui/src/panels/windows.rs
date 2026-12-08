@@ -314,9 +314,9 @@ fn keyboard_key_at(r: egui::Rect, pos: egui::Pos2) -> Option<u8> {
     found
 }
 
-/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device called
-/// "MIDI Keyboard" (#1752): record-enabled and monitored instruments play it, a record pass
-/// captures it, MIDI Thru and the input filter apply.
+/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device of its own
+/// (#1752): record-enabled and monitored instruments play it, a record pass captures it, MIDI
+/// Thru and the input filter apply. Its port is [`KEYBOARD_PORT`], which no device port goes by.
 fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
     if let Some(m) = &app.midi_inputs {
         let feed = m.feed();
@@ -324,8 +324,9 @@ fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
     }
 }
 
-/// The port name the MIDI Keyboard window plays as.
-pub(crate) const KEYBOARD_PORT: &str = "MIDI Keyboard";
+/// The port the MIDI Keyboard window plays through: an id no device port goes by, shown as the
+/// window's localized name in the track input menu and selector.
+pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 
 /// Where the MIDI Keyboard window keeps the key held down between passes.
 fn keyboard_held_id() -> egui::Id {

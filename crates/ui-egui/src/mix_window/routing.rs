@@ -11,9 +11,25 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 }
 
 /// The input selector's text on a MIDI or instrument track.
-pub(crate) fn midi_input_name(track: &Track) -> String {
+pub(crate) fn midi_input_name(app: &SoundApp, track: &Track) -> String {
     let input = soundcraft_model::MidiInput::of(&track.mixer.input);
-    if input.device.is_none() && input.channel.is_none() { crate::localization::text("All MIDI").to_string() } else { input.label() }
+    match (input.device, input.channel) {
+        (None, None) => crate::localization::text("All MIDI").to_string(),
+        (Some(d), None) => midi_device_label(app, d),
+        (Some(d), Some(c)) => format!("{} ch {}", midi_device_label(app, d), c + 1),
+        (None, Some(_)) => input.label(),
+    }
+}
+
+/// How the MIDI input menu and selector show `device`: its name, or for the MIDI Keyboard
+/// window's id the window's name ("MIDI Keyboard window" while a device of that name is listed).
+fn midi_device_label(app: &SoundApp, device: &str) -> String {
+    if device != crate::panels::windows::KEYBOARD_PORT {
+        return device.to_string();
+    }
+    let name = crate::localization::text("MIDI Keyboard");
+    let taken = app.midi_inputs.as_ref().is_some_and(|m| m.ports().iter().any(|p| p.name == name || p.name == "MIDI Keyboard"));
+    if taken { crate::localization::text("MIDI Keyboard window") } else { name }.to_string()
 }
 
 /// The devices the MIDI input menu offers, each with whether it is connected: the enabled
@@ -54,7 +70,8 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         pick = Some((None, channel));
     }
     for (name, open) in &devices {
-        let text = if *open { name.clone() } else { crate::localized_format!("{name} (not connected)", name = name) };
+        let label = midi_device_label(app, name);
+        let text = if *open { label } else { crate::localized_format!("{name} (not connected)", name = label) };
         if ui.selectable_label(device.as_deref() == Some(name.as_str()), text).clicked() {
             pick = Some((Some(name.clone()), channel));
         }
@@ -89,7 +106,7 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 
 pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     if track.kind.is_midi() {
-        midi_input_name(track)
+        midi_input_name(app, track)
     } else if track.mixer.input == Route::None {
         crate::localization::text("no input").to_string()
     } else {
@@ -205,9 +222,33 @@ mod midi_input_tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         assert_eq!(midi_input_devices(&app, None), Vec::new(), "no MIDI system, no keyboard to play through it");
         app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
-        assert_eq!(midi_input_devices(&app, None), vec![("MIDI Keyboard".to_string(), false)]);
+        let keyboard = crate::panels::windows::KEYBOARD_PORT.to_string();
+        assert_eq!(midi_input_devices(&app, None), vec![(keyboard.clone(), false)]);
         app.ui.show_midi_keyboard = true;
-        assert_eq!(midi_input_devices(&app, Some("Keys")), vec![("MIDI Keyboard".to_string(), true), ("Keys".to_string(), false)]);
+        assert_eq!(midi_input_devices(&app, Some("Keys")), vec![(keyboard.clone(), true), ("Keys".to_string(), false)]);
+        assert_eq!(midi_device_label(&app, &keyboard), "MIDI Keyboard", "shown by the window's name");
+    }
+
+    /// A device whose port is called exactly "MIDI Keyboard" and the MIDI Keyboard window are two
+    /// entries of the MIDI input menu, each with its own state.
+    #[test]
+    fn a_device_called_midi_keyboard_is_listed_apart_from_the_window() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["MIDI Keyboard".to_string()]));
+        let devices = midi_input_devices(&app, None);
+        assert_eq!(devices.len(), 2, "{devices:?}");
+        assert!(devices.contains(&("MIDI Keyboard".to_string(), true)), "the device, connected: {devices:?}");
+        assert!(devices.iter().any(|(n, open)| n != "MIDI Keyboard" && !open), "the window, closed: {devices:?}");
+        // The two read differently in the menu and on the selector.
+        let shown: Vec<String> = devices.iter().map(|(n, _)| midi_device_label(&app, n)).collect();
+        assert_eq!(shown, ["MIDI Keyboard", "MIDI Keyboard window"]);
+        let id = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let selector = |app: &mut SoundApp, input: String| {
+            app.run("track.input", json!({"tracks": [id], "input": input})).unwrap();
+            input_name(app, app.engine.session().track(TrackId(id)).unwrap())
+        };
+        assert_eq!(selector(&mut app, "MIDI:*:MIDI Keyboard".into()), "MIDI Keyboard", "a saved route to the device stays the device");
+        assert_eq!(selector(&mut app, format!("MIDI:2:{}", crate::panels::windows::KEYBOARD_PORT)), "MIDI Keyboard window ch 2");
     }
 
     /// With no hardware, the open MIDI Keyboard window is listed as connected, so the menu does
