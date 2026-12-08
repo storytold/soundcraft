@@ -1027,3 +1027,65 @@ fn an_embedded_import_into_a_session_at_another_rate_is_refused() {
     assert!(err.contains("sample rates differ"), "{err}");
     assert_eq!(e.session().to_json().unwrap(), before);
 }
+
+/// Constant clip gain comes in as the clip's gain: zero mutes the clip, an ordinary gain keeps its
+/// level, and a gain past the editor's range is limited to that range and reported. The reader gives
+/// a clip whose static gain is combined with a gain envelope only the envelope; such a clip, direct
+/// or inside a nested composition, comes in without either, and the notice says so. A static gain
+/// outside the nested composition is kept.
+#[test]
+fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_reported_whole() {
+    use craft_aaf::model::{CClip, CItem, Composition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let with_gain = |item: CItem, gain: Gain| match item {
+        CItem::Clip(c) => CItem::Clip(CClip { gain: Some(gain), ..c }),
+        other => other,
+    };
+    // Each clip's (muted, gain in dB), and the preview's and the import's warnings.
+    let import = |items: Vec<CItem>, nested: Vec<Composition>| {
+        let f = DocAaf::new();
+        let mut inner = f.source("Nested", 96000, true);
+        (inner.embedded, inner.nested) = (None, Some(0));
+        let doc = craft_aaf::model::Document {
+            compositions: vec![sound_composition("Gain", FrameRate::FPS_25, items)],
+            sources: vec![f.source("Embedded", 96000, true), inner],
+            nested,
+        };
+        f.write(&doc);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+        let clips: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.muted, c.gain_db)).collect();
+        (clips, strings(&p["warnings"]), strings(&imported["warnings"]))
+    };
+    let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
+    let half_db = (20.0 * 0.5f64.log10()) as f32;
+
+    let (clips, preview, report) = import(
+        vec![
+            with_gain(cut(0, 0, 10), Gain::Constant(0.0)),
+            with_gain(cut(0, 19200, 10), Gain::Constant(0.5)),
+            with_gain(cut(0, 38400, 10), Gain::Constant(1e6)),
+        ],
+        Vec::new(),
+    );
+    assert!(clips[0].0, "zero gain mutes the clip");
+    assert!(!clips[1].0 && (clips[1].1 - half_db).abs() < 1e-3, "{clips:?}");
+    assert!(!clips[2].0 && clips[2].1 > clips[1].1 && clips[2].1 <= 36.0, "{clips:?}");
+    assert!(has(&report, "outside the editor's range"), "{report:?}");
+    assert!(!has(&preview, "Varying clip gain") && !has(&report, "Varying clip gain"));
+
+    // -6 dB combined into a ramp: only the ramp is in the file's model.
+    let combined = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.25), (Tick::from_units(10, 25), 0.5)] };
+    let whole = "any static clip gain combined with it";
+    let (clips, preview, report) = import(vec![with_gain(cut(0, 0, 10), combined.clone())], Vec::new());
+    assert_eq!(clips, [(false, 0.0)], "no static gain is inferred from the envelope");
+    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
+    assert!(!has(&report, "outside the editor's range"), "{report:?}");
+
+    let inner = sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), combined)]);
+    let (clips, preview, report) = import(vec![with_gain(cut(1, 0, 10), Gain::Constant(0.5))], vec![inner]);
+    assert!(clips.len() == 1 && !clips[0].0 && (clips[0].1 - half_db).abs() < 1e-3, "the outer static gain is kept: {clips:?}");
+    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
+}

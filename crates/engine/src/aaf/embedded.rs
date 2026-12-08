@@ -45,8 +45,9 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
 }
 
 /// Notes what the import approximates on these sound tracks, only when they have it: transitions
-/// become equal-power fades and varying clip gain is bypassed. Pan and plugins are effects, which
-/// the reader already reports.
+/// become equal-power fades and varying clip gain is bypassed. The reader combines a clip's static
+/// gain into its gain envelope, so such a clip loses both. Pan and plugins are effects, which the
+/// reader already reports.
 fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
     let (mut transitions, mut varying) = (0usize, 0usize);
     for item in tracks.into_iter().flat_map(|t| &t.items) {
@@ -60,7 +61,9 @@ fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrac
         warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
     }
     if varying > 0 {
-        warnings.push(format!("Varying clip gain is bypassed; static clip gain is kept ({varying} occurrences)"));
+        warnings.push(format!(
+            "Varying clip gain is bypassed: each such clip loses its gain envelope and any static clip gain combined with it ({varying} occurrences)"
+        ));
     }
 }
 
@@ -252,10 +255,22 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let selected = selection(params, tracks.len())?;
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
-    let mut builder =
-        Builder { reader: &opened.preview, session: session(c, &mut opened.warnings)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
+    let mut builder = Builder {
+        reader: &opened.preview,
+        session: session(c, &mut opened.warnings)?,
+        sources: HashMap::new(),
+        handles: Vec::new(),
+        samples: 0,
+        limited: 0,
+    };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
+    }
+    if builder.limited > 0 {
+        opened.warnings.push(format!(
+            "Clip gain outside the editor's range ({CLIP_GAIN_DB_MIN} to +{CLIP_GAIN_DB_MAX} dB) was limited to it ({} occurrences)",
+            builder.limited
+        ));
     }
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
@@ -386,7 +401,12 @@ struct Builder<'a> {
     sources: HashMap<usize, SourceId>,
     handles: Vec<HandleReport>,
     samples: u64,
+    /// Clips whose gain was limited to the editor's range.
+    limited: usize,
 }
+/// The clip gain range the editor allows (`clip.gain`).
+const CLIP_GAIN_DB_MIN: f64 = -144.0;
+const CLIP_GAIN_DB_MAX: f64 = 36.0;
 impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
         let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
@@ -395,8 +415,12 @@ impl Builder<'_> {
             let id = self.source_for_edit(edit)?;
             let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
             clip.muted = edit.leaf.gain == 0.0;
+            // `check_track` refused a gain that is not finite or is negative; zero mutes the clip.
             if edit.leaf.gain > 0.0 {
-                clip.gain_db = (20.0 * edit.leaf.gain.log10()) as f32;
+                let db = 20.0 * edit.leaf.gain.log10();
+                let limited = db.clamp(CLIP_GAIN_DB_MIN, CLIP_GAIN_DB_MAX);
+                self.limited += usize::from(limited != db);
+                clip.gain_db = limited as f32;
             }
             clip.fade_in.len = edit.fade_in;
             clip.fade_out.len = edit.fade_out;
