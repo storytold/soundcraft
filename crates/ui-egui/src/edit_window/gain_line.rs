@@ -106,13 +106,16 @@ pub(super) fn hit(gl: &GainLane<'_>, p: Pos2) -> Option<GainHit> {
         let later = clips.get(i + 1..).unwrap_or_default();
         for &(at, db) in &c.gain_env {
             let pos = c.start.saturating_add(at);
-            if later.iter().any(|o| o.start < pos && pos < o.end()) {
+            let d = pos2(x_of(gl.s, gl.tl, pos), gain_y(b, c.gain_db + db)).distance(p);
+            // Distance first, so only a point that would win scans the later clips.
+            if d > POINT_GRAB || best.is_some_and(|(bd, _)| d >= bd) {
                 continue;
             }
-            let d = pos2(x_of(gl.s, gl.tl, pos), gain_y(b, c.gain_db + db)).distance(p);
-            if d <= POINT_GRAB && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, GainHit::Point { clip: c.id, at }));
+            // The same range test as `clip_at`: a point at a later clip's start is under that clip.
+            if later.iter().any(|o| o.range().contains(pos)) {
+                continue;
             }
+            best = Some((d, GainHit::Point { clip: c.id, at }));
         }
     }
     if let Some((_, h)) = best {
@@ -255,6 +258,19 @@ mod tests {
         });
         let p = pos2(500.0, LANE.center().y);
         assert_eq!(press(&s, t, p), Some(GainHit::Line { clip: ClipId(902) }), "the press edits the clip that is drawn there");
+    }
+
+    #[test]
+    fn a_point_at_a_later_clips_start_is_under_that_clip() {
+        // A runs 0..10 000 with a point at 4 000; B, later in the playlist, starts exactly there. A press just
+        // inside B is B's, as `clip_at` says, not A's point.
+        let (s, t) = lane(|base| {
+            let mut a = clip(base, 901, 0, 10_000);
+            a.gain_env = vec![(4_000, 0.0)];
+            vec![a, clip(base, 902, 4_000, 4_000)]
+        });
+        let p = pos2(400.5, gain_y(super::clip_rect(&s, TL, LANE, &s.track(t).unwrap().clips()[1]), 0.0));
+        assert_eq!(press(&s, t, p), Some(GainHit::Line { clip: ClipId(902) }), "the boundary point belongs to the clip drawn over it");
     }
 
     #[test]
