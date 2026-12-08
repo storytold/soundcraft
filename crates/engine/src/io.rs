@@ -395,7 +395,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
-        let reads = soundcraft_mix::read_failures(&s);
+        let reads = soundcraft_mix::read_failures_in(&s, Some(r));
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -442,7 +442,7 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    if soundcraft_mix::read_failures(&self.session) > self.reads {
+                    if soundcraft_mix::read_failures_in(&self.session, Some(self.range)) > self.reads {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
                     }
                     fill(&mut self.block, chunk, n, self.fold, self.gain);

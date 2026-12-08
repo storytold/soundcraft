@@ -64,6 +64,10 @@ pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
     0
 }
 
+pub fn read_failures_in(_: &soundcraft_model::Session, _: Option<soundcraft_time::Range>) -> u64 {
+    0
+}
+
 pub fn registry_misses() -> u64 {
     0
 }

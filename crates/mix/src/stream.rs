@@ -420,10 +420,18 @@ fn reap(registry: &RwLock<Streams>) {
 
 /// Blocks that offline reads of the streamed sources in `s` could not get from their files.
 pub fn read_failures(s: &soundcraft_model::Session) -> u64 {
+    read_failures_in(s, None)
+}
+
+/// [`read_failures`] of the sources of the clips that play in `range` only (all clips for
+/// `None`), so a failed read of another clip (an export running at the same time) is not
+/// counted against a render of `range`.
+pub fn read_failures_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> u64 {
     let ids: std::collections::BTreeSet<_> = s
         .tracks
         .iter()
         .flat_map(|t| t.clips())
+        .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
         .filter_map(|c| match c.content {
             soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
             _ => None,
