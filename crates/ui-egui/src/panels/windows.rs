@@ -779,8 +779,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// the choice and reopens the devices. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
-/// and the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
-/// nothing was reported, the report was zero, or the stream was lost).
+/// and the `latency` the backend reports for the output and input (`{samples, ms}` each, the largest
+/// report of the last half to one second; null when nothing was reported, the report was zero, or
+/// the stream was lost).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -820,14 +821,16 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
 }
 
 /// The latency the backend reports for the open output and input, each as (frames at that
-/// device's rate, milliseconds). `None` where nothing is open, nothing was reported yet, the
-/// report was zero (the backend did not know) or the stream was lost.
+/// device's rate, milliseconds): the largest report of the last half to one second, since
+/// WASAPI's varies from one callback to the next. The one source for the latency row,
+/// `ui.audio_device` and `setup.playback_engine`. `None` where nothing is open, nothing was
+/// reported yet, the report was zero (the backend did not know) or the stream was lost.
 fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
     let measure = |latency: Option<std::time::Duration>, rate: u32| {
         soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
     };
-    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.output_latency(), p.device_rate));
-    let input = app.recorder.as_ref().and_then(|r| measure(r.input_latency(), r.sample_rate));
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
+    let input = app.recorder.as_ref().and_then(|r| measure(r.recent_input_latency(), r.sample_rate));
     (output, input)
 }
 

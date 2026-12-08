@@ -173,11 +173,12 @@ where
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
     let mut owed = 0;
+    let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
-            sh.input_latency.observe(crate::latency::input_report(info));
+            sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.guarded(|| {
                 for part in data.chunks(chunk) {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
@@ -296,8 +297,15 @@ impl Recorder {
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
     /// captured to the callback. `None` before the stream reported one, or after it was lost.
+    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
         self.shared.input_latency.get()
+    }
+
+    /// The largest input latency reported over the last half to one second of audio, for
+    /// display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
+    pub fn recent_input_latency(&self) -> Option<std::time::Duration> {
+        self.shared.input_latency.recent()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given

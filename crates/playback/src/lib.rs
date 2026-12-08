@@ -568,9 +568,16 @@ impl Player {
 
     /// The output latency the audio backend reports: from an output callback to when its first
     /// frame is heard. `None` for the silent clock, before the stream reported one, or after the
-    /// stream was lost.
+    /// stream was lost. The last callback's report, for timing; the window shows
+    /// [`Player::recent_output_latency`].
     pub fn output_latency(&self) -> Option<std::time::Duration> {
         self.shared.output_latency.get()
+    }
+
+    /// The largest output latency reported over the last half to one second of audio, for
+    /// display: WASAPI's report varies from one callback to the next (see [`latency`]).
+    pub fn recent_output_latency(&self) -> Option<std::time::Duration> {
+        self.shared.output_latency.recent()
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
