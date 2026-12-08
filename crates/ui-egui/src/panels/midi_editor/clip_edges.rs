@@ -13,8 +13,13 @@ const GRIP: egui::Vec2 = vec2(9.0, 18.0);
 /// the grid.
 fn dragged_to(g: &Roll<'_>, start: bool, dx: f32) -> Option<i64> {
     let by = g.snap(dx / g.px_per_tick.max(f32::EPSILON));
-    let step = g.grid_ticks.max(1);
-    (by != 0).then(|| if start { by.min(g.len_ticks - step) } else { (g.len_ticks + by).max(step) })
+    (by != 0).then(|| landing(by, start, g.len_ticks, g.grid_ticks))
+}
+
+fn landing(by: i64, start: bool, len: i64, grid: i64) -> i64 {
+    // Never longer than the clip, or dragging inward on a short one would extend it.
+    let step = grid.min(len).max(1);
+    if start { by.min(len - step) } else { (len + by).max(step) }
 }
 
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
@@ -53,6 +58,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         if resp.drag_stopped_by(PointerButton::Primary)
             && let Some((end, to)) = app.midi.edge_drag.take()
             && end == start
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             trim(app, cid, end, to);
         }
@@ -75,5 +81,16 @@ pub(super) fn trim(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
         if target_clip(app) != Some(cid) {
             let _ = app.run("edit.select", json!({"clips": [cid.0]}));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inward_drag_never_extends_a_clip_shorter_than_the_grid() {
+        assert!(landing(240, true, 120, 240) >= 0);
+        assert!(landing(-240, false, 120, 240) <= 120);
     }
 }
