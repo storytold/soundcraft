@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Selected Tracks as New AAF...",
             ["File", "Export"],
             None,
-            "{path, tracks?, audio?: files|embedded, bit_depth?: 16|24, replace?: false} — audio tracks, clips, clip gain, fades and markers; `notes` names what did not carry over",
+            "{path, tracks? (every audio track when left out), audio?: files|embedded, bit_depth?: 16|24, replace?: false} — audio tracks, clips, clip gain, fades and markers; `notes` names what did not carry over",
             always,
             |e, p| export(e, "file.export_aaf", p, Format::Aaf)
         ),

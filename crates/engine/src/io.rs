@@ -236,6 +236,23 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+/// [`make_dir`] for an export's own folder: whether it was created just now (so a failed export
+/// can take it away again) and whether it already held anything.
+pub(crate) fn make_export_dir(dir: &str) -> Result<(bool, bool)> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok((false, false));
+    }
+    let existed = Path::new(dir).is_dir();
+    make_dir(dir)?;
+    let occupied = existed && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    Ok((!existed, occupied))
+}
+
+/// Best-effort removal of a folder this process has just created, only while it is empty.
+fn remove_empty_dir(dir: &str) {
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// `path` with its links followed, inside the automation read root when there is one. The root is
 /// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
 /// before anything is resolved, so a name that leads out of the root is refused the same way
@@ -1015,8 +1032,6 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
-/// Write one output file: to `path` natively; in the browser, delivered under its file name.
-/// Without this, every export on the web failed with «operation not supported on this platform».
 /// The file [`write_file`] writes for `path`: an existing symlink is followed, and a dangling
 /// link is refused even without automation roots.
 pub(crate) fn written_path(path: &str) -> Result<PathBuf> {
@@ -1050,6 +1065,8 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Write one output file: to `path` natively; in the browser, delivered under its file name.
+/// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         let deliver = DELIVER.get().ok_or_else(|| EngineError::Io("saving files is not available in this build".into()))?;
