@@ -14,6 +14,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 };
 
 pub mod aaf_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod appearance;
 pub mod bounce;
 pub mod channel_titles;
@@ -66,6 +68,7 @@ pub use panels::windows;
 mod app;
 mod capture;
 mod services;
+mod solo_mute;
 mod state;
 
 #[cfg(test)]
@@ -150,6 +153,8 @@ pub struct UiState {
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
+    /// The level a send made in the Mix window starts at (Preferences › Mixing).
+    pub sends_default: preferences::SendsDefault,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The MIDI output ports' native bindings and delay compensation, kept per machine.
@@ -230,6 +235,7 @@ impl Default for UiState {
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
+            sends_default: preferences::SendsDefault::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             mix_separate: false,
@@ -272,35 +278,123 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
     }
 }
 
-/// Ballistic meter display state per strip.
+/// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
+/// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
+/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; 2],
-    pub hold: [f32; 2],
-    pub hold_age: f32,
+    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    /// Seconds since each channel's peak hold was last set.
+    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
     pub clip: bool,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
+impl MeterDisplay {
+    /// Whether any channel still shows a level or a peak hold, so the meter keeps falling (or its
+    /// hold has yet to expire) and needs repainting.
+    pub fn is_moving(&self) -> bool {
+        self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
+    }
+}
+
 /// An in-progress mouse gesture in the Edit window.
+///
+/// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
+/// clip gain line away from its breakpoints. In both, the level follows the pointer's vertical travel from
+/// `anchor_y`, starting at `start_db`.
 #[derive(Debug, Clone)]
 pub enum Gesture {
-    Select { track: TrackId, anchor: Samples, tracks: Vec<TrackId> },
-    MoveClips { clips: Vec<soundcraft_model::ClipId>, grab_at: Samples, delta: Samples, from_track: TrackId, to_track: TrackId },
-    TrimStart { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    TrimEnd { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    Fade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, to: Samples },
-    FadeCurve { clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32, anchor: (f32, f32), height: f32 },
-    Scrub { last: Samples },
-    Fader { track: TrackId, start_db: f32 },
-    SendFader { track: TrackId, slot: usize },
-    ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
-    Pencil { track: TrackId, points: Vec<(Samples, f32)> },
-    Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples },
-    MidiClip { track: TrackId, from: Samples, to: Samples },
-    ZoomBox { start: f32 },
+    Select {
+        track: TrackId,
+        anchor: Samples,
+        tracks: Vec<TrackId>,
+    },
+    MoveClips {
+        clips: Vec<soundcraft_model::ClipId>,
+        grab_at: Samples,
+        delta: Samples,
+        from_track: TrackId,
+        to_track: TrackId,
+    },
+    TrimStart {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    TrimEnd {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    Fade {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        fade_in: bool,
+        to: Samples,
+    },
+    FadeCurve {
+        clip: soundcraft_model::ClipId,
+        fade_in: bool,
+        curvature: f32,
+        anchor: (f32, f32),
+        height: f32,
+    },
+    Scrub {
+        last: Samples,
+    },
+    Fader {
+        track: TrackId,
+        start_db: f32,
+    },
+    SendFader {
+        track: TrackId,
+        slot: usize,
+    },
+    ClipGain {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        pos: f32,
+        anchor: (f32, f32),
+        fine: bool,
+        fader_bottom: egui::Pos2,
+    },
+    Pencil {
+        track: TrackId,
+        points: Vec<(Samples, f32)>,
+    },
+    Breakpoint {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        at: Samples,
+    },
+    /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
+    GainPoint {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        at: Samples,
+        start_db: f32,
+        anchor_x: f32,
+        anchor_y: f32,
+        slid: bool,
+    },
+    GainLine {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        start_db: f32,
+        anchor_y: f32,
+    },
+    MidiClip {
+        track: TrackId,
+        from: Samples,
+        to: Samples,
+    },
+    ZoomBox {
+        start: f32,
+    },
 }
 
 pub struct SoundApp {
@@ -315,6 +409,10 @@ pub struct SoundApp {
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
+    /// How far behind `record_start` the player was hearing when the pass was punched in on the
+    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
+    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
@@ -433,6 +531,15 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the shared agent link ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    agents: Option<agents::Agents>,
+    /// The folders of the agent whose queued input is still being applied: what that input runs is
+    /// the agent's, and stays inside them ([`SoundApp::ui`]).
+    agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
+    /// agents in (`ui.agent_settings`).
+    remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,
@@ -494,6 +601,8 @@ pub struct SoundApp {
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,
+    /// When a meter take last brought new audio blocks (uptime, seconds).
+    last_meter_block: f64,
     /// Movies for the Video window and Video track (decoded in the background).
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.

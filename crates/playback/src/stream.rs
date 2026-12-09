@@ -1,5 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
-use super::{Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -11,6 +11,12 @@ pub(crate) fn start_stream(stream: &impl cpal::traits::StreamTrait) -> bool {
             false
         }
     }
+}
+
+/// The buffer a started stream reports it runs at: Core Audio's device buffer, WASAPI's period.
+/// `None` when the backend cannot say (or says 0).
+pub(crate) fn running_buffer(stream: &impl cpal::traits::StreamTrait) -> Option<u32> {
+    stream.buffer_size().ok().filter(|n| *n > 0)
 }
 
 /// A built output stream and the channels and fault flag its callback shares with the player.
@@ -59,17 +65,23 @@ where
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    let host = device.id().ok().map(|id| id.host().name());
+    #[cfg(not(target_arch = "wasm32"))]
+    let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            let mut timing = {
-                let timestamp = info.timestamp();
-                stream_lead.observe(std::time::Instant::now(), timestamp.playback.checked_duration_since(timestamp.callback))
-            };
-            let _ = info;
             mark_audio_thread();
+            let t = info.timestamp();
+            let report = t.playback.checked_duration_since(t.callback);
+            guard.output_latency.observe(super::OutputLatency::report_of(host, report));
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = std::time::Instant::now();
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
+            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
+            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(std::time::Instant::now(), report);
             let frames = data.len() / frame;
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -85,6 +97,8 @@ where
                     *o = T::from_sample(*x);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            failed.note_callback(started.elapsed(), data.len() / frame, rate);
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
@@ -94,9 +108,7 @@ where
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
-            if devices::stream_lost(&e) {
-                gone.gone.store(true, Ordering::Relaxed);
-            }
+            gone.note_stream_error(&e);
             log::warn!("audio stream error: {e}");
         },
         None,
@@ -111,7 +123,7 @@ pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String), String> {
+) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
     let host = devices::host(cfg);
     let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
@@ -120,10 +132,10 @@ pub(crate) fn open_device(
     let want_ch = want_ch.max(2);
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let (config, format) = match pick_output_config(&configs, &rates, want_ch) {
+    let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
         Some((mut c, buffers, format)) => {
             c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
-            (c, format)
+            (c, format, devices::buffer_range(&buffers))
         }
         None => {
             let d = device.default_output_config().map_err(|e| e.to_string())?;
@@ -143,10 +155,10 @@ pub(crate) fn open_device(
             };
             let mut stream_config = c.config();
             stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
-            (stream_config, c.sample_format())
+            (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name))
+    Ok((device, config, format, name, range))
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

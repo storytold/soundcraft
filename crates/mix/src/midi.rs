@@ -31,8 +31,8 @@ pub enum ClipEvent {
 }
 
 /// Walk the events of `t`'s unmuted MIDI clips that touch the clip-time window `[from, to)`:
-/// every note whose start or end falls inside it (one [`ClipEvent::Note`] each, carrying both
-/// positions) and every controller inside it. The instrument plug-in path and the external MIDI
+/// every note whose start or end falls inside it or that is sounding at `from` (one
+/// [`ClipEvent::Note`] each, carrying both positions) and every controller inside it. The instrument plug-in path and the external MIDI
 /// output both read clips through this, so they play the same notes. Does not allocate.
 pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: impl FnMut(ClipEvent)) {
     let sr = s.sample_rate;
@@ -41,7 +41,9 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             continue;
         }
         let ClipContent::Midi { sequence } = &clip.content else { continue };
-        if !clip.range().overlaps(&Range { start: from, end: to }) {
+        // A note-off clamped to the clip end falls on the first sample after the
+        // clip, so a window starting exactly there still releases its notes.
+        if !clip.range().overlaps(&Range { start: from, end: to }) && clip.end() != from {
             continue;
         }
         let base = s.tempo.samples_to_ticks(clip.start, sr);
@@ -76,7 +78,9 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             if on >= clip.end() {
                 continue;
             }
-            if (on >= from && on < to) || (off >= from && off < to) {
+            // A note sounding at `from` is reported too, so a player that starts there can
+            // strike it (the instrument's chase after a start or seek).
+            if (on >= from && on < to) || (off >= from && off < to) || (on < from && off > from) {
                 f(ClipEvent::Note { on, off, pitch: n.pitch, velocity: n.velocity });
             }
         }
@@ -94,20 +98,34 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
     }
 }
 
-/// Send note on/offs and controllers for MIDI clips overlapping the block.
+/// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
+/// first block after a start or seek), notes already sounding at `pos` are struck at the block
+/// start too, so a chord that began before a seek is heard rather than skipped until the next one.
 ///
 /// `live` holds the notes played live on the same instrument. Instruments end notes by pitch, so
 /// a clip note-off is not sent while a live key holds that pitch: the key's own release ends it.
 /// A note-off held back that way is told to `live`: when the key goes up earlier in the same
 /// block, the note still lasts until the clip's note-off.
-pub(crate) fn schedule_notes(s: &Session, t: &Track, pos: Samples, frames: usize, inst: &mut PluginSlot, held: &mut Vec<u8>, live: &mut LiveNotes) {
+// The block, the instrument, its held and live notes, and whether this block chases: one call per
+// block from `render_instrument`, so a struct would only repack these.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_notes(
+    s: &Session,
+    t: &Track,
+    pos: Samples,
+    frames: usize,
+    inst: &mut PluginSlot,
+    held: &mut Vec<u8>,
+    live: &mut LiveNotes,
+    chase: bool,
+) {
     // MIDI Track Offsets: the track's notes sound `offset` samples later (earlier if negative), so
     // the block looks that far back into the clips.
     let pos = pos.saturating_sub(midi_offset(s, t));
     let end = pos.saturating_add(frames as i64);
     clip_events(s, t, pos, end, |event| match event {
         ClipEvent::Note { on, off, pitch, velocity } => {
-            if on >= pos && on < end {
+            if (on >= pos && on < end) || (chase && on < pos && off > pos) {
                 inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), pitch, velocity);
                 if !held.contains(&pitch) && held.len() < 128 {
                     held.push(pitch);
