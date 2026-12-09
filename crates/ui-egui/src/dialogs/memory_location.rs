@@ -1,0 +1,245 @@
+//! The memory-location dialog: a new marker's fields before it is added, or an existing one's to edit.
+
+use crate::theme::{Tokens, mono};
+use egui::{Color32, Id, Sense, Stroke, StrokeKind, TextEdit, Ui, vec2};
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_model::{MarkerId, MarkerKind, Session};
+use soundcraft_time::{Samples, TimeFormat};
+
+/// Colours offered for a memory location, each with the name its swatch is announced by.
+pub const SWATCHES: [(&str, [u8; 3]); 8] = [
+    ("Red", [214, 64, 58]),
+    ("Orange", [232, 135, 40]),
+    ("Yellow", [222, 196, 52]),
+    ("Green", [72, 176, 84]),
+    ("Teal", [40, 166, 160]),
+    ("Blue", [58, 116, 222]),
+    ("Purple", [138, 84, 206]),
+    ("Pink", [214, 90, 160]),
+];
+
+/// The dialog's values. `id` is None while the location does not exist yet: OK adds it.
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub id: Option<MarkerId>,
+    pub name: String,
+    pub number: u32,
+    pub kind: MarkerKind,
+    /// Start and end as typed in `format`, the main counter's.
+    pub start: String,
+    pub end: String,
+    pub format: TimeFormat,
+    pub color: Option<[u8; 3]>,
+    pub comments: String,
+    /// The marker ruler a new marker goes on.
+    pub ruler: u8,
+    /// The text each time field opened with and the exact position it stands for, which its text can round.
+    filled: [(String, Samples); 2],
+    /// Whether the Name field has taken the focus it starts with.
+    focused: bool,
+}
+
+impl Location {
+    fn with(s: &Session, id: Option<MarkerId>, name: String, number: u32, kind: MarkerKind, range: (Samples, Samples)) -> Location {
+        let format = s.edit.main_counter;
+        let (start, end) = (s.format_position(range.0, format), s.format_position(range.1, format));
+        Location {
+            id,
+            name,
+            number,
+            kind,
+            filled: [(start.clone(), range.0), (end.clone(), range.1)],
+            start,
+            end,
+            format,
+            color: None,
+            comments: String::new(),
+            ruler: 1,
+            focused: false,
+        }
+    }
+
+    /// A new location of `kind` at `at` on `ruler`, or where `markers.add` would put it: the edit
+    /// selection for a selection, else the playhead while playing or the selection start.
+    pub fn new(e: &Engine, kind: MarkerKind, at: Option<Samples>, ruler: u8) -> Location {
+        let s = e.session();
+        let sel = s.edit.selection;
+        let range = match at {
+            Some(a) => (a, a),
+            None if kind == MarkerKind::Selection => (sel.start, sel.end),
+            None if e.transport.playing => (e.transport.position, e.transport.position),
+            None => (sel.start, sel.start),
+        };
+        let number = s.markers.iter().map(|m| m.number).max().unwrap_or(0).saturating_add(1);
+        let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
+        d.ruler = ruler.clamp(1, 5);
+        d
+    }
+
+    /// The existing location `id`'s values; None when it is gone.
+    pub fn edit(s: &Session, id: MarkerId) -> Option<Location> {
+        let m = s.marker(id)?;
+        let mut d = Location::with(s, Some(id), m.name.clone(), m.number, m.kind, (m.start, m.end));
+        d.color = m.color;
+        d.comments = m.comments.clone();
+        d.ruler = m.ruler;
+        Some(d)
+    }
+
+    /// The position typed in field `i` (0 start, 1 end); the exact one it opened with while unchanged.
+    fn position(&self, s: &Session, i: usize) -> Option<Samples> {
+        let text = if i == 0 { &self.start } else { &self.end };
+        if *text == self.filled[i].0 {
+            return Some(self.filled[i].1);
+        }
+        s.parse_position(text, self.format).ok().filter(|v| *v >= 0)
+    }
+
+    /// Why OK can't be pressed yet, if it can't.
+    fn problem(&self, s: &Session) -> Option<&'static str> {
+        if s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
+            return Some("Another memory location already has this number.");
+        }
+        let Some(start) = self.position(s, 0) else { return Some("The start is not a position.") };
+        if self.kind == MarkerKind::Selection {
+            match self.position(s, 1) {
+                None => return Some("The end is not a position."),
+                Some(end) if end < start => return Some("The end is before the start."),
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
+    /// The command OK runs: `markers.add` with every field for a new location, so it is one undo
+    /// step, or `markers.edit` for an existing one.
+    pub fn command(&self, s: &Session) -> Option<(String, Value)> {
+        if self.problem(s).is_some() {
+            return None;
+        }
+        let start = self.position(s, 0)?;
+        let kind = match self.kind {
+            MarkerKind::Marker => "marker",
+            MarkerKind::Selection => "selection",
+            MarkerKind::None => "none",
+        };
+        let mut p = json!({"kind": kind, "start": start, "comments": self.comments, "color": self.color});
+        p["end"] = json!(if self.kind == MarkerKind::Selection { self.position(s, 1)? } else { start });
+        Some(match self.id {
+            None => {
+                p["name"] = json!(self.name);
+                p["number"] = json!(self.number);
+                p["ruler"] = json!(self.ruler);
+                ("markers.add".into(), p)
+            }
+            Some(id) => {
+                p["id"] = json!(id.0);
+                p["rename"] = json!(self.name);
+                p["renumber"] = json!(self.number);
+                ("markers.edit".into(), p)
+            }
+        })
+    }
+}
+
+/// Draws the dialog's fields and its Cancel/OK row; the command to run once OK (or Enter) is pressed.
+pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(String, Value)> {
+    let comments_id = Id::unique("memory_location_comments");
+    // Enter in Comments starts a new line, so it does not press OK.
+    let enter = enter && !ui.memory(|m| m.has_focus(comments_id));
+    egui::Grid::new("memory_location").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+        let label = ui.label(crate::localization::text("Name"));
+        let mut name = TextEdit::singleline(&mut d.name).desired_width(240.0).show(ui);
+        name.response.response = name.response.response.labelled_by(label.id);
+        if !std::mem::replace(&mut d.focused, true) {
+            name.response.response.request_focus();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(d.name.chars().count()));
+            name.state.cursor.set_char_range(Some(all));
+            name.state.store(ui.ctx(), name.response.response.id);
+        }
+        ui.end_row();
+
+        let label = ui.label(crate::localization::text("Number"));
+        ui.add(egui::DragValue::new(&mut d.number).range(1..=u32::MAX)).labelled_by(label.id);
+        ui.end_row();
+
+        ui.label(crate::localization::text("Type"));
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut d.kind, MarkerKind::Marker, crate::localization::text("Marker"));
+            ui.radio_value(&mut d.kind, MarkerKind::Selection, crate::localization::text("Selection"));
+            ui.radio_value(&mut d.kind, MarkerKind::None, crate::localization::text("None"));
+        });
+        ui.end_row();
+
+        let label = ui.label(crate::localization::text("Start"));
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut d.start).font(mono(13.0)).desired_width(150.0)).labelled_by(label.id);
+            ui.label(crate::localization::text(d.format.label()));
+        });
+        ui.end_row();
+
+        if d.kind == MarkerKind::Selection {
+            let label = ui.label(crate::localization::text("End"));
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut d.end).font(mono(13.0)).desired_width(150.0)).labelled_by(label.id);
+                ui.label(crate::localization::text(d.format.label()));
+            });
+            ui.end_row();
+        }
+
+        ui.label(crate::localization::text("Color"));
+        ui.horizontal(|ui| colour_row(ui, &mut d.color));
+        ui.end_row();
+
+        let label = ui.label(crate::localization::text("Comments"));
+        ui.add(TextEdit::multiline(&mut d.comments).id(comments_id).desired_rows(3).desired_width(240.0)).labelled_by(label.id);
+        ui.end_row();
+    });
+    let problem = d.problem(s);
+    if let Some(p) = problem {
+        ui.label(egui::RichText::new(crate::localization::text(p)).small().color(Tokens::current().text_dim));
+    }
+    if super::buttons_enabled(ui, "OK", enter, problem.is_none()) { d.command(s) } else { None }
+}
+
+/// "No color" and one swatch per colour; the chosen one is outlined and ticked, so the choice does not rest on colour.
+fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>) {
+    if ui.selectable_label(color.is_none(), crate::localization::text("No color")).clicked() {
+        *color = None;
+    }
+    let mut offered: Vec<(&str, [u8; 3])> = SWATCHES.to_vec();
+    // A color set elsewhere stays offered, so the dialog can keep it.
+    if let Some(c) = *color
+        && !SWATCHES.iter().any(|s| s.1 == c)
+    {
+        offered.push(("Current color", c));
+    }
+    for (name, rgb) in offered {
+        if swatch(ui, name, rgb, *color == Some(rgb)).clicked() {
+            *color = Some(rgb);
+        }
+    }
+}
+
+fn swatch(ui: &mut Ui, name: &str, rgb: [u8; 3], on: bool) -> egui::Response {
+    let t = Tokens::current();
+    let name = crate::localization::text(name);
+    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), on, name));
+    let p = ui.painter();
+    p.rect_filled(r.shrink(2.0), 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    if on {
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
+        // A tick in black or white, whichever stands out from the swatch.
+        let light = u32::from(rgb[0]) * 299 + u32::from(rgb[1]) * 587 + u32::from(rgb[2]) * 114 > 140_000;
+        let ink = if light { Color32::BLACK } else { Color32::WHITE };
+        let c = r.center();
+        p.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], Stroke::new(2.0, ink));
+        p.line_segment([c + vec2(-1.0, 3.0), c + vec2(4.0, -3.0)], Stroke::new(2.0, ink));
+    }
+    if resp.has_focus() {
+        p.rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    resp.on_hover_text(name)
+}
