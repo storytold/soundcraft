@@ -127,9 +127,14 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
                 ui.ctx().request_repaint();
             }
-            for level in 0..levels {
-                for frame in folder_frames(&ids, &chains, &columns, level) {
-                    folder_frame(app, ui, &frame);
+            if levels > 0 {
+                // Looked up once a redraw, not per frame and member: a session can have hundreds of tracks.
+                let session = app.engine.session();
+                let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
+                for level in 0..levels {
+                    for frame in folder_frames(&ids, &chains, &columns, level) {
+                        folder_frame(ui, &tracks, &frame);
+                    }
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
@@ -177,19 +182,24 @@ fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], lev
 
 /// A folder's frame in its colour, round its members' strips and inside their margin. It is decoration; its node names the folder and the members it holds, and each
 /// member strip's name says its folder, so colour isn't the only sign of who belongs.
-fn folder_frame(app: &SoundApp, ui: &mut Ui, frame: &FolderFrame) {
-    let session = app.engine.session();
-    let Some(folder) = session.track(frame.folder) else { return };
+fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>, frame: &FolderFrame) {
+    let Some(folder) = tracks.get(&frame.folder) else { return };
+    // A frame scrolled out of view is neither painted nor named.
+    if !ui.is_rect_visible(frame.rect) {
+        return;
+    }
     let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
     ui.painter().rect_stroke(frame.rect, CornerRadius::same(3), stroke, StrokeKind::Middle);
-    let names: Vec<&str> = frame.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
-    let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
     // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
     // control's pointer area.
     let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
     let first = frame.members.first().map_or(0, |m| m.0);
     let resp = ui.interact(edge, ui.scope_id().with(("folder_frame", frame.folder.0, frame.level, first)), Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
+    // The name is built only when egui asks for it: while assistive technology is listening.
+    resp.widget_info(|| {
+        let names: Vec<&str> = frame.members.iter().filter_map(|m| tracks.get(m)).map(|m| m.name.as_str()).collect();
+        egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localized_format!("{} folder: {}", folder.name, names.join(", ")))
+    });
 }
 
 /// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
