@@ -80,7 +80,7 @@ pub(super) const OPEN_PENDING: &str = "ui.open_pending_session";
 /// has changes. The read finishes later than the pick, so the question is asked only now.
 pub fn open_session_bytes(app: &mut SoundApp, name: String, bytes: Vec<u8>) {
     if app.services.file_providers.busy() {
-        app.ui.status = "Finish or cancel the pending provider operation first".into();
+        app.ui.status = app.ui.language.text("Finish or cancel the pending provider operation first").into();
         return;
     }
     if crate::bounce::refuses_session_switch(app) {

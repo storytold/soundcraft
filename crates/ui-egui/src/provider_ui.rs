@@ -1,5 +1,6 @@
 //! UI integration for the optional external file capability.
 use crate::SoundApp;
+use crate::localization::text;
 use serde_json::{Value, json};
 
 pub fn document_id(app: &SoundApp) -> u64 {
@@ -10,12 +11,14 @@ pub fn choose(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
     let doc = document_id(app);
     if !host.enabled() {
         if matches!(id, "session.save" | "session.save_as") && (host.bound(doc) || host.pending_for(doc)) {
-            return Some(Err("Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download".into()));
+            return Some(Err(
+                text("Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download").into()
+            ));
         }
         return None;
     }
     if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit") && host.busy() {
-        return Some(Err("Finish or cancel the pending provider operation before replacing the project".into()));
+        return Some(Err(text("Finish or cancel the pending provider operation before replacing the project").into()));
     }
     if !matches!(id, "session.save" | "session.save_as") {
         return None;
@@ -45,7 +48,8 @@ pub(crate) fn close_capture_identity(app: &SoundApp) -> Option<(&str, u64, Optio
 pub(crate) fn save_before_replacing(app: &mut SoundApp, next: &(String, Value)) -> Option<Result<Value, String>> {
     let result = choose(app, "session.save")?;
     Some(result.and_then(|value| {
-        let request = value["requestId"].as_str().ok_or("Finish the pending provider save before starting another close operation")?.to_owned();
+        let request =
+            value["requestId"].as_str().ok_or_else(|| text("Finish the pending provider save before starting another close operation"))?.to_owned();
         app.dialogs.provider_after_save = Some(AfterSave { doc: document_id(app), request, captured_revision: None, next: next.clone() });
         Ok(value)
     }))
@@ -79,7 +83,7 @@ pub fn apply_result(
         app.engine.path = None;
         durable = true;
     } else if status == "failed" {
-        app.ui.status = "Provider delivery/save failed. Your project and changes are still open.".into();
+        app.ui.status = app.ui.language.text("Provider delivery/save failed. Your project and changes are still open.").into();
     }
     finish_close_capture(app, capture, durable, ctx);
 }

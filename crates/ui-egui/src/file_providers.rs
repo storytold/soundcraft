@@ -591,9 +591,9 @@ impl Host {
             };
             (identity.label.clone(), s.resources.clone())
         };
-        ui.heading(format!("Recent — {label}"));
+        ui.heading(crate::localized_format!("Recent — {label}", label = label));
         if resources.is_empty() {
-            ui.weak("No recent provider files.");
+            ui.weak(crate::localization::text("No recent provider files."));
         }
         for resource in resources {
             if ui.button(&resource.name).on_hover_text(&resource.updated_at).clicked()
@@ -603,7 +603,7 @@ impl Host {
             }
         }
         ui.separator();
-        ui.weak("Recent on this device");
+        ui.weak(crate::localization::text("Recent on this device"));
     }
 }
 

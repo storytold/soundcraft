@@ -8,7 +8,7 @@ impl SoundApp {
         // Menus and keyboard shortcuts select the interactive provider destination separately.
         if self.services.file_providers.busy() && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit") {
             let error = "Finish or cancel the pending provider operation before replacing the session";
-            self.ui.status = error.into();
+            self.ui.status = crate::localization::text(error).into();
             return Err(error.into());
         }
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {

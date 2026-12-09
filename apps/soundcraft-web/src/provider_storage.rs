@@ -74,7 +74,7 @@ impl Runtime {
                         ),
                         Err(error) => {
                             host.opened(&request, None, &error);
-                            app.ui.status = error;
+                            app.ui.status = app.ui.language.text(&error).into();
                         }
                     }
                 }

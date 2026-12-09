@@ -174,6 +174,28 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No parameters." => "Nenhum parâmetro.",
         "No Recent Sessions" => "Nenhuma sessão recente",
+        "Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download" => {
+            "Reative o provedor antes de salvar este projeto vinculado ou pendente. Use Salvar uma cópia para baixar no dispositivo"
+        }
+        "Finish or cancel the pending provider operation before replacing the session" => {
+            "Conclua ou cancele a operação pendente do provedor antes de substituir a sessão"
+        }
+        "Finish or cancel the pending provider operation first" => "Conclua ou cancele a operação pendente do provedor primeiro",
+        "Finish or cancel the pending provider operation before replacing the project" => {
+            "Conclua ou cancele a operação pendente do provedor antes de substituir o projeto"
+        }
+        "Finish the pending provider save before starting another close operation" => {
+            "Conclua o salvamento pendente no provedor antes de tentar fechar novamente"
+        }
+        "Provider delivery/save failed. Your project and changes are still open." => {
+            "Falha ao enviar ou salvar pelo provedor. Seu projeto continua aberto e suas alterações foram mantidas."
+        }
+        "Save changes and finish pending work before opening a provider session" => {
+            "Salve as alterações e conclua as operações pendentes antes de abrir uma sessão do provedor"
+        }
+        "Recent — {label}" => "Recentes — {label}",
+        "No recent provider files." => "Nenhum arquivo recente do provedor.",
+        "Recent on this device" => "Recentes neste dispositivo",
         "Non-destructive, applied at playback to the selected MIDI tracks." => {
             "Não destrutivo; aplicado durante a reprodução às faixas MIDI selecionadas."
         }
