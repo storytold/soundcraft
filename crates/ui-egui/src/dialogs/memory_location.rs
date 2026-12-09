@@ -19,6 +19,9 @@ pub const SWATCHES: [(&str, [u8; 3]); 8] = [
     ("Pink", [214, 90, 160]),
 ];
 
+/// The marker rulers' names, for rulers 1 to 5.
+const RULER_NAMES: [&str; 5] = ["Markers", "Markers 2", "Markers 3", "Markers 4", "Markers 5"];
+
 /// The dialog's values. `id` is None while the location does not exist yet: OK adds it.
 #[derive(Debug, Clone)]
 pub struct Location {
@@ -32,8 +35,14 @@ pub struct Location {
     pub format: TimeFormat,
     pub color: Option<[u8; 3]>,
     pub comments: String,
-    /// The marker ruler a new marker goes on.
+    /// The marker ruler the location is on.
     pub ruler: u8,
+    /// The marker rulers to choose from: those shown, and the location's own.
+    rulers: Vec<u8>,
+    /// The timeline selection when the dialog opened, if not empty: the range a switch to Selection takes.
+    selection: Option<(Samples, Samples)>,
+    /// The colour the location had when the dialog opened, offered for the whole edit.
+    original_color: Option<[u8; 3]>,
     /// The text each time field opened with and the exact position it stands for, which its text can round.
     filled: [(String, Samples); 2],
     /// Whether the Name field has taken the focus it starts with.
@@ -56,7 +65,32 @@ impl Location {
             color: None,
             comments: String::new(),
             ruler: 1,
+            rulers: Vec::new(),
+            selection: Some((s.edit.selection.start, s.edit.selection.end)).filter(|(a, b)| b > a && *a >= 0),
+            original_color: None,
             focused: false,
+        }
+    }
+
+    /// Lists the marker rulers shown in the Edit window, and `self.ruler` even when hidden.
+    fn with_rulers(mut self, s: &Session) -> Location {
+        let shown = |lane: u8| {
+            let id = if lane == 1 { "markers".to_string() } else { format!("markers{lane}") };
+            s.edit.rulers.contains(&id)
+        };
+        self.rulers = (1..=5).filter(|l| shown(*l) || *l == self.ruler).collect();
+        self
+    }
+
+    /// Takes the timeline selection's range when Type becomes Selection, if neither position was typed in.
+    fn take_selection(&mut self, s: &Session) {
+        let untouched = self.start == self.filled[0].0 && self.end == self.filled[1].0;
+        if let Some((a, b)) = self.selection
+            && untouched
+        {
+            let (start, end) = (s.format_position(a, self.format), s.format_position(b, self.format));
+            self.filled = [(start.clone(), a), (end.clone(), b)];
+            (self.start, self.end) = (start, end);
         }
     }
 
@@ -71,10 +105,10 @@ impl Location {
             None if e.transport.playing => (e.transport.position, e.transport.position),
             None => (sel.start, sel.start),
         };
-        let number = s.markers.iter().map(|m| m.number).max().unwrap_or(0).saturating_add(1);
+        let number = free_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
         d.ruler = ruler.clamp(1, 5);
-        d
+        d.with_rulers(s)
     }
 
     /// The existing location `id`'s values; None when it is gone.
@@ -82,9 +116,10 @@ impl Location {
         let m = s.marker(id)?;
         let mut d = Location::with(s, Some(id), m.name.clone(), m.number, m.kind, (m.start, m.end));
         d.color = m.color;
+        d.original_color = m.color;
         d.comments = m.comments.clone();
-        d.ruler = m.ruler;
-        Some(d)
+        d.ruler = m.ruler.clamp(1, 5);
+        Some(d.with_rulers(s))
     }
 
     /// The position typed in field `i` (0 start, 1 end); the exact one it opened with while unchanged.
@@ -124,13 +159,12 @@ impl Location {
             MarkerKind::Selection => "selection",
             MarkerKind::None => "none",
         };
-        let mut p = json!({"kind": kind, "start": start, "comments": self.comments, "color": self.color});
+        let mut p = json!({"kind": kind, "start": start, "comments": self.comments, "color": self.color, "ruler": self.ruler});
         p["end"] = json!(if self.kind == MarkerKind::Selection { self.position(s, 1)? } else { start });
         Some(match self.id {
             None => {
                 p["name"] = json!(self.name);
                 p["number"] = json!(self.number);
-                p["ruler"] = json!(self.ruler);
                 ("markers.add".into(), p)
             }
             Some(id) => {
@@ -143,6 +177,14 @@ impl Location {
     }
 }
 
+/// The number a new location starts with: one past the highest, or the lowest free one when that is taken.
+fn free_number(s: &Session) -> u32 {
+    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
+    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
+    // A session cannot hold u32::MAX locations, so a free number exists.
+    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
+}
+
 /// Draws the dialog's fields and its Cancel/OK row; the command to run once OK (or Enter) is pressed.
 pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(String, Value)> {
     let comments_id = Id::unique("memory_location_comments");
@@ -152,7 +194,10 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
         let label = ui.label(crate::localization::text("Name"));
         let mut name = TextEdit::singleline(&mut d.name).desired_width(240.0).show(ui);
         name.response.response = name.response.response.labelled_by(label.id);
-        if !std::mem::replace(&mut d.focused, true) {
+        // Name takes the focus in the first pass without an Enter: a single-line field gives the focus up on Enter, and
+        // the add-marker key that opened the dialog is still in its first pass's input.
+        if !d.focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            d.focused = true;
             name.response.response.request_focus();
             let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(d.name.chars().count()));
             name.state.cursor.set_char_range(Some(all));
@@ -165,12 +210,16 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
         ui.end_row();
 
         ui.label(crate::localization::text("Type"));
+        let was = d.kind;
         ui.horizontal(|ui| {
             ui.radio_value(&mut d.kind, MarkerKind::Marker, crate::localization::text("Marker"));
             ui.radio_value(&mut d.kind, MarkerKind::Selection, crate::localization::text("Selection"));
             ui.radio_value(&mut d.kind, MarkerKind::None, crate::localization::text("None"));
         });
         ui.end_row();
+        if was != MarkerKind::Selection && d.kind == MarkerKind::Selection {
+            d.take_selection(s);
+        }
 
         let label = ui.label(crate::localization::text("Start"));
         ui.horizontal(|ui| {
@@ -188,8 +237,24 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
             ui.end_row();
         }
 
+        // The ruler choice shows only when there is more than one ruler to put the location on.
+        if d.rulers.len() > 1 {
+            let label = ui.label(crate::localization::text("Ruler"));
+            let name = |lane: u8| crate::localization::text(RULER_NAMES[usize::from(lane.clamp(1, 5) - 1)]);
+            egui::ComboBox::from_id_salt("memory_location_ruler")
+                .selected_text(name(d.ruler))
+                .show_ui(ui, |ui| {
+                    for lane in d.rulers.clone() {
+                        ui.selectable_value(&mut d.ruler, lane, name(lane));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.end_row();
+        }
+
         ui.label(crate::localization::text("Color"));
-        ui.horizontal(|ui| colour_row(ui, &mut d.color));
+        ui.horizontal(|ui| colour_row(ui, &mut d.color, d.original_color));
         ui.end_row();
 
         let label = ui.label(crate::localization::text("Comments"));
@@ -204,21 +269,32 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
 }
 
 /// "No color" and one swatch per colour; the chosen one is outlined and ticked, so the choice does not rest on colour.
-fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>) {
-    if ui.selectable_label(color.is_none(), crate::localization::text("No color")).clicked() {
+/// The name of the focused colour, else the chosen one, shows as text after the row.
+fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>, original: Option<[u8; 3]>) {
+    let none = ui.selectable_label(color.is_none(), crate::localization::text("No color"));
+    if none.clicked() {
         *color = None;
     }
     let mut offered: Vec<(&str, [u8; 3])> = SWATCHES.to_vec();
-    // A color set elsewhere stays offered, so the dialog can keep it.
-    if let Some(c) = *color
+    // A colour set elsewhere stays offered for the whole edit, so picking another can be undone here.
+    if let Some(c) = original
         && !SWATCHES.iter().any(|s| s.1 == c)
     {
-        offered.push(("Current color", c));
+        offered.push(("Original color", c));
     }
-    for (name, rgb) in offered {
-        if swatch(ui, name, rgb, *color == Some(rgb)).clicked() {
-            *color = Some(rgb);
+    let mut focused = none.has_focus().then_some("No color");
+    for (name, rgb) in &offered {
+        let resp = swatch(ui, name, *rgb, *color == Some(*rgb));
+        if resp.clicked() {
+            *color = Some(*rgb);
         }
+        if resp.has_focus() {
+            focused = Some(*name);
+        }
+    }
+    let chosen = color.map_or(Some("No color"), |c| offered.iter().find(|o| o.1 == c).map(|o| o.0));
+    if let Some(name) = focused.or(chosen) {
+        ui.label(crate::localization::text(name));
     }
 }
 

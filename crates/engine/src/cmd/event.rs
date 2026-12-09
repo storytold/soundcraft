@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Memory Location",
             [],
             None,
-            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, color?: [r,g,b] | null}",
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null}",
             always,
             edit_marker
         ),
@@ -411,10 +411,15 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(b) = end {
         m.end = b.max(0);
     }
-    if matches!(kind, Some(k) if k != MarkerKind::Selection) {
-        // Made a marker or a view-only location: it becomes a point.
+    if let Some(r) = p.get("ruler") {
+        m.ruler = r.as_u64().filter(|r| (1..=5).contains(r)).ok_or_else(|| bad(cmd, "`ruler` must be 1..=5"))? as u8;
+    }
+    // Only an edit of the position or kind reshapes the location, so a rename keeps it as it was.
+    let placed = at.is_some() || start.is_some() || end.is_some() || kind.is_some();
+    if placed && m.kind != MarkerKind::Selection {
+        // A marker or a view-only location is a point.
         m.end = m.start;
-    } else if end.is_none() {
+    } else if placed && end.is_none() {
         // A start moved past the old end, with no new end, takes the end along.
         m.end = m.end.max(m.start);
     }
@@ -739,6 +744,34 @@ mod tests {
         let m = marker(&e, &r);
         assert_eq!(m.kind, soundcraft_model::MarkerKind::Marker);
         assert_eq!(m.end, m.start, "a marker is a point");
+    }
+
+    /// Moving a point marker or a view-only location without naming its kind keeps it a point.
+    #[test]
+    fn markers_edit_keeps_points_as_points_without_kind() {
+        let mut e = crate::Engine::default();
+        for kind in ["marker", "none"] {
+            let r = e.execute("markers.add", &json!({"name": kind, "kind": kind, "at": 1000})).unwrap();
+            e.execute("markers.edit", &json!({"id": r["id"], "start": 500})).unwrap();
+            let m = marker(&e, &r);
+            assert_eq!((m.start, m.end), (500, 500), "{kind} moved back stays a point");
+            e.execute("markers.edit", &json!({"id": r["id"], "end": 4000})).unwrap();
+            let m = marker(&e, &r);
+            assert_eq!(m.end, m.start, "{kind} given an end stays a point");
+        }
+    }
+
+    /// `markers.edit` moves a location to another marker ruler; one outside 1..=5 is refused.
+    #[test]
+    fn markers_edit_moves_to_another_ruler() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "A", "at": 1000})).unwrap();
+        e.execute("markers.edit", &json!({"id": r["id"], "ruler": 3})).unwrap();
+        assert_eq!(marker(&e, &r).ruler, 3);
+        for bad in [json!(0), json!(6), json!("2")] {
+            assert!(e.execute("markers.edit", &json!({"id": r["id"], "ruler": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(marker(&e, &r).ruler, 3);
     }
 
     /// `markers.edit` renumbers with `renumber`, keeping its own number allowed and another's refused.
