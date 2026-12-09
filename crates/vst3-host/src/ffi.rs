@@ -52,6 +52,8 @@ pub(crate) use module::{Bundle, exit_modules, hex};
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
+#[cfg(windows)]
+pub(crate) use window::hide_thread_windows;
 
 /// Most classes one factory may report (hostile-input cap).
 const MAX_CLASSES: i32 = 1024;

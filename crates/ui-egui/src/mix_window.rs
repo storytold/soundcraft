@@ -15,6 +15,7 @@ mod output;
 mod plugin_menu;
 mod routing;
 mod sends;
+mod slot_copy;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
@@ -68,11 +69,19 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     // Taken for this frame only: a strip that isn't drawn (hidden track) must not scroll the Mix
     // whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
-    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+    // The strips are as tall as the window, or taller when the sections turned on (inserts, sends,
+    // I/O ...) need more room than that: then the area also scrolls down, instead of cutting off
+    // the fader and name plate. The height the sections need is known only after they are drawn,
+    // so it is the one measured on the previous frame.
+    let view_h = ui.available_height();
+    let needed = ui.data(|d| d.get_temp::<f32>(needed_height_id())).unwrap_or(0.0);
+    let strip_h = strip_height(view_h, needed);
+    let area = if scrolls_down(view_h, needed) { egui::ScrollArea::both() } else { egui::ScrollArea::horizontal() };
+    area.id_salt("mix_strips").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
             for id in ids {
-                strip(app, ui, id, snap.as_ref(), scroll_to == Some(id));
+                strip(app, ui, id, strip_h, snap.as_ref(), scroll_to == Some(id));
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
@@ -164,6 +173,24 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
+/// The least height of a strip, and of its fader.
+const MIN_STRIP_H: f32 = 560.0;
+const MIN_FADER_H: f32 = 240.0;
+
+/// The height of a strip: the window's, unless the sections need more (or the least height does).
+fn strip_height(view_h: f32, needed: f32) -> f32 {
+    view_h.max(MIN_STRIP_H).max(needed)
+}
+
+/// Whether the strips are taller than the window, so the area has to scroll down.
+fn scrolls_down(view_h: f32, needed: f32) -> bool {
+    strip_height(view_h, needed) > view_h
+}
+
+/// Where the height the strips' sections need is kept between frames.
+fn needed_height_id() -> egui::Id {
+    egui::Id::unique("soundcraft-mix-strip-needed-height")
+}
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -186,13 +213,12 @@ impl StripCtx<'_> {
     }
 }
 
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapshot>, scroll_here: bool) {
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, h: f32, snap: Option<&MeterSnapshot>, scroll_here: bool) {
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = ui.available_height().max(560.0);
     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
@@ -222,6 +248,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
+    // What this strip needs from top to bottom: its sections, a fader of the least height and the footer.
+    let needed = y - r.min.y + MIN_FADER_H + STRIP_FOOT_H;
+    ui.data_mut(|d| d.insert_temp(needed_height_id(), needed));
     fader_and_meter(app, ui, &cx, y, snap);
     name_and_readout(app, ui, &cx);
 }
@@ -608,7 +637,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, s
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.
-    let fh = (r.max.y - STRIP_FOOT_H - y).max(120.0);
+    let fh = (r.max.y - STRIP_FOOT_H - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
@@ -778,5 +807,23 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+}
+
+#[cfg(test)]
+mod strip_height_tests {
+    use super::*;
+
+    /// A strip never gets shorter than the window, than its sections need, or than the least
+    /// height, and the area scrolls down exactly when the window is shorter than the strip.
+    #[test]
+    fn strips_grow_to_fit_their_sections_and_the_area_scrolls_when_the_window_is_shorter() {
+        for (view, needed) in [(900.0, 400.0), (700.0, 760.0), (300.0, 0.0), (1200.0, 1500.0)] {
+            let h = strip_height(view, needed);
+            assert!(h >= view && h >= needed && h >= MIN_STRIP_H, "{view} {needed} -> {h}");
+            assert_eq!(scrolls_down(view, needed), h > view);
+        }
+        assert!(!scrolls_down(900.0, 600.0), "a window with room for the sections does not scroll down");
+        assert!(scrolls_down(700.0, 760.0), "sections taller than the window scroll");
     }
 }

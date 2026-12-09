@@ -550,3 +550,78 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+fn two_tracks() -> (Engine, TrackId, TrackId) {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    s.edit.selected_tracks = vec![a];
+    (Engine::new(s), a, b)
+}
+
+fn insert_at(e: &Engine, t: TrackId, slot: usize) -> Option<Insert> {
+    e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot).cloned().flatten())
+}
+
+#[test]
+fn a_copied_insert_brings_its_settings_and_the_original_stays() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
+    let param = &info.params[0];
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": a.0, "slot": 0, "param": param.id, "value": param.max})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": a.0, "slot": 0, "value": true})).unwrap();
+    e.session_mut().track_mut(a).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&[7, 8, 9]);
+    let original = insert_at(&e, a, 0).unwrap();
+
+    let r = e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 2})).unwrap();
+    assert_eq!((r["track"].as_u64(), r["slot"].as_u64()), (Some(b.0), Some(2)));
+    let copy = insert_at(&e, b, 2).expect("the copy is in the target slot");
+    assert_eq!(copy.plugin, original.plugin);
+    assert_eq!(copy.params, original.params, "parameters come along");
+    assert_eq!(copy.bypass, original.bypass, "bypass comes along");
+    assert_eq!(copy.state_bytes(), original.state_bytes(), "a hosted plugin's stored state comes along");
+    assert!(insert_at(&e, a, 0).is_some(), "the original stays");
+    assert!(insert_at(&e, b, 0).is_none(), "nothing lands elsewhere");
+}
+
+#[test]
+fn a_copied_insert_replaces_the_one_in_the_slot_and_defaults_to_the_first_free_slot() {
+    let (mut e, a, b) = two_tracks();
+    let mut plugins = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument);
+    let (first, second) = (plugins.next().unwrap(), plugins.next().unwrap());
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": first.id})).unwrap();
+    e.execute("mix.insert", &json!({"track": b.0, "slot": 0, "plugin": second.id})).unwrap();
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 0})).unwrap();
+    assert_eq!(insert_at(&e, b, 0).unwrap().plugin, first.id, "the plugin that was there is replaced");
+    e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0})).unwrap();
+    assert!(insert_at(&e, b, 1).is_some(), "without `to` the copy takes the first free slot");
+}
+
+#[test]
+fn an_insert_cannot_be_copied_onto_itself_or_from_an_empty_slot() {
+    let (mut e, a, b) = two_tracks();
+    let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 3, "to_track": b.0})).is_err());
+    assert!(e.execute("mix.insert_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 40})).is_err());
+    assert!(insert_at(&e, b, 0).is_none(), "a refused copy changes nothing");
+}
+
+#[test]
+fn a_copied_send_brings_its_level_pan_and_mute() {
+    let (mut e, a, b) = two_tracks();
+    e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.execute("mix.send", &json!({"track": a.0, "slot": 0, "bus": "Verb", "level_db": -6.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_level", &json!({"track": a.0, "slot": 0, "pan": 0.5, "mute": true})).unwrap();
+    let sends = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.sends.clone();
+    let original = sends(&e, a)[0].clone().unwrap();
+
+    e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 3})).unwrap();
+    let copy = sends(&e, b)[3].clone().expect("the copy is in the target slot");
+    assert_eq!(copy.target, original.target, "same destination");
+    assert_eq!((copy.level_db, copy.pan, copy.mute, copy.pre_fader), (original.level_db, original.pan, original.mute, original.pre_fader));
+    assert!(sends(&e, a)[0].is_some(), "the original stays");
+    assert!(e.execute("mix.send_copy", &json!({"track": a.0, "from": 0, "to": 0})).is_err(), "not onto itself");
+}

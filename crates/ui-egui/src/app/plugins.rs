@@ -1,5 +1,17 @@
 use super::{SoundApp, TrackId, json, mix_window};
 
+/// The transport command for a Space press made in a plugin's editor window: the same ones Space
+/// runs in the main window (see `shortcuts`).
+pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> &'static str {
+    if key.command {
+        "transport.record"
+    } else if key.shift {
+        "transport.half_speed"
+    } else {
+        "transport.toggle"
+    }
+}
+
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
 /// gesture lasts while its editor reports a change every frame, and its state is read on the first
@@ -87,6 +99,14 @@ impl SoundApp {
         }
     }
 
+    /// Space typed in a plugin's editor window, which has the keyboard to itself, plays or stops
+    /// just as it does in this window.
+    pub(super) fn apply_editor_keys(&mut self) {
+        if let Some(key) = soundcraft_vst3_host::take_editor_transport_key() {
+            let _ = self.run(editor_key_command(key), json!({}));
+        }
+    }
+
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
     /// Hosted instruments keep their parameters in their own state, which the session takes
     /// instead, as it does for plugins that said their state changed: either way the session is
@@ -139,4 +159,24 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = t.name
     ))
+}
+
+#[cfg(test)]
+mod editor_key_tests {
+    use super::editor_key_command;
+    use crate::{Services, SoundApp};
+    use soundcraft_vst3_host::EditorTransportKey;
+
+    /// Space, Shift+Space and Ctrl+Space in an editor window each run their own transport command,
+    /// and every one of them is a command the app knows.
+    #[test]
+    fn each_editor_space_press_runs_its_own_registered_transport_command() {
+        let keys = [(false, false), (true, false), (false, true)].map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        for id in keys {
+            let result = app.run(id, serde_json::json!({}));
+            assert!(result.as_ref().is_ok_and(|_| true) || !format!("{result:?}").to_lowercase().contains("unknown"), "{id}: {result:?}");
+        }
+    }
 }

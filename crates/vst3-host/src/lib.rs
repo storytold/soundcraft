@@ -46,6 +46,8 @@
 pub mod scan;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod editor_keys;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,7 +82,7 @@ pub fn parse_id(id: &str) -> Option<[u8; 16]> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Vst3Descriptor {
     /// SoundCraft id: `vst3:<class_id>`.
     pub id: String,
@@ -127,6 +129,15 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn seed(list: Vec<Vst3Descriptor>) {
+        registry::seed(list)
+    }
+    pub fn scan_progress() -> Option<crate::ScanProgress> {
+        registry::scan_progress()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -145,6 +156,10 @@ mod api {
     pub fn shutdown() {
         ffi::exit_modules();
     }
+    pub fn hide_windows_for_exit() {
+        #[cfg(windows)]
+        ffi::hide_thread_windows();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -159,6 +174,13 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
+    }
+    pub fn seed(_list: Vec<Vst3Descriptor>) {}
+    pub fn scan_progress() -> Option<crate::ScanProgress> {
+        None
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        None
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -176,6 +198,7 @@ mod api {
         None
     }
     pub fn shutdown() {}
+    pub fn hide_windows_for_exit() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -185,9 +208,58 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
 }
 
-/// Forgets the cached scan (and remembered failures) and scans again.
+/// Forgets the cached scan (and remembered failures) and scans again. The scan runs without
+/// holding the registry lock, so [`scan`] and [`cached`] answer from the previous list meanwhile.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// How far a scan has got (see [`scan_progress`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// Bundles finished so far.
+    pub done: usize,
+    /// Bundles this scan will look at.
+    pub total: usize,
+    /// The bundle being loaded now (its file name without `.vst3`).
+    pub current: String,
+    /// Time since the scan started.
+    pub elapsed: std::time::Duration,
+}
+
+/// The scan in progress (by [`scan`] or [`rescan`], on any thread), or `None` when none is
+/// running. Never waits for the scan, so a UI can poll it every frame.
+pub fn scan_progress() -> Option<ScanProgress> {
+    api::scan_progress()
+}
+
+/// A Space press made while a plugin's editor window had the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTransportKey {
+    pub shift: bool,
+    /// Ctrl (Windows, Linux) or Cmd (macOS).
+    pub command: bool,
+}
+
+/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
+/// app maps it to the same transport command as Space in its own window. Only Windows editors
+/// report keys so far; elsewhere this is always `None`.
+pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
+    api::take_editor_transport_key()
+}
+
+/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
+/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
+/// responding" until the process ends. Call it on the thread that owns the windows.
+pub fn hide_windows_for_exit() {
+    api::hide_windows_for_exit()
+}
+
+/// Fills the scan cache from an earlier run's list, so [`scan`] answers at once instead of loading
+/// every plugin. Does nothing once a scan has happened. The list is not checked against the disk;
+/// call [`rescan`] to refresh it.
+pub fn seed(list: Vec<Vst3Descriptor>) {
+    api::seed(list)
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many

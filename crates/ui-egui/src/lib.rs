@@ -33,6 +33,7 @@ pub mod os_window;
 pub mod palette;
 pub mod panels;
 pub mod preferences;
+mod scan_overlay;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
