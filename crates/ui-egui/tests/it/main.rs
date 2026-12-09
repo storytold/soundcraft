@@ -25,6 +25,7 @@ mod header_meters;
 mod hide_floating;
 mod idle;
 mod import_browse;
+mod insert_bypass_gestures;
 mod key_families;
 mod long_menu_scroll;
 mod marker_rename;
