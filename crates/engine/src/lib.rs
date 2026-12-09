@@ -232,8 +232,17 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine::new(Session::default())
+        let mut s = Session::default();
+        new_session_view(&mut s);
+        Engine::new(s)
     }
+}
+
+/// View settings a new session starts with on top of the session format's defaults: Clip Gain
+/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
+/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+pub fn new_session_view(s: &mut Session) {
+    s.edit.set_flag("view.clip.gain_info", true);
 }
 
 impl Engine {
