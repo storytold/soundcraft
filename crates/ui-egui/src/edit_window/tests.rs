@@ -2976,6 +2976,36 @@ fn every_location_at_one_sample_is_reached_by_the_colour_under_the_press() {
 }
 
 #[test]
+fn a_press_on_the_band_beside_a_shared_pin_reaches_the_colour_painted_there() {
+    for (kind, colour) in [(soundcraft_model::MarkerKind::Selection, [20, 180, 180]), (soundcraft_model::MarkerKind::None, [180, 180, 20])] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+        let next = sample_at(h.state().engine.session(), tl, tl.min.x + 600.0);
+        let s = h.state_mut().engine.session_mut();
+        point_marker(s, "Verse", at, 1, [200, 40, 40]);
+        let other = s.add_marker("Other", kind, at, at + 2_000);
+        s.markers.iter_mut().find(|m| m.id == other).unwrap().color = Some(colour);
+        point_marker(s, "Chorus", next, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let row = marker_ruler(&h);
+        let x = x_of(h.state().engine.session(), tl, at);
+        // Past the pin's edge but within a press's reach of its start, only the band shows.
+        for y in [row.min.y + 4.0, row.max.y - 4.0] {
+            let p = pos2(x + 6.5, y);
+            let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the band shows beside the pin");
+            h.state_mut().dialogs.open = None;
+            h.run_steps(30);
+            double_click(&mut h, p);
+            let s = h.state().engine.session();
+            let reached = renaming(&h).and_then(|id| s.markers.iter().find(|m| m.id == id)).expect("a press beside the pin reaches its stop");
+            assert_eq!(reached.name, "Verse", "{kind:?} at y {y}: the press reaches the location whose colour is painted there");
+        }
+    }
+}
+
+#[test]
 fn a_name_under_a_stored_selection_keeps_its_contrast() {
     let mut h = harness(3);
     let tl = timeline(&h);

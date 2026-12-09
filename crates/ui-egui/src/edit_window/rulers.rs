@@ -222,8 +222,13 @@ fn stripe(top: f32, bottom: f32, k: usize, n: usize) -> (f32, f32) {
     (top + h * k as f32, top + h * (k + 1) as f32)
 }
 
+/// Half a pin's width: a pin spans this far either side of its marker's start.
+const PIN_HALF_W: f32 = 5.0;
+
 /// The location a press at `p` reaches on a marker ruler: on the stop whose start is nearest,
-/// within [`MARKER_REACH`] (a tie goes to the earlier one), the stripe under `p.y`.
+/// within [`MARKER_REACH`] (a tie goes to the earlier one), the stripe under `p.y`. On the pin
+/// every location at that start has a stripe; beside it, within reach, only the band's point
+/// markers do, so a press there picks among those.
 pub(super) fn marker_hit<'a>(
     stops: &[MarkerStop<'a>],
     x_at: impl Fn(Samples) -> f32,
@@ -231,25 +236,26 @@ pub(super) fn marker_hit<'a>(
     top: f32,
     bottom: f32,
 ) -> Option<&'a MemoryLocation> {
-    let stop = stops
+    let (d, stop) = stops
         .iter()
         .map(|stop| ((x_at(stop.markers[0].start) - p.x).abs(), stop))
         .filter(|(d, _)| *d < MARKER_REACH)
-        .min_by(|(a, _), (b, _)| a.total_cmp(b))?
-        .1;
-    let n = stop.markers.len();
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+    let points = stop.markers.iter().filter(|m| m.kind == MarkerKind::Marker).count();
+    let beside_pin = d > PIN_HALF_W && points > 0;
+    let n = if beside_pin { points } else { stop.markers.len() };
     let k = (((p.y - top) / (bottom - top).max(1.0)) * n as f32).floor().clamp(0.0, (n - 1) as f32) as usize;
-    Some(stop.markers[k])
+    if beside_pin { stop.markers.iter().copied().filter(|m| m.kind == MarkerKind::Marker).nth(k) } else { Some(stop.markers[k]) }
 }
 
 /// The pin at a marker's start.
 fn pin(x: f32, row: Rect) -> Vec<egui::Pos2> {
     vec![
-        pos2(x - 5.0, row.min.y + 2.0),
-        pos2(x + 5.0, row.min.y + 2.0),
-        pos2(x + 5.0, row.max.y - 6.0),
+        pos2(x - PIN_HALF_W, row.min.y + 2.0),
+        pos2(x + PIN_HALF_W, row.min.y + 2.0),
+        pos2(x + PIN_HALF_W, row.max.y - 6.0),
         pos2(x, row.max.y - 2.0),
-        pos2(x - 5.0, row.max.y - 6.0),
+        pos2(x - PIN_HALF_W, row.max.y - 6.0),
     ]
 }
 
