@@ -438,6 +438,45 @@ fn a_plugin_that_keeps_changing_does_not_hold_back_another_ones_state() {
 }
 
 #[test]
+fn a_failed_editor_read_keeps_only_the_unstored_slot_pending() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    assert!(editor_frame(&mut app, &[keys, lead], &[], &[], 0).is_empty());
+    let (edits, states) = super::editor_changes(
+        &mut app.editor_states,
+        Vec::new(),
+        Vec::new(),
+        |_| false,
+        |due| {
+            assert_eq!(due, &[(keys, slot), (lead, slot)]);
+            vec![(lead, slot, vec![7])]
+        },
+    );
+    app.store_editor_changes(edits, states);
+    assert_eq!(instrument_state(&app, lead), Some(vec![7]));
+    assert_eq!(app.editor_states, [(keys, slot)]);
+    assert_eq!(editor_frame(&mut app, &[], &[], &[], 9), [(keys, slot)]);
+    assert_eq!(instrument_state(&app, keys), Some(vec![9, 1]));
+    assert!(app.editor_states.is_empty());
+
+    assert!(editor_frame(&mut app, &[keys, lead], &[], &[], 10).is_empty());
+    app.engine.session_mut().track_mut(keys).unwrap().instrument = None;
+    let revision = app.engine.revision;
+    // A stale host result for an emptied slot must neither store nor keep that slot pending.
+    app.store_editor_changes(Vec::new(), vec![(keys, slot, vec![11])]);
+    assert_eq!(app.engine.revision, revision);
+    assert_eq!(app.editor_states, [(lead, slot)]);
+
+    let same_tracks = app.engine.session().clone();
+    app.engine.replace_session(same_tracks);
+    app.document_replaced();
+    assert!(app.engine.session().track(lead).is_some());
+    assert!(app.editor_states.is_empty(), "a replacement document cannot inherit a pending slot despite reusing the track id");
+}
+
+#[test]
 fn a_preset_changed_in_an_effect_editor_is_stored_once() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;

@@ -143,6 +143,8 @@ mod tests {
     use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Tool, TrackKind};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
+    #[cfg(not(target_os = "macos"))]
+    use std::{cell::Cell, rc::Rc};
 
     fn test_app() -> (egui::Context, SoundApp, ClipId, ClipId) {
         // In-memory synthetic tone, offset and scaled differently in two clips.
@@ -371,28 +373,47 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn instrument_editor_fixture(app: &mut SoundApp) -> (soundcraft_model::TrackId, std::rc::Rc<std::cell::Cell<Option<u8>>>) {
+    struct InstrumentEditorFixture {
+        track: soundcraft_model::TrackId,
+        live: Rc<Cell<Option<u8>>>,
+        reporting: Rc<Cell<bool>>,
+        idle_reads: Rc<Cell<usize>>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn instrument_editor_fixture(app: &mut SoundApp) -> InstrumentEditorFixture {
         let session = app.engine.session_mut();
         let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         session.track_mut(track).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
         app.engine.mark_clean();
         let slot = soundcraft_mix::INSTRUMENT_SLOT;
-        let live = std::rc::Rc::new(std::cell::Cell::new(Some(1)));
+        let live = Rc::new(Cell::new(Some(1)));
+        let reporting = Rc::new(Cell::new(true));
+        let idle_reads = Rc::new(Cell::new(0));
         let value = live.clone();
+        let reader = live.clone();
+        let active = reporting.clone();
+        let reads = idle_reads.clone();
         app.editor_poll_fixture = Some(Box::new(move |pending| {
+            let edits = active.get().then(|| (track, slot, "cutoff".into(), 1.0)).into_iter().collect();
             crate::app::editor_changes(
                 pending,
-                vec![(track, slot, "cutoff".into(), 1.0)],
+                edits,
                 Vec::new(),
                 |_| false,
-                |_| panic!("the fixture gesture has not ended"),
+                |due| {
+                    assert!(!active.get(), "the fixture gesture has not ended");
+                    assert_eq!(due, &[(track, slot)]);
+                    reads.set(reads.get() + 1);
+                    reader.get().into_iter().map(|value| (track, slot, vec![value])).collect()
+                },
             )
         }));
         app.pending_editor_capture_fixture = Some(Box::new(move |pending| {
             assert_eq!(pending, &[(track, slot)]);
             value.get().into_iter().map(|value| (track, slot, vec![value])).collect()
         }));
-        (track, live)
+        InstrumentEditorFixture { track, live, reporting, idle_reads }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -413,7 +434,7 @@ mod tests {
         let (ctx, mut app, _, _) = test_app();
         crate::framework::install_headless(&ctx);
         let root = scratch("quit-instrument");
-        let (track, live) = instrument_editor_fixture(&mut app);
+        let InstrumentEditorFixture { track, live, .. } = instrument_editor_fixture(&mut app);
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);
         submit(&ctx, &mut app, &root.join("export"));
@@ -461,7 +482,7 @@ mod tests {
             let (ctx, mut app, _, _) = test_app();
             crate::framework::install_headless(&ctx);
             let root = scratch(&format!("quit-unreadable-{previously_approved}"));
-            let (track, live) = instrument_editor_fixture(&mut app);
+            let InstrumentEditorFixture { track, live, .. } = instrument_editor_fixture(&mut app);
             app.store_plugin_states(vec![(track, soundcraft_mix::INSTRUMENT_SLOT, vec![1])]);
             app.engine.mark_clean();
             let (release, gate) = mpsc::channel();
@@ -497,6 +518,51 @@ mod tests {
             assert!(app.quit_requested, "the new explicit discard is honored");
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deferred_quit_retries_a_failed_idle_instrument_capture() {
+        let (ctx, mut app, _, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-idle-capture");
+        let InstrumentEditorFixture { track, live, reporting, idle_reads } = instrument_editor_fixture(&mut app);
+        app.store_plugin_states(vec![(track, soundcraft_mix::INSTRUMENT_SLOT, vec![1])]);
+        app.engine.mark_clean();
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &root.join("export"));
+        poll_active_editor(&ctx, &mut app);
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        assert!(app.dialogs.open.is_none());
+
+        live.set(None);
+        poll_active_editor(&ctx, &mut app);
+        reporting.set(false);
+        // The gesture stops reporting, so the ordinary idle poll tries and fails to read it.
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        frame(&ctx, &mut app, None);
+        assert_eq!(idle_reads.get(), 1);
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
+        assert!(!app.engine.is_dirty());
+
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, true);
+        let out = frame_with_close(&ctx, &mut app, None, true);
+        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        assert_eq!(app.editor_states, [(track, soundcraft_mix::INSTRUMENT_SLOT)]);
+        assert!(!app.quit_requested);
+
+        live.set(Some(9));
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        frame(&ctx, &mut app, None);
+        assert_eq!(idle_reads.get(), 2);
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
+        assert!(app.engine.is_dirty());
+        assert!(app.editor_states.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -547,7 +613,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let root = scratch("quit-unchanged");
         let dir = root.join("export");
-        let (track, _) = instrument_editor_fixture(&mut app);
+        let track = instrument_editor_fixture(&mut app).track;
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);

@@ -3,8 +3,8 @@ use super::{SoundApp, TrackId, json, mix_window};
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
 /// gesture lasts while its editor reports a change every frame, and its state is read on the first
-/// frame its editor reports none, or as soon as the editor is closed. A drag reads and stores the
-/// state once, not every frame, and a plugin that keeps changing doesn't hold back the others.
+/// frame its editor reports none, or as soon as the editor is closed. A slot stays pending until
+/// its state is stored. One plugin's ongoing gesture or failed read does not hold back the others.
 pub(crate) fn editor_states_due(
     pending: &mut Vec<(TrackId, usize)>,
     edits: &[soundcraft_playback::EditorEdit],
@@ -18,9 +18,7 @@ pub(crate) fn editor_states_due(
             pending.push(*k);
         }
     }
-    let (due, rest) = std::mem::take(pending).into_iter().partition(|&k| !reported.contains(&k) || closed(k));
-    *pending = rest;
-    due
+    pending.iter().copied().filter(|&k| !reported.contains(&k) || closed(k)).collect()
 }
 
 /// Collect one admitted editor poll. Both native hosting and the lifecycle test fixture use
@@ -72,11 +70,30 @@ impl SoundApp {
     /// Leave unreadable or unstorable slots pending so they still require a save decision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture_pending_editor_states(&mut self) {
+        self.prune_removed_editor_targets();
         if self.editor_states.is_empty() {
             return;
         }
-        for (track, slot, data) in self.read_pending_editor_states() {
-            if self.store_plugin_state(track, slot, &data) {
+        let states = self.read_pending_editor_states();
+        self.store_pending_editor_states(states);
+    }
+
+    fn prune_removed_editor_targets(&mut self) {
+        let session = self.engine.session();
+        self.editor_states.retain(|&(track, slot)| {
+            session.track(track).is_some_and(|track| {
+                if slot == soundcraft_mix::INSTRUMENT_SLOT {
+                    track.instrument.is_some()
+                } else {
+                    track.mixer.inserts.get(slot).is_some_and(Option::is_some)
+                }
+            })
+        });
+    }
+
+    fn store_pending_editor_states(&mut self, states: soundcraft_playback::PluginStates) {
+        for (track, slot, data) in states {
+            if self.editor_states.contains(&(track, slot)) && self.store_plugin_state(track, slot, &data) {
                 self.editor_states.retain(|&pending| pending != (track, slot));
             }
         }
@@ -125,6 +142,7 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        self.prune_removed_editor_targets();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             let (edits, states) = poll(&mut self.editor_states);
@@ -132,7 +150,6 @@ impl SoundApp {
             return;
         }
         let Some(p) = &self.player else {
-            self.editor_states.clear();
             return;
         };
         let (edits, states) = editor_changes(
@@ -153,7 +170,8 @@ impl SoundApp {
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.store_plugin_states(states);
+        self.prune_removed_editor_targets();
+        self.store_pending_editor_states(states);
     }
 }
 
