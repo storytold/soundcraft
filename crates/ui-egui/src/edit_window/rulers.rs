@@ -175,63 +175,71 @@ pub(super) fn ink_on(fill: Color32) -> Color32 {
     if (lum + 0.05) * (lum + 0.05) >= 0.05 * 1.05 { Color32::BLACK } else { Color32::WHITE }
 }
 
-/// One band on a marker ruler: the point markers that start at one sample, in the order they
-/// draw (top to bottom) and are hit, and the range the band covers.
-pub(super) struct MarkerBand<'a> {
+/// Everything on a marker ruler that starts at one sample: point markers, stored selections and
+/// view-only locations, by number. They share the stop's stripes, top to bottom, in that order:
+/// on its band, on its pin and for a press.
+pub(super) struct MarkerStop<'a> {
     pub markers: Vec<&'a MemoryLocation>,
-    pub span: Range,
+    /// The band, from here to the next point marker on the lane, when a point marker starts here.
+    pub band: Option<Range>,
 }
 
-/// The bands of marker ruler `lane`, in time order. Each runs from its start to the next band's
-/// start; the last runs to `session_end`, or is a point when it starts at or after it (it then
-/// draws at [`MIN_BAND_W`]). Markers at one sample share a band, ordered by number. Markers on
-/// other lanes, stored selections, view-only locations and track markers neither draw a band
-/// nor end one.
-pub(super) fn marker_bands(markers: &[MemoryLocation], lane: u8, session_end: Samples) -> Vec<MarkerBand<'_>> {
-    let mut points: Vec<&MemoryLocation> = markers.iter().filter(|m| is_ruler_point_marker(m, lane)).collect();
-    points.sort_by_key(|m| (m.start, m.number));
-    let mut bands: Vec<MarkerBand> = Vec::new();
-    for m in points {
-        match bands.last_mut() {
-            Some(band) if band.span.start == m.start => band.markers.push(m),
-            _ => bands.push(MarkerBand { markers: vec![m], span: Range::point(m.start) }),
+/// The stops of marker ruler `lane`, in time order. A stop with a point marker has a band that
+/// runs to the next such stop; the last runs to `session_end`, or is a point when it starts at
+/// or after it (it then draws [`MIN_BAND_W`] wide). Markers on other lanes and track markers
+/// are left out; stored selections and view-only locations join a stop but neither start nor
+/// end a band.
+pub(super) fn marker_stops(markers: &[MemoryLocation], lane: u8, session_end: Samples) -> Vec<MarkerStop<'_>> {
+    let mut found: Vec<&MemoryLocation> = markers.iter().filter(|m| on_lane(m, lane)).collect();
+    found.sort_by_key(|m| (m.start, m.number));
+    let mut stops: Vec<MarkerStop> = Vec::new();
+    for m in found {
+        match stops.last_mut() {
+            Some(stop) if stop.markers[0].start == m.start => stop.markers.push(m),
+            _ => stops.push(MarkerStop { markers: vec![m], band: None }),
         }
     }
     let mut end = session_end;
-    for band in bands.iter_mut().rev() {
-        band.span.end = end.max(band.span.start);
-        end = band.span.start;
+    for stop in stops.iter_mut().rev() {
+        let start = stop.markers[0].start;
+        if stop.markers.iter().any(|m| m.kind == MarkerKind::Marker) {
+            stop.band = Some(Range { start, end: end.max(start) });
+            end = start;
+        }
     }
-    bands
+    stops
 }
 
-/// The narrowest a band draws, so a marker at or past the session's end still shows.
+/// The narrowest the last band draws when it starts at or after the session's end.
 pub(super) const MIN_BAND_W: f32 = 6.0;
 
 /// How far from a marker's start a press still reaches it.
 const MARKER_REACH: f32 = 8.0;
 
-/// The marker a press at `p` reaches on a marker ruler: the one whose start is nearest, within
-/// [`MARKER_REACH`]; a tie goes to the earlier start, then the lower number. Markers that share a
-/// start split their band into stripes in drawing order, and `p.y` (between `top` and `bottom`)
-/// picks the stripe.
+/// Stripe `k` of `n` between `top` and `bottom`.
+fn stripe(top: f32, bottom: f32, k: usize, n: usize) -> (f32, f32) {
+    let h = (bottom - top) / n as f32;
+    (top + h * k as f32, top + h * (k + 1) as f32)
+}
+
+/// The location a press at `p` reaches on a marker ruler: on the stop whose start is nearest,
+/// within [`MARKER_REACH`] (a tie goes to the earlier one), the stripe under `p.y`.
 pub(super) fn marker_hit<'a>(
-    bands: &[MarkerBand<'a>],
-    others: &[&'a MemoryLocation],
+    stops: &[MarkerStop<'a>],
     x_at: impl Fn(Samples) -> f32,
     p: egui::Pos2,
     top: f32,
     bottom: f32,
 ) -> Option<&'a MemoryLocation> {
-    let stripe = |n: usize| (((p.y - top) / (bottom - top).max(1.0)) * n as f32).floor().clamp(0.0, (n - 1) as f32) as usize;
-    bands
+    let stop = stops
         .iter()
-        .map(|band| band.markers[stripe(band.markers.len())])
-        .chain(others.iter().copied())
-        .map(|m| ((x_at(m.start) - p.x).abs(), m))
+        .map(|stop| ((x_at(stop.markers[0].start) - p.x).abs(), stop))
         .filter(|(d, _)| *d < MARKER_REACH)
-        .min_by(|(da, a), (db, b)| da.total_cmp(db).then(a.start.cmp(&b.start)).then(a.number.cmp(&b.number)))
-        .map(|(_, m)| m)
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))?
+        .1;
+    let n = stop.markers.len();
+    let k = (((p.y - top) / (bottom - top).max(1.0)) * n as f32).floor().clamp(0.0, (n - 1) as f32) as usize;
+    Some(stop.markers[k])
 }
 
 /// The pin at a marker's start.
@@ -246,8 +254,8 @@ fn pin(x: f32, row: Rect) -> Vec<egui::Pos2> {
 }
 
 /// Expose a marker ruler as one read-only graphic, named like its visible label, whose
-/// description lists the markers in view and where each starts.
-fn describe_marker_ruler(ui: &Ui, s: &Session, label: &str, bands: &[MarkerBand], others: &[&MemoryLocation], row: Rect, view: Range) {
+/// description lists `shown` (the locations it painted in view) and where each starts.
+fn describe_marker_ruler(ui: &Ui, s: &Session, label: &str, shown: &[&MemoryLocation], row: Rect) {
     if !ui.is_visible() || !row.is_positive() {
         return;
     }
@@ -255,17 +263,10 @@ fn describe_marker_ruler(ui: &Ui, s: &Session, label: &str, bands: &[MarkerBand]
     let ctx = ui.ctx();
     ctx.register_accesskit_parent(id, ui.unique_id());
     let _ = ctx.accesskit_node_builder(id, |node| {
-        let overlaps = |span: Range| span.start <= view.end && span.end >= view.start;
-        let mut visible: Vec<&MemoryLocation> = bands.iter().filter(|b| overlaps(b.span)).flat_map(|b| b.markers.iter().copied()).collect();
-        visible.extend(others.iter().copied().filter(|m| match m.kind {
-            MarkerKind::Selection => overlaps(Range { start: m.start, end: m.end }),
-            _ => overlaps(Range::point(m.start)),
-        }));
-        visible.sort_by_key(|m| (m.start, m.number));
-        let description = if visible.is_empty() {
+        let description = if shown.is_empty() {
             crate::localization::text("No markers in view.").to_owned()
         } else {
-            visible
+            shown
                 .iter()
                 .map(|m| {
                     let start = s.format_position(m.start, s.edit.main_counter);
@@ -425,76 +426,110 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
 }
 
-/// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
+/// A name on a marker ruler: where its chip starts, how far right it may reach, the text, and
+/// the chip colour its ink is chosen for.
+struct RulerName {
+    x: f32,
+    limit: f32,
+    text: String,
+    chip: Color32,
+}
+
 /// One marker ruler: its bands, stored selections, pins and names, painted in that order, and
 /// its clicks: recall a marker, Alt-click deletes it, double-click renames it or adds one.
 fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, id: &str, place: &RulerRow) {
-    let RulerRow { tl, row, view, .. } = *place;
+    let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
     painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
     let session_end = super::universe::content_end(app, ui.ctx());
-    let bands = marker_bands(&s.markers, lane, session_end);
-    let others: Vec<&MemoryLocation> = s.markers.iter().filter(|m| on_lane(m, lane) && m.kind != MarkerKind::Marker).collect();
+    let stops = marker_stops(&s.markers, lane, session_end);
     let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
-    // Painted in layers whatever order the markers are stored in: bands, then stored
-    // selections, then pins, then names, so a selection always shows over a band.
-    let mut pins: Vec<(f32, Color32, Stroke)> = Vec::new();
-    // Where a name starts, what clips it, the name, its ink, and a backing when the
-    // band is split between markers at one sample.
-    let mut names: Vec<(f32, Rect, String, Color32, Option<Color32>)> = Vec::new();
-    for (i, band) in bands.iter().enumerate() {
-        let x = x_of(s, tl, band.span.start);
-        let x1 = x_of(s, tl, band.span.end).max(x + MIN_BAND_W);
-        if x1 < row.min.x || x - 5.0 > row.max.x {
+    let font = bold(11.0);
+    let last_band = stops.iter().rposition(|stop| stop.band.is_some());
+    // Painted in layers whatever order the markers are stored in: bands, then stored selections,
+    // then pins, then names, so a selection always shows over a band and every name over both.
+    let mut selections: Vec<(Rect, Color32)> = Vec::new();
+    let mut pins: Vec<(f32, &MarkerStop)> = Vec::new();
+    let mut names: Vec<RulerName> = Vec::new();
+    let mut shown: Vec<&MemoryLocation> = Vec::new();
+    for (i, stop) in stops.iter().enumerate() {
+        let x = x_of(s, tl, stop.markers[0].start);
+        let n = stop.markers.len();
+        let mut right = x + 5.0;
+        let mut limit = row.max.x;
+        if let Some(band) = stop.band {
+            let x1 = if band.end > band.start { x_of(s, tl, band.end) } else { x + MIN_BAND_W };
+            if x1 >= row.min.x && x <= row.max.x {
+                for (k, m) in stop.markers.iter().enumerate() {
+                    let (y0, y1) = stripe(top, bottom, k, n);
+                    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x1, y1)), if n > 1 { 0.0 } else { 2.0 }, marker_colour(m));
+                }
+            }
+            right = right.max(x1);
+            // The last band's name may run on over the empty ruler after it.
+            if Some(i) != last_band {
+                limit = x1;
+            }
+        }
+        for m in stop.markers.iter().filter(|m| m.kind == MarkerKind::Selection) {
+            let x1 = x_of(s, tl, m.end);
+            selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), marker_colour(m).gamma_multiply(0.5)));
+            right = right.max(x1);
+        }
+        let text = stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ");
+        // A band's name stays in view while its band does; other names sit by their pin.
+        let name_x = if stop.band.is_some() { (x + 8.0).max(row.min.x + 4.0) } else { x + 8.0 };
+        if x - 5.0 > row.max.x {
             continue;
         }
-        let n = band.markers.len() as f32;
-        for (k, m) in band.markers.iter().enumerate() {
-            let k = k as f32;
-            let stripe = Rect::from_min_max(pos2(x, top + (bottom - top) * k / n), pos2(x1, top + (bottom - top) * (k + 1.0) / n));
-            painter.rect_filled(stripe, if n > 1.0 { 0.0 } else { 2.0 }, marker_colour(m));
-        }
-        let col = marker_colour(band.markers[0]);
-        let ink = ink_on(col);
-        pins.push((x, col, Stroke::new(1.0, ink)));
-        // A name stays in view while its band does, and stops where the band does;
-        // the last band's name may run on over the empty ruler after it.
-        let right = if i + 1 == bands.len() { row.max.x } else { x1 };
-        let name = band.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ");
-        let clip = Rect::from_min_max(pos2(x, row.min.y), pos2(right, row.max.y));
-        names.push(((x + 8.0).max(row.min.x + 4.0), clip, name, ink, (n > 1.0).then_some(col)));
-    }
-    for m in &others {
-        let x = x_of(s, tl, m.start);
-        let col = marker_colour(m);
-        let x1 = if m.kind == MarkerKind::Selection { x_of(s, tl, m.end) } else { x };
-        if x1 + 5.0 < row.min.x || x - 5.0 > row.max.x {
+        if right < row.min.x && name_x + painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x < row.min.x {
             continue;
         }
-        if m.kind == MarkerKind::Selection {
-            painter.rect_filled(Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), 2.0, col.gamma_multiply(0.5));
-        }
-        pins.push((x, col, Stroke::NONE));
-        names.push((x + 8.0, row, m.name.clone(), t.marker_text, None));
+        shown.extend(stop.markers.iter().copied());
+        pins.push((x, stop));
+        names.push(RulerName { x: name_x, limit, text, chip: marker_colour(stop.markers[0]) });
     }
-    for (x, col, outline) in pins {
-        painter.add(Shape::convex_polygon(pin(x, row), col, outline));
+    for (rect, fill) in selections {
+        painter.rect_filled(rect, 2.0, fill);
     }
-    for (x, clip, name, ink, backing) in names {
-        let clipped = painter.with_clip_rect(clip.intersect(row));
-        let galley = clipped.layout_no_wrap(name, bold(11.0), ink);
-        let at = Align2::LEFT_CENTER.anchor_size(pos2(x, row.center().y), galley.size());
-        if let Some(fill) = backing {
-            clipped.rect_filled(at.expand(1.0), 2.0, fill);
+    for (x, stop) in pins {
+        let n = stop.markers.len();
+        if n == 1 {
+            let col = marker_colour(stop.markers[0]);
+            let outline = if stop.band.is_some() { Stroke::new(1.0, ink_on(col)) } else { Stroke::NONE };
+            painter.add(Shape::convex_polygon(pin(x, row), col, outline));
+        } else {
+            // Markers at one sample split their pin into the same stripes as their band, so the
+            // colour under a press is the marker it reaches.
+            for (k, m) in stop.markers.iter().enumerate() {
+                let (y0, y1) = stripe(top, bottom, k, n);
+                painter.rect_filled(Rect::from_min_max(pos2(x - 5.0, y0), pos2(x + 5.0, y1)), 0.0, marker_colour(m));
+            }
         }
+    }
+    // Every name sits on a chip of the colour its ink was chosen for, so it keeps its contrast
+    // whatever is under it, and stops short of the next name so names never overlap.
+    names.sort_by(|a, b| a.x.total_cmp(&b.x));
+    for i in 0..names.len() {
+        let next = names.get(i + 1).map_or(f32::INFINITY, |n| n.x - 2.0);
+        let name = &names[i];
+        let clip = Rect::from_min_max(pos2(name.x - 1.0, row.min.y), pos2(name.limit.min(next), row.max.y)).intersect(row);
+        if !clip.is_positive() {
+            continue;
+        }
+        let ink = ink_on(name.chip);
+        let clipped = painter.with_clip_rect(clip);
+        let galley = clipped.layout_no_wrap(name.text.clone(), font.clone(), ink);
+        let at = Align2::LEFT_CENTER.anchor_size(pos2(name.x, row.center().y), galley.size());
+        clipped.rect_filled(at.expand(1.0), 2.0, name.chip);
         clipped.galley(at.min, galley, ink);
     }
-    describe_marker_ruler(ui, s, crate::localization::text(ruler_label(id)), &bands, &others, row, view);
+    describe_marker_ruler(ui, s, crate::localization::text(ruler_label(id)), &shown, row);
     // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
     let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
     if let Some(p) = resp.interact_pointer_pos() {
-        let hit = marker_hit(&bands, &others, |at| x_of(s, tl, at), p, top, bottom);
+        let hit = marker_hit(&stops, |at| x_of(s, tl, at), p, top, bottom);
         if resp.double_clicked() {
             match hit {
                 Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
@@ -511,6 +546,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     }
 }
 
+/// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
 #[derive(Clone, Copy)]
 struct RulerRow {
     tl: Rect,
