@@ -1,13 +1,18 @@
 //! The Mix window follows track folders: closing a folder takes its members' strips away, as in the
-//! Edit window, a frame encloses each open folder's members, and the button on a folder's strip opens
-//! and closes it from the keyboard.
+//! Edit window, a frame painted in the folder's colour encloses each open folder's members, and the
+//! button on a folder's strip opens and closes it from the keyboard. Only routing folders exist so
+//! far; basic folders (#2202) will use the same membership these tests drive.
 
 use egui::accesskit::{Role, Toggled};
-use egui::{Key, vec2};
+use egui::epaint::{RectShape, Shape};
+use egui::{Color32, Key, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
+
+const RHYTHM: [u8; 3] = [60, 120, 220];
+const DRUMS: [u8; 3] = [230, 170, 40];
 
 /// Keys and Bass at the top level; Drums (Kick, Snare) inside Rhythm with Bass.
 fn mix() -> Harness<'static, SoundApp> {
@@ -21,7 +26,14 @@ fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
     }
     app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
     app.run("track.move_to_new_folder", json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
+    app.run("track.color", json!({"tracks": ["Rhythm"], "color": RHYTHM})).unwrap();
+    app.run("track.color", json!({"tracks": ["Drums"], "color": DRUMS})).unwrap();
+    harness(app, height)
+}
+
+fn harness(mut app: SoundApp, height: f32) -> Harness<'static, SoundApp> {
     app.run("window.mix", json!({})).unwrap();
+    app.engine.session_mut().edit.selected_tracks.clear();
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, height)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -34,6 +46,11 @@ fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
     h
 }
 
+fn set_narrow(h: &mut Harness<'_, SoundApp>, narrow: bool) {
+    h.state_mut().ui.narrow_mix = narrow;
+    h.run_steps(4);
+}
+
 /// The tracks with a strip in the Mix, read from their faders' names in the accessibility tree.
 fn strips(h: &Harness<'_, SoundApp>) -> Vec<String> {
     h.get_all_by_role(Role::Slider).filter_map(|n| n.accesskit_node().label().and_then(|l| l.strip_suffix(" level").map(str::to_owned))).collect()
@@ -42,6 +59,94 @@ fn strips(h: &Harness<'_, SoundApp>) -> Vec<String> {
 fn toggle(h: &mut Harness<'_, SoundApp>, folder: &str, open: bool) {
     h.state_mut().run("track.folder_toggle", json!({"track": folder, "open": open})).unwrap();
     h.run_steps(3);
+}
+
+/// A strip's column, full height: its fader starts 4 pt in from the column's left edge.
+fn column(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
+    let x = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().min.x - 4.0;
+    let w = if h.state().ui.narrow_mix { 64.0 } else { 98.0 };
+    Rect::from_min_max(egui::pos2(x, f32::NEG_INFINITY), egui::pos2(x + w, f32::INFINITY))
+}
+
+/// The centre of a strip's fader, which sits inside that strip's column.
+fn fader_x(h: &Harness<'_, SoundApp>, track: &str) -> f32 {
+    h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().center().x
+}
+
+/// Every painted shape, flattened out of shape lists.
+fn shapes(h: &Harness<'_, SoundApp>) -> Vec<Shape> {
+    fn flat(shape: &Shape, out: &mut Vec<Shape>) {
+        match shape {
+            Shape::Vec(list) => list.iter().for_each(|s| flat(s, out)),
+            other => out.push(other.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    h.output().shapes.iter().for_each(|c| flat(&c.shape, &mut out));
+    out
+}
+
+/// The horizontal reach of the strips shown.
+fn strips_reach(h: &Harness<'_, SoundApp>) -> egui::Rangef {
+    let shown = strips(h);
+    let (first, last) = (column(h, shown.first().unwrap()), column(h, shown.last().unwrap()));
+    egui::Rangef::new(first.min.x, last.max.x)
+}
+
+/// The outline-only rectangles painted over the strips and taller than 300 pt: only folder frames are.
+fn frame_outlines(h: &Harness<'_, SoundApp>) -> Vec<RectShape> {
+    let reach = strips_reach(h);
+    shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r)
+                if r.fill.a() == 0
+                    && r.stroke.width > 0.0
+                    && r.rect.height() > 300.0
+                    && reach.contains(r.rect.min.x)
+                    && reach.contains(r.rect.max.x) =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one painted frame whose horizontal reach covers exactly the strips `members`, of all the strips shown.
+fn frame_round(h: &Harness<'_, SoundApp>, members: &[&str]) -> RectShape {
+    let shown = strips(h);
+    let found: Vec<RectShape> = frame_outlines(h)
+        .into_iter()
+        .filter(|f| shown.iter().all(|s| f.rect.x_range().contains(fader_x(h, s)) == members.contains(&s.as_str())))
+        .collect();
+    assert_eq!(found.len(), 1, "want one painted frame round exactly {members:?}, found {found:?}");
+    found.into_iter().next().unwrap()
+}
+
+/// Rectangles of the strips' controls: every node narrower than a strip in the Mix, groups aside.
+fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
+    let mix_left = h.get_all_by_role(Role::Slider).map(|n| n.rect().min.x).fold(f32::INFINITY, f32::min) - 4.0;
+    h.root()
+        .children_recursive()
+        .filter(|n| n.accesskit_node().role() != Role::Group)
+        .filter_map(|n| n.accesskit_node().bounding_box())
+        .map(|b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+        .filter(|r| r.min.x >= mix_left && r.width() > 0.0 && r.height() > 0.0 && r.width() < 60.0 && r.height() < 300.0)
+        .collect()
+}
+
+/// Frame lines, as painted, never run across a control: each control is wholly inside or wholly outside the line.
+fn assert_frames_clear_controls(h: &Harness<'_, SoundApp>, what: &str) {
+    let controls = controls(h);
+    assert!(controls.len() > 20, "{what}: too few controls found ({})", controls.len());
+    for frame in frame_outlines(h) {
+        let half = frame.stroke.width / 2.0;
+        for c in &controls {
+            let crosses = c.intersects(frame.rect.expand(half)) && !frame.rect.shrink(half).contains_rect(*c);
+            assert!(!crosses, "{what}: the frame line {:?} crosses the control at {c:?}", frame.rect);
+        }
+    }
 }
 
 #[test]
@@ -57,6 +162,134 @@ fn members_of_a_closed_folder_have_no_strip_even_through_a_nested_folder() {
     assert_eq!(strips(&h), ["Rhythm", "Keys"], "closing the outer folder takes the inner folder and its members too");
 }
 
+/// Moves `track` to just before `before` in the track order; membership is left as it is.
+fn move_before(h: &mut Harness<'_, SoundApp>, track: &str, before: &str) {
+    let index = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().tracks.iter().position(|t| t.name == name).unwrap();
+    let (from, to) = (index(h, track), index(h, before));
+    h.state_mut().run("track.move", json!({"track": track, "to": if from < to { to - 1 } else { to }})).unwrap();
+    h.run_steps(3);
+}
+
+/// The frames as painted: each in its folder's colour, round exactly its members, the inner one strictly inside the
+/// outer on all four sides even where both end on the same strip, and clear of every control, wide and narrow.
+#[test]
+fn painted_frames_enclose_exactly_their_members_and_nest_strictly() {
+    let mut h = mix();
+    // Bass first, so both frames end on Snare's strip: the inner one must still sit inside on the right.
+    move_before(&mut h, "Bass", "Drums");
+    assert_eq!(strips(&h), ["Rhythm", "Bass", "Drums", "Kick", "Snare", "Keys"]);
+    for narrow in [false, true] {
+        set_narrow(&mut h, narrow);
+        let what = if narrow { "narrow" } else { "wide" };
+        let rhythm = frame_round(&h, &["Bass", "Drums", "Kick", "Snare"]);
+        let drums = frame_round(&h, &["Kick", "Snare"]);
+        assert_eq!(rhythm.stroke.color, Color32::from_rgb(RHYTHM[0], RHYTHM[1], RHYTHM[2]), "{what}: Rhythm's frame colour");
+        assert_eq!(drums.stroke.color, Color32::from_rgb(DRUMS[0], DRUMS[1], DRUMS[2]), "{what}: Drums' frame colour");
+        let (o, i) = (rhythm.rect, drums.rect);
+        let gap = (rhythm.stroke.width + drums.stroke.width) / 2.0;
+        for (side, inside) in [("left", i.min.x - o.min.x), ("top", i.min.y - o.min.y), ("right", o.max.x - i.max.x), ("bottom", o.max.y - i.max.y)] {
+            assert!(inside >= gap, "{what}: the nested frame's {side} line is {inside} pt in from its parent's, under the {gap} pt the lines need");
+        }
+        assert_frames_clear_controls(&h, what);
+    }
+}
+
+#[test]
+fn a_closed_folder_has_no_frame_and_its_strip_stays_in_its_parents() {
+    let mut h = mix();
+    toggle(&mut h, "Drums", false);
+    assert_eq!(frame_outlines(&h).len(), 1, "only Rhythm's frame is painted");
+    frame_round(&h, &["Drums", "Bass"]);
+    assert!(h.get_all_by_role(Role::Group).all(|n| !n.accesskit_node().label().unwrap_or_default().starts_with("Drums folder")));
+}
+
+#[test]
+fn a_folder_moved_after_its_members_keeps_its_button_and_frames_only_its_members() {
+    let mut h = mix();
+    move_before(&mut h, "Drums", "Bass");
+    assert_eq!(strips(&h), ["Rhythm", "Kick", "Snare", "Drums", "Bass", "Keys"], "Drums now follows its members");
+
+    let button = h.get_by_role_and_label(Role::Button, &button(true)).rect();
+    assert!(column(&h, "Drums").x_range().contains(button.center().x), "the button is on the folder's strip");
+    frame_round(&h, &["Kick", "Snare"]);
+}
+
+#[test]
+fn a_track_between_a_folders_members_splits_its_frame_into_two_frames() {
+    let mut h = mix();
+    move_before(&mut h, "Keys", "Snare");
+    assert_eq!(strips(&h), ["Rhythm", "Drums", "Kick", "Keys", "Snare", "Bass"]);
+
+    for name in ["Drums folder: Kick", "Drums folder: Snare", "Rhythm folder: Drums, Kick", "Rhythm folder: Snare, Bass"] {
+        assert!(h.query_by_role_and_label(Role::Group, name).is_some(), "no frame named {name:?}");
+    }
+    for members in [&["Kick"][..], &["Snare"], &["Drums", "Kick"], &["Snare", "Bass"]] {
+        frame_round(&h, members);
+    }
+}
+
+/// Six folders nested in one another: the margin holds three outlines, and the three deeper folders get a bar each
+/// in their colour, on rows of their own, over their members and clear of every control. None is left out.
+#[test]
+fn every_level_of_deep_nesting_is_drawn_apart_and_none_is_dropped() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Leaf"})).unwrap();
+    let names = ["F1", "F2", "F3", "F4", "F5", "F6"];
+    let colours: Vec<[u8; 3]> = (0..6u8).map(|k| [20 + 40 * k, 200 - 30 * k, 90]).collect();
+    let mut inner = "Leaf".to_owned();
+    for (k, name) in names.iter().enumerate().rev() {
+        app.run("track.move_to_new_folder", json!({"tracks": [inner], "name": name})).unwrap();
+        app.run("track.color", json!({"tracks": [name], "color": colours[k]})).unwrap();
+        inner = (*name).to_owned();
+    }
+    let mut h = harness(app, 900.0);
+    assert_eq!(strips(&h), ["F1", "F2", "F3", "F4", "F5", "F6", "Leaf"]);
+    for narrow in [false, true] {
+        set_narrow(&mut h, narrow);
+        let what = if narrow { "narrow" } else { "wide" };
+        for (k, name) in names.iter().enumerate() {
+            let members: Vec<&str> = names[k + 1..].iter().copied().chain(["Leaf"]).collect();
+            let label = format!("{name} folder: {}", members.join(", "));
+            assert!(h.query_by_role_and_label(Role::Group, &label).is_some(), "{what}: {name}'s frame is missing");
+        }
+        // Three outlines, each strictly inside the one before.
+        let outlines: Vec<Rect> = (1..4).map(|k| frame_round(&h, &names[k..].iter().copied().chain(["Leaf"]).collect::<Vec<_>>()).rect).collect();
+        for pair in outlines.windows(2) {
+            let (o, i) = (pair[0], pair[1]);
+            assert!(i.min.x > o.min.x && i.min.y > o.min.y && i.max.x < o.max.x && i.max.y < o.max.y, "{what}: {i:?} not inside {o:?}");
+        }
+        // The three deeper folders' bars: filled in each folder's colour, each on its own row.
+        let strip_w = column(&h, "Leaf").width();
+        let bars: Vec<Rect> = colours[3..]
+            .iter()
+            .map(|c| {
+                let colour = Color32::from_rgb(c[0], c[1], c[2]);
+                let found: Vec<Rect> = shapes(&h)
+                    .into_iter()
+                    .filter_map(|s| match s {
+                        // A strip-wide fill in the colour is the folder strip's own colour bar, not a nesting bar.
+                        Shape::Rect(r) if r.fill == colour && r.rect.height() < 6.0 && (r.rect.width() - strip_w).abs() > 0.5 => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{what}: want one bar in {colour:?}, found {found:?}");
+                found[0]
+            })
+            .collect();
+        for pair in bars.windows(2) {
+            assert!(pair[1].min.y >= pair[0].max.y, "{what}: bars {:?} and {:?} share a row", pair[0], pair[1]);
+            assert!(pair[1].min.x >= pair[0].min.x && pair[1].max.x <= pair[0].max.x, "{what}: a nested bar reaches past its parent's");
+        }
+        let innermost = outlines[2];
+        let controls = controls(&h);
+        for bar in &bars {
+            assert!(innermost.contains_rect(*bar), "{what}: the bar {bar:?} is outside the innermost outline");
+            assert!(controls.iter().all(|c| !c.intersects(*bar)), "{what}: the bar {bar:?} runs across a control");
+        }
+        assert_frames_clear_controls(&h, what);
+    }
+}
+
 /// The folder button's accessible name: the folder's name and whether it is open.
 fn button(open: bool) -> String {
     format!("Drums folder, {}", if open { "open" } else { "closed" })
@@ -66,11 +299,9 @@ fn button(open: bool) -> String {
 fn the_folder_button_opens_and_closes_its_folder_from_the_keyboard() {
     let mut h = mix();
     assert_eq!(h.get_by_role_and_label(Role::Button, &button(true)).accesskit_node().toggled(), Some(Toggled::True));
-    assert!(
-        column(&h, "Drums").contains(h.get_by_role_and_label(Role::Button, &button(true)).rect().center().x),
-        "the button is on the folder's strip"
-    );
-    assert!(h.query_by_role_and_label(Role::Button, "Kick folder, open").is_none(), "a track's strip has no folder button");
+    assert!(column(&h, "Drums").x_range().contains(h.get_by_role_and_label(Role::Button, &button(true)).rect().center().x));
+    let folder_buttons = h.get_all_by_role(Role::Button).filter(|n| n.accesskit_node().label().unwrap_or_default().contains(" folder, ")).count();
+    assert_eq!(folder_buttons, 2, "Rhythm and Drums have one; tracks don't");
 
     h.get_by_role_and_label(Role::Button, &button(true)).focus();
     h.run_steps(2);
@@ -89,79 +320,27 @@ fn the_folder_button_opens_and_closes_its_folder_from_the_keyboard() {
     assert!(strips(&h).contains(&"Kick".to_owned()));
 }
 
-/// A strip's column: its fader starts 4 pt in from the column's left edge, and a wide strip is 98 pt.
-fn column(h: &Harness<'_, SoundApp>, track: &str) -> egui::Rangef {
-    let x = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().min.x - 4.0;
-    egui::Rangef::new(x, x + 98.0)
-}
-
-/// A frame's horizontal reach, read from its node, which spans the frame's top edge.
-fn frame(h: &Harness<'_, SoundApp>, name: &str) -> egui::Rangef {
-    h.get_by_role_and_label(Role::Group, name).rect().x_range()
-}
-
+/// Each strip's own name node says which folder it sits in, the nearest first, and a folder's strip says it is a
+/// folder and whether it is open, so membership doesn't rest on the frame's colour.
 #[test]
-fn a_frame_encloses_exactly_its_folders_members_and_nested_frames_nest() {
-    let h = mix();
-    let rhythm = frame(&h, "Rhythm folder: Drums, Kick, Snare, Bass");
-    let drums = frame(&h, "Drums folder: Kick, Snare");
-    for (range, inside, outside) in
-        [(rhythm, &["Drums", "Kick", "Snare", "Bass"][..], &["Rhythm", "Keys"][..]), (drums, &["Kick", "Snare"], &["Drums", "Bass"])]
-    {
-        for track in inside {
-            assert!(range.contains(fader_x(&h, track)), "{track}'s strip is outside its folder's frame");
-        }
-        for track in outside {
-            assert!(!range.contains(fader_x(&h, track)), "{track}'s strip is inside a frame it doesn't belong to");
-        }
-    }
-    assert!(rhythm.min < drums.min && drums.max < rhythm.max, "the nested frame {drums:?} sits inside its parent's {rhythm:?}");
-}
-
-#[test]
-fn a_closed_folder_has_no_frame_and_its_strip_stays_in_its_parents() {
+fn each_strip_names_its_folder_and_a_folder_strip_says_whether_it_is_open() {
     let mut h = mix();
+    let description = |h: &Harness<'_, SoundApp>, track: &str| {
+        let x = fader_x(h, track);
+        h.get_all_by_role_and_label(Role::Button, track)
+            .find(|n| n.rect().x_range().contains(x))
+            .unwrap_or_else(|| panic!("no name node on {track}'s strip"))
+            .accesskit_node()
+            .description()
+            .map(|d| d.to_string())
+    };
+    assert_eq!(description(&h, "Kick").as_deref(), Some("In folder Drums, inside Rhythm"));
+    assert_eq!(description(&h, "Bass").as_deref(), Some("In folder Rhythm"));
+    assert_eq!(description(&h, "Keys"), None);
+    assert_eq!(description(&h, "Rhythm").as_deref(), Some("Folder, open"));
+    assert_eq!(description(&h, "Drums").as_deref(), Some("Folder, open. In folder Rhythm"));
     toggle(&mut h, "Drums", false);
-    assert!(h.query_by_role_and_label(Role::Group, "Drums folder: Kick, Snare").is_none());
-    assert!(h.get_all_by_role(Role::Group).all(|n| !n.accesskit_node().label().unwrap_or_default().starts_with("Drums folder")));
-    assert!(frame(&h, "Rhythm folder: Drums, Bass").contains(fader_x(&h, "Drums")));
-}
-
-/// Moves `track` to just before `before` in the track order; membership is left as it is.
-fn move_before(h: &mut Harness<'_, SoundApp>, track: &str, before: &str) {
-    let index = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().tracks.iter().position(|t| t.name == name).unwrap();
-    let (from, to) = (index(h, track), index(h, before));
-    h.state_mut().run("track.move", json!({"track": track, "to": if from < to { to - 1 } else { to }})).unwrap();
-    h.run_steps(3);
-}
-
-/// The centre of a strip's fader, which sits inside that strip's column.
-fn fader_x(h: &Harness<'_, SoundApp>, track: &str) -> f32 {
-    h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().center().x
-}
-
-#[test]
-fn a_folder_moved_after_its_members_keeps_its_button_and_frames_only_its_members() {
-    let mut h = mix();
-    move_before(&mut h, "Drums", "Bass");
-    assert_eq!(strips(&h), ["Rhythm", "Kick", "Snare", "Drums", "Bass", "Keys"], "Drums now follows its members");
-
-    let button = h.get_by_role_and_label(Role::Button, &button(true)).rect();
-    assert!(column(&h, "Drums").contains(button.center().x), "the button is on the folder's strip");
-    let drums = frame(&h, "Drums folder: Kick, Snare");
-    assert!(drums.contains(fader_x(&h, "Kick")) && !drums.contains(fader_x(&h, "Drums")), "the frame holds the members, not the folder");
-}
-
-#[test]
-fn a_track_between_a_folders_members_splits_its_frame_into_two_named_frames() {
-    let mut h = mix();
-    move_before(&mut h, "Keys", "Snare");
-    assert_eq!(strips(&h), ["Rhythm", "Drums", "Kick", "Keys", "Snare", "Bass"]);
-
-    for name in ["Drums folder: Kick", "Drums folder: Snare", "Rhythm folder: Drums, Kick", "Rhythm folder: Snare, Bass"] {
-        assert!(h.query_by_role_and_label(Role::Group, name).is_some(), "no frame named {name:?}");
-    }
-    assert!(!frame(&h, "Drums folder: Kick").contains(fader_x(&h, "Keys")) && !frame(&h, "Drums folder: Snare").contains(fader_x(&h, "Keys")));
+    assert_eq!(description(&h, "Drums").as_deref(), Some("Folder, closed. In folder Rhythm"));
 }
 
 /// In a window too short for the strips' controls, the Mix scrolls down to their bottom rows instead

@@ -65,16 +65,19 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
-/// The most folder levels framed: frames of folders nested deeper are left out, as the Edit window still shows
-/// those folders.
-const MAX_FRAME_LEVELS: usize = 8;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
 /// line runs: the lines stay in the 4 pt margin round a strip's controls, never across them.
 const FRAME_INSET: f32 = 0.75;
 const FRAME_STEP: f32 = 1.25;
-/// Nesting deeper than this draws its frames on the innermost line rather than over the controls.
-const FRAME_MAX_STEPS: usize = 2;
 const FRAME_STROKE: f32 = 1.25;
+/// How many nesting levels the 4 pt margin holds as outlines. Folders nested deeper get a bar in their colour over
+/// their members instead, one row per level in a band the strips make room for above their controls, so every
+/// level stays apart and none is left out.
+const OUTLINE_LEVELS: usize = 3;
+/// The height of one row of those bars, the bar itself one point less.
+const DEEP_ROW_H: f32 = 4.0;
+/// The margin between a strip's edges and its controls.
+const STRIP_MARGIN: f32 = 4.0;
 /// The colour bar across the top of a folder's own strip.
 const FOLDER_BAR_H: f32 = 3.0;
 
@@ -100,7 +103,9 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let s = app.engine.session();
     let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
-    let levels = chains.iter().map(Vec::len).max().unwrap_or(0).min(MAX_FRAME_LEVELS);
+    // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded.
+    let levels = chains.iter().map(Vec::len).max().unwrap_or(0);
+    let deep_rows = levels.saturating_sub(OUTLINE_LEVELS);
     // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
     // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
@@ -114,7 +119,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
         let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let drawn: Vec<(Rect, f32)> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), fill, body)).collect();
+            let drawn: Vec<(Rect, f32)> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), deep_rows, fill, body)).collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
             let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
             if (needed - body).abs() > 0.5 {
@@ -139,8 +144,10 @@ struct FolderFrame {
     folder: TrackId,
     /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
     level: usize,
-    /// The frame's outline, inset from the strips it encloses.
+    /// The frame's outline, inset from the strips it encloses; past [`OUTLINE_LEVELS`], the bar over them.
     rect: Rect,
+    /// Drawn as a bar over the members rather than an outline round them: nested deeper than the margin holds.
+    bar: bool,
     /// The member strips it encloses, in order. The first tells apart two frames of one folder, when a track outside
     /// the folder sits between its members.
     members: Vec<TrackId>,
@@ -150,7 +157,8 @@ struct FolderFrame {
 /// folder's members have no strips, so it gets no frame.
 fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<FolderFrame> {
     let at = |i: usize| chains.get(i).and_then(|b| b.get(level)).copied();
-    let inset = FRAME_INSET + FRAME_STEP * level.min(FRAME_MAX_STEPS) as f32;
+    let bar = level >= OUTLINE_LEVELS;
+    let inset = FRAME_INSET + FRAME_STEP * level as f32;
     let mut frames = Vec::new();
     let mut i = 0;
     while i < ids.len() {
@@ -163,24 +171,38 @@ fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], lev
             i += 1;
         }
         let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
-        let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink(inset);
-        frames.push(FolderFrame { folder, level, rect, members: ids.get(start..i).unwrap_or_default().to_vec() });
+        let rect = if bar {
+            let y = first.min.y + STRIP_MARGIN + (level - OUTLINE_LEVELS) as f32 * DEEP_ROW_H + 0.5;
+            Rect::from_min_max(pos2(first.min.x + STRIP_MARGIN, y), pos2(last.max.x - STRIP_MARGIN, y + DEEP_ROW_H - 1.0))
+        } else {
+            Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink(inset)
+        };
+        frames.push(FolderFrame { folder, level, rect, bar, members: ids.get(start..i).unwrap_or_default().to_vec() });
     }
     frames
 }
 
-/// A folder's frame in its colour, round its members' strips and inside their 4 pt margin. It is decoration; its node
-/// names the folder and the members it holds, so colour isn't the only sign of who belongs.
+/// A folder's frame in its colour, round its members' strips and inside their 4 pt margin, or a bar over them when
+/// nested too deep for the margin. It is decoration; its node names the folder and the members it holds, and each
+/// member strip's name says its folder, so colour isn't the only sign of who belongs.
 fn folder_frame(app: &SoundApp, ui: &mut Ui, frame: &FolderFrame) {
     let session = app.engine.session();
     let Some(folder) = session.track(frame.folder) else { return };
-    let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
-    ui.painter().rect_stroke(frame.rect, CornerRadius::same(3), stroke, StrokeKind::Middle);
+    if frame.bar {
+        ui.painter().rect_filled(frame.rect, CornerRadius::same(1), rgb(folder.color));
+    } else {
+        let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
+        ui.painter().rect_stroke(frame.rect, CornerRadius::same(3), stroke, StrokeKind::Middle);
+    }
     let names: Vec<&str> = frame.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
     let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
     // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
     // control's pointer area.
-    let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
+    let edge = if frame.bar {
+        frame.rect
+    } else {
+        Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE))
+    };
     let first = frame.members.first().map_or(0, |m| m.0);
     let resp = ui.interact(edge, ui.scope_id().with(("folder_frame", frame.folder.0, frame.level, first)), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
@@ -307,8 +329,8 @@ impl StripCtx<'_> {
 
 /// Returns the strip's column and the height its controls need: the sections above the fader, the fader's least
 /// height and the footer. The column is `fill` tall (the window's height) when that leaves room for a `body` tall
-/// strip, as the strips needed last frame.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, fill: f32, body: f32) -> (Rect, f32) {
+/// strip, as the strips needed last frame. Its controls start below `deep_rows` rows of deeply nested folders' bars.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, deep_rows: usize, fill: f32, body: f32) -> (Rect, f32) {
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
@@ -332,9 +354,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, fill: 
         // comments and name filled with it.
         ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(w, FOLDER_BAR_H)), 0.0, rgb(track.color));
     }
-    let mut y = r.min.y + 4.0;
-    let inner_w = w - 8.0;
-    let x0 = r.min.x + 4.0;
+    let mut y = r.min.y + STRIP_MARGIN + deep_rows as f32 * DEEP_ROW_H;
+    let inner_w = w - 2.0 * STRIP_MARGIN;
+    let x0 = r.min.x + STRIP_MARGIN;
     let views = app.ui.mix_views.clone();
     let all = views.iter().any(|x| x == "all");
     let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all };
@@ -681,7 +703,8 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
             let _ = resp;
-            let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2(ks + 8.0, 13.0));
+            // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
+            let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
             let (_, entered) = editable_readout(
                 ui,
@@ -796,7 +819,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         // The folder button sits beside the readout, which gives it room.
         let br = Rect::from_min_size(pos2(vr.max.x - FOLDER_BUTTON_W, vr.min.y), vec2(FOLDER_BUTTON_W, vr.height()));
         vr.max.x = br.min.x - 2.0;
-        folder_button(app, ui, track, br);
+        folder_button(app, ui, track, br, if selected { t.strip_selected } else { t.strip_bg });
     }
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
@@ -826,17 +849,28 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
-    // A folder's name plate is filled with its colour; selection still shows as on any strip.
-    let (plate, ink) = if selected {
-        (t.name_field_sel, t.text_dark)
-    } else if track.is_folder() {
+    // A folder's name plate keeps its colour when selected: a ring inside it in the text's colour, which reaches
+    // 4.5:1 on the fill, marks the selection instead, so it shows by shape as well as by the strip's shade.
+    let (plate, ink) = if track.is_folder() {
         (rgb(track.color), ink_on(rgb(track.color)))
+    } else if selected {
+        (t.name_field_sel, t.text_dark)
     } else {
         (t.name_field, t.text_dark)
     };
     ui.painter().rect(nr, CornerRadius::same(2), plate, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+    if selected && track.is_folder() {
+        ui.painter().rect_stroke(nr.shrink(SELECTED_RING_INSET), 1.0, Stroke::new(SELECTED_RING_W, ink), StrokeKind::Inside);
+    }
     ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), ink);
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
+    // on a folder's strip, whether it is open.
+    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &track.name));
+    let description = strip_description(app.engine.session(), track);
+    if !description.is_empty() {
+        let _ = ui.ctx().accesskit_node_builder(nresp.id, |node| node.set_description(description));
+    }
     if nresp.clicked() {
         crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
     }
@@ -850,12 +884,32 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     ui.painter().line_segment([pos2(r.max.x, r.min.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
 }
 
+/// Where the ring marking a selected folder's name plate sits, in from the plate's edge, and its width.
+const SELECTED_RING_INSET: f32 = 1.5;
+const SELECTED_RING_W: f32 = 1.25;
+
+/// A strip's description for assistive technology: on a folder's strip, that it is a folder and whether it is open;
+/// on a strip inside folders, the nearest folder and the ones round it.
+fn strip_description(s: &Session, track: &Track) -> String {
+    let mut parts = Vec::new();
+    if track.is_folder() {
+        parts.push(crate::localization::text(if track.folder_open { "Folder, open" } else { "Folder, closed" }).to_owned());
+    }
+    let names: Vec<&str> = enclosing_folders(s, track.id).iter().rev().filter_map(|f| s.track(*f)).map(|f| f.name.as_str()).collect();
+    match names.split_first() {
+        Some((nearest, [])) => parts.push(crate::localized_format!("In folder {}", nearest)),
+        Some((nearest, outer)) => parts.push(crate::localized_format!("In folder {}, inside {}", nearest, outer.join(", "))),
+        None => {}
+    }
+    parts.join(". ")
+}
+
 /// The width of the folder button beside a folder strip's volume readout.
 const FOLDER_BUTTON_W: f32 = 15.0;
 
 /// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
 /// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
-fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect) {
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) {
     let t = Tokens::current();
     let open = track.folder_open;
     let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
@@ -864,7 +918,9 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect) {
     crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
     if resp.has_focus() {
-        ui.painter().rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+        // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour.
+        let ring = if contrast(t.accent, strip_bg) >= 3.0 { t.accent } else { t.text };
+        ui.painter().rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, ring), StrokeKind::Outside);
     }
     let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
     if resp.on_hover_text(tip).clicked() {
