@@ -211,7 +211,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
                 if active { t.text_dark } else { t.text_dim },
             );
             ui.painter().with_clip_rect(r).text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &name, regular(11.5), t.text);
-            if resp.clicked() {
+            // An Enter typed right behind Shift+F10 is for the menu, not the row.
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 let _ = app.run("track.group_toggle", json!({"group": id}));
             }
             let members: Vec<u64> =

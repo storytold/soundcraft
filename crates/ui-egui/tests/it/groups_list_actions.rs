@@ -247,12 +247,43 @@ fn shift_f10_puts_the_focus_on_the_menus_first_item() {
     h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
     h.run_steps(3);
     assert!(h.get_by_label("Select Tracks in Group").is_focused(), "the menu's first item has the focus");
-    // Enter chooses that item; it does not reach the row behind the menu and switch the group off.
-    h.key_press(Key::Enter);
+}
+
+#[test]
+fn enter_right_after_shift_f10_chooses_the_menus_first_item_not_the_row() {
+    // Typed fast, in the same frame as the menu key or the next: Enter belongs to the menu, so it chooses
+    // its first item; it does not reach the row behind the menu and switch the group off.
+    for gap in [0, 1] {
+        let mut h = harness(session(5));
+        h.get_by_role_and_label(Role::CheckBox, "Pair").focus();
+        h.run_steps(1);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+        h.run_steps(gap);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        let s = h.state().engine.session();
+        assert!(s.groups[0].active, "gap {gap}: the group is still on");
+        assert_eq!(s.edit.selected_tracks, s.groups[0].members, "gap {gap}: Select Tracks in Group ran");
+        assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "gap {gap}: the focus is back on the row");
+    }
+}
+
+#[test]
+fn escape_from_a_groups_menu_gives_the_focus_back_to_its_row() {
+    let mut h = harness(session(5));
+    h.get_by_role_and_label(Role::CheckBox, "Pair").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
     h.run_steps(3);
-    let s = h.state().engine.session();
-    assert!(s.groups[0].active, "the group is still on");
-    assert_eq!(s.edit.selected_tracks, s.groups[0].members, "Select Tracks in Group ran");
+    assert!(h.get_by_label("Select Tracks in Group").is_focused());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Select Tracks in Group").is_none(), "Escape closed the menu");
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "the row has the focus back");
+    // So the menu key works again straight away.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(3);
+    assert!(h.get_by_label("Select Tracks in Group").is_focused(), "the menu opens again");
 }
 
 #[test]
