@@ -49,6 +49,9 @@ pub struct Location {
     focused: bool,
     /// An existing location's values when the dialog opened, so OK sends only what was changed.
     was: Option<Was>,
+    /// Start, End and `filled` from before a switch to Selection took the timeline selection, put
+    /// back when Type leaves Selection with the taken range untouched.
+    before_take: Option<(String, String, [(String, Samples); 2])>,
 }
 
 /// An existing location's values when its dialog opened.
@@ -85,6 +88,7 @@ impl Location {
             original_color: None,
             focused: false,
             was: None,
+            before_take: None,
         }
     }
 
@@ -109,8 +113,20 @@ impl Location {
             && untouched
         {
             let (start, end) = (s.format_position(a, self.format), s.format_position(b, self.format));
+            self.before_take = Some((self.start.clone(), self.end.clone(), self.filled.clone()));
             self.filled = [(start.clone(), a), (end.clone(), b)];
             (self.start, self.end) = (start, end);
+        }
+    }
+
+    /// Puts back the position the dialog had before a switch to Selection took the timeline
+    /// selection, when Type leaves Selection and neither taken position was typed over.
+    fn give_back_selection(&mut self) {
+        let untouched = self.start == self.filled[0].0 && self.end == self.filled[1].0;
+        if let Some((start, end, filled)) = self.before_take.take()
+            && untouched
+        {
+            (self.start, self.end, self.filled) = (start, end, filled);
         }
     }
 
@@ -259,6 +275,8 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
         ui.end_row();
         if was != MarkerKind::Selection && d.kind == MarkerKind::Selection {
             d.take_selection(s);
+        } else if was == MarkerKind::Selection && d.kind != MarkerKind::Selection {
+            d.give_back_selection();
         }
 
         let label = ui.label(crate::localization::text("Start"));

@@ -288,6 +288,7 @@ fn a_taken_number_keeps_ok_from_adding() {
 fn adding_during_playback_keeps_where_the_dialog_opened() {
     for ok in [true, false] {
         let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+        h.state_mut().engine.session_mut().edit.selection = Range::new(10_000, 30_000);
         h.state_mut().engine.transport.playing = true;
         h.state_mut().engine.transport.position = 50_000;
         soundcraft_ui_egui::menus::invoke_shortcut_dialog(h.state_mut(), "markers.add");
@@ -295,9 +296,12 @@ fn adding_during_playback_keeps_where_the_dialog_opened() {
         h.state_mut().engine.transport.position = 150_000;
         h.run_steps(2);
         if ok {
+            // A trip through Selection, which takes the timeline selection, gives the playhead position back.
+            click(&mut h, Role::RadioButton, "Selection");
+            click(&mut h, Role::RadioButton, "Marker");
             click(&mut h, Role::Button, "OK");
             let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
-            assert_eq!((m.start, m.end), (50_000, 50_000), "where the playhead was when the dialog opened");
+            assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 50_000, 50_000), "where the playhead was when the dialog opened");
         } else {
             click(&mut h, Role::Button, "Cancel");
             assert_eq!(markers(&h).len(), 1);
@@ -459,4 +463,23 @@ fn typed_start_and_end_are_checked_and_used_exactly() {
     click(&mut h, Role::Button, "OK");
     let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 50_000, 70_000));
+}
+
+#[test]
+fn toggling_type_twice_keeps_an_existing_markers_start() {
+    let mut engine = engine();
+    engine.session_mut().edit.selection = Range::new(10_000, 30_000);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let id = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, id));
+    let mut h = harness(app);
+    for _ in 0..2 {
+        click(&mut h, Role::RadioButton, "Selection");
+        click(&mut h, Role::RadioButton, "Marker");
+    }
+    // A rename, so OK runs an edit rather than closing an unchanged one.
+    retype(&mut h, "Name", "Verse 2");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Verse 2");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 96_000, 96_000), "the marker stays where it was");
 }

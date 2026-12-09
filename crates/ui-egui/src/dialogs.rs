@@ -38,7 +38,7 @@ pub enum Dialog {
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
-    MemoryLocation(memory_location::Location),
+    MemoryLocation(Box<memory_location::Location>),
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
@@ -163,13 +163,13 @@ impl Dialogs {
     /// The memory-location dialog for a new location of `kind`, at `at` (or where `markers.add` would put it) on
     /// marker ruler `ruler`. Nothing is added until OK.
     pub fn open_new_marker(&mut self, e: &Engine, kind: soundcraft_model::MarkerKind, at: Option<Samples>, ruler: u8) {
-        self.set(Dialog::MemoryLocation(memory_location::Location::new(e, kind, at, ruler)));
+        self.set(Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, kind, at, ruler))));
     }
 
     /// The memory-location dialog for the existing location `id`. False when it is gone.
     pub fn open_edit_marker(&mut self, e: &Engine, id: soundcraft_model::MarkerId) -> bool {
         let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
-        self.set(Dialog::MemoryLocation(d));
+        self.set(Dialog::MemoryLocation(Box::new(d)));
         true
     }
 
@@ -223,7 +223,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
-            "markers.add" => Dialog::MemoryLocation(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1)),
+            "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
