@@ -2,6 +2,99 @@ use super::*;
 use egui::accesskit::Role;
 use egui_kittest::{Harness, kittest::Queryable};
 
+fn expected_timeline_clip_label(s: &Session, clip: &Clip, kind: &str) -> String {
+    let format = s.edit.main_counter;
+    let start = s.format_position(clip.start, format);
+    let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+    format!("{}, {kind}, Start: {start}, Length: {length}", clip.name)
+}
+
+#[test]
+fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let (audio_id, audio, midi_id, midi) = {
+        let s = h.state().engine.session();
+        let audio = s.track_by_name("Kick").unwrap();
+        let midi = s.track_by_name("Keys").unwrap();
+        (audio.id, audio.clips()[0].clone(), midi.id, midi.clips()[0].clone())
+    };
+    {
+        let s = h.state_mut().engine.session_mut();
+        let mut offscreen = audio.clone();
+        offscreen.id = s.new_clip_id();
+        offscreen.start = 100_000_000;
+        offscreen.name = "Offscreen demo clip".into();
+        s.track_mut(audio_id).unwrap().playlist_mut().unwrap().clips.push(offscreen);
+        s.edit.selected_clips.clear();
+        s.edit.selected_tracks = vec![midi_id];
+        s.edit.selection = midi.range();
+        s.edit.main_counter = TimeFormat::Samples;
+    }
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row_for = |id| row(&h, row_ids(&h).iter().position(|row_id| *row_id == id).unwrap());
+    let audio_lane = lane_rect(s.track(audio_id).unwrap(), row_for(audio_id), tl);
+    let midi_lane = lane_rect(s.track(midi_id).unwrap(), row_for(midi_id), tl);
+    let audio_bounds = super::clips::clip_rect(s, tl, audio_lane, &audio).intersect(tl);
+    let midi_painted = super::clips::clip_rect(s, tl, midi_lane, &midi);
+    assert!(midi_painted.right() > tl.right(), "the MIDI fixture must cross the viewport edge");
+    let (audio_label, midi_label) = (expected_timeline_clip_label(s, &audio, "Audio"), expected_timeline_clip_label(s, &midi, "MIDI"));
+    let a = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap();
+    let m = h.query_by_role_and_label(Role::ListItem, &midi_label).unwrap();
+    let (audio_node, midi_node) = (a.accesskit_node(), m.accesskit_node());
+    assert_eq!(a.rect(), audio_bounds);
+    assert_eq!(m.rect(), midi_painted.intersect(tl));
+    assert_eq!((audio_node.is_selected(), midi_node.is_selected()), (Some(false), Some(true)));
+    assert!(audio_node.is_read_only() && midi_node.is_read_only());
+    assert!(!audio_node.is_focused() && !midi_node.is_focused());
+    assert!(h.query_all_by_label_contains("Offscreen demo clip").next().is_none());
+    let (audio_node_id, midi_node_id) = (audio_node.id(), midi_node.id());
+    assert_ne!(audio_node_id, midi_node_id);
+
+    // The clip list is passive: an ordinary Grabber click still hits the underlying timeline.
+    click(&mut h, audio_bounds.center());
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selected_clips.contains(&audio.id));
+    let a = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap().accesskit_node();
+    let m = h.query_by_role_and_label(Role::ListItem, &midi_label).unwrap().accesskit_node();
+    assert_eq!((a.id(), m.id()), (audio_node_id, midi_node_id));
+    assert_eq!((a.is_selected(), m.is_selected()), (Some(true), Some(false)));
+}
+
+#[test]
+fn alternate_playlist_clips_stay_in_their_own_accessible_lane() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.playlist_duplicate", &json!({"track": track.0})).unwrap();
+    let t = engine.session_mut().track_mut(track).unwrap();
+    t.view = "playlists".into();
+    let alternate = &mut t.playlists[0].clips[0];
+    alternate.name = "Alternate kick".into();
+    alternate.muted = true;
+    let h = harness_with(engine);
+    let s = h.state().engine.session();
+    let t = s.track(track).unwrap();
+    let main_label = expected_timeline_clip_label(s, &t.clips()[0], "Audio");
+    let alt_label = expected_timeline_clip_label(s, &t.playlists[0].clips[0], "Audio");
+    let main = h.query_by_role_and_label(Role::ListItem, &main_label).unwrap();
+    let alt = h.query_by_role_and_label(Role::ListItem, &alt_label).unwrap();
+    let main_lane = main.parent().unwrap();
+    let alt_lane = alt.parent().unwrap();
+    assert_eq!(main_lane.accesskit_node().role(), Role::List);
+    assert_eq!(alt_lane.accesskit_node().role(), Role::List);
+    assert_ne!(main_lane.accesskit_node().id(), alt_lane.accesskit_node().id());
+    assert!(main_lane.rect().bottom() <= alt_lane.rect().top());
+    assert!(alt_lane.rect().contains_rect(alt.rect()));
+    assert_eq!(alt.accesskit_node().description().as_deref(), Some("Mute"));
+}
+
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.
 #[test]
 fn clips_markers_trim_ignores_the_trimmed_clip() {

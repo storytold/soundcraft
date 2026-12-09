@@ -190,16 +190,67 @@ struct ClipGeom<'a> {
     cut: ClipCut,
 }
 
+/// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, clip: &Clip) {
+    let lane = cl.painter.clip_rect();
+    let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    use crate::localization::text;
+    use egui::accesskit::{Rect as AccessRect, Role};
+    let kind = match &clip.content {
+        ClipContent::Audio { .. } => text("Audio"),
+        ClipContent::Midi { .. } => text("MIDI"),
+        ClipContent::Video { .. } => return,
+    };
+    let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
+    let ctx = ui.ctx();
+    if !ctx.has_accesskit_node(list) {
+        ctx.register_accesskit_parent(list, ui.unique_id());
+        if ctx
+            .accesskit_node_builder(list, |node| {
+                node.set_role(Role::List);
+                node.set_bounds(access_bounds(lane));
+            })
+            .is_none()
+        {
+            return;
+        }
+    }
+    let id = ui.scope_id().with(("timeline_clip", clip.id.0));
+    ctx.register_accesskit_parent(id, list);
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let s = cl.s;
+        let format = s.edit.main_counter;
+        let start = s.format_position(clip.start, format);
+        let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+        let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
+        node.set_role(Role::ListItem);
+        node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
+        if clip.muted {
+            node.set_description(text("Mute"));
+        }
+        node.set_read_only();
+        node.set_selected(clip_selected(s, cl.track, clip));
+        node.set_bounds(access_bounds(bounds));
+    });
+}
+
+fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
+    s.edit.selected_clips.contains(&clip.id)
+        || (s.edit.selected_tracks.contains(&track.id)
+            && !s.edit.selection.is_empty()
+            && s.edit.selection.start <= clip.start
+            && s.edit.selection.end >= clip.end())
+}
+
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     let ClipLane { app, painter, s, track, tl, lane, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    let selected = s.edit.selected_clips.contains(&clip.id)
-        || (s.edit.selected_tracks.contains(&track.id)
-            && !s.edit.selection.is_empty()
-            && s.edit.selection.start <= clip.start
-            && s.edit.selection.end >= clip.end());
+    let selected = clip_selected(s, track, clip);
     let color = clip.color.unwrap_or(track.color);
     let (mut body, _, mut wave) = clip_colors(color, selected);
     if clip.muted || dim {
