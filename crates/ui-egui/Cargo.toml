@@ -42,6 +42,10 @@ zbus = "5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-update = { workspace = true }
+# Agents in the open window: the ArtCraft Launcher's switch, the link host (control server, token,
+# connection file) and the Agents page of Preferences.
+craft-automation = { workspace = true, features = ["agents", "ui"] }
+craft-control = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
