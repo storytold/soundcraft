@@ -339,6 +339,9 @@ pub struct Bounce {
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
     reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
+    /// missing the block that failed.
+    failed: Option<EngineError>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -415,6 +418,7 @@ impl Bounce {
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
+            failed: None,
         })
     }
 
@@ -437,8 +441,19 @@ impl Bounce {
     }
 
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
-    /// bounce once its file is complete.
-    pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    /// bounce once its file is complete. After an error every later call returns that error.
+    pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        let out = self.render_blocks(more);
+        if let Err(err) = &out {
+            self.failed = Some(err.clone());
+        }
+        out
+    }
+
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {

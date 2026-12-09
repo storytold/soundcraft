@@ -444,6 +444,31 @@ mod save_tests {
         assert!(err.contains("could not be read"), "{err}");
     }
     #[test]
+    fn a_failed_bounce_stays_failed_when_stepped_again() {
+        let dir = Scratch::new("stream-bounce-retry");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let e = reopen(&path);
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let out = dir.0.join("bounce.wav");
+        // One block at the clip's end, so the failing block is also the last one.
+        let end = frames as i64 - 5_000;
+        let r = Range::new(end - 1_024, end);
+        let mut bounce = crate::io::Bounce::new(e.session_arc(), &out, r, &craft_audio::EncodeOptions::default(), None, false, false).unwrap();
+        let err = loop {
+            match bounce.step(|| true) {
+                Ok(Some(_)) => panic!("the bounce completed without the unreadable block"),
+                Ok(None) => {}
+                Err(err) => break err,
+            }
+        };
+        assert!(err.to_string().contains("could not be read"), "{err}");
+        assert!(bounce.step(|| true).is_err(), "a retry finished the bounce");
+        assert!(!out.exists(), "a truncated file was written");
+    }
+    #[test]
     fn save_as_moves_a_streamed_take_to_the_saved_copy() {
         let dir = Scratch::new("stream-save-as");
         let frames = 96 * soundcraft_mix::STREAM_BLOCK;
