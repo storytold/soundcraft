@@ -528,7 +528,8 @@ fn a_selection_ending_past_the_latest_position_can_still_be_renamed() {
     retype(&mut h, "Name", "Farther");
     click(&mut h, Role::Button, "OK");
     let m = named(&h, "Farther");
-    assert!(m.end > soundcraft_time::MAX_POSITION, "a rename leaves the range alone");
+    let max = soundcraft_time::MAX_POSITION;
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, max, max + 4000), "a rename leaves the range alone");
 }
 
 #[test]
@@ -560,4 +561,23 @@ fn a_rename_after_another_command_moves_the_range_keeps_the_move() {
     click(&mut h, Role::Button, "OK");
     let m = named(&h, "Sel 2");
     assert_eq!((m.start, m.end), (1000, 2000), "a rename does not put back the range the dialog opened with");
+}
+
+#[test]
+fn a_start_typed_after_another_command_moved_it_keeps_an_end_past_the_latest_position() {
+    let max = soundcraft_time::MAX_POSITION;
+    let mut engine = engine();
+    engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+    let r = engine.execute("markers.add", &json!({"name": "Far", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    engine.execute("markers.edit", &json!({"id": id, "at": max})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    let mut h = harness(app);
+    // Another client moves the start while the dialog is open; the end stays where the dialog shows it.
+    h.state_mut().engine.execute("markers.edit", &json!({"id": id, "start": max - 1000})).unwrap();
+    retype(&mut h, "Start", &(max - 2000).to_string());
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Far");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, max - 2000, max + 4000), "the typed start, the end it had");
 }
