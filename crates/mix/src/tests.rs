@@ -1330,6 +1330,25 @@ fn a_punch_with_no_input_device_is_silent() {
     }
 }
 
+/// An input number near the top of `usize` (the routing command takes any): the channels past it
+/// are silence in the punch, not an overflow.
+#[test]
+fn a_punch_from_an_absurd_input_number_does_not_overflow() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    let tr = s.track_mut(t).unwrap();
+    tr.format = ChannelFormat::Quad;
+    tr.mixer.input = Route::Hardware("In 18446744073709551615".into());
+    tr.mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]; 2];
+    eng.recording = true;
+    eng.punch = Some(Range::new(100, 400));
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().flatten().all(|x| x.is_finite()));
+}
+
 /// A track without clip effects gets no clip-effect buffer when its strip is made (that happens
 /// on the audio thread); one with effects gets the buffer built with them.
 #[test]

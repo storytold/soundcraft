@@ -303,7 +303,7 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
     };
     let n_in = live.input.len().max(1);
     for (k, dst) in strip.buf.iter_mut().enumerate() {
-        let src = first.and_then(|f| live.input.get((f + k) % n_in)).map_or(&[][..], Vec::as_slice);
+        let src = first.and_then(|f| f.checked_add(k)).and_then(|c| live.input.get(c % n_in)).map_or(&[][..], Vec::as_slice);
         for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
             *d = src.get(i).copied().unwrap_or(0.0);
         }
