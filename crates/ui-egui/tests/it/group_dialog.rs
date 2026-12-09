@@ -238,4 +238,9 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     got.sort();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(got, ["mute", "record", "solo"]);
+    // The next group dialog starts without the last one's refusal.
+    menus::invoke_menu(h.state_mut(), "track.group", "Track > Group...");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Save preset");
+    assert!(h.query_by_label("Another preset already uses this file name").is_none(), "a closed dialog's outcome is gone");
 }

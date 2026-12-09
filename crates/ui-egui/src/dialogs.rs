@@ -1002,6 +1002,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if keep {
         app.dialogs.open = Some(d);
+    } else {
+        // A preset save's outcome belongs to the dialog that made it, not the next one.
+        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
 }
 
@@ -1097,6 +1100,11 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
     }
 }
 
+/// Where the group dialog keeps what its last preset save did, while it stays open.
+fn attribute_preset_outcome_key() -> egui::Id {
+    egui::Id::unique("group_attribute_preset_outcome")
+}
+
 /// Where the group dialog keeps its attribute presets. The space keeps the folder apart from every
 /// plugin's preset folder, whose names `preset_folder_name` writes without one.
 fn attribute_preset_dir(app: &SoundApp) -> Option<std::path::PathBuf> {
@@ -1114,7 +1122,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
     let shown_key = egui::Id::unique("group_attribute_preset_shown");
     let name_key = egui::Id::unique("group_attribute_preset_name");
     let list_key = egui::Id::unique("group_attribute_preset_list");
-    let outcome_key = egui::Id::unique("group_attribute_preset_outcome");
+    let outcome_key = attribute_preset_outcome_key();
     // The preset last loaded or saved, named only while the boxes still match it.
     let shown: Option<String> =
         ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
