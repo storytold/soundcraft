@@ -524,7 +524,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 }
                 // While its band is in view, a band's name stays in view.
                 name_x = name_x.max(row.min.x + 4.0);
-                if x < row.min.x {
+                if x <= row.min.x {
                     held = Some(i);
                 }
             }
@@ -544,7 +544,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         // where it starts are behind it already.
         let next = i + 1 + xs[i + 1..].partition_point(|nx| nx + 5.0 <= name_x);
         limit = limit.min(xs.get(next).map_or(row.max.x, |nx| nx - 5.0));
-        let text = stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ");
+        // A name that cannot reach the view keeps no text, so stops scrolled past cost no allocation.
+        let text = if limit > row.min.x { stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ") } else { String::new() };
         names.push(RulerName { stop: i, x: name_x, limit, text, chip: marker_colour(stop.markers[0]) });
     }
     for (rect, fill) in &selections {

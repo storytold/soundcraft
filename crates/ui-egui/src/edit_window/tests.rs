@@ -3107,17 +3107,17 @@ fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
 /// it covers its middle; and one of its two strokes reads (4.5:1) on each of `under`.
 fn tick_shows(h: &Harness<SoundApp>, x: f32, row: Rect, under: &[Color32]) -> Result<(), String> {
     let shapes = &h.output().shapes;
-    let ticks: Vec<(usize, [Pos2; 2], Stroke)> = shapes
+    let ticks: Vec<(usize, [Pos2; 2], Stroke, Rect)> = shapes
         .iter()
         .enumerate()
         .filter_map(|(i, c)| match &c.shape {
             Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && (points[1].x - x).abs() < 0.01 && row.contains(points[0]) => {
-                Some((i, *points, *stroke))
+                Some((i, *points, *stroke, c.clip_rect))
             }
             _ => None,
         })
         .collect();
-    let [(outer_at, outer_line, outer), (inner_at, inner_line, inner)] = ticks[..] else {
+    let [(outer_at, outer_line, outer, outer_clip), (inner_at, inner_line, inner, inner_clip)] = ticks[..] else {
         return Err(format!("the end at {x} is not one two-tone tick: {ticks:?}"));
     };
     if outer_at >= inner_at || outer.width <= inner.width {
@@ -3131,6 +3131,13 @@ fn tick_shows(h: &Harness<SoundApp>, x: f32, row: Rect, under: &[Color32]) -> Re
         return Err(format!("the tick crosses the ruler: {outer_line:?} in {row:?}"));
     }
     let middle = pos2(x, row.center().y);
+    // Each stroke's own clip lets most of it through, across the ruler.
+    for clip in [outer_clip, inner_clip] {
+        let shown = clip.intersect(Rect::from_two_pos(outer_line[0], outer_line[1]).expand2(vec2(0.5, 0.0)));
+        if !(clip.contains(middle) && shown.height() > row.height() / 2.0) {
+            return Err(format!("the tick at {x} is clipped away by {clip:?}"));
+        }
+    }
     if let Some((i, c)) = shapes.iter().enumerate().skip(inner_at + 1).find(|(_, c)| {
         !matches!(c.shape, Shape::LineSegment { .. }) && c.clip_rect.contains(middle) && c.shape.visual_bounding_rect().contains(middle)
     }) {
@@ -3204,7 +3211,7 @@ fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
 fn the_name_of_the_band_at_the_view_edge_wins_over_an_earlier_long_name() {
     // (view-only location, Verse), in pixels from the view's left edge: with Verse's name moved
     // to the edge, and with Verse close enough that its name needs no moving.
-    for (a, verse) in [(-50.0, -48.0), (-5.0, -3.0), (-10.0, -6.0), (-3.0, -1.0)] {
+    for (a, verse) in [(-50.0, -48.0), (-5.0, -3.0), (-10.0, -6.0), (-3.0, -1.0), (-1.0, 0.0)] {
         let mut h = harness(3);
         scroll_by(&mut h, 2_000.0);
         let tl = timeline(&h);
