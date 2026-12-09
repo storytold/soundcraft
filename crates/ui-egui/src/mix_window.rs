@@ -65,7 +65,7 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 
 /// The height of one row of folder bands over the strips.
 const BAND_H: f32 = 18.0;
-/// The height a strip's controls need, folder bands aside.
+/// The least height of a strip's body, folder bands aside, before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// The most band rows drawn: folders nested deeper still close and open from the Edit window.
 const MAX_BAND_ROWS: usize = 8;
@@ -100,12 +100,23 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let scroll_to = app.mix_scroll_into_view.take();
     // Strips fill the window's height, but never less than their controls need: folder bands make them
     // taller, so a window too short for them scrolls down to the bottom row rather than cutting it off.
-    let tall = ui.available_height() < MIN_STRIP_H + rows as f32 * BAND_H;
+    // How tall a strip's body must be depends on the sections the Mix shows, so it is measured as the strips
+    // are drawn and used from the next frame on.
+    let body_id = ui.scope_id().with("mix_strip_body");
+    let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
+    let tall = ui.available_height() < body + rows as f32 * BAND_H;
     egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let columns: Vec<Rect> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill)).collect();
+            let drawn: Vec<(Rect, f32)> =
+                ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
+            let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
+            let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
+            if (needed - body).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
+                ui.ctx().request_repaint();
+            }
             for level in 0..rows {
                 for run in band_runs(&ids, &bands, &columns, level) {
                     folder_band(app, ui, &run, level);
@@ -283,6 +294,8 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
+/// The least height of a strip's fader.
+const MIN_FADER_H: f32 = 120.0;
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -305,15 +318,16 @@ impl StripCtx<'_> {
     }
 }
 
-/// Returns the strip's whole column, `band_h` of folder-band rows at its top included. It is `fill` tall
-/// (the window's height) when that leaves room for every control.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32) -> Rect {
+/// Returns the strip's whole column, `band_h` of folder-band rows at its top included, and the body height its
+/// controls need: the sections above the fader, the fader's least height and the footer. The column is `fill`
+/// tall (the window's height) when that leaves room for a `body` tall body, as the strips needed last frame.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> (Rect, f32) {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return Rect::NOTHING };
+    let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = fill.max(MIN_STRIP_H + band_h);
+    let h = fill.max(body + band_h);
     let (column, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let r = Rect::from_min_max(pos2(column.min.x, column.min.y + band_h), column.max);
     if scroll_here {
@@ -344,9 +358,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
+    let needed = y - r.min.y + MIN_FADER_H + STRIP_FOOT_H;
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
-    column
+    (column, needed)
 }
 
 /// Input gain stage ahead of the inserts (the track's trim).
@@ -731,7 +746,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.
-    let fh = (r.max.y - STRIP_FOOT_H - y).max(120.0);
+    let fh = (r.max.y - STRIP_FOOT_H - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {

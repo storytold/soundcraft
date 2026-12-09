@@ -130,3 +130,25 @@ fn a_mix_window_shorter_than_its_strips_scrolls_down_to_them() {
     h.run_steps(30);
     assert!(fader(&h).center().y < before.center().y - 10.0, "the strips did not scroll up: {before:?} then {:?}", fader(&h));
 }
+
+/// Folder bands take height from the strips. At any window height every fader still ends above its volume
+/// readout, whatever the sections above it need, scrolling if the window is short.
+#[test]
+fn folder_bands_never_push_a_fader_into_its_volume_readout() {
+    for height in [560.0, 620.0, 700.0, 900.0] {
+        let mut h = mix_sized(height);
+        h.run_steps(4);
+        for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
+            let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
+            // The readout's click area: the unnamed 15 pt row below the fader, in the same strip.
+            let readout = h
+                .root()
+                .children_recursive()
+                .filter(|n| n.accesskit_node().label().is_none())
+                .filter_map(|n| n.accesskit_node().bounding_box())
+                .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
+                .expect("the volume readout");
+            assert!(f64::from(fader.max.y) <= readout.y0, "at {height} pt, {track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+        }
+    }
+}
