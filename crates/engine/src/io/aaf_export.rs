@@ -171,7 +171,9 @@ fn write_all(
         let target = written_path(path)?;
         let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Export");
         let folder = format!("{stem} Audio Files");
-        let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder).to_string_lossy().into_owned();
+        // A lossy name would put the audio in another folder than the one the AAF's locators name.
+        let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder);
+        let dir = dir.to_str().ok_or_else(|| bad(format!("the audio folder's path is not valid Unicode: {}", dir.display())))?.to_owned();
         let (created, occupied) = make_export_dir(&dir)?;
         if created {
             written.new_dir = Some(dir.clone());
