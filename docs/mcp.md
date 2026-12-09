@@ -27,7 +27,9 @@ working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
 1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, turn on *Let AI agents use this window* (off by
    default) and leave *Allow Agent Control* on. The window starts serving agents at once, on a
    loopback port only (the *Control Port*; 0, the default, picks a free one), with a token readable
-   only by your user account, and writes where in its settings folder (`agent-connection.json`).
+   only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
+   access list names only your account and SYSTEM, and a token file other accounts may read is
+   refused), and writes where in its settings folder (`agent-connection.json`).
    Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once. The
    choice is saved as `connectAgents` in `agents.json`; a file without it (also one saved before
    the setting existed, whatever Control Port it names) leaves it off. Where the suite's `AI-MCP`

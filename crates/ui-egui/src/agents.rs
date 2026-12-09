@@ -389,6 +389,31 @@ mod tests {
     }
 
     #[test]
+    fn queued_input_does_not_let_agents_in() {
+        let ctx = context();
+        let dir = folder("queued");
+        let mut app = app().with_agents(agents(&dir, AgentSwitch::fixed(false, false), Box::new(no_folders)));
+        // Input queued over `--control`, then over the agent link: until it is applied, a click on the
+        // page's checkbox (which runs the command in the frame) is that input, not the person's.
+        let (control, _control_rx) = ControlRequest::new("ui.text", json!({"text": "a"}));
+        let (tx, _agent_rx) = std::sync::mpsc::channel();
+        let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+        let agent = ControlRequest::for_agent("ui.text".into(), json!({"text": "a"}), tx, scope);
+        for req in [control, agent] {
+            crate::control::run_request(&mut app, &ctx, &req);
+            assert!(crate::control::gesture_pending(&app), "the input was not queued");
+            for key in ["connectAgents", "allowAgentControl"] {
+                assert!(app.run(SETTINGS_COMMAND, json!({key: true})).is_err(), "queued input changed {key}");
+            }
+            app.synthetic.clear();
+            app.gesture_acks.clear();
+            app.release_agent_input();
+        }
+        assert!(!app.agents().unwrap().connect_agents() && !app.agents().unwrap().allowed(), "queued input let agents in");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn input_an_agent_queues_stays_in_its_folders_until_it_is_applied() {
         let ctx = context();
         let mut app = app();
