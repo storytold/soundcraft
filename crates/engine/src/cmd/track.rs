@@ -24,6 +24,26 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
         cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?}", always, modify_group),
         cmd!(
+            "track.group_duplicate",
+            "Duplicate Group",
+            [],
+            None,
+            "{group: id|name, name?} — a new group with the same tracks and settings and the next free letter",
+            has_free_group_letter,
+            duplicate_group
+        ),
+        cmd!("track.group_hide", "Hide Tracks in Group", [], None, "{group: id|name, hidden?: true}", has_groups, hide_group_tracks),
+        cmd!(
+            "track.group_show_only",
+            "Show Only Tracks in Group",
+            [],
+            None,
+            "{group: id|name} — shows the group's tracks and hides every other track",
+            has_groups,
+            show_only_group
+        ),
+        cmd!("track.show_all", "Show All Tracks", [], None, "{} — shows every hidden track", has_hidden_tracks, show_all_tracks),
+        cmd!(
             "track.duplicate",
             "Duplicate...",
             ["Track"],
@@ -342,7 +362,7 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.group", p)?;
     let s = e.session_mut();
     let id = GroupId(s.alloc());
-    let letter = (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c)).unwrap_or('z');
+    let letter = free_group_letter(s).unwrap_or('z');
     let name = str_param(p, "name").map_or_else(|| format!("Group {}", s.groups.len() + 1), str::to_string);
     let color = s.next_track_color();
     s.groups.push(Group {
@@ -433,6 +453,90 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix}))
+}
+
+fn has_groups(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().groups.is_empty() { Err("the session has no groups".into()) } else { Ok(()) }
+}
+
+fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
+    has_groups(e)?;
+    if free_group_letter(e.session()).is_some() { Ok(()) } else { Err("every group letter is in use".into()) }
+}
+
+fn has_hidden_tracks(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().tracks.iter().any(|t| t.hidden) { Ok(()) } else { Err("no track is hidden".into()) }
+}
+
+/// The first letter, a to z, no group has yet.
+fn free_group_letter(s: &Session) -> Option<char> {
+    (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
+}
+
+/// A copy of a group: its tracks, linking, attributes and active state, under the next free letter
+/// and a name no other group has, so `find_group` can still tell them apart.
+fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_duplicate";
+    let g = find_group(e, p, CMD)?;
+    let s = e.session();
+    let Some(letter) = free_group_letter(s) else { return Err(bad(CMD, "every group letter is in use")) };
+    let Some(source) = s.groups.iter().find(|x| x.id == g).cloned() else { return Err(bad(CMD, "unknown `group`")) };
+    let taken = |n: &str| s.groups.iter().any(|x| x.name == n);
+    let name = match str_param(p, "name").map(str::trim) {
+        Some("") => return Err(bad(CMD, "`name` must not be empty")),
+        Some(n) if taken(n) => return Err(bad(CMD, format!("a group named `{n}` already exists"))),
+        Some(n) => n.to_string(),
+        None => {
+            let base = format!("{} copy", source.name);
+            (1..=s.groups.len() + 1).map(|i| if i == 1 { base.clone() } else { format!("{base} {i}") }).find(|n| !taken(n)).unwrap_or(base)
+        }
+    };
+    let mut name = name;
+    soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+    let s = e.session_mut();
+    let id = GroupId(s.alloc());
+    let color = s.next_track_color();
+    s.groups.push(Group { id, name: name.clone(), letter, color, ..source });
+    Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
+}
+
+/// The group's tracks, in session order.
+fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
+    let g = find_group(e, p, cmd)?;
+    let s = e.session();
+    let members = s.groups.iter().find(|x| x.id == g).map(|x| x.members.clone()).unwrap_or_default();
+    Ok(s.tracks.iter().filter(|t| members.contains(&t.id)).map(|t| t.id).collect())
+}
+
+fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = group_tracks(e, "track.group_hide", p)?;
+    let hidden = bool_or(p, "hidden", true);
+    let s = e.session_mut();
+    for t in &tracks {
+        if let Some(tr) = s.track_mut(*t) {
+            tr.hidden = hidden;
+        }
+    }
+    Ok(json!({"tracks": tracks, "hidden": hidden}))
+}
+
+fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = group_tracks(e, "track.group_show_only", p)?;
+    for t in &mut e.session_mut().tracks {
+        t.hidden = !tracks.contains(&t.id);
+    }
+    Ok(json!({"tracks": tracks}))
+}
+
+fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
+    let mut shown = Vec::new();
+    for t in &mut e.session_mut().tracks {
+        if t.hidden {
+            t.hidden = false;
+            shown.push(t.id);
+        }
+    }
+    Ok(json!({"tracks": shown}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1154,6 +1258,47 @@ mod tests {
         assert_eq!(e.session().groups.iter().find(|x| x.id.0 == g).unwrap().members.len(), 1, "a repeated track is listed once");
         assert!(e.execute("track.group_modify", &json!({"group": 9999, "name": "x"})).is_err());
         assert_eq!(e.session().groups.iter().find(|x| x.id.0 == g).unwrap().name, "Rhythm Section", "a rejected call changes nothing");
+    }
+
+    #[test]
+    fn group_duplicate_copies_tracks_and_settings_under_a_free_letter() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Snare", "Kick"], "name": "Drums", "mix": false})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group_toggle", &json!({"group": g})).unwrap();
+        let r = e.execute("track.group_duplicate", &json!({"group": "Drums"})).unwrap();
+        let groups = &e.session().groups;
+        let (a, b) = (groups.iter().find(|x| x.id.0 == g).unwrap(), groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap());
+        assert_eq!((&b.members, b.edit, b.mix, b.active, &b.attributes), (&a.members, a.edit, a.mix, a.active, &a.attributes));
+        assert_ne!(a.letter, b.letter);
+        assert_ne!(a.name, b.name, "names stay unique, so either group can be found by name");
+        // A second copy also gets a name of its own.
+        let r2 = e.execute("track.group_duplicate", &json!({"group": g})).unwrap();
+        assert_ne!(r2["name"], r["name"]);
+        assert!(e.execute("track.group_duplicate", &json!({"group": g, "name": "Drums"})).is_err());
+        assert!(e.execute("track.group_duplicate", &json!({"group": 9999})).is_err());
+        // With every letter taken there is no copy to make.
+        while e.session().groups.len() < 26 {
+            e.execute("track.group", &json!({"tracks": ["Pad"]})).unwrap();
+        }
+        let before = e.session().groups.len();
+        assert!(e.execute("track.group_duplicate", &json!({"group": g})).is_err());
+        assert_eq!(e.session().groups.len(), before);
+    }
+
+    #[test]
+    fn group_hide_show_only_and_show_all_change_track_visibility() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        let hidden = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().hidden;
+        e.execute("track.group_hide", &json!({"group": g})).unwrap();
+        assert!(hidden(&e, "Kick") && hidden(&e, "Snare") && !hidden(&e, "Bass"));
+        e.execute("track.group_show_only", &json!({"group": "Drums"})).unwrap();
+        assert!(!hidden(&e, "Kick") && !hidden(&e, "Snare"), "the group's tracks come back");
+        assert!(e.session().tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").all(|t| t.hidden), "every other track is hidden");
+        e.execute("track.show_all", &json!({})).unwrap();
+        assert!(e.session().tracks.iter().all(|t| !t.hidden));
+        assert!(e.execute("track.show_all", &json!({})).is_err(), "nothing to show");
+        assert!(e.execute("track.group_hide", &json!({"group": 9999})).is_err());
     }
 
     #[test]

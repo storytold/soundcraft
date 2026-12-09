@@ -171,6 +171,14 @@ impl Dialogs {
         true
     }
 
+    /// Create Group, with `tracks` already in the group: Cmd+G and the Groups list's New Group button pass the
+    /// selection, a track name's Group… the tracks it acts on.
+    pub fn open_group(&mut self, e: &Engine, tracks: &[TrackId]) {
+        let s = e.session();
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), tracks.contains(&t.id))).collect();
+        self.set(Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members });
+    }
+
     /// Clip List › Clear: confirm before clips and files leave the session. False when there is nothing to clear.
     pub fn open_clear(&mut self, e: &Engine, clips: Vec<ClipId>, sources: Vec<SourceId>) -> bool {
         let Some(message) = clear_message(e.session(), &clips, &sources) else { return false };
@@ -259,9 +267,8 @@ impl Dialogs {
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms }
             }
             "track.group" => {
-                let s = e.session();
-                let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
-                Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+                self.open_group(e, &e.session().edit.selected_tracks);
+                return true;
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {

@@ -388,6 +388,10 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
+            } else if cmd == "track.group" {
+                // The "…" promises a dialog, as Cmd+G opens: the group is made only on its OK.
+                let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();
+                app.dialogs.open_group(&app.engine, &tracks);
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }

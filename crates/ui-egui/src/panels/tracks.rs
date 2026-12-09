@@ -169,7 +169,28 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
     });
     gutter_scroll(ui, gutter, &out);
     ui.add_space(4.0);
+    let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "GROUPS");
+    // A control in this list that opened a dialog takes the focus back once the dialog closes, so a
+    // keyboard user carries on from where they were.
+    let return_focus = ui.make_persistent_id("groups_return_focus");
+    if app.dialogs.open.is_none()
+        && let Some(id) = ui.ctx().data_mut(|d| {
+            let id = d.get_temp::<egui::Id>(return_focus);
+            d.remove::<egui::Id>(return_focus);
+            id
+        })
+    {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
+    let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
+    let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
+    if new_group.clicked() {
+        let selected = app.engine.session().edit.selected_tracks.clone();
+        app.dialogs.open_group(&app.engine, &selected);
+        ui.ctx().data_mut(|d| d.insert_temp(return_focus, new_group.id));
+    }
     let groups: Vec<(u64, char, String, bool, [u8; 3])> =
         app.engine.session().groups.iter().map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
     let groups_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("groups_scroll"), ui, "groups_scroll");
@@ -219,9 +240,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
                     ui.close();
                 }
                 if ui.button(crate::localization::text("Modify Group…")).clicked() {
-                    let _ = app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(id));
+                    if app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(id)) {
+                        ui.ctx().data_mut(|d| d.insert_temp(return_focus, resp.id));
+                    }
                     ui.close();
                 }
+                group_menu_actions(app, ui, id, &members, resp.id, return_focus);
                 if ui.button(crate::localization::text("Delete Group")).clicked() {
                     let _ = app.run("track.ungroup", json!({"group": id}));
                     ui.close();
@@ -230,4 +254,52 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         }
     });
     gutter_scroll(ui, gutter, &out);
+}
+
+/// A group's right-click actions beyond select, enable, modify and delete: each runs an engine
+/// command, and is disabled when it would change nothing.
+fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64], row: egui::Id, return_focus: egui::Id) {
+    let s = app.engine.session();
+    let free_letter = (b'a'..=b'z').any(|c| !s.groups.iter().any(|g| g.letter == char::from(c)));
+    let member_tracks: Vec<(u64, String, bool)> =
+        s.tracks.iter().filter(|t| members.contains(&t.id.0)).map(|t| (t.id.0, t.name.clone(), t.hidden)).collect();
+    let all_hidden = member_tracks.iter().all(|m| m.2);
+    let only_shown = s.tracks.iter().all(|t| t.hidden != members.contains(&t.id.0));
+    let any_hidden = s.tracks.iter().any(|t| t.hidden);
+    if ui.add_enabled(free_letter, egui::Button::new(crate::localization::text("Duplicate…"))).clicked() {
+        // The copy is made at once, as one undo step; the dialog that follows lets it be renamed or changed.
+        if let Ok(r) = app.run("track.group_duplicate", json!({"group": id}))
+            && let Some(copy) = r["group"].as_u64()
+            && app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(copy))
+        {
+            ui.ctx().data_mut(|d| d.insert_temp(return_focus, row));
+        }
+        ui.close();
+    }
+    ui.separator();
+    if ui.add_enabled(!all_hidden, egui::Button::new(crate::localization::text("Hide Tracks in Group"))).clicked() {
+        let _ = app.run("track.group_hide", json!({"group": id}));
+        ui.close();
+    }
+    if ui.add_enabled(!only_shown, egui::Button::new(crate::localization::text("Show Only Tracks in Group"))).clicked() {
+        let _ = app.run("track.group_show_only", json!({"group": id}));
+        ui.close();
+    }
+    if ui.add_enabled(any_hidden, egui::Button::new(crate::localization::text("Show All Tracks"))).clicked() {
+        let _ = app.run("track.show_all", json!({}));
+        ui.close();
+    }
+    ui.add_enabled_ui(!member_tracks.is_empty(), |ui| {
+        ui.menu_button(crate::localization::text("Tracks"), |ui| {
+            for (track, name, hidden) in &member_tracks {
+                // A hidden track has no place in the Edit window to scroll to.
+                let item = ui.add_enabled(!hidden, egui::Button::new(name.as_str()));
+                if item.on_disabled_hover_text(crate::localization::text("Hidden")).clicked() {
+                    let _ = app.run("view.scroll_into_view", json!({"track": track}));
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.separator();
 }
