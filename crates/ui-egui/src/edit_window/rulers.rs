@@ -500,7 +500,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let mut seen: Vec<Vec<bool>> = stops.iter().map(|stop| vec![false; stop.markers.len()]).collect();
     // A stored selection's range and its fill.
     let mut selections: Vec<(Rect, Color32)> = Vec::new();
-    // The stop whose band's name is held at the view's left edge, if one is.
+    // The stop whose band holds the view's left edge, if one does: its name wins there.
     let mut held: Option<usize> = None;
     let mut names: Vec<RulerName> = Vec::new();
     for (i, stop) in stops.iter().enumerate() {
@@ -523,8 +523,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                     painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x1, y1)), if points.len() > 1 { 0.0 } else { 2.0 }, marker_colour(m));
                 }
                 // While its band is in view, a band's name stays in view.
-                if name_x < row.min.x + 4.0 {
-                    name_x = row.min.x + 4.0;
+                name_x = name_x.max(row.min.x + 4.0);
+                if x < row.min.x {
                     held = Some(i);
                 }
             }
@@ -550,7 +550,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     for (rect, fill) in &selections {
         painter.rect_filled(*rect, 2.0, *fill);
     }
-    // A name held at the view's edge wins over the names of stops before it, which would
+    // The name of the band at the view's edge wins over the names of stops before it, which would
     // otherwise run in from the left over it.
     if let Some(held) = held {
         for name in names.iter_mut().filter(|name| name.stop < held) {

@@ -3102,29 +3102,42 @@ fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
     assert!(texts(&h, "Take").is_empty(), "a name from a stop scrolled away is not drawn over it");
 }
 
-/// Whether a stored selection's end at `x` shows: its tick is painted down the ruler, nothing
-/// painted after it covers its middle, and among its strokes one reads (4.5:1) on each of `under`.
+/// Whether a stored selection's end at `x` shows: it is a two-tone tick, a wider stroke painted
+/// first with a narrower one on top along the same line, crossing the ruler; nothing painted after
+/// it covers its middle; and one of its two strokes reads (4.5:1) on each of `under`.
 fn tick_shows(h: &Harness<SoundApp>, x: f32, row: Rect, under: &[Color32]) -> Result<(), String> {
     let shapes = &h.output().shapes;
-    let ticks: Vec<(usize, Color32)> = shapes
+    let ticks: Vec<(usize, [Pos2; 2], Stroke)> = shapes
         .iter()
         .enumerate()
         .filter_map(|(i, c)| match &c.shape {
             Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && (points[1].x - x).abs() < 0.01 && row.contains(points[0]) => {
-                Some((i, stroke.color))
+                Some((i, *points, *stroke))
             }
             _ => None,
         })
         .collect();
-    let Some(&(last, _)) = ticks.last() else { return Err(format!("no tick at {x}")) };
+    let [(outer_at, outer_line, outer), (inner_at, inner_line, inner)] = ticks[..] else {
+        return Err(format!("the end at {x} is not one two-tone tick: {ticks:?}"));
+    };
+    if outer_at >= inner_at || outer.width <= inner.width {
+        return Err(format!("the wider stroke goes first, under the narrower one: {ticks:?}"));
+    }
+    if outer_line != inner_line {
+        return Err(format!("both strokes run between the same ends: {ticks:?}"));
+    }
+    let (top, bottom) = (outer_line[0].y.min(outer_line[1].y), outer_line[0].y.max(outer_line[1].y));
+    if !(top < row.max.y && bottom > row.min.y && bottom - top > row.height() / 2.0) {
+        return Err(format!("the tick crosses the ruler: {outer_line:?} in {row:?}"));
+    }
     let middle = pos2(x, row.center().y);
-    if let Some((i, c)) = shapes.iter().enumerate().skip(last + 1).find(|(_, c)| {
+    if let Some((i, c)) = shapes.iter().enumerate().skip(inner_at + 1).find(|(_, c)| {
         !matches!(c.shape, Shape::LineSegment { .. }) && c.clip_rect.contains(middle) && c.shape.visual_bounding_rect().contains(middle)
     }) {
         return Err(format!("the tick at {x} is covered by shape {i}: {:?}", c.shape));
     }
     for &colour in under {
-        if !ticks.iter().any(|&(_, ink)| contrast(ink, colour) >= 4.5) {
+        if contrast(outer.color, colour) < 4.5 && contrast(inner.color, colour) < 4.5 {
             return Err(format!("the tick at {x} does not read on {colour:?}: {ticks:?}"));
         }
     }
@@ -3188,20 +3201,27 @@ fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
 }
 
 #[test]
-fn a_band_name_held_at_the_view_edge_wins_over_an_earlier_long_name() {
-    let mut h = harness(3);
-    scroll_by(&mut h, 2_000.0);
-    let tl = timeline(&h);
-    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
-    let (a, verse, c) = (at(-50.0), at(-48.0), at(200.0));
-    let s = h.state_mut().engine.session_mut();
-    let view = s.add_marker("A view-only location with a long name that runs on", soundcraft_model::MarkerKind::None, a, a);
-    s.markers.iter_mut().find(|m| m.id == view).unwrap().color = Some([20, 180, 180]);
-    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
-    point_marker(s, "C", c, 1, [40, 40, 200]);
-    h.run_steps(2);
-    let shown = texts(&h, "Verse");
-    assert!(shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x), "the held band's name is painted: {shown:?}");
+fn the_name_of_the_band_at_the_view_edge_wins_over_an_earlier_long_name() {
+    // (view-only location, Verse), in pixels from the view's left edge: with Verse's name moved
+    // to the edge, and with Verse close enough that its name needs no moving.
+    for (a, verse) in [(-50.0, -48.0), (-5.0, -3.0), (-10.0, -6.0), (-3.0, -1.0)] {
+        let mut h = harness(3);
+        scroll_by(&mut h, 2_000.0);
+        let tl = timeline(&h);
+        let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+        let (a_at, verse_at, c) = (at(a), at(verse), at(200.0));
+        let s = h.state_mut().engine.session_mut();
+        let view = s.add_marker("A view-only location with a long name that runs on", soundcraft_model::MarkerKind::None, a_at, a_at);
+        s.markers.iter_mut().find(|m| m.id == view).unwrap().color = Some([20, 180, 180]);
+        point_marker(s, "Verse", verse_at, 1, [200, 40, 40]);
+        point_marker(s, "C", c, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let shown = texts(&h, "Verse");
+        assert!(
+            shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x),
+            "A at {a}, Verse at {verse}: Verse's name is painted: {shown:?}"
+        );
+    }
 }
 
 #[test]
