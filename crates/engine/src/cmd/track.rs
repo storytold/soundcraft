@@ -40,6 +40,24 @@ pub fn specs() -> Vec<CommandSpec> {
             modify_group
         ),
         cmd!(
+            noundo "track.group_attributes_save_preset",
+            "Save Group Attribute Preset",
+            [],
+            None,
+            "{path, name?, attributes?: [names] | group?: id|name} — writes the attributes (or the group's) as a preset file",
+            always,
+            save_attribute_preset
+        ),
+        cmd!(
+            query "track.group_attributes_load_preset",
+            "Load Group Attribute Preset",
+            [],
+            None,
+            "{path} — reads a preset file and replies with its name and attributes; apply them with track.group or track.group_modify",
+            always,
+            load_attribute_preset
+        ),
+        cmd!(
             "track.duplicate",
             "Duplicate...",
             ["Track"],
@@ -456,6 +474,47 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
         gr.attributes = a;
     }
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "attributes": gr.attributes}))
+}
+
+/// The `format` of a group attribute preset file.
+const ATTRIBUTE_PRESET_FORMAT: &str = "soundcraft-group-attributes";
+
+/// Save a group attribute preset: the `attributes` given, or the `group`'s.
+fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_save_preset";
+    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    let attributes = match super::mix::attributes_param(p, CMD)? {
+        Some(a) => a,
+        None if p.get("group").is_some() => {
+            let g = find_group(e, p, CMD)?;
+            e.session().group(g).map(|g| g.attributes.clone()).unwrap_or_default()
+        }
+        None => return Err(bad(CMD, "give `attributes` or `group`")),
+    };
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(
+        || std::path::Path::new(&path).file_stem().map_or_else(|| "Preset".to_string(), |s| s.to_string_lossy().into_owned()),
+        str::to_string,
+    );
+    let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": 1, "name": name, "attributes": attributes});
+    let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    crate::io::write_file(&path, text.as_bytes())?;
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
+}
+
+/// Read a group attribute preset. Names this build can't link are an error that names them, as
+/// they are for `track.group`.
+fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_load_preset";
+    let path = str_param(p, "path").ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    let text = crate::io::read_text(&path)?;
+    let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
+    if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {
+        return Err(crate::EngineError::Io(format!("{path}: not a group attribute preset")));
+    }
+    let attributes = super::mix::attributes_param(&json!({"attributes": v.get("attributes").cloned().unwrap_or(Value::Null)}), CMD)?
+        .ok_or_else(|| crate::EngineError::Io(format!("{path}: the preset lists no attributes")))?;
+    let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {

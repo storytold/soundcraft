@@ -184,3 +184,48 @@ fn group_dialog_attributes_are_reached_by_tab() {
     let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
     assert!(!g.attributes.iter().any(|a| a == "solo"), "Space on the focused box unticked Solo: {:?}", g.attributes);
 }
+
+/// #2230: the group dialog saves its Attributes boxes as a preset in the user's preset folder,
+/// and picking that preset later sets the boxes back to it.
+#[test]
+fn group_dialog_saves_and_loads_attribute_presets() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-attribute-presets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    // Save the defaults without Main volume, under a name of our own.
+    h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(Event::Text(" drums".into()));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Save preset").click();
+    h.run_steps(2);
+    let saved: Vec<std::path::PathBuf> =
+        std::fs::read_dir(dir.join("Group Attributes")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert_eq!(saved.len(), 1, "Save preset wrote {saved:?}");
+    let stem = saved[0].file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    assert!(stem.ends_with("drums"), "the preset is named from the field: {stem}");
+
+    // Change the boxes, then pick the preset: it puts them back.
+    h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
+    h.get_by_role_and_label(Role::CheckBox, "Mix solo").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Attribute preset").click();
+    h.run_steps(3);
+    h.query_all_by_label(&stem).last().expect("the preset is listed").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let mut got = h.state().engine.session().groups.last().cloned().expect("OK made no group").attributes;
+    got.sort();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got, ["mute", "record", "solo"]);
+}

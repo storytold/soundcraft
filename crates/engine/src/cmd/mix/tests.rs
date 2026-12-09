@@ -784,3 +784,40 @@ fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
     assert_eq!(track(&e, "B").mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);
     assert_eq!(track(&e, "B").mixer.inserts[1].as_ref().unwrap().params["gain"], 0.0, "insert B of B is not linked");
 }
+
+/// Group attribute presets: what is saved loads back the same, from a list or from a group, and a
+/// file this build can't use is refused with the reason.
+#[test]
+fn group_attribute_presets_round_trip_and_refuse_bad_files() {
+    let dir = std::env::temp_dir().join(format!("sc-attr-presets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume", "send_c_level"]);
+
+    let r = e
+        .execute("track.group_attributes_save_preset", &json!({"path": path("vox.json"), "name": "Vox", "attributes": ["pan", "insert_a_controls"]}))
+        .unwrap();
+    assert_eq!(r["attributes"], json!(["pan", "insert_a_controls"]));
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path("vox.json")})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("Vox"), &json!(["pan", "insert_a_controls"])));
+
+    // From a group, named after the file when no name is given.
+    let g = e.session().groups[0].id.0;
+    e.execute("track.group_attributes_save_preset", &json!({"path": path("pair.json"), "group": g})).unwrap();
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path("pair.json")})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("pair"), &json!(["volume", "send_c_level"])));
+
+    // Loading changes no group: applying is track.group_modify's job.
+    assert_eq!(e.session().groups[0].attributes, ["volume", "send_c_level"]);
+
+    let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("bad.json"), "attributes": ["warp"]})).unwrap_err().to_string();
+    assert!(err.contains("warp"), "{err}");
+    assert!(!dir.join("bad.json").exists(), "a refused preset writes nothing");
+    std::fs::write(dir.join("future.json"), r#"{"format":"soundcraft-group-attributes","version":1,"name":"F","attributes":["volume","warp"]}"#)
+        .unwrap();
+    let err = e.execute("track.group_attributes_load_preset", &json!({"path": path("future.json")})).unwrap_err().to_string();
+    assert!(err.contains("warp"), "a name this build can't link is named: {err}");
+    std::fs::write(dir.join("other.json"), r#"{"format":"soundcraft-plugin-preset"}"#).unwrap();
+    assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("other.json")})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

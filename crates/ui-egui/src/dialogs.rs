@@ -834,6 +834,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     });
                     group_attribute_boxes(ui, attributes);
+                    group_attribute_presets(app, ui, attributes);
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter, any) {
@@ -1093,6 +1094,100 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
                 });
             }
         });
+    }
+}
+
+/// Where the group dialog keeps its attribute presets. The space keeps the folder apart from every
+/// plugin's preset folder, whose names `preset_folder_name` writes without one.
+fn attribute_preset_dir(app: &SoundApp) -> Option<std::path::PathBuf> {
+    app.preset_dir.as_ref().map(|d| d.join("Group Attributes"))
+}
+
+/// The group dialog's attribute presets: a list that sets the boxes from a saved preset, and a name
+/// field with Save preset that saves the boxes as one. Both run the engine's preset commands, so
+/// the CLI and agents read and write the same files.
+fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [bool]) {
+    let Some(dir) = attribute_preset_dir(app) else {
+        ui.label(crate::localization::text("User presets need the desktop app."));
+        return;
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let shown_key = egui::Id::unique("group_attribute_preset_shown");
+    let name_key = egui::Id::unique("group_attribute_preset_name");
+    // The preset last loaded or saved, named only while the boxes still match it.
+    let shown: Option<String> =
+        ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
+    let mut chosen = None;
+    egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
+        .selected_text(shown.clone().unwrap_or_else(|| crate::localization::text("None").to_owned()))
+        .show_ui(ui, |ui| {
+            for n in &names {
+                if ui.selectable_label(shown.as_deref() == Some(n.as_str()), n).clicked() {
+                    chosen = Some(n.clone());
+                }
+            }
+        });
+    if let Some(n) = chosen {
+        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json"))})) {
+            Ok(v) => {
+                let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
+                    *flag = on;
+                }
+                let now = flags.to_vec();
+                ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (n, now)));
+            }
+            Err(err) => app.ui.status = err,
+        }
+    }
+    let mut name: String = ui.ctx().memory(|m| m.data.get_temp(name_key)).unwrap_or_else(|| crate::localization::text("Group attributes").to_owned());
+    ui.horizontal(|ui| {
+        crate::widgets::named_text_field(
+            ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0)),
+            crate::localization::text("Preset name"),
+        );
+        if ui.button(crate::localization::text("Save preset")).clicked() {
+            let clean = soundcraft_engine::io::sanitize_name(&name);
+            let path = dir.join(format!("{clean}.json"));
+            let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
+            let saved = attribute_preset_target(&dir, &path).and_then(|()| {
+                app.run("track.group_attributes_save_preset", json!({"path": path, "name": name.trim(), "attributes": on})).map(|_| ())
+            });
+            app.ui.status = match saved {
+                Ok(()) => {
+                    let now = flags.to_vec();
+                    ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (clean.clone(), now)));
+                    crate::localized_format!("Saved preset {clean}", clean = clean)
+                }
+                Err(_) => crate::localization::text("Could not save the preset").into(),
+            };
+        }
+    });
+    ui.ctx().memory_mut(|m| m.data.insert_temp(name_key, name));
+}
+
+/// Make sure a preset save writes inside the preset folder: the folder must be a real directory
+/// (made if missing) and the preset, if it exists, a real file, not a link to somewhere else.
+fn attribute_preset_target(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err("the preset folder is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir).map_err(|e| e.to_string())?,
+        Err(error) => return Err(error.to_string()),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Err("the preset is not a regular file".into()),
+        _ => Ok(()),
     }
 }
 
