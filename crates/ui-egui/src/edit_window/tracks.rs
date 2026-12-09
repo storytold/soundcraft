@@ -260,7 +260,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         if let Some(slot) = clips.iter_mut().find(|c| c.id == p.id) {
             *slot = p;
         }
-        clips.sort_by_key(|c| c.start);
+        // As the playlist sorts on release, so clips that come to share a start keep their order.
+        clips.sort_by_key(|c| (c.start, c.id.0));
         on_top = top.then_some(p.id);
     }
     let sorted = clips.is_sorted_by_key(|c| c.start);

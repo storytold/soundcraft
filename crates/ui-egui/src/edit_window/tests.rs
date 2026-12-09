@@ -2745,4 +2745,40 @@ fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
     h.drop_at(to);
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "Spot mode waits for the dialog");
+    let Some(crate::dialogs::Dialog::Spot(spot)) = &h.state().dialogs.open else { panic!("the Spot dialog opens") };
+    assert_eq!((spot.start, spot.start + spot.len), (old_a.start, old_a.start + 1), "it shows the end the line marked");
+}
+
+#[test]
+fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
+    // A, starting first and overlapping B, has the higher id; its start is trimmed onto B's.
+    let (mut h, a, b) = trim_harness("slip", 112_000);
+    let a2 = h.state_mut().engine.session_mut().new_clip_id();
+    assert!(a2.0 > b.0);
+    h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == a).unwrap().id = a2;
+    h.step();
+    let a_start = h.state().engine.session().find_clip(a2).unwrap().1.start;
+    let from = pos2(clip_x(&h, a_start) + 2.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, 144_000) + 2.0, from.y);
+    hold_drag(&mut h, from, to);
+    // Put B's start where the dragged edge is, so the two share a start.
+    let Some(Gesture::TrimStart { to: edge, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|c| c.id == b).unwrap().start = edge;
+    pl.sort();
+    h.hover_at(to);
+    h.step();
+    // Which of the two bodies starting there is painted last: true for A, the shorter.
+    let a_on_top = |h: &Harness<SoundApp>| {
+        let bodies = clip_bodies(h, clip_x(h, edge));
+        let a_at = bodies.iter().position(|(_, r)| r.width() < 60.0).expect("A is painted at B's start");
+        let b_at = bodies.iter().position(|(_, r)| r.width() > 200.0).expect("B is painted");
+        bodies[a_at].0 > bodies[b_at].0
+    };
+    assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, a_start, "not yet trimmed");
+    let during = a_on_top(&h);
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
+    assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
