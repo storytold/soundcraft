@@ -137,6 +137,36 @@ pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gestu
     }
 }
 
+/// `track`'s clips as a trim drag on one of them would leave them: the trimmed clip replaced by
+/// its preview, re-sorted, so seams, crossfades, overlap shading and video thumbnails follow the
+/// dragged edge. None when no clip of `track` is being trimmed. Kept for as long as the session,
+/// the dragged position and the edit mode stay the same.
+pub(super) fn trim_lane_clips(app: &SoundApp, ctx: &egui::Context, s: &Session, track: &Track) -> Option<std::sync::Arc<Vec<Clip>>> {
+    use std::sync::Arc;
+    let (Some(Gesture::TrimStart { clip, track: on, to }) | Some(Gesture::TrimEnd { clip, track: on, to })) = &app.gesture else {
+        return None;
+    };
+    if *on != track.id {
+        return None;
+    }
+    let key = egui::Id::unique("trim_lane_clips");
+    let stamp = (app.engine.revision, clip.0, *to, matches!(app.gesture, Some(Gesture::TrimStart { .. })), s.edit.edit_mode);
+    type Cached = (u64, u64, Samples, bool, soundcraft_model::EditMode);
+    if let Some((_, clips)) = ctx.data(|d| d.get_temp::<(Cached, Arc<Vec<Clip>>)>(key)).filter(|(at, _)| *at == stamp) {
+        return Some(clips);
+    }
+    let original = track.clips().iter().find(|c| c.id == *clip)?;
+    let preview = trim_drag_preview(s, original, app.gesture.as_ref())?;
+    let mut clips = track.clips().to_vec();
+    if let Some(c) = clips.iter_mut().find(|c| c.id == *clip) {
+        *c = preview;
+    }
+    clips.sort_by_key(|c| c.start);
+    let clips = Arc::new(clips);
+    ctx.data_mut(|d| d.insert_temp(key, (stamp, Arc::clone(&clips))));
+    Some(clips)
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
@@ -180,7 +210,9 @@ pub(super) struct ClipLane<'a> {
     pub(super) painter: &'a egui::Painter,
     pub(super) s: &'a Session,
     pub(super) track: &'a Track,
-    /// Whether `track.clips()` is sorted by start (worked out once per track and frame).
+    /// The clips of the lane being drawn: a playlist's, or during a trim drag the previewed ones.
+    pub(super) clips: &'a [Clip],
+    /// Whether `clips` is sorted by start (worked out once per lane and frame).
     pub(super) sorted: bool,
     pub(super) tl: Rect,
     pub(super) lane: Rect,
@@ -237,7 +269,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
-    let prev = crossfade_partner(track, clip);
+    let prev = crossfade_partner(cl.clips, clip);
     let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
     draw_clip_content(cl, clip, &g);
     draw_crossfade_tail(cl, &g);
@@ -392,7 +424,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 
 /// Optional clip overlays (View › Clip).
 fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, track, sorted, tl, lane, .. } = *cl;
+    let ClipLane { painter, s, clips, sorted, tl, lane, .. } = *cl;
     let ClipGeom { r, cut, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
@@ -417,7 +449,6 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if s.edit.flag("view.clip.overlap_shadows") {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
         // start inside this one can: on a sorted track, find them instead of checking every clip.
-        let clips = track.clips();
         let later = if sorted {
             let from = clips.partition_point(|o| o.start <= clip.start);
             clips.get(from..clips.partition_point(|o| o.start < clip.end()).max(from)).unwrap_or_default()
@@ -550,7 +581,7 @@ fn draw_clip_pills(painter: &egui::Painter, lane: Rect, r: Rect, name: Option<&s
 }
 
 /// The 1 pt outline around a clip.
-const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
+pub(super) const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
 
 /// How a clip meets its neighbours in the playlist. Two clips butted at a cut share ONE 1 pt line, as in
 /// the incumbent: the later clip draws it (its left edge), the earlier one drops its right edge, and both
@@ -626,10 +657,8 @@ pub(super) fn clip_cuts(clips: &[Clip]) -> impl Fn(&Clip) -> ClipCut + '_ {
 }
 
 /// The earlier clip of a crossfade pair: the one before `clip` in its playlist, overlapping its start.
-fn crossfade_partner<'a>(track: &'a Track, clip: &Clip) -> Option<&'a Clip> {
-    let (p, i) = track.playlists.iter().find_map(|p| {
-        let i = p.clips.partition_point(|c| c.start < clip.start);
-        p.clips.get(i).is_some_and(|c| c.id == clip.id).then_some((p, i))
-    })?;
-    p.clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
+fn crossfade_partner<'a>(clips: &'a [Clip], clip: &Clip) -> Option<&'a Clip> {
+    let i = clips.partition_point(|c| c.start < clip.start);
+    clips.get(i).filter(|c| c.id == clip.id)?;
+    clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
 }

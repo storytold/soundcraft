@@ -2568,30 +2568,117 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
-#[test]
-fn a_trim_drag_draws_the_clip_it_will_leave_without_changing_the_session() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+/// One audio track with clips A (48_000..144_000) and B butted after it (144_000..240_000), both
+/// from a 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`.
+fn trim_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let s = engine.session_mut();
+    s.sources.push(soundcraft_model::Source {
+        id: soundcraft_model::SourceId(900),
+        name: "src".into(),
+        path: "src.wav".into(),
+        channels: 1,
+        frames: 480_000,
+        sample_rate: 48_000,
+        format: soundcraft_model::FileFormat::Wav,
+        time_reference: 0,
+        unsaved: false,
+    });
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let src = soundcraft_model::SourceId(900);
+    let pl = s.tracks[0].playlist_mut().unwrap();
+    pl.clips.push(Clip::audio(a, "A", src, 48_000, 48_000, 96_000));
+    pl.clips.push(Clip::audio(b, "B", src, 0, 144_000, 96_000));
     engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
-    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
-    let mut h = harness_with(engine);
-    let tl = timeline(&h);
-    let (clip, lane) = clip_on_screen(&h, |x0, x1| x0 > tl.min.x + 20.0 && x1 < tl.max.x - 20.0 && x1 - x0 > 120.0);
-    let x_end = x_of(h.state().engine.session(), tl, clip.end());
-    let from = pos2(x_end - 2.0, lane.center().y);
-    let to = from - vec2(60.0, 0.0);
+    engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400})).unwrap();
+    engine.execute("view.scroll", &json!({"to": 0})).unwrap();
+    (harness_with(engine), a, b)
+}
+
+/// Press at `from` and move to `to` without releasing.
+fn hold_drag(h: &mut Harness<SoundApp>, from: Pos2, to: Pos2) {
     h.hover_at(from);
     h.drag_at(from);
     for k in 1..=6 {
         h.hover_at(from + (to - from) * (k as f32 / 6.0));
     }
     h.step();
+}
+
+fn clip_x(h: &Harness<SoundApp>, at: Samples) -> f32 {
+    x_of(h.state().engine.session(), timeline(h), at)
+}
+
+/// Indices and rects of the clip bodies painted in row 0 that start at `x0`.
+fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
+    let r = row(h, 0);
+    h.output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Rect(b) if (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center()) && b.rect.width() > 4.0 => {
+                Some((i, b.rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
+    let (mut h, a, b) = trim_harness("slip");
     let s = h.state().engine.session_arc();
-    let live = s.find_clip(clip.id).unwrap().1.clone();
-    assert_eq!(live, clip, "the session changes only on release");
-    let preview = super::clips::trim_drag_preview(&s, &live, h.state().gesture.as_ref()).expect("a trim drag previews its clip");
-    assert!(preview.end() < clip.end() && preview.start == clip.start, "the preview follows the dragged end");
-    h.drop_at(to);
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from - vec2(60.0, 0.0));
+    let s = h.state().engine.session_arc();
+    assert_eq!(s.find_clip(a).unwrap().1, &old_a, "the session changes only on release");
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).expect("a trim drag previews its clip");
+    assert!(preview.end() < old_a.end() && preview.start == old_a.start);
+    let body_end = clip_bodies(&h, clip_x(&h, old_a.start)).iter().map(|(_, r)| r.max.x).fold(f32::MIN, f32::max);
+    assert!((body_end - clip_x(&h, preview.end())).abs() < 1.5, "A is painted ending at the dragged edge: {body_end}");
+    // B no longer butts A, so no seam is drawn at its start.
+    let xb = clip_x(&h, old_b.start);
+    let seam = h.output().shapes.iter().any(
+        |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
+    );
+    assert!(!seam, "the seam follows the previewed edge");
+    h.drop_at(from - vec2(60.0, 0.0));
     h.step();
-    let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
-    assert_eq!((after.start, after.end(), after.source_offset()), (preview.start, preview.end(), preview.source_offset()), "no jump on release");
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &preview, "no jump on release");
+}
+
+#[test]
+fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
+    let (mut h, a, b) = trim_harness("shuffle");
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(60.0, 0.0));
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.end() > old_a.end(), "Shuffle lets the end grow");
+    // Each clip's body is the first shape painted at its start; A's own overlays follow it.
+    let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
+    assert!(body(clip_x(&h, old_a.start)) > body(clip_x(&h, old_b.start)), "A is painted after B, over it");
+}
+
+#[test]
+fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
+    let (mut h, a, _) = trim_harness("spot");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    // Past B, which stops the edge where it is.
+    hold_drag(&mut h, from, from + vec2(80.0, 0.0));
+    let Some(Gesture::TrimEnd { to, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
+    assert!(to > old_a.end());
+    let x = clip_x(&h, to);
+    let marked = h
+        .output()
+        .shapes
+        .iter()
+        .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5));
+    assert!(marked, "the line marks where the Spot dialog will open");
 }
