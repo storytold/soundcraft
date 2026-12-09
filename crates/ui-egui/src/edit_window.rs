@@ -104,6 +104,7 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
 fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let r = ui.max_rect();
+    window_drag_area(ui, r);
     let s = app.engine.session();
     let depth = match s.bit_depth {
         soundcraft_model::BitDepthSetting::Int16 => crate::localization::text("16-bit"),
@@ -122,6 +123,20 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
         regular(11.0),
         t.text_dim,
     );
+}
+
+/// On macOS a press-and-drag on `rect` moves the window, as the title bar does. Call it before the
+/// bar's controls so they keep their clicks. The status bar only paints text, so all of it drags.
+fn window_drag_area(ui: &mut Ui, rect: Rect) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let drag = ui.interact(rect, ui.scope_id().with("window_drag"), Sense::DRAG);
+    // Not a button and not focusable (plain DRAG, no FOCUSABLE): it is part of the window.
+    drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, crate::localization::text("Status bar")));
+    if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
 }
 
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
