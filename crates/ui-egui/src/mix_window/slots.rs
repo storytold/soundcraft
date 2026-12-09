@@ -1,4 +1,5 @@
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+use super::reach::Reach;
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: click opens a hosted instrument's plugin window,
@@ -124,9 +125,25 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             app.ui.plugin_windows.push((id, slot));
         }
     }
-    let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
-    let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
+    let mac = ui.ctx().os().is_mac();
+    let cmd = if mac { "⌘" } else { "Ctrl+" };
+    let many = crate::localized_format!(
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = Reach::Selected.keys(mac),
+        all = Reach::All.keys(mac)
+    );
+    // The slot opens the menu, so screen readers hear the modifiers with the slot as well.
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(many.clone()));
+    let tip = match &ins {
+        None => crate::localized_format!("Click to choose a plugin. {many}", many = many),
+        Some(_) => crate::localized_format!(
+            "{name}: click to open · {cmd}click to bypass · right-click to change. {many}",
+            name = name,
+            cmd = cmd,
+            many = many
+        ),
+    };
+    let menu_resp = resp.clone().on_hover_text(tip);
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));

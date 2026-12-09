@@ -12,6 +12,7 @@ use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackI
 
 mod output;
 mod plugin_menu;
+mod reach;
 mod routing;
 mod sends;
 mod slots;
@@ -45,6 +46,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::app::status_live_region(ui, &app.ui.status, &app.ui.announcement);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }

@@ -134,6 +134,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// A status message screen readers should hear: published as a live region while the status
+    /// line still shows it (see `app::status_live_region`).
+    #[serde(skip)]
+    pub announcement: String,
     pub show_automation: bool,
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
@@ -216,6 +220,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            announcement: String::new(),
             show_automation: false,
             show_color_palette: false,
             show_disk_usage: false,

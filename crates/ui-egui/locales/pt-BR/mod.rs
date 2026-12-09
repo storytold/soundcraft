@@ -2088,6 +2088,19 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
         "1 track" => "1 faixa",
         "{n} tracks" => "{n} faixas",
+        "Inserted {plugin} on 1 track" => "{plugin} inserido em 1 faixa",
+        "Inserted {plugin} on {n} tracks" => "{plugin} inserido em {n} faixas",
+        "{head}; {n} skipped: {why}" => "{head}; {n} ignoradas: {why}",
+        "slot in use" => "slot em uso",
+        "no inserts on this kind of track" => "este tipo de faixa não tem inserts",
+        "an instrument needs an instrument track" => "um instrumento precisa de uma faixa de instrumento",
+        "Click to choose a plugin. {many}" => "Clique para escolher um plugin. {many}",
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "Segure {selected} ao escolher um plugin para inseri-lo nas faixas selecionadas, ou {all} em todas as faixas"
+        }
+        "{name}: click to open · {cmd}click to bypass · right-click to change. {many}" => {
+            "{name}: clique para abrir · {cmd}clique para ignorar · clique com o botão direito para trocar. {many}"
+        }
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",
         "{seconds:.2} s" => "{seconds:.2} s",
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",

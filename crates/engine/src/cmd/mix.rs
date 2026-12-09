@@ -5,7 +5,7 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
+use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -95,7 +95,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             automation_mode
         ),
-        cmd!("mix.insert", "Insert Plugin", [], None, "{track?, slot?: 0..9 | a..j, plugin: id, params?: {id: value}}", has_selection, insert),
+        cmd!(
+            "mix.insert",
+            "Insert Plugin",
+            [],
+            None,
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, format}], skipped: [{track, name, reason}]}",
+            has_selection,
+            insert
+        ),
         cmd!("mix.insert_remove", "Remove Insert", [], None, "{track?, slot}", has_selection, insert_remove),
         cmd!("mix.insert_bypass", "Bypass Insert", [], None, "{track?, slot, value?: bool}", has_selection, insert_bypass),
         cmd!("mix.insert_param", "Set Plugin Parameter", [], None, "{track?, slot, param, value}", has_selection, insert_param),
@@ -368,15 +376,47 @@ fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     }
 }
 
-fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
-    let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
-    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
-    let t = tracks_required(e, "mix.insert", p)?.first().copied().ok_or_else(|| bad("mix.insert", "no track"))?;
-    let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
-    let s = e.session_mut();
-    let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
-    let slot =
-        explicit.or_else(|| tr.mixer.inserts.iter().position(Option::is_none)).ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
+/// Which tracks `mix.insert` fills: one (`track`, or the first selected track, as before), or
+/// many when `tracks` is given as ids/names, `"selected"` or `"all"`.
+enum InsertTargets {
+    One(TrackId),
+    Many(Vec<TrackId>),
+}
+
+fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
+    const CMD: &str = "mix.insert";
+    let s = e.session();
+    match p.get("tracks") {
+        None | Some(Value::Null) => tracks_required(e, CMD, p)?.first().copied().map(InsertTargets::One).ok_or_else(|| bad(CMD, "no track")),
+        Some(Value::String(w)) => {
+            let ids: Vec<TrackId> = match w.trim().to_ascii_lowercase().as_str() {
+                "selected" => e.target_tracks(),
+                "all" => s.tracks.iter().map(|t| t.id).collect(),
+                _ => return Err(bad(CMD, "`tracks` must be a list of track ids or names, \"selected\" or \"all\"")),
+            };
+            if ids.is_empty() {
+                return Err(bad(CMD, if w.trim().eq_ignore_ascii_case("all") { "the session has no tracks" } else { "no tracks are selected" }));
+            }
+            Ok(InsertTargets::Many(ids))
+        }
+        Some(Value::Array(_)) => Ok(InsertTargets::Many(tracks_required(e, CMD, p)?)),
+        Some(_) => Err(bad(CMD, "`tracks` must be a list of track ids or names, \"selected\" or \"all\"")),
+    }
+}
+
+/// Why a track can't take `info` in an insert slot, or `None` when it can.
+fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::PluginInfo) -> Option<&'static str> {
+    if !tr.kind.is_audio_path() {
+        Some("no inserts on this kind of track")
+    } else if info.is_instrument && tr.kind != TrackKind::Instrument {
+        Some("an instrument needs an instrument track")
+    } else {
+        None
+    }
+}
+
+/// The plugin with its default parameters and any `params` given, checked before anything changes.
+fn new_insert(p: &Value, info: &soundcraft_dsp::PluginInfo) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
     for pi in info.params {
         ins.params.insert(pi.id.to_string(), pi.default);
@@ -384,16 +424,70 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(obj) = p.get("params").and_then(Value::as_object) {
         for (k, v) in obj {
             let Some(pi) = info.params.iter().find(|x| x.id == k) else {
-                return Err(bad("mix.insert", format!("`{plugin}` has no parameter `{k}`")));
+                return Err(bad("mix.insert", format!("`{}` has no parameter `{k}`", info.id)));
             };
             let val = v.as_f64().map_or(pi.default, |f| (f as f32).clamp(pi.min, pi.max));
             ins.params.insert(k.clone(), val);
         }
     }
-    if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
-        *sl = Some(ins);
+    Ok(ins)
+}
+
+/// Inserts a plugin on one track, or on many at once (`tracks`: ids/names, `"selected"` or `"all"`).
+/// Many tracks get the same slot: `slot`, or else the first slot free on the first of them.
+/// Tracks whose slot is in use or that can't take the plugin are skipped and listed with the
+/// reason; the whole call is one undo step. Each insert runs at its own track's channel width.
+fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
+    let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
+    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
+    let targets = insert_targets(e, p)?;
+    let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
+    let ins = new_insert(p, info)?;
+    let ids = match targets {
+        InsertTargets::One(t) => {
+            let s = e.session_mut();
+            let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+            let slot = explicit
+                .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
+                .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
+            if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
+                *sl = Some(ins);
+            }
+            return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
+        }
+        InsertTargets::Many(ids) => ids,
+    };
+    let first_free = || {
+        let s = e.session();
+        let tr = ids.iter().filter_map(|t| s.track(*t)).find(|tr| insert_unsuitable(tr, info).is_none())?;
+        tr.mixer.inserts.iter().position(Option::is_none)
+    };
+    let slot = match explicit.or_else(first_free) {
+        Some(slot) => slot,
+        None => return Err(bad("mix.insert", "no free insert slot on the first track that can take this plugin: pass `slot`")),
+    };
+    // Decide every track first, so a call that skips them all leaves the document (and undo) alone.
+    let s = e.session();
+    let (mut fill, mut inserted, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    for tr in ids.iter().filter_map(|t| s.track(*t)) {
+        let in_use = tr.mixer.inserts.get(slot).is_some_and(Option::is_some);
+        match insert_unsuitable(tr, info).or_else(|| in_use.then_some("slot in use")) {
+            Some(reason) => skipped.push(json!({"track": tr.id, "name": tr.name, "reason": reason})),
+            None => {
+                fill.push(tr.id);
+                inserted.push(json!({"track": tr.id, "name": tr.name, "format": tr.format.label()}));
+            }
+        }
     }
-    Ok(json!({"track": t, "slot": slot, "plugin": info.id}))
+    if !fill.is_empty() {
+        let s = e.session_mut();
+        for t in fill {
+            if let Some(sl) = s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
+                *sl = Some(ins.clone());
+            }
+        }
+    }
+    Ok(json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped}))
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {

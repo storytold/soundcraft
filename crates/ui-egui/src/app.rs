@@ -390,6 +390,7 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
+        status_live_region(ui, &self.ui.status, &self.ui.announcement);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
@@ -460,4 +461,21 @@ impl SoundApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// The status line's message as a polite live region while it is one a feature asked screen
+/// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
+/// line of its own. Shown again every pass it applies.
+pub(crate) fn status_live_region(ui: &egui::Ui, status: &str, announcement: &str) {
+    if announcement.is_empty() || status != announcement {
+        return;
+    }
+    let id = ui.unique_id().with("status_live_region");
+    let ctx = ui.ctx();
+    ctx.register_accesskit_parent(id, ui.unique_id());
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_label(announcement.to_string());
+    });
 }

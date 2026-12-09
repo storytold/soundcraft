@@ -1,3 +1,4 @@
+use super::reach::Reach;
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
@@ -96,13 +97,61 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
-/// it (`SoundApp::open_inserted`).
+/// it (`SoundApp::open_inserted`). With a [`Reach`] modifier held it goes in the same slot on the
+/// selected tracks (the clicked one too) or on every track instead, opens no window, and the status
+/// line says how many tracks took it and why the others didn't.
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
-        Err(e) => app.ui.status = e,
+    let tracks = match Reach::from_modifiers(ui.input(|i| i.modifiers)) {
+        Reach::One => None,
+        Reach::All => Some(json!("all")),
+        Reach::Selected => {
+            let selected = app.engine.target_tracks();
+            Some(if selected.contains(&id) { json!("selected") } else { json!(std::iter::once(id).chain(selected).map(|t| t.0).collect::<Vec<_>>()) })
+        }
+    };
+    match tracks {
+        None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
+            Ok(_) => app.pending_open = Some((id, slot)),
+            Err(e) => app.ui.status = e,
+        },
+        Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+            Ok(r) => {
+                app.ui.status = insert_summary(&r);
+                app.ui.announcement = app.ui.status.clone();
+            }
+            Err(e) => app.ui.status = e,
+        },
     }
     ui.close();
+}
+
+/// The status line after inserting on many tracks: "Inserted EQ on 5 tracks; 2 skipped: slot in use".
+fn insert_summary(r: &serde_json::Value) -> String {
+    let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+    let (inserted, skipped) = (list("inserted").len(), list("skipped"));
+    let id = r["plugin"].as_str().unwrap_or_default();
+    let plugin = plugin_info(id).map_or(id, |p| p.name);
+    let head = if inserted == 1 {
+        crate::localized_format!("Inserted {plugin} on 1 track", plugin = plugin)
+    } else {
+        crate::localized_format!("Inserted {plugin} on {n} tracks", plugin = plugin, n = inserted)
+    };
+    if skipped.is_empty() {
+        return head;
+    }
+    let mut reasons: Vec<(&str, usize)> = Vec::new();
+    for reason in skipped.iter().filter_map(|t| t["reason"].as_str()) {
+        match reasons.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((reason, 1)),
+        }
+    }
+    let why = if reasons.len() == 1 {
+        reasons.iter().map(|(r, _)| crate::localization::text(r).to_string()).collect::<String>()
+    } else {
+        reasons.iter().map(|(r, n)| format!("{} ({n})", crate::localization::text(r))).collect::<Vec<_>>().join(", ")
+    };
+    crate::localized_format!("{head}; {n} skipped: {why}", head = head, n = skipped.len(), why = why)
 }
 
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
@@ -317,4 +366,21 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
         .or_else(|| soundcraft_clap_host::plugin_info(id))
         .or_else(|| soundcraft_vst3_host::plugin_info(id))
         .or_else(|| soundcraft_au_host::plugin_info(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_summary_counts_tracks_and_groups_skip_reasons() {
+        let r = json!({"plugin": "no.such", "inserted": [{}, {}, {}], "skipped": [{"reason": "slot in use"}, {"reason": "slot in use"}]});
+        let s = insert_summary(&r);
+        assert!(s.contains('3') && s.contains("2 skipped") && s.contains("slot in use"), "{s}");
+        assert!(!s.contains("(2)"), "one reason needs no count: {s}");
+        let r = json!({"plugin": "no.such", "inserted": [], "skipped": [{"reason": "slot in use"}, {"reason": "no inserts on this kind of track"}]});
+        let s = insert_summary(&r);
+        assert!(s.contains("slot in use (1)") && s.contains("no inserts on this kind of track (1)"), "{s}");
+        assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
+    }
 }
