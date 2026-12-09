@@ -352,7 +352,8 @@ fn slot_of(p: &Value, key: &str, max: usize) -> Option<usize> {
 /// A slot given as an index or a letter.
 fn slot_value(v: &Value, max: usize) -> Option<usize> {
     let i = if let Some(n) = v.as_u64() {
-        n as usize
+        // Refused, not wrapped, where `usize` is 32 bits (wasm).
+        usize::try_from(n).ok()?
     } else {
         let s = v.as_str()?.trim().to_ascii_lowercase();
         let c = s.chars().next()?;
