@@ -93,5 +93,6 @@ fn a_failed_export_keeps_the_form_open_and_says_why() {
     let Some(Dialog::AafExport(form)) = &h.state().dialogs.open else { panic!("the form closed: {:?}", h.state().dialogs.open) };
     assert!(form.embedded, "the choices stay");
     let error = form.error.clone().expect("the form says why it failed");
-    h.get_by_label(&error);
+    let live = h.get_by_label(&error).accesskit_node().data().live();
+    assert_eq!(live, Some(egui::accesskit::Live::Assertive), "a screen reader hears why without moving focus");
 }
