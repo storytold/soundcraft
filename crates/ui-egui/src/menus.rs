@@ -824,8 +824,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.universe" => toggle(&mut app.ui.show_universe),
         "window.video" => {
-            let v = toggle(&mut app.ui.show_video);
-            app.video_window.focus = app.ui.show_video && app.ui.video_separate;
+            let mut on = app.ui.show_video;
+            let v = toggle(&mut on);
+            crate::video_window::set_shown(app, on);
             v
         }
         "window.video_separate" => {

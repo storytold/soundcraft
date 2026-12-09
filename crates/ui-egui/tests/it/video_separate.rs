@@ -115,6 +115,13 @@ fn the_separate_video_window_goes_full_screen_and_esc_leaves_it() {
     frames(&ctx, &mut app, Vec::new());
     assert!(app.ui.video_fullscreen);
 
+    // Hidden from the Window menu while full screen, it comes back as a window, like after its close box.
+    app.run("window.video", json!({"value": false})).unwrap();
+    assert!(!app.ui.video_fullscreen && app.ui.video_separate);
+    frames(&ctx, &mut app, Vec::new());
+    app.run("window.video", json!({"value": true})).unwrap();
+    assert_eq!(frames(&ctx, &mut app, Vec::new()).unwrap().fullscreen, Some(false));
+
     // Back in the main window, nothing is full screen any more.
     app.run("window.video_separate", json!({"value": false})).unwrap();
     assert!(!app.ui.video_fullscreen);
@@ -146,4 +153,66 @@ fn the_separate_video_window_is_found_where_it_was_left() {
     WINDOW.with(|w| w.borrow_mut().events.push(egui::ViewportEvent::Close));
     frames(&ctx, &mut app, Vec::new());
     assert!(!app.ui.show_video && app.ui.video_separate && !app.ui.video_fullscreen);
+}
+
+#[test]
+fn a_video_window_hidden_from_the_menu_reopens_where_it_was_moved_to() {
+    let (ctx, mut app) = native();
+    app.ui.video_window_rect = Some([100.0, 100.0, 640.0, 360.0]);
+    app.run("window.video_separate", json!({"value": true})).unwrap();
+    assert_eq!(frames(&ctx, &mut app, Vec::new()).unwrap().position, Some(pos2(100.0, 100.0)));
+    // Dragged elsewhere, then hidden with Window › Video and shown again.
+    place(Rect::from_min_size(pos2(2000.0, 80.0), vec2(800.0, 500.0)), Rect::from_min_size(pos2(2000.0, 108.0), vec2(800.0, 472.0)), false);
+    frames(&ctx, &mut app, Vec::new());
+    app.run("window.video", json!({"value": false})).unwrap();
+    assert!(frames(&ctx, &mut app, Vec::new()).is_none());
+    app.run("window.video", json!({"value": true})).unwrap();
+    let asked = frames(&ctx, &mut app, Vec::new()).unwrap();
+    assert_eq!((asked.position, asked.inner_size), (Some(pos2(2000.0, 80.0)), Some(vec2(800.0, 472.0))));
+}
+
+/// Where the backend cannot open a second OS window the picture is the floating panel in the main one: the main
+/// window's keys are handled once, as without it, and its place and full-screen state are not taken for the
+/// picture's.
+#[test]
+fn an_embedded_separate_video_window_leaves_the_main_windows_input_and_place_alone() {
+    let run = |video: bool| {
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        if video {
+            app.run("window.video_separate", json!({"value": true})).unwrap();
+        }
+        let root = ViewportInfo {
+            outer_rect: Some(Rect::from_min_size(pos2(40.0, 40.0), vec2(1600.0, 1028.0))),
+            inner_rect: Some(Rect::from_min_size(pos2(40.0, 68.0), vec2(1600.0, 1000.0))),
+            fullscreen: Some(true),
+            ..Default::default()
+        };
+        let space =
+            [true, false].map(|pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        // Settle, then one Space, then settle.
+        let mut playing = Vec::new();
+        for events in [Vec::new(), Vec::new(), space.to_vec(), Vec::new(), Vec::new()] {
+            let input = RawInput {
+                viewports: [(ViewportId::ROOT, root.clone())].into_iter().collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            })
+            .textures_delta
+            .clear();
+            playing.push(app.is_playing());
+        }
+        (playing, app.ui.video_window_rect, app.ui.video_fullscreen, app.ui.show_video)
+    };
+    let (without, ..) = run(false);
+    let (with, rect, fullscreen, shown) = run(true);
+    assert!(without.contains(&true), "Space starts playback: {without:?}");
+    assert_eq!(with, without, "Space does with the picture embedded what it does without it");
+    assert!(shown && rect.is_none() && !fullscreen);
 }

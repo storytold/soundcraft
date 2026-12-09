@@ -17,6 +17,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             video(app, ctx);
         }
     }
+    // However the separate window went away (its close box, Window › Video, back into the main window), the next
+    // one opens where the last was left.
+    if !(app.ui.show_video && app.ui.video_separate) {
+        app.video_window.start = None;
+        app.video_window.seen_fullscreen = None;
+    }
     if app.ui.show_video_universe {
         universe(app, ctx);
     }
@@ -170,10 +176,18 @@ pub fn set_separate(app: &mut SoundApp, on: bool) {
     }
 }
 
+/// Open or close the Video window, wherever it lives. Closing it ends full screen, so that it opens as a window.
+pub fn set_shown(app: &mut SoundApp, on: bool) {
+    app.ui.show_video = on;
+    app.video_window.focus = on && app.ui.video_separate;
+    if !on {
+        app.ui.video_fullscreen = false;
+    }
+}
+
 /// The separate Video window was closed: the Video window is closed, and opens there again next time.
 pub fn separate_closed(app: &mut SoundApp) {
-    app.ui.show_video = false;
-    app.ui.video_fullscreen = false;
+    set_shown(app, false);
 }
 
 const VIDEO_VIEWPORT: &str = "soundcraft.video";
@@ -195,8 +209,15 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some([x, y, ..]) = start {
         builder = builder.with_position([x, y]);
     }
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIDEO_VIEWPORT), builder, |ui, _class| {
+    let mut embedded = false;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIDEO_VIEWPORT), builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
+        if class == egui::ViewportClass::EmbeddedWindow {
+            // No OS window of its own on this backend: this pass is the main window's, whose input, place and
+            // full-screen state are not the picture's. The panel is drawn instead, below.
+            embedded = true;
+            return;
+        }
         if std::mem::take(&mut app.video_window.focus) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -239,9 +260,8 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
             separate_closed(app);
         }
     });
-    if !(app.ui.show_video && app.ui.video_separate) {
-        app.video_window.start = None;
-        app.video_window.seen_fullscreen = None;
+    if embedded {
+        video(app, ctx);
     }
 }
 
