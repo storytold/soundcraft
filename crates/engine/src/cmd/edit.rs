@@ -561,7 +561,8 @@ fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
 /// Adds the nearest track above (`dir` < 0) or below the selected ones that the Edit window shows.
 fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session();
-    let shown = |t: &&soundcraft_model::Track| !t.hidden && t.folder.and_then(|f| s.track(f)).is_none_or(|f| f.folder_open);
+    // Every folder above must be open, not only the nearest: a track in an open folder inside a closed one is hidden.
+    let shown = |t: &&soundcraft_model::Track| s.track_shown(t);
     let idxs: Vec<usize> = s.edit.selected_tracks.iter().filter_map(|t| s.track_index(*t)).collect();
     let next = match (idxs.iter().min(), idxs.iter().max()) {
         (Some(&top), _) if dir < 0 => s.tracks.iter().take(top).rev().find(shown),
@@ -1332,5 +1333,25 @@ mod tests {
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
+    }
+
+    /// Extend Edit skips a track whose nearest folder is open when a folder above that one is closed: the Edit and
+    /// Mix windows hide it, so the selection must not grow into it.
+    #[test]
+    fn extending_the_selection_skips_tracks_inside_a_closed_outer_folder() {
+        let mut e = Engine::default();
+        for name in ["T", "After"] {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["T"], "name": "G"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["G"], "name": "F"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+        let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+        let f = id(&e, "F");
+        e.session_mut().edit.selected_tracks = vec![f];
+        e.execute("edit.extend_selection_down", &json!({})).unwrap();
+        let selected = e.session().edit.selected_tracks.clone();
+        assert!(!selected.contains(&id(&e, "T")) && !selected.contains(&id(&e, "G")), "hidden tracks joined: {selected:?}");
+        assert!(selected.contains(&id(&e, "After")), "the next shown track joins: {selected:?}");
     }
 }

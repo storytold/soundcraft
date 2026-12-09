@@ -8,6 +8,12 @@
 #[rustfmt::skip]
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Expanded folder. Clips are shown on their tracks." => "文件夹已展开。片段显示在各自的轨道上。",
+        "Collapsed folder. No clips on the active playlists." => "文件夹已折叠。当前播放列表中没有片段。",
+        "Collapsed folder. No clips in view." => "文件夹已折叠。当前视图中没有片段。",
+        "From {start} to {end}." => "从 {start} 到 {end}。",
+        "Collapsed folder. Clips play at these times. {times}" => "文件夹已折叠。片段在以下时间段播放。{times}",
+        "{name} clip preview" => "{name} 片段预览",
         " \"{name}\" is used by {users}" => " “{name}”被{users}使用",
         " (alternate playlist)" => "（备用播放列表）",
         " (resampled to the device rate)" => "（已重采样至设备采样率）",
@@ -434,6 +440,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Grid mode ({fkey}; again for Relative); Shift-click: Snap to Grid in the other modes" => "网格模式（{fkey}；再次按下切换到相对网格）；Shift 单击：在其他模式中吸附到网格",
         "Group" => "编组",
         "Group for {}" => "{} 的编组",
+        "{} folder" => "{} 文件夹",
+        "{} folder: {}" => "{} 文件夹：{}",
         "Group..." => "编组...",
         "HEAT" => "HEAT",
         "Half-Speed Playback" => "半速播放",
@@ -511,6 +519,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Legato" => "连奏",
         "Length" => "长度",
         "Length ratio" => "长度比例",
+        "Let AI agents use this window" => "允许 AI 代理使用此窗口",
         "Level" => "电平",
         "Light" => "浅色",
         "Linear" => "线性",
