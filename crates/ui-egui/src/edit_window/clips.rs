@@ -122,6 +122,21 @@ fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (soundcraft_mod
     (fade_in, fade_out)
 }
 
+/// The clip a trim drag of `clip` would leave if released now, from the same calculation the
+/// release runs, so the clip follows the dragged edge and does not jump on release.
+pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gesture>) -> Option<Clip> {
+    let shuffle = s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    match gesture {
+        Some(Gesture::TrimStart { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, Some((*to).min(clip.end().saturating_sub(1))), None, shuffle)
+        }
+        Some(Gesture::TrimEnd { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, None, Some((*to).max(clip.start.saturating_add(1))), shuffle)
+        }
+        _ => None,
+    }
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };

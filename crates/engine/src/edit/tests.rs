@@ -434,3 +434,17 @@ fn trim_clip_start_bound_scales_the_offset_by_stretch() {
     let c = trim_clip(&mut s, id, Some(0), None, false).unwrap();
     assert_eq!(c.start, 8000);
 }
+
+#[test]
+fn trimmed_clip_is_what_trim_clip_leaves_without_changing_the_session() {
+    let (mut s, t) = session_with_clip();
+    let id = s.track(t).unwrap().clips()[0].id;
+    for (start, end) in [(None, Some(99_999)), (Some(-99_999), None), (Some(1), Some(2))] {
+        let before = s.clone();
+        let preview = trimmed_clip(&s, id, start, end, false).unwrap();
+        assert_eq!(s, before, "a preview changes nothing");
+        let applied = trim_clip(&mut s, id, start, end, false).unwrap();
+        assert_eq!(preview, applied, "{start:?}..{end:?}");
+        s = before;
+    }
+}

@@ -1,5 +1,5 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence};
+use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_drag_preview};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
@@ -254,6 +254,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let sorted = track.clips().is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(track.clips());
     for clip in track.clips() {
+        // A trim drag draws the clip as the release would leave it.
+        let preview = trim_drag_preview(&s, clip, app.gesture.as_ref());
+        let clip = preview.as_ref().unwrap_or(clip);
         if !clip.range().overlaps(&view) {
             continue;
         }

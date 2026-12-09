@@ -2567,3 +2567,31 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
+
+#[test]
+fn a_trim_drag_draws_the_clip_it_will_leave_without_changing_the_session() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |x0, x1| x0 > tl.min.x + 20.0 && x1 < tl.max.x - 20.0 && x1 - x0 > 120.0);
+    let x_end = x_of(h.state().engine.session(), tl, clip.end());
+    let from = pos2(x_end - 2.0, lane.center().y);
+    let to = from - vec2(60.0, 0.0);
+    h.hover_at(from);
+    h.drag_at(from);
+    for k in 1..=6 {
+        h.hover_at(from + (to - from) * (k as f32 / 6.0));
+    }
+    h.step();
+    let s = h.state().engine.session_arc();
+    let live = s.find_clip(clip.id).unwrap().1.clone();
+    assert_eq!(live, clip, "the session changes only on release");
+    let preview = super::clips::trim_drag_preview(&s, &live, h.state().gesture.as_ref()).expect("a trim drag previews its clip");
+    assert!(preview.end() < clip.end() && preview.start == clip.start, "the preview follows the dragged end");
+    h.drop_at(to);
+    h.step();
+    let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+    assert_eq!((after.start, after.end(), after.source_offset()), (preview.start, preview.end(), preview.source_offset()), "no jump on release");
+}
