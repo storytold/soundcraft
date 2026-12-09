@@ -82,9 +82,7 @@ impl SoundApp {
                 }
             }
         }
-        if !self.ui.plugin_windows.contains(&(track, slot)) {
-            self.ui.plugin_windows.push((track, slot));
-        }
+        self.show_plugin_window((track, slot), false);
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).

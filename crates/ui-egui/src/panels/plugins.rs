@@ -1,160 +1,214 @@
 use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
 use std::io::Write as _;
 
-/// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from the list.
+/// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
+/// the list. Each window's title says its track, slot and whether it is the reusable or a kept
+/// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
+    use crate::plugin_windows::{Role, slot_value, window_id};
+    if let Some(back) = app.ui.plugin_window_focus.back.take() {
+        ctx.memory_mut(|m| m.request_focus(back));
+    }
     let wins = app.ui.plugin_windows.clone();
-    let mut keep = Vec::new();
+    let mut gone = Vec::new();
+    let mut closed = Vec::new();
     for (tid, slot) in wins {
+        let at = (tid, slot);
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
         let Some((tname, ins)) = app.engine.session().track(tid).and_then(|t| {
             let ins = if instrument { t.instrument.clone() } else { t.mixer.inserts.get(slot).cloned().flatten() };
             ins.map(|i| (t.name.clone(), i))
         }) else {
+            gone.push(at);
             continue;
         };
-        let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
-        let place = if instrument { "instrument".to_string() } else { char::from(b'a'.saturating_add(slot as u8)).to_string() };
+        let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else {
+            gone.push(at);
+            continue;
+        };
+        let place = if instrument {
+            crate::localization::text("Instrument").to_string()
+        } else {
+            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(slot as u8)))
+        };
+        let role = app.plugin_window_role(at).unwrap_or(Role::Kept);
+        let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });
+        let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
-        let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
-            .id(egui::Id::unique(("plugin", tid.0, slot)))
+        let mut window = egui::Window::new(format!("{tname} · {place} · {} · {role_name}", info.name))
+            .id(window_id(at))
             .open(&mut open)
             .default_width(340.0)
-            .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Bypass and presets act on insert slots.
-                    if !instrument {
-                        ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
-                        let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-                        if ui.button(label).clicked() {
-                            let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
-                        }
-                        ui.menu_button(crate::localization::text("Presets v"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
+            .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
+        // The reusable window now showing another plugin stays where it stood.
+        if let Some((new, old)) = app.ui.plugin_window_focus.replaced
+            && new == at
+        {
+            if let Some(r) = ctx.memory(|m| m.area_rect(window_id(old))) {
+                window = window.current_pos(r.min);
+            }
+            app.ui.plugin_window_focus.replaced = None;
+        }
+        if focus_into {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
+        }
+        let shown = window.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut kept = role == Role::Kept;
+                let toggle = ui
+                    .checkbox(&mut kept, crate::localization::text("Keep this window"))
+                    .on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+                // Every plugin window has this toggle: its name also says which window it is.
+                let name = format!("{}, {tname} · {place}", crate::localization::text("Keep this window"));
+                toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
+                if toggle.changed() {
+                    let _ = app.run("window.plugin_keep", json!({"track": tid.0, "slot": slot_value(slot), "kept": kept}));
+                }
+                if focus_into {
+                    toggle.request_focus();
+                }
+                // Bypass and presets act on insert slots.
+                if !instrument {
+                    ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
+                    let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
+                    if ui.button(label).clicked() {
+                        let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    if soundcraft_mix::is_third_party(&ins.plugin) {
-                        let open = app.player.as_ref().is_some_and(|p| p.editor_open(tid, slot));
-                        let available = app.player.as_ref().is_some_and(|p| p.has_editor(tid, slot));
-                        let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
-                        let resp = ui.add_enabled(available, egui::Button::new(label));
-                        let resp = if available {
-                            resp
+                    ui.menu_button(crate::localization::text("Presets v"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
+                }
+                if soundcraft_mix::is_third_party(&ins.plugin) {
+                    let open = app.player.as_ref().is_some_and(|p| p.editor_open(tid, slot));
+                    let available = app.player.as_ref().is_some_and(|p| p.has_editor(tid, slot));
+                    let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
+                    let resp = ui.add_enabled(available, egui::Button::new(label));
+                    let resp = if available {
+                        resp
+                    } else {
+                        resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
+                    };
+                    if resp.clicked()
+                        && let Some(p) = &app.player
+                    {
+                        if open {
+                            p.close_editor(tid, slot);
+                        } else if let Err(e) = p.open_editor(tid, slot) {
+                            app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                        }
+                    }
+                }
+            });
+            if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+                // A hosted instrument keeps its sounds and settings in its own editor.
+                ui.label(
+                    egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
+                        .color(Tokens::current().text_dim),
+                );
+                return;
+            }
+            if instrument && ins.plugin == crate::sampler_window::SAMPLER {
+                crate::sampler_window::sample_strip(app, ui, tid, &ins);
+                ui.add_space(4.0);
+            }
+            if info.id == "eq_7band" || info.id == "eq_1band" {
+                eq_curve(ui, info.id, &ins);
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
+                    // Built-in parameters are translated; a third-party plugin supplies its own names.
+                    let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
+                    for p in info.params {
+                        let v = ins.params.get(p.id).copied().unwrap_or(p.default);
+                        let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
+                        let label = ui.label(label_text);
+                        let mut x = v;
+                        let resp = if !p.choices.is_empty() {
+                            let mut idx = x.round().max(0.0) as usize;
+                            let selected = p.choices.get(idx).copied().unwrap_or("?");
+                            let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
+                            let r = egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
+                                for (i, c) in p.choices.iter().enumerate() {
+                                    let choice_text = if localize_params { crate::localization::text(c) } else { c };
+                                    ui.selectable_value(&mut idx, i, choice_text);
+                                }
+                            });
+                            x = idx as f32;
+                            // An Alt-click (Option-click on a Mac) returns the choice to its
+                            // default, as on the sliders, instead of opening the list.
+                            if r.response.clicked() && ui.input(|i| i.modifiers.alt) {
+                                x = p.default;
+                                egui::Popup::close_all(ui.ctx());
+                            }
+                            r.response
                         } else {
-                            resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
+                            let mut wide = f64::from(x);
+                            let mut sl = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
+                                .id_salt(p.id)
+                                .show_value(false)
+                                .default_value(f64::from(p.default));
+                            if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {
+                                sl = sl.integer();
+                            }
+                            if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
+                                sl = sl.logarithmic(true);
+                            }
+                            let r = sl.show(ui);
+                            x = wide as f32;
+                            r
                         };
-                        if resp.clicked()
-                            && let Some(p) = &app.player
-                        {
-                            if open {
-                                p.close_editor(tid, slot);
-                            } else if let Err(e) = p.open_editor(tid, slot) {
-                                app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                        // The grid cell's painted label is not an accesskit name; tie the
+                        // combo box or slider to it so screen readers and label queries find it.
+                        let resp = resp.labelled_by(label.id);
+                        if (x - v).abs() > f32::EPSILON && instrument {
+                            let _ = app.engine.execute_merged(
+                                "mix.instrument_param",
+                                &json!({"track": tid.0, "param": p.id, "value": x}),
+                                &format!("instrument_param:{}:{}", tid.0, p.id),
+                            );
+                        } else if (x - v).abs() > f32::EPSILON {
+                            let _ = app.engine.execute_merged(
+                                "mix.insert_param",
+                                &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
+                                &format!("param:{}:{slot}:{}", tid.0, p.id),
+                            );
+                            if let Some(pl) = &app.player {
+                                // Keep the plugin's own editor in step.
+                                pl.editor_set_param(tid, slot, p.id, x);
                             }
                         }
+                        let _ = resp;
+                        let shown = if instrument {
+                            crate::sampler_window::format_param(&ins.plugin, p, x)
+                        } else {
+                            app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                        };
+                        ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                        ui.end_row();
                     }
-                });
-                if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
-                    // A hosted instrument keeps its sounds and settings in its own editor.
-                    ui.label(
-                        egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
-                            .color(Tokens::current().text_dim),
-                    );
-                    return;
-                }
-                if instrument && ins.plugin == crate::sampler_window::SAMPLER {
-                    crate::sampler_window::sample_strip(app, ui, tid, &ins);
-                    ui.add_space(4.0);
-                }
-                if info.id == "eq_7band" || info.id == "eq_1band" {
-                    eq_curve(ui, info.id, &ins);
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
-                        // Built-in parameters are translated; a third-party plugin supplies its own names.
-                        let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
-                        for p in info.params {
-                            let v = ins.params.get(p.id).copied().unwrap_or(p.default);
-                            let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
-                            let label = ui.label(label_text);
-                            let mut x = v;
-                            let resp = if !p.choices.is_empty() {
-                                let mut idx = x.round().max(0.0) as usize;
-                                let selected = p.choices.get(idx).copied().unwrap_or("?");
-                                let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
-                                let r = egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
-                                    for (i, c) in p.choices.iter().enumerate() {
-                                        let choice_text = if localize_params { crate::localization::text(c) } else { c };
-                                        ui.selectable_value(&mut idx, i, choice_text);
-                                    }
-                                });
-                                x = idx as f32;
-                                // An Alt-click (Option-click on a Mac) returns the choice to its
-                                // default, as on the sliders, instead of opening the list.
-                                if r.response.clicked() && ui.input(|i| i.modifiers.alt) {
-                                    x = p.default;
-                                    egui::Popup::close_all(ui.ctx());
-                                }
-                                r.response
-                            } else {
-                                let mut wide = f64::from(x);
-                                let mut sl = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
-                                    .id_salt(p.id)
-                                    .show_value(false)
-                                    .default_value(f64::from(p.default));
-                                if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {
-                                    sl = sl.integer();
-                                }
-                                if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
-                                    sl = sl.logarithmic(true);
-                                }
-                                let r = sl.show(ui);
-                                x = wide as f32;
-                                r
-                            };
-                            // The grid cell's painted label is not an accesskit name; tie the
-                            // combo box or slider to it so screen readers and label queries find it.
-                            let resp = resp.labelled_by(label.id);
-                            if (x - v).abs() > f32::EPSILON && instrument {
-                                let _ = app.engine.execute_merged(
-                                    "mix.instrument_param",
-                                    &json!({"track": tid.0, "param": p.id, "value": x}),
-                                    &format!("instrument_param:{}:{}", tid.0, p.id),
-                                );
-                            } else if (x - v).abs() > f32::EPSILON {
-                                let _ = app.engine.execute_merged(
-                                    "mix.insert_param",
-                                    &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
-                                    &format!("param:{}:{slot}:{}", tid.0, p.id),
-                                );
-                                if let Some(pl) = &app.player {
-                                    // Keep the plugin's own editor in step.
-                                    pl.editor_set_param(tid, slot, p.id, x);
-                                }
-                            }
-                            let _ = resp;
-                            let shown = if instrument {
-                                crate::sampler_window::format_param(&ins.plugin, p, x)
-                            } else {
-                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
-                            };
-                            ui.label(egui::RichText::new(shown).font(mono(11.0)));
-                            ui.end_row();
-                        }
-                    });
                 });
             });
+        });
         if let Some(w) = shown
             && instrument
             && ins.plugin == crate::sampler_window::SAMPLER
         {
             crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
         }
-        if open {
-            keep.push((tid, slot));
+        if focus_into {
+            app.ui.plugin_window_focus.into = None;
+        }
+        if !open {
+            closed.push(at);
         }
     }
-    app.ui.plugin_windows = keep;
+    app.ui.plugin_windows.retain(|w| !gone.contains(w));
+    for at in closed {
+        app.close_plugin_window(at);
+    }
+    if app.ui.plugin_window_focus.into.is_some_and(|w| !app.ui.plugin_windows.contains(&w)) {
+        app.ui.plugin_window_focus.into = None;
+    }
+    app.tidy_plugin_windows();
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
