@@ -460,7 +460,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
 }
 
 /// A small menu arrow, pointing down, or right for a closed folder.
-fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
+pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
     let pts = if down {
         vec![c + vec2(-2.5, -1.75), c + vec2(2.5, -1.75), c + vec2(0.0, 1.75)]
     } else {
