@@ -40,6 +40,10 @@ impl Mods {
 pub(crate) const SELECTED_TRACKS: Mods = Mods::new(false, true, true);
 pub(crate) const ALL_TRACKS: Mods = Mods::new(false, true, false);
 
+/// Reserved: Shift-click on a used insert slot opens its plugin in a kept extra window (#2242),
+/// where a plain click opens or replaces the reusable one. No bypass gesture may take it.
+pub(crate) const OPEN_EXTRA_WINDOW: Mods = Mods::new(false, false, true);
+
 /// What a bypass click reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BypassClick {
@@ -104,7 +108,7 @@ pub(crate) static BYPASS: [BypassGesture; 4] = [
 
 /// The bypass gesture the held keys pick, if any.
 pub(crate) fn bypass_gesture(m: Modifiers) -> Option<&'static BypassGesture> {
-    BYPASS.iter().find(|g| g.keys.held(m))
+    BYPASS.iter().find(|g| g.keys != OPEN_EXTRA_WINDOW && g.keys.held(m))
 }
 
 #[cfg(test)]
@@ -125,5 +129,6 @@ mod tests {
             assert!(!g.keys.label(false).contains("Win") && !g.keys.label(false).contains("Super"));
         }
         assert!(bypass_gesture(Modifiers::NONE).is_none(), "a plain click opens the plugin, it doesn't bypass");
+        assert!(bypass_gesture(windows(OPEN_EXTRA_WINDOW)).is_none(), "Shift-click stays free for opening an extra window");
     }
 }
