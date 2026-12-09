@@ -355,8 +355,9 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
             let o = s.outputs.iter_mut().find(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
             let old = std::mem::replace(&mut o.name, to.clone());
+            // Tracks name their output as it was typed; the path is found without regard to case.
             for t in &mut s.tracks {
-                if t.mixer.output == Route::Hardware(old.clone()) {
+                if matches!(&t.mixer.output, Route::Hardware(h) if h.eq_ignore_ascii_case(&old)) {
                     t.mixer.output = Route::Hardware(to.clone());
                 }
             }

@@ -1,25 +1,25 @@
 //! Commands that find the tracks using an input or output path (a bus, an output or a hardware
 //! input) and select, show or isolate them. The Input and Output selectors' context menu runs them.
-use super::{CommandSpec, bad, has_tracks, str_param};
+use super::{CommandSpec, bad, has_tracks};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Route, Session, TrackId};
+use soundcraft_model::{BusId, Route, Session, TrackId};
 
 /// Returns the track path command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "track.path_users", "Tracks Using Path", [], None, "{path: main|bus name|output name|hardware input name (as track.input and track.output take them)} — a track uses the path when its input or its output is that path", has_tracks, |e, p| {
+        cmd!(query "track.path_users", "Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, |e, p| {
             let (_, tracks) = users(e, p, "track.path_users")?;
             Ok(json!({"tracks": tracks}))
         }),
-        cmd!(noundo "track.select_using_path", "Select Tracks Using Path", [], None, "{path: main|bus name|output name|hardware input name (as track.input and track.output take them)} — a track uses the path when its input or its output is that path", has_tracks, select),
+        cmd!(noundo "track.select_using_path", "Select Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, select),
         cmd!(
             "track.show_using_path",
             "Show Tracks Using Path",
             [],
             None,
-            "{path: main|bus name|output name|hardware input name (as track.input and track.output take them)} — a track uses the path when its input or its output is that path",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
             has_tracks,
             |e, p| show(e, p, false)
         ),
@@ -28,41 +28,113 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Only Tracks Using Path",
             [],
             None,
-            "{path: main|bus name|output name|hardware input name (as track.input and track.output take them)} — a track uses the path when its input or its output is that path",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
             has_tracks,
             |e, p| show(e, p, true)
         ),
     ]
 }
 
-/// Every track whose input or output is `path`, in session order. The main output is the same
-/// path as the first output by name; `Route::None` is used by no track.
-pub fn tracks_using_route(s: &Session, path: &Route) -> Vec<TrackId> {
-    if *path == Route::None {
-        return Vec::new();
-    }
-    let main = s.outputs.first().map(|o| o.name.as_str());
-    let same = |r: &Route| match (r, path) {
-        (Route::Main, Route::Hardware(h)) | (Route::Hardware(h), Route::Main) => main.is_some_and(|m| m.eq_ignore_ascii_case(h)),
-        (Route::Hardware(a), Route::Hardware(b)) => a.eq_ignore_ascii_case(b),
-        (a, b) => a == b,
-    };
-    s.tracks.iter().filter(|t| same(&t.mixer.input) || same(&t.mixer.output)).map(|t| t.id).collect()
+/// An input or output path, named so that a bus, a hardware input and an output that share a
+/// name stay apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathRef {
+    /// The main output, which is also the first output path.
+    Main,
+    /// A bus, used on either side.
+    Bus(BusId),
+    /// A hardware input, used on the input side only.
+    Input(String),
+    /// An output path, used on the output side only.
+    Output(String),
 }
 
-/// The `path` parameter as a route, with the tracks using it; an error when no track does.
-fn users(e: &Engine, p: &Value, id: &str) -> Result<(Route, Vec<TrackId>)> {
-    let name = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?;
+impl PathRef {
+    /// The path a track's input (`input`) or output selector shows; `None` for no route, or for
+    /// an instrument's auxiliary output picked as an input.
+    pub fn of_route(route: &Route, input: bool) -> Option<Self> {
+        match route {
+            Route::None | Route::Instrument { .. } => None,
+            Route::Main => Some(Self::Main),
+            Route::Bus(b) => Some(Self::Bus(*b)),
+            Route::Hardware(h) if input => Some(Self::Input(h.clone())),
+            Route::Hardware(h) => Some(Self::Output(h.clone())),
+        }
+    }
+
+    /// The `path` parameter the path commands take for this path.
+    pub fn to_param(&self) -> Value {
+        match self {
+            Self::Main => json!({"kind": "main"}),
+            Self::Bus(b) => json!({"kind": "bus", "id": b.0}),
+            Self::Input(name) => json!({"kind": "input", "name": name}),
+            Self::Output(name) => json!({"kind": "output", "name": name}),
+        }
+    }
+
+    /// Reads the `path` parameter: the typed object, or a plain name read as `track.output`
+    /// reads it, falling back to a hardware input when no output path has that name.
+    fn from_param(s: &Session, v: &Value, id: &str) -> Result<Self> {
+        if let Some(name) = v.as_str() {
+            return match super::track::parse_route(s, name) {
+                Route::Hardware(h) if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&h)) => Ok(Self::Output(h)),
+                Route::Hardware(h) => Ok(Self::Input(h)),
+                route => Self::of_route(&route, false).ok_or_else(|| bad(id, "no track uses `none`: name a bus, an output or an input")),
+            };
+        }
+        let name = || v.get("name").and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(id, "`path.name` required"));
+        match v.get("kind").and_then(Value::as_str) {
+            Some("main") => Ok(Self::Main),
+            Some("bus") => match v.get("id").and_then(Value::as_u64) {
+                Some(n) => s.bus(BusId(n)).map(|b| Self::Bus(b.id)).ok_or_else(|| bad(id, format!("no bus {n}"))),
+                None => {
+                    let n = name()?;
+                    s.bus_by_name(&n).map(|b| Self::Bus(b.id)).ok_or_else(|| bad(id, format!("no bus `{n}`")))
+                }
+            },
+            Some("input") => Ok(Self::Input(name()?)),
+            Some("output") => Ok(Self::Output(name()?)),
+            _ => Err(bad(id, "`path` is a name or {kind: main|bus|input|output, id?, name?}")),
+        }
+    }
+}
+
+/// Every track using `path`, in session order: a bus on either side, a hardware input on the
+/// input side, an output path on the output side. The main output and the first output path,
+/// by name, are one path. Names match without regard to case, as the engine looks them up.
+pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
+    let first = s.outputs.first().map(|o| o.name.as_str());
+    let is_main = |name: &str| first.is_some_and(|f| f.eq_ignore_ascii_case(name));
+    let main_side = match path {
+        PathRef::Main => true,
+        PathRef::Output(name) => is_main(name),
+        _ => false,
+    };
+    let uses_output = |r: &Route| match (path, r) {
+        (PathRef::Bus(b), Route::Bus(r)) => b == r,
+        (_, Route::Main) => main_side,
+        (_, Route::Hardware(h)) if main_side => is_main(h),
+        (PathRef::Output(name), Route::Hardware(h)) => name.eq_ignore_ascii_case(h),
+        _ => false,
+    };
+    let uses_input = |r: &Route| match (path, r) {
+        (PathRef::Bus(b), Route::Bus(r)) => b == r,
+        (PathRef::Input(name), Route::Hardware(h)) => name.eq_ignore_ascii_case(h),
+        _ => false,
+    };
+    s.tracks.iter().filter(|t| uses_input(&t.mixer.input) || uses_output(&t.mixer.output)).map(|t| t.id).collect()
+}
+
+/// The `path` parameter, with the tracks using it; an error when no track does.
+fn users(e: &Engine, p: &Value, id: &str) -> Result<(PathRef, Vec<TrackId>)> {
+    let v = p.get("path").ok_or_else(|| bad(id, "`path` required"))?;
     let s = e.session();
-    let route = super::track::parse_route(s, name);
-    if route == Route::None {
-        return Err(bad(id, "no track uses `none`: name a bus, an output or an input"));
-    }
-    let tracks = tracks_using_route(s, &route);
+    let path = PathRef::from_param(s, v, id)?;
+    let tracks = tracks_using_path(s, &path);
     if tracks.is_empty() {
-        return Err(bad(id, format!("no track uses `{name}`")));
+        return Err(bad(id, format!("no track uses {v}")));
     }
-    Ok((route, tracks))
+    Ok((path, tracks))
 }
 
 /// Selects exactly the tracks using the path; edit groups do not add their other members.
@@ -97,37 +169,63 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
 mod tests {
     use super::*;
 
-    /// A session with a bus fed by two tracks and read by an aux, plus a track on the main output.
-    fn engine() -> (Engine, [u64; 4]) {
-        let mut e = Engine::default();
-        let mut new = |name: &str, kind: &str| e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
-        let ids = [new("Kick", "audio"), new("Snare", "audio"), new("Verb", "aux"), new("Vox", "audio")];
-        e.execute("track.output", &json!({"tracks": [ids[0], ids[1]], "output": "Drums"})).unwrap();
-        e.execute("track.input", &json!({"tracks": [ids[2]], "input": "Drums"})).unwrap();
-        e.execute("track.output", &json!({"tracks": [ids[3]], "output": "main"})).unwrap();
-        (e, ids)
+    fn new_track(e: &mut Engine, name: &str, kind: &str) -> u64 {
+        e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap()
     }
 
     fn ids(v: &Value) -> Vec<u64> {
         v["tracks"].as_array().unwrap().iter().filter_map(Value::as_u64).collect()
     }
 
+    fn users(e: &mut Engine, path: Value) -> Vec<u64> {
+        ids(&e.execute("track.path_users", &json!({"path": path})).unwrap())
+    }
+
+    fn hidden(e: &Engine) -> Vec<u64> {
+        e.session().tracks.iter().filter(|t| t.hidden).map(|t| t.id.0).collect()
+    }
+
+    /// Kick and Snare feed bus "Drums", the aux Verb reads it, and Vox and Pad go to the main output.
+    fn engine() -> (Engine, [u64; 5]) {
+        let mut e = Engine::default();
+        let ids = ["Kick", "Snare", "Verb", "Vox", "Pad"].map(|n| new_track(&mut e, n, if n == "Verb" { "aux" } else { "audio" }));
+        e.execute("track.output", &json!({"tracks": [ids[0], ids[1]], "output": "Drums"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [ids[2]], "input": "Drums"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [ids[3], ids[4]], "output": "main"})).unwrap();
+        (e, ids)
+    }
+
     #[test]
     fn a_bus_is_used_by_the_tracks_feeding_it_and_the_track_reading_it() {
-        let (mut e, [kick, snare, verb, vox]) = engine();
-        let users = ids(&e.execute("track.path_users", &json!({"path": "drums"})).unwrap());
-        assert_eq!(users, [kick, snare, verb]);
-        let main = ids(&e.execute("track.path_users", &json!({"path": "main"})).unwrap());
-        assert!(main.contains(&vox) && !main.contains(&kick), "{main:?}");
-        let by_name = e.session().outputs.first().map(|o| o.name.clone());
-        if let Some(name) = by_name {
-            assert_eq!(ids(&e.execute("track.path_users", &json!({"path": name})).unwrap()), main, "the first output is the main path");
+        let (mut e, [kick, snare, verb, ..]) = engine();
+        let bus = e.session().bus_by_name("Drums").unwrap().id.0;
+        assert_eq!(users(&mut e, json!({"kind": "bus", "id": bus})), [kick, snare, verb]);
+        assert_eq!(users(&mut e, json!("drums")), [kick, snare, verb], "a plain name, in any case");
+    }
+
+    /// The main output and the first output path, by its name, are one path, in either form.
+    #[test]
+    fn main_and_the_first_output_are_one_path() {
+        let mut e = Engine::default();
+        let first = e.session().outputs[0].name.clone();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": first, "new_name": "Monitor"})).unwrap();
+        let on_main = new_track(&mut e, "A", "audio");
+        let by_name = new_track(&mut e, "B", "audio");
+        let elsewhere = new_track(&mut e, "C", "audio");
+        e.execute("track.output", &json!({"tracks": [on_main], "output": "main"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [by_name], "output": "Monitor", "create_bus": false})).unwrap();
+        e.execute("track.output", &json!({"tracks": [elsewhere], "output": "none"})).unwrap();
+        let s = e.session();
+        assert_eq!(s.track(TrackId(on_main)).unwrap().mixer.output, Route::Main);
+        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Hardware("Monitor".into()));
+        for path in [json!({"kind": "main"}), json!({"kind": "output", "name": "Monitor"}), json!("main"), json!("monitor")] {
+            assert_eq!(users(&mut e, path.clone()), [on_main, by_name], "{path}");
         }
     }
 
     #[test]
     fn select_picks_exactly_the_tracks_using_the_path() {
-        let (mut e, [kick, snare, verb, vox]) = engine();
+        let (mut e, [kick, snare, verb, vox, _]) = engine();
         e.execute("edit.select", &json!({"tracks": [kick, vox], "exact": true})).unwrap();
         e.execute("track.group", &json!({"tracks": [kick, vox]})).unwrap();
         e.execute("track.select_using_path", &json!({"path": "Drums"})).unwrap();
@@ -135,25 +233,89 @@ mod tests {
         assert_eq!(selected, [kick, snare, verb], "an edit group must not pull Vox in");
     }
 
+    /// Show unhides the hidden track using the path and leaves the hidden one that does not.
     #[test]
-    fn show_only_hides_the_rest_and_undo_brings_them_back() {
-        let (mut e, [kick, _, _, vox]) = engine();
-        e.execute("track.hide", &json!({"tracks": [kick], "hidden": true})).unwrap();
+    fn show_unhides_only_the_tracks_using_the_path_and_undo_restores_them() {
+        let (mut e, [kick, _, _, vox, _]) = engine();
+        e.execute("track.hide", &json!({"tracks": [kick, vox], "hidden": true})).unwrap();
         e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
-        assert!(e.session().tracks.iter().all(|t| !t.hidden), "showing unhides Kick and hides nothing");
-        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
-        let hidden: Vec<u64> = e.session().tracks.iter().filter(|t| t.hidden).map(|t| t.id.0).collect();
-        assert_eq!(hidden, [vox]);
+        assert_eq!(hidden(&e), [vox]);
         assert!(e.undo());
-        assert!(e.session().tracks.iter().all(|t| !t.hidden));
+        assert_eq!(hidden(&e), [kick, vox]);
+    }
+
+    /// Show only unhides the tracks using the path and hides every other track.
+    #[test]
+    fn show_only_shows_exactly_the_tracks_using_the_path_and_undo_restores_them() {
+        let (mut e, [kick, _, _, vox, pad]) = engine();
+        e.execute("track.hide", &json!({"tracks": [kick, vox], "hidden": true})).unwrap();
+        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
+        assert_eq!(hidden(&e), [vox, pad]);
+        assert!(e.undo());
+        assert_eq!(hidden(&e), [kick, vox]);
+    }
+
+    /// A bus named like a hardware input stays a different path from that input.
+    #[test]
+    fn a_bus_named_like_a_hardware_input_is_another_path() {
+        let mut e = Engine::default();
+        let mic = new_track(&mut e, "Mic", "audio");
+        e.execute("track.input", &json!({"tracks": [mic], "input": "In 1"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "In 1"})).unwrap();
+        let ret = new_track(&mut e, "Return", "aux");
+        e.execute("track.input", &json!({"tracks": [ret], "input": "In 1"})).unwrap();
+        let bus = e.session().bus_by_name("In 1").unwrap().id;
+        assert_eq!(e.session().track(TrackId(ret)).unwrap().mixer.input, Route::Bus(bus));
+        assert_eq!(users(&mut e, json!({"kind": "input", "name": "In 1"})), [mic]);
+        assert_eq!(users(&mut e, json!({"kind": "bus", "id": bus.0})), [ret]);
+        e.execute("track.show_only_using_path", &json!({"path": {"kind": "input", "name": "In 1"}})).unwrap();
+        assert_eq!(hidden(&e), [ret], "isolating the input keeps the track it was opened from");
+    }
+
+    /// A hardware input and an output path with the same name are matched on their own side only.
+    #[test]
+    fn an_input_and_an_output_with_one_name_are_two_paths() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "In 1", "first_channel": 2})).unwrap();
+        let mic = new_track(&mut e, "Mic", "audio");
+        let spk = new_track(&mut e, "Speaker", "audio");
+        e.execute("track.input", &json!({"tracks": [mic], "input": "In 1"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [spk], "output": "In 1", "create_bus": false})).unwrap();
+        e.execute("track.input", &json!({"tracks": [spk], "input": "none"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [mic], "output": "none"})).unwrap();
+        assert_eq!(users(&mut e, json!({"kind": "input", "name": "In 1"})), [mic]);
+        assert_eq!(users(&mut e, json!({"kind": "output", "name": "In 1"})), [spk]);
+    }
+
+    /// Renaming an output renames it on a track that named it in another case.
+    #[test]
+    fn renaming_an_output_follows_tracks_that_name_it_in_another_case() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Monitor", "first_channel": 2})).unwrap();
+        let t = new_track(&mut e, "Talkback", "audio");
+        e.execute("track.output", &json!({"tracks": [t], "output": "monitor", "create_bus": false})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Monitor", "new_name": "Studio"})).unwrap();
+        assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.output, Route::Hardware("Studio".into()));
+        assert_eq!(users(&mut e, json!({"kind": "output", "name": "Studio"})), [t]);
     }
 
     #[test]
-    fn an_unused_or_missing_path_is_an_error_and_changes_nothing() {
+    fn an_unused_missing_or_malformed_path_is_an_error_and_changes_nothing() {
         let (mut e, _) = engine();
         e.execute("setup.io", &json!({"action": "create_bus", "name": "Spare"})).unwrap();
         let before = e.session().clone();
-        for path in ["Spare", "Nowhere", "none", ""] {
+        let paths = [
+            json!("Spare"),
+            json!("Nowhere"),
+            json!("none"),
+            json!(""),
+            json!({"kind": "bus", "id": 999_999}),
+            json!({"kind": "bus", "name": "Nowhere"}),
+            json!({"kind": "input"}),
+            json!({"kind": "nope", "name": "x"}),
+            json!(7),
+        ];
+        for path in paths {
             assert!(e.execute("track.show_only_using_path", &json!({"path": path})).is_err(), "{path}");
             assert!(e.execute("track.select_using_path", &json!({"path": path})).is_err(), "{path}");
         }

@@ -6,7 +6,7 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
-pub use track_paths::tracks_using_route;
+pub use track_paths::{PathRef, tracks_using_path};
 
 mod aaf;
 mod audio_midi;

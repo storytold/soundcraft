@@ -1,8 +1,9 @@
 //! The context menu of a track's Input or Output selector, in the Edit and Mix windows: rename the
 //! path the selector shows, and select or show the tracks using it. Each entry runs a command.
 
-use super::{Route, SoundApp, TrackId, Ui, json};
+use super::{SoundApp, TrackId, Ui, json};
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
+use soundcraft_engine::cmd::{PathRef, tracks_using_path};
 
 /// How the menu was opened: at the pointer by a secondary click, or under the selector by the
 /// keyboard, which gives focus back to the selector when the menu closes.
@@ -15,13 +16,14 @@ struct Opened {
 
 /// What the menu can do with the path a selector shows.
 struct PathActions {
-    /// The path as `track.path_users` and its siblings take it; `None` when it is not a path.
-    path: Option<String>,
+    /// The path the selector shows; `None` when it shows no path.
+    path: Option<PathRef>,
     /// The bus (`true`) or output (`false`) the Rename… entry renames, by its current name.
+    /// Hardware inputs have no name of their own to change.
     rename: Option<(bool, String)>,
     /// Some track using the path is hidden.
     any_hidden: bool,
-    /// Some track using the path, and some track not using it is visible.
+    /// Some track not using the path is visible.
     others_visible: bool,
     /// The number of tracks using the path.
     users: usize,
@@ -36,17 +38,14 @@ impl PathActions {
         if input && track.kind.is_midi() {
             return none;
         }
-        let route = if input { &track.mixer.input } else { &track.mixer.output };
-        let (path, rename) = match route {
-            Route::None | Route::Instrument { .. } => return none,
-            Route::Main => ("main".to_string(), s.outputs.first().map(|o| (false, o.name.clone()))),
-            Route::Bus(b) => match s.bus(*b) {
-                Some(bus) => (bus.name.clone(), Some((true, bus.name.clone()))),
-                None => return none,
-            },
-            Route::Hardware(h) => (h.clone(), s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| (false, o.name.clone()))),
+        let Some(path) = PathRef::of_route(if input { &track.mixer.input } else { &track.mixer.output }, input) else { return none };
+        let rename = match &path {
+            PathRef::Main => s.outputs.first().map(|o| (false, o.name.clone())),
+            PathRef::Bus(b) => s.bus(*b).map(|bus| (true, bus.name.clone())),
+            PathRef::Output(h) => s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| (false, o.name.clone())),
+            PathRef::Input(_) => None,
         };
-        let users = soundcraft_engine::cmd::tracks_using_route(s, route);
+        let users = tracks_using_path(s, &path);
         let any_hidden = users.iter().any(|u| s.track(*u).is_some_and(|t| t.hidden));
         let others_visible = s.tracks.iter().any(|t| !t.hidden && !users.contains(&t.id));
         Self { path: Some(path), rename, any_hidden, others_visible, users: users.len() }
@@ -126,7 +125,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         if entry.clicked()
             && let Some(path) = &paths.path
         {
-            if let Err(e) = app.run(cmd, json!({"path": path})) {
+            if let Err(e) = app.run(cmd, json!({"path": path.to_param()})) {
                 app.ui.status = crate::localization::error_text(&e);
             }
             ui.close();
@@ -227,6 +226,17 @@ mod tests {
         h.run_steps(3);
         assert!(h.query_by_role_and_label(Role::Button, "Rename…").is_none(), "Escape closes the menu");
         assert!(h.get_by_role_and_label(Role::ComboBox, "Output for Vox").is_focused(), "focus returns to the selector");
+    }
+
+    /// A hardware input has no name of its own to change: Rename is disabled there, while the
+    /// track entries still work.
+    #[test]
+    fn rename_is_disabled_on_a_hardware_input() {
+        let (mut h, _) = harness(MainWindow::Mix);
+        h.get_by_role_and_label(Role::ComboBox, "Input for Vox").click_secondary();
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, "Rename…").accesskit_node().is_disabled());
+        assert!(!h.get_by_role_and_label(Role::Button, "Select tracks using this path").accesskit_node().is_disabled());
     }
 
     /// Entries that do not apply to the path are disabled: a track with no output has no path.
