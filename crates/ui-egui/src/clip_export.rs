@@ -24,6 +24,11 @@ impl ClipExportState {
         self.running.is_some()
     }
 
+    /// Quit may be deferred by the running export or still awaiting the resumed close.
+    pub(crate) fn needs_quit_snapshot(&self) -> bool {
+        self.busy() || self.close_after_export
+    }
+
     /// Let a confirmed export finish before going through the usual close path.
     pub(crate) fn defer_close(&mut self) -> bool {
         if !self.busy() {
@@ -333,6 +338,135 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    fn instrument_editor_fixture(app: &mut SoundApp) -> (soundcraft_model::TrackId, std::rc::Rc<std::cell::Cell<Option<u8>>>) {
+        let session = app.engine.session_mut();
+        let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        session.track_mut(track).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        app.engine.mark_clean();
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let live = std::rc::Rc::new(std::cell::Cell::new(Some(1)));
+        let value = live.clone();
+        app.editor_poll_fixture = Some(Box::new(move |pending| {
+            crate::app::editor_changes(
+                pending,
+                vec![(track, slot, "cutoff".into(), 1.0)],
+                Vec::new(),
+                |_| false,
+                |_| panic!("the fixture gesture has not ended"),
+            )
+        }));
+        app.pending_editor_capture_fixture = Some(Box::new(move |pending| {
+            assert_eq!(pending, &[(track, slot)]);
+            value.get().into_iter().map(|value| (track, slot, vec![value])).collect()
+        }));
+        (track, live)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn instrument_bytes(engine: &Engine, track: soundcraft_model::TrackId) -> Option<Vec<u8>> {
+        engine.session().track(track).unwrap().instrument.as_ref().unwrap().state_bytes()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn poll_active_editor(ctx: &egui::Context, app: &mut SoundApp) {
+        app.raw_input_hook(ctx, &mut egui::RawInput::default());
+        frame(ctx, app, None);
+        assert!(!app.editor_states.is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deferred_quit_preserves_new_instrument_state_for_save_and_recovery() {
+        let (ctx, mut app, _, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-instrument");
+        let (track, live) = instrument_editor_fixture(&mut app);
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &root.join("export"));
+        poll_active_editor(&ctx, &mut app);
+        assert!(!app.engine.is_dirty());
+        assert_eq!(instrument_bytes(&app.engine, track), None);
+
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
+        live.set(Some(2));
+        poll_active_editor(&ctx, &mut app);
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the initial save prompt") };
+        // This is the approved Don't Save command. It sees the state visible at approval.
+        app.run(&then.0, then.1).unwrap();
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![2]));
+
+        live.set(Some(3));
+        poll_active_editor(&ctx, &mut app);
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, true);
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![2]));
+        let out = frame_with_close(&ctx, &mut app, None, true);
+        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![3]));
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        assert!(!app.quit_requested);
+
+        frame(&ctx, &mut app, Some(Key::Escape));
+        assert!(app.dialogs.open.is_none());
+        let autosave = root.join("recovery");
+        app.autosave_dir = Some(autosave.clone());
+        app.close_autosave();
+        let leftovers = soundcraft_engine::autosave::leftovers(&autosave);
+        let mut recovered = Engine::default();
+        soundcraft_engine::autosave::recover(&mut recovered, &leftovers[0]).unwrap();
+        assert_eq!(instrument_bytes(&recovered, track), Some(vec![3]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unreadable_pending_editor_state_requires_a_new_save_decision() {
+        for previously_approved in [false, true] {
+            let (ctx, mut app, _, _) = test_app();
+            crate::framework::install_headless(&ctx);
+            let root = scratch(&format!("quit-unreadable-{previously_approved}"));
+            let (track, live) = instrument_editor_fixture(&mut app);
+            app.store_plugin_states(vec![(track, soundcraft_mix::INSTRUMENT_SLOT, vec![1])]);
+            app.engine.mark_clean();
+            let (release, gate) = mpsc::channel();
+            app.clip_export.worker_gate = Some(gate);
+            submit(&ctx, &mut app, &root.join("export"));
+            poll_active_editor(&ctx, &mut app);
+            if previously_approved {
+                crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+                assert!(app.dialogs.open.is_none());
+            } else {
+                let out = frame_with_close(&ctx, &mut app, None, true);
+                assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+            }
+
+            live.set(None);
+            poll_active_editor(&ctx, &mut app);
+            release.send(()).unwrap();
+            let out = settle(&ctx, &mut app);
+            assert_close_command(&out, egui::ViewportCommand::Close, true);
+            let out = frame_with_close(&ctx, &mut app, None, true);
+            assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+            assert!(!app.engine.is_dirty(), "the pending instrument alone requires the save decision");
+            assert!(!app.quit_requested);
+            let save_path = root.join("saved.scraft");
+            app.engine.path = Some(save_path.to_str().unwrap().into());
+            frame(&ctx, &mut app, None);
+            frame(&ctx, &mut app, Some(Key::Enter));
+            assert!(app.ui.status.contains("plug-in editor’s state could not be read"));
+            assert!(!save_path.exists());
+            assert!(!app.quit_requested);
+            let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected a fresh save prompt") };
+            app.run(&then.0, then.1).unwrap();
+            assert!(app.quit_requested, "the new explicit discard is honored");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn deferred_quit_prompts_for_an_edit_before_the_first_close_callback() {
         let (ctx, mut app, selected, _) = test_app();
@@ -380,6 +514,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let root = scratch("quit-unchanged");
         let dir = root.join("export");
+        let (track, _) = instrument_editor_fixture(&mut app);
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);
@@ -390,6 +525,8 @@ mod tests {
         // The Don't Save action in the dialog dispatches this same registered command.
         let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
         app.run(&then.0, then.1).unwrap();
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
+        poll_active_editor(&ctx, &mut app);
         app.run("edit.select_none", json!({})).unwrap();
         assert!(app.engine.is_dirty(), "navigation must leave the original unsaved edit");
 

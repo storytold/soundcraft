@@ -48,18 +48,47 @@ impl SoundApp {
 
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
         for (t, slot, data) in states {
-            let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
-            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
-            // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
-            // stays one undo step.
-            let stored = match self.engine.merge_key().map(str::to_string) {
-                Some(key) => self.engine.execute_merged("mix.insert_state", &params, &key),
-                None => self.engine.execute("mix.insert_state", &params),
-            };
-            if let Err(e) = stored {
-                log::warn!("storing plugin state: {e}");
+            self.store_plugin_state(t, slot, &data);
+        }
+    }
+
+    fn store_plugin_state(&mut self, track: TrackId, slot: usize, data: &[u8]) -> bool {
+        let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
+        let params = json!({"track": track.0, "slot": slot, "state": soundcraft_model::b64::encode(data)});
+        // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
+        // stays one undo step.
+        let stored = match self.engine.merge_key().map(str::to_string) {
+            Some(key) => self.engine.execute_merged("mix.insert_state", &params, &key),
+            None => self.engine.execute("mix.insert_state", &params),
+        };
+        if let Err(e) = stored {
+            log::warn!("storing plugin state: {e}");
+            return false;
+        }
+        true
+    }
+
+    /// Capture reported editor changes before deciding whether a deferred Quit can close.
+    /// Leave unreadable or unstorable slots pending so they still require a save decision.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn capture_pending_editor_states(&mut self) {
+        if self.editor_states.is_empty() {
+            return;
+        }
+        for (track, slot, data) in self.read_pending_editor_states() {
+            if self.store_plugin_state(track, slot, &data) {
+                self.editor_states.retain(|&pending| pending != (track, slot));
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_pending_editor_states(&self) -> soundcraft_playback::PluginStates {
+        #[cfg(test)]
+        if let Some(capture) = &self.pending_editor_capture_fixture {
+            return capture(&self.editor_states);
+        }
+        self.player.as_ref().map_or_else(Vec::new, |p| p.capture_states_of(&self.editor_states))
     }
 
     /// Opens the insert just picked from its menu: a hosted plugin's own editor, else (a built-in

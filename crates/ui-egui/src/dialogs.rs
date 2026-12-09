@@ -29,6 +29,11 @@ pub(super) mod recent;
 pub mod recovery;
 pub mod spot;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn quit_plugin_save_error() -> &'static str {
+    crate::localization::text("The session was not saved because a plug-in editor’s state could not be read.")
+}
+
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
@@ -823,6 +828,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if then.0 == "app.quit" && !app.editor_states.is_empty() && app.ui.status == quit_plugin_save_error() {
+                            ui.label(app.ui.status.as_str());
+                        }
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
@@ -899,6 +908,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         crate::clip_export::start(app, ctx, &params);
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
+    #[cfg(not(target_arch = "wasm32"))]
+    if saving && matches!(&app.dialogs.after_save, Some((id, _)) if id == "app.quit") {
+        app.capture_pending_editor_states();
+        if !app.editor_states.is_empty()
+            && let Some(then) = app.dialogs.after_save.take()
+        {
+            app.ui.status = quit_plugin_save_error().into();
+            app.dialogs.set(Dialog::SaveChanges { then });
+            return;
+        }
+    }
     if let Some((cmd, params)) = action {
         keep = false;
         if cmd == "file.import_audio" {

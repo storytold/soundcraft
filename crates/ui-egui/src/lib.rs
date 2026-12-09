@@ -502,6 +502,8 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pending_editor_capture_fixture: Option<PendingEditorCaptureFixture>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,
@@ -526,6 +528,8 @@ pub struct SoundApp {
 
 #[cfg(test)]
 type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates)>;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type PendingEditorCaptureFixture = Box<dyn Fn(&[(TrackId, usize)]) -> soundcraft_playback::PluginStates>;
 
 #[cfg(test)]
 mod tests;

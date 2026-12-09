@@ -91,6 +91,9 @@ impl SoundApp {
     pub(crate) fn request_quit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.clip_export.needs_quit_snapshot() {
+                self.capture_pending_editor_states();
+            }
             self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine, self.doc_epoch);
         }
         #[cfg(target_arch = "wasm32")]
@@ -128,8 +131,11 @@ impl SoundApp {
                     self.quit_requested = false;
                     return CloseDecision::Hold;
                 }
+                if self.clip_export.needs_quit_snapshot() {
+                    self.capture_pending_editor_states();
+                }
                 if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine, self.doc_epoch) {
-                    self.quit_requested = approved;
+                    self.quit_requested = approved && self.editor_states.is_empty();
                 }
             }
             if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {

@@ -129,6 +129,8 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            pending_editor_capture_fixture: None,
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
