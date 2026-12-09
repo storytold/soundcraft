@@ -67,6 +67,7 @@ pub use panels::windows;
 mod app;
 mod capture;
 mod services;
+mod solo_mute;
 mod state;
 
 #[cfg(test)]
@@ -297,22 +298,93 @@ impl MeterDisplay {
 }
 
 /// An in-progress mouse gesture in the Edit window.
+///
+/// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
+/// clip gain line away from its breakpoints. In both, the level follows the pointer's vertical travel from
+/// `anchor_y`, starting at `start_db`.
 #[derive(Debug, Clone)]
 pub enum Gesture {
-    Select { track: TrackId, anchor: Samples, tracks: Vec<TrackId> },
+    Select {
+        track: TrackId,
+        anchor: Samples,
+        tracks: Vec<TrackId>,
+    },
     MoveClips(edit_window::ClipDrag),
-    TrimStart { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    TrimEnd { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    Fade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, to: Samples },
-    FadeCurve { clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32, anchor: (f32, f32), height: f32 },
-    Scrub { last: Samples },
-    Fader { track: TrackId, start_db: f32 },
-    SendFader { track: TrackId, slot: usize },
-    ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
-    Pencil { track: TrackId, points: Vec<(Samples, f32)> },
-    Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples },
-    MidiClip { track: TrackId, from: Samples, to: Samples },
-    ZoomBox { start: f32 },
+    TrimStart {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    TrimEnd {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    Fade {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        fade_in: bool,
+        to: Samples,
+    },
+    FadeCurve {
+        clip: soundcraft_model::ClipId,
+        fade_in: bool,
+        curvature: f32,
+        anchor: (f32, f32),
+        height: f32,
+    },
+    Scrub {
+        last: Samples,
+    },
+    Fader {
+        track: TrackId,
+        start_db: f32,
+    },
+    SendFader {
+        track: TrackId,
+        slot: usize,
+    },
+    ClipGain {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        pos: f32,
+        anchor: (f32, f32),
+        fine: bool,
+        fader_bottom: egui::Pos2,
+    },
+    Pencil {
+        track: TrackId,
+        points: Vec<(Samples, f32)>,
+    },
+    Breakpoint {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        at: Samples,
+    },
+    /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
+    GainPoint {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        at: Samples,
+        start_db: f32,
+        anchor_x: f32,
+        anchor_y: f32,
+        slid: bool,
+    },
+    GainLine {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        start_db: f32,
+        anchor_y: f32,
+    },
+    MidiClip {
+        track: TrackId,
+        from: Samples,
+        to: Samples,
+    },
+    ZoomBox {
+        start: f32,
+    },
 }
 
 pub struct SoundApp {
@@ -327,6 +399,10 @@ pub struct SoundApp {
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
+    /// How far behind `record_start` the player was hearing when the pass was punched in on the
+    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
+    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,

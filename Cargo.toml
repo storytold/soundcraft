@@ -51,7 +51,7 @@ rustfft = "6"
 cfb = "0.15"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.
 zip = { version = "9", default-features = false }
-cpal = "0.18"
+cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
 # Only soundcraft-playback depends on it, and only on Linux, macOS and Windows; there it builds
 # alsa (already used by cpal), coremidi + coremidi-sys, or the `windows` crate (already in the

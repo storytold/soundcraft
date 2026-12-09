@@ -78,6 +78,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("clip.rename", "Rename...", ["Clip"], Some("Cmd+Alt+Shift+R"), "{clip?, name}", has_selection, rename),
         cmd!("clip.gain", "Clip Gain", [], None, "{clips?, db | delta_db}", has_selection, gain),
+        cmd!(
+            "clip.gain_point",
+            "Set Clip Gain Breakpoint",
+            [],
+            None,
+            "{clip?, at, db, from?, anchor?: true}: at is a session position inside the clip; db is the gain line's level there (the clip gain plus the point), -144..+36; from moves the point at that position to `at` instead of adding one; on a flat line, anchor first puts points at the clip's start and end at its level, so the new point shapes only its part of the clip",
+            always,
+            gain_point
+        ),
+        cmd!(
+            "clip.gain_point_remove",
+            "Remove Clip Gain Breakpoint",
+            [],
+            None,
+            "{clip?, at}: at is the session position of the point to remove",
+            always,
+            gain_point_remove
+        ),
         cmd!("clip.gain_nudge_up", "Nudge Clip Gain Up", [], Some("Ctrl+Shift+Up"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, 1.0)),
         cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, -1.0)),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
@@ -395,6 +413,74 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": ids.len()}))
 }
 
+/// The audio clips `p` names (or the selected ones) that span session position `at`, ends included.
+fn audio_clips_at(e: &Engine, p: &Value, at: Samples) -> Vec<ClipId> {
+    let s = e.session();
+    clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.is_audio() && at >= c.start && at <= c.end())).collect()
+}
+
+/// Put a breakpoint at `at` (from the clip start) in an envelope kept in time order, replacing one already there.
+fn set_env_point(env: &mut Vec<(Samples, f32)>, at: Samples, db: f32) {
+    let i = env.iter().position(|&(o, _)| o >= at).unwrap_or(env.len());
+    match env.get_mut(i) {
+        Some(p) if p.0 == at => p.1 = db,
+        _ => env.insert(i, (at, db)),
+    }
+}
+
+fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "clip.gain_point";
+    let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
+    let db = p.get("db").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(CMD, "`db` required"))?;
+    let db = (db as f32).clamp(-144.0, 36.0);
+    let from = position_param(e, CMD, p, "from")?;
+    let anchor = p.get("anchor").and_then(Value::as_bool).unwrap_or(true);
+    let mut ids = audio_clips_at(e, p, at);
+    if ids.is_empty() {
+        return Err(bad(CMD, "no audio clip at `at`"));
+    }
+    if let Some(from) = from {
+        // A move needs a point to move: without one the clip would get a lone point, which sets the whole clip's level.
+        let s = e.session();
+        ids.retain(|id| s.find_clip(*id).is_some_and(|(_, c)| c.gain_env.iter().any(|&(o, _)| o == from.saturating_sub(c.start))));
+        if ids.is_empty() {
+            return Err(bad(CMD, "no clip gain breakpoint at `from`"));
+        }
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            if let Some(from) = from {
+                let from = from.saturating_sub(c.start);
+                c.gain_env.retain(|&(o, _)| o != from);
+            } else if anchor && c.gain_env.is_empty() {
+                c.gain_env = vec![(0, 0.0), (c.length, 0.0)];
+            }
+            set_env_point(&mut c.gain_env, at.saturating_sub(c.start), db - c.gain_db);
+        }
+    }
+    Ok(json!({"clips": ids.len(), "at": at, "db": db}))
+}
+
+fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "clip.gain_point_remove";
+    let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
+    let s = e.session();
+    let has_point = |c: &soundcraft_model::Clip| c.gain_env.iter().any(|&(o, _)| o == at.saturating_sub(c.start));
+    let ids: Vec<ClipId> = clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| has_point(c))).collect();
+    if ids.is_empty() {
+        return Err(bad(CMD, "no clip gain breakpoint at `at`"));
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            let rel = at.saturating_sub(c.start);
+            c.gain_env.retain(|&(o, _)| o != rel);
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
+}
+
 fn nudge_gain(e: &mut Engine, p: &Value, db: f64) -> Result<Value> {
     let clips = clip_ids_param(e, p);
     gain(e, &json!({"clips": clips, "delta_db": db}))
@@ -549,6 +635,83 @@ mod tests {
         e.execute("clip.gain", &json!({"db": 35.5})).unwrap();
         e.execute("clip.gain_nudge_up", &json!({})).unwrap();
         assert_eq!(gain(&e), 36.0);
+    }
+
+    /// The gain line's level in dB `rel` samples into the clip: the clip gain plus its envelope.
+    fn line_db(e: &crate::Engine, id: ClipId, rel: i64) -> f32 {
+        let c = e.session().find_clip(id).unwrap().1;
+        c.gain_db + c.env_db_at(rel)
+    }
+
+    fn points(e: &crate::Engine, id: ClipId) -> Vec<i64> {
+        e.session().find_clip(id).unwrap().1.gain_env.iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn a_gain_point_shapes_its_part_of_the_line_and_undo_removes_it() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain", &json!({"clips": [a.0], "db": -6.0})).unwrap();
+        let (start, end) = (line_db(&e, a, 0), line_db(&e, a, 10_000));
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -20.0})).unwrap();
+        assert!(line_db(&e, a, 5_000) < line_db(&e, a, 2_500), "the line dips toward the point");
+        assert!(line_db(&e, a, 2_500) < start);
+        assert!((line_db(&e, a, 0) - start).abs() < 1e-4 && (line_db(&e, a, 10_000) - end).abs() < 1e-4, "the clip's ends keep their level");
+        assert_eq!(e.undo_label(), Some("Set Clip Gain Breakpoint"));
+        assert!(e.undo());
+        assert!(points(&e, a).is_empty());
+    }
+
+    #[test]
+    fn dragging_a_gain_point_is_one_undo_step() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let before = points(&e, a);
+        let steps = e.undo_history().len();
+        let mut from = 5_000;
+        for to in [5_500, 6_000, 7_000] {
+            e.execute_merged("clip.gain_point", &json!({"clip": a.0, "from": from, "at": to, "db": -3.0}), "drag").unwrap();
+            from = to;
+        }
+        assert_eq!(e.undo_history().len(), steps + 1);
+        assert_eq!(points(&e, a).len(), before.len(), "the point moved rather than multiplied");
+        assert!(points(&e, a).contains(&7_000) && !points(&e, a).contains(&5_000));
+        assert!(points(&e, a).windows(2).all(|w| w[0] < w[1]), "points stay in time order");
+        assert!(e.undo());
+        assert_eq!(points(&e, a), before);
+    }
+
+    #[test]
+    fn gain_points_clamp_like_clip_gain_and_refuse_positions_off_the_clip() {
+        let (mut e, [a, b, _]) = three_clips();
+        e.execute("clip.gain", &json!({"clips": [b.0], "db": 100.0})).unwrap();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": 100.0})).unwrap();
+        assert_eq!(line_db(&e, a, 5_000), line_db(&e, b, 0));
+        let off = e.execute("clip.gain_point", &json!({"clip": a.0, "at": 11_000, "db": 0.0}));
+        assert!(off.is_err(), "a point outside the clip is refused");
+    }
+
+    #[test]
+    fn moving_a_gain_point_that_is_not_there_is_refused() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let with = points(&e, a);
+        let steps = e.undo_history().len();
+        let moved = e.execute("clip.gain_point", &json!({"clip": a.0, "from": 4_000, "at": 6_000, "db": -30.0}));
+        assert!(moved.is_err(), "no point at `from` to move");
+        assert_eq!(points(&e, a), with, "the line is unchanged");
+        assert_eq!(e.undo_history().len(), steps);
+    }
+
+    #[test]
+    fn removing_a_gain_point_is_undoable_and_refuses_where_there_is_none() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let with = points(&e, a);
+        e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).unwrap();
+        assert!(!points(&e, a).contains(&5_000));
+        assert!(e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).is_err());
+        assert!(e.undo());
+        assert_eq!(points(&e, a), with);
     }
 
     /// Three 10 000-sample clips side by side on one track; sync points are set by each test.
