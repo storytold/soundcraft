@@ -527,8 +527,11 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                     held = Some(i);
                 }
             }
-            // Every band's name is cut off at the band's end, the last one's at the session end.
-            limit = limit.min(x1);
+            // A name is cut off at its band's end, the last band's at the session end. A marker at
+            // or past the session end has no band to hold its name, so its name may run on.
+            if band.end > band.start {
+                limit = limit.min(x1);
+            }
         }
         for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
             let x1 = x_of(s, tl, m.end);

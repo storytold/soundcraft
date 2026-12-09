@@ -2784,14 +2784,10 @@ fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
     let mut h = harness(3);
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
-    let next = sample_at(h.state().engine.session(), tl, tl.min.x + 700.0);
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Intro", at, 1, [220, 120, 20]);
     point_marker(s, "Hook", at, 1, [120, 20, 220]);
     let ids: Vec<_> = s.markers.iter().map(|m| m.id).collect();
-    // A following marker gives the band room for its name: past the session end it would be the
-    // last band, a few pixels wide.
-    point_marker(s, "Next", next, 1, [40, 40, 200]);
     h.run_steps(2);
     let row = marker_ruler(&h);
     assert!(!rects_in(&h, rgb([220, 120, 20]), row).is_empty() && !rects_in(&h, rgb([120, 20, 220]), row).is_empty(), "both colours show");
