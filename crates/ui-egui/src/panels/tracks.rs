@@ -253,7 +253,7 @@ fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64],
     let free_letter = (b'a'..=b'z').any(|c| !s.groups.iter().any(|g| g.letter == char::from(c)));
     let member_tracks: Vec<(u64, String)> = s.tracks.iter().filter(|t| members.contains(&t.id.0)).map(|t| (t.id.0, t.name.clone())).collect();
     let all_hidden = s.tracks.iter().filter(|t| members.contains(&t.id.0)).all(|t| t.hidden);
-    let only_shown = s.tracks.iter().all(|t| t.hidden != members.contains(&t.id.0));
+    let only_shown = !soundcraft_engine::cmd::group_show_only_changes(s, soundcraft_model::GroupId(id));
     let any_hidden = s.tracks.iter().any(|t| t.hidden);
     if ui.add_enabled(free_letter, egui::Button::new(crate::localization::text("Duplicate…"))).clicked() {
         // The dialog comes up filled in from this group; the copy is made only on its OK.

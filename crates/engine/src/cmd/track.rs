@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Only Tracks in Group",
             [],
             None,
-            "{group: id|name} — shows the group's tracks and hides every other track",
+            "{group: id|name} — shows the group's tracks, opening the folders that hold them, and hides every other track",
             has_groups,
             show_only_group
         ),
@@ -616,15 +616,52 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": tracks, "hidden": hidden}))
 }
 
+/// Every folder holding one of `tracks`, at any level up to the depth the model shows.
+fn folders_holding(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
+    let mut folders = Vec::new();
+    for t in tracks {
+        let mut folder = s.track(*t).and_then(|t| t.folder);
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| s.track(id)) else { break };
+            if folders.contains(&parent.id) {
+                break;
+            }
+            folders.push(parent.id);
+            folder = parent.folder;
+        }
+    }
+    folders
+}
+
+/// The `(hidden, folder_open)` Show Only Tracks in Group leaves each track with: the group's tracks shown and
+/// the folders holding them open; every other track hidden, those folders' own rows too (an open folder shows
+/// its tracks even when its own row is hidden).
+fn show_only_targets(s: &Session, group: GroupId) -> Vec<(TrackId, bool, bool)> {
+    let members = s.groups.iter().find(|g| g.id == group).map(|g| g.members.clone()).unwrap_or_default();
+    let folders = folders_holding(s, &members);
+    s.tracks.iter().map(|t| (t.id, !members.contains(&t.id), t.folder_open || folders.contains(&t.id))).collect()
+}
+
+/// Whether Show Only Tracks in Group would change anything, so a menu can disable it when it would not.
+pub fn group_show_only_changes(s: &Session, group: GroupId) -> bool {
+    show_only_targets(s, group).iter().zip(&s.tracks).any(|(&(_, hidden, open), t)| (hidden, open) != (t.hidden, t.folder_open))
+}
+
 fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
+    let group = find_group(e, p, "track.group_show_only")?;
     let tracks = group_tracks(e, "track.group_show_only", p)?;
-    if e.session().tracks.iter().all(|t| t.hidden != tracks.contains(&t.id)) {
+    if !group_show_only_changes(e.session(), group) {
         return Ok(json!({"tracks": tracks, "changed": false}));
     }
-    for t in &mut e.session_mut().tracks {
-        t.hidden = !tracks.contains(&t.id);
+    let targets = show_only_targets(e.session(), group);
+    let mut opened = Vec::new();
+    for (t, &(_, hidden, open)) in e.session_mut().tracks.iter_mut().zip(&targets) {
+        if open && !t.folder_open {
+            opened.push(t.id);
+        }
+        (t.hidden, t.folder_open) = (hidden, open);
     }
-    Ok(json!({"tracks": tracks}))
+    Ok(json!({"tracks": tracks, "opened": opened}))
 }
 
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
@@ -1518,6 +1555,34 @@ mod tests {
         assert!(e.session().tracks.iter().all(|t| !t.hidden));
         assert!(e.execute("track.show_all", &json!({})).is_err(), "nothing to show");
         assert!(e.execute("track.group_hide", &json!({"group": 9999})).is_err());
+    }
+
+    #[test]
+    fn group_show_only_opens_the_closed_folders_holding_its_tracks() {
+        let mut e = crate::demo::demo_engine();
+        // Kick in Inner in Outer, both closed; Snare loose. The group is Kick and Snare.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "Inner"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Inner"], "name": "Outer"})).unwrap();
+        for f in ["Inner", "Outer"] {
+            e.execute("track.folder_toggle", &json!({"track": f, "open": false})).unwrap();
+        }
+        let g = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        // Hide everything else by hand, so only the closed folders keep Kick out of sight.
+        let others: Vec<u64> = e.session().tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").map(|t| t.id.0).collect();
+        e.execute("track.hide", &json!({"tracks": others, "hidden": true})).unwrap();
+        let shown = |e: &Engine, n: &str| e.session().track_shown(e.session().track_by_name(n).unwrap());
+        assert!(!shown(&e, "Kick"));
+        assert!(group_show_only_changes(e.session(), GroupId(g)), "the menu offers it while Kick is out of sight");
+        e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+        assert!(shown(&e, "Kick") && shown(&e, "Snare"), "both of the group's tracks are shown");
+        let s = e.session();
+        assert!(
+            s.tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").all(|t| t.hidden),
+            "every other track is hidden, the folders' own rows too"
+        );
+        assert!(!group_show_only_changes(s, GroupId(g)), "and then there is nothing left to do");
+        e.undo();
+        assert!(!shown(&e, "Kick"), "undo closes the folders again");
     }
 
     #[test]
