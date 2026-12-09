@@ -64,6 +64,42 @@ impl StripMeter {
     }
 }
 
+/// Programme loudness of the main mix (ITU-R BS.1770 / EBU R 128), as a realtime host measures it
+/// with [`MixEngine::measure_loudness`](crate::MixEngine::measure_loudness). Every value reads
+/// -144 until there is something to report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    /// Momentary loudness (400 ms), LUFS.
+    pub momentary_lufs: f32,
+    /// Short-term loudness (3 s), LUFS.
+    pub short_term_lufs: f32,
+    /// Gated integrated loudness since the last reset, LUFS.
+    pub integrated_lufs: f32,
+    /// Highest momentary loudness since the last reset, LUFS.
+    pub max_momentary_lufs: f32,
+    /// Highest true peak since the last reset, dBTP.
+    pub true_peak_db: f32,
+}
+
+impl Default for Loudness {
+    fn default() -> Self {
+        let silent = soundcraft_dsp::MIN_DB;
+        Loudness { momentary_lufs: silent, short_term_lufs: silent, integrated_lufs: silent, max_momentary_lufs: silent, true_peak_db: silent }
+    }
+}
+
+impl Loudness {
+    pub(crate) fn read(m: &soundcraft_dsp::meter::LoudnessMeter) -> Self {
+        Loudness {
+            momentary_lufs: m.momentary_lufs(),
+            short_term_lufs: m.short_term_lufs(),
+            integrated_lufs: m.integrated_lufs(),
+            max_momentary_lufs: m.max_momentary_lufs(),
+            true_peak_db: m.true_peak_db(),
+        }
+    }
+}
+
 /// The larger of two meter levels; a NaN (from a misbehaving plugin) never wins or sticks.
 fn max_level(a: f32, b: f32) -> f32 {
     match (a.is_finite(), b.is_finite()) {

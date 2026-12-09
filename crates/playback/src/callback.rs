@@ -225,6 +225,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
     m.metronome = true;
+    m.measure_loudness(true);
     m
 }
 
@@ -302,6 +303,16 @@ impl AudioState {
                         self.forget_shared.extend_from_slice(&gone);
                     }
                     self.forget_meters();
+                }
+                Cmd::ResetLoudness => {
+                    self.mix.reset_loudness();
+                    // Nothing is rendered while the transport is stopped, so say so here.
+                    self.unsent.loudness = self.mix.main_loudness;
+                    self.unsent.fresh = true;
+                    if let Ok(mut m) = self.shared.meters.try_lock() {
+                        m.loudness = self.unsent.loudness;
+                        m.fresh = true;
+                    }
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
@@ -742,9 +753,11 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        self.unsent.loudness = self.mix.main_loudness;
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.loudness = self.unsent.loudness;
             self.unsent.reset_levels();
         }
     }
@@ -830,6 +843,7 @@ impl AudioState {
             self.forget_meters();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
+                m.loudness = self.unsent.loudness;
             }
             return;
         }
@@ -1220,6 +1234,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.loudness = source.loudness;
 }
 
 impl Side {

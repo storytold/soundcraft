@@ -35,7 +35,7 @@ pub mod record;
 pub use devices::AudioConfig;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,6 +73,10 @@ use stream::{Opened, build_output, first_started, open_device, running_buffer, s
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// Loudness of the main mix as of the latest block played: measured after the master fader,
+    /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
+    /// not started again by a take, and it stays when playback stops.
+    pub loudness: Loudness,
     /// Something was written since the UI last took the values.
     fresh: bool,
 }
@@ -145,6 +149,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Start the loudness measurement of the main mix again from nothing.
+    ResetLoudness,
 }
 
 struct Shared {
@@ -587,6 +593,13 @@ impl Player {
         let _ = self.tx.send(Cmd::Stop);
     }
 
+    /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
+    /// nothing: the integrated loudness, the highest momentary loudness and the true peak
+    /// otherwise build up across stops and locates.
+    pub fn reset_loudness(&self) {
+        let _ = self.tx.send(Cmd::ResetLoudness);
+    }
+
     pub fn locate(&self, at: Samples) {
         self.shared.position.store(at, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Locate(at));
@@ -621,6 +634,12 @@ impl Player {
     /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {
         self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The loudness of the main mix as of the latest block played ([`MeterSnapshot::loudness`]),
+    /// without taking the meters.
+    pub fn loudness(&self) -> Loudness {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness
     }
 
     /// Take the meters accumulated since the last call into reusable UI storage and start a new

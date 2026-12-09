@@ -77,7 +77,7 @@ mod threads;
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
-pub use meter::StripMeter;
+pub use meter::{Loudness, StripMeter};
 use midi::sync_sample;
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
@@ -120,6 +120,12 @@ pub struct MixEngine {
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
+    /// Loudness of the main mix, after the master fader and before the metronome. `None` unless a
+    /// host asked for it ([`MixEngine::measure_loudness`]).
+    loudness: Option<soundcraft_dsp::meter::LoudnessMeter>,
+    /// What [`MixEngine::measure_loudness`] has measured since the last
+    /// [`MixEngine::reset_loudness`]. It builds up across stops and locates.
+    pub main_loudness: Loudness,
     pub pan_law: PanLaw,
     /// Last rendered position end (to detect seeks).
     last_end: Samples,
@@ -179,6 +185,8 @@ impl MixEngine {
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::default(),
+            loudness: None,
+            main_loudness: Loudness::default(),
             pan_law: PanLaw::Minus3,
             last_end: 0,
             synced: (0, 0, 0),
@@ -293,6 +301,21 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
+    /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
+    pub fn measure_loudness(&mut self, on: bool) {
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, self.main.len()));
+        self.main_loudness = Loudness::default();
+    }
+
+    /// Start the loudness measurement again from nothing. Never allocates.
+    pub fn reset_loudness(&mut self) {
+        if let Some(m) = &mut self.loudness {
+            m.reset();
+        }
+        self.main_loudness = Loudness::default();
+    }
+
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
     /// audio (a VST3 processor's only flushes notes), and activating them again clears it.
     /// Offline only: plugins allocate when they activate.
@@ -331,6 +354,10 @@ impl MixEngine {
         self.main_fmt = s.main_format();
         if self.main.len() != main_ch {
             self.main = vec![vec![0.0; mb]; main_ch];
+            // Another main format is another programme: what was measured no longer applies.
+            if self.loudness.is_some() {
+                self.measure_loudness(true);
+            }
         }
         let mut cx =
             SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
@@ -625,6 +652,15 @@ impl MixEngine {
     /// Add the metronome and copy the main mix to `out`.
     fn write_output(&mut self, s: &Session, blk: Block, out: &mut [Vec<f32>]) {
         let Block { pos, frames, .. } = blk;
+        // Loudness: what a bounce of the main mix would report, so after the master fader and
+        // without the metronome. Not while the transport is stopped: monitored inputs are not
+        // part of the programme.
+        if !self.monitor_only
+            && let Some(m) = &mut self.loudness
+        {
+            m.process(&self.main, frames);
+            self.main_loudness = Loudness::read(m);
+        }
         // Metronome: summed after the master fader, so it reaches the speakers without passing
         // through any track, send or insert. Only the playback engine sets `metronome`.
         // Not while monitoring only (transport stopped): the position does not advance there, so the

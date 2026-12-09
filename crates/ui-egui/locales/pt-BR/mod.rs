@@ -223,6 +223,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Rename…" => "Renomear…",
         "Render" => "Renderizar",
         "Renderer" => "Renderizador",
+        "Loudness" => "Loudness",
         "Replace" => "Substituir",
         "Renders and AudioSuite processes run to completion before returning." => {
             "Renderizações e processos do AudioSuite são concluídos antes de retornar."

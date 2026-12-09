@@ -1,10 +1,12 @@
 //! Window menu extras: the Renderer (speaker layout of the main output with live levels and the
-//! object tracks' positions), UI Customization, and auto-updating the active window configuration.
+//! object tracks' positions), Loudness (the main mix's loudness and true peak during playback),
+//! UI Customization, and auto-updating the active window configuration.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use soundcraft_mix::Loudness;
 use soundcraft_model::{Speaker, TrackKind};
 
 /// How often an auto-updating configuration is refreshed (seconds).
@@ -13,6 +15,7 @@ const AUTO_UPDATE_SECS: f64 = 2.0;
 #[derive(Debug, Clone)]
 pub struct ExtraState {
     pub show_renderer: bool,
+    pub show_loudness: bool,
     pub show_ui_customization: bool,
     pub auto_update_config: bool,
     pub ui_scale: f32,
@@ -25,6 +28,7 @@ impl Default for ExtraState {
     fn default() -> Self {
         Self {
             show_renderer: false,
+            show_loudness: false,
             show_ui_customization: false,
             auto_update_config: false,
             ui_scale: 1.0,
@@ -42,7 +46,8 @@ impl ExtraState {
     }
 }
 
-/// UI commands handled here (`window.renderer`, `window.ui_customization`, `window.config_auto_update`).
+/// UI commands handled here (`window.renderer`, `window.loudness`, `meters.loudness`,
+/// `meters.loudness_reset`, `window.ui_customization`, `window.config_auto_update`).
 pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
     let flag = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -50,6 +55,12 @@ pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
     };
     Some(match id {
         "window.renderer" => flag(&mut app.extra.show_renderer),
+        "window.loudness" => flag(&mut app.extra.show_loudness),
+        "meters.loudness" => loudness_json(app.player.as_ref().map(soundcraft_playback::Player::loudness)),
+        "meters.loudness_reset" => {
+            reset_loudness(app);
+            loudness_json(app.player.is_some().then(Loudness::default))
+        }
         "window.ui_customization" => flag(&mut app.extra.show_ui_customization),
         "window.config_auto_update" => flag(&mut app.extra.auto_update_config),
         _ => return None,
@@ -59,6 +70,7 @@ pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     auto_update(app, ctx);
     renderer(app, ctx);
+    loudness(app, ctx);
     ui_customization(app, ctx);
     apply_customization(app, ctx);
 }
@@ -159,6 +171,93 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
     app.extra.show_renderer = open;
 }
 
+/// Below this a loudness or true-peak value is "nothing measured yet" (the meter reads -144).
+const NOTHING_MEASURED_DB: f32 = -120.0;
+
+/// A measured level, or `None` while there is nothing to report.
+fn measured(db: f32) -> Option<f32> {
+    (db.is_finite() && db > NOTHING_MEASURED_DB).then_some(db)
+}
+
+/// What `meters.loudness` answers: each value in LUFS (the true peak in dBTP), `null` until it
+/// has been measured. `available` is false when there is no audio engine to measure with.
+fn loudness_json(l: Option<Loudness>) -> Value {
+    let v = l.unwrap_or_default();
+    json!({
+        "available": l.is_some(),
+        "momentary_lufs": measured(v.momentary_lufs),
+        "short_term_lufs": measured(v.short_term_lufs),
+        "integrated_lufs": measured(v.integrated_lufs),
+        "max_momentary_lufs": measured(v.max_momentary_lufs),
+        "true_peak_db": measured(v.true_peak_db),
+    })
+}
+
+/// Start the loudness measurement of the main mix again from nothing.
+fn reset_loudness(app: &mut SoundApp) {
+    if let Some(p) = &app.player {
+        p.reset_loudness();
+    }
+    // Shown at once: the audio thread answers with its next callback.
+    app.meter_snapshot.loudness = Loudness::default();
+}
+
+/// The quietest level the Loudness window's bars show; full scale is 0.
+const LOUDNESS_BAR_FLOOR_DB: f32 = -60.0;
+
+/// Loudness window: momentary, short-term and integrated loudness, the highest momentary
+/// loudness and the true peak of the main mix, each as a number and a bar, measured during
+/// playback after the master fader and without the metronome, like a bounce of the same range.
+/// Reset starts the integrated loudness, the highest momentary loudness and the true peak again.
+/// The Window menu follows a fixed catalog, so the window opens from Search (`window.loudness`).
+fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.extra.show_loudness;
+    if !open {
+        return;
+    }
+    let t = Tokens::current();
+    let l = if app.player.is_some() { app.meter_snapshot.loudness } else { Loudness::default() };
+    let mut reset = false;
+    egui::Window::new(egui::RichText::new(crate::localization::text("Loudness")).font(bold(13.0)))
+        .id(egui::Id::unique("Loudness"))
+        .open(&mut open)
+        .default_size(vec2(300.0, 150.0))
+        .resizable(false)
+        .show(ctx, |ui| {
+            let value = |db: f32, unit: &str| measured(db).map_or_else(|| format!("– {unit}"), |v| format!("{v:.1} {unit}"));
+            egui::Grid::new("loudness_values").num_columns(3).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+                for (label, db, unit) in [
+                    ("Momentary", l.momentary_lufs, "LUFS"),
+                    ("Short-term", l.short_term_lufs, "LUFS"),
+                    ("Integrated", l.integrated_lufs, "LUFS"),
+                    ("Max momentary", l.max_momentary_lufs, "LUFS"),
+                    ("True peak", l.true_peak_db, "dBTP"),
+                ] {
+                    ui.label(egui::RichText::new(crate::localization::text(label)).font(regular(11.0)).color(t.text_dim));
+                    // The number beside it says the same to a screen reader: the bar is decoration.
+                    let (bar, _) = ui.allocate_exact_size(vec2(96.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 2.0, t.counter_bg);
+                    let filled = measured(db).map_or(0.0, |v| ((v - LOUDNESS_BAR_FLOOR_DB) / -LOUDNESS_BAR_FLOOR_DB).clamp(0.0, 1.0));
+                    if filled > 0.0 {
+                        let mut lit = bar;
+                        lit.set_width(bar.width() * filled);
+                        ui.painter().rect_filled(lit, 2.0, t.accent);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            reset = ui.button(crate::localization::text("Reset")).clicked();
+        });
+    if reset {
+        reset_loudness(app);
+    }
+    app.extra.show_loudness = open;
+}
+
 /// Appearance window: interface scale, reduce visual effects, theme, language, auto-update configuration and Reset.
 fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.extra.show_ui_customization;
@@ -230,4 +329,19 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
     app.extra.show_ui_customization = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudness_answers_measured_values_and_null_for_the_rest() {
+        let l = Loudness { momentary_lufs: -23.5, short_term_lufs: -24.0, integrated_lufs: -22.25, max_momentary_lufs: -18.0, ..Loudness::default() };
+        assert_eq!(
+            loudness_json(Some(l)),
+            json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "true_peak_db": null})
+        );
+        assert_eq!(loudness_json(None)["available"], json!(false));
+    }
 }

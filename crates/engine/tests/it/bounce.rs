@@ -228,3 +228,42 @@ fn demo_bounce_levels_are_pinned() {
         assert!(g.iter().zip(pin).all(|(v, p)| (v - f32::from_bits(p)).abs() < 1e-3), "{got:?}");
     }
 }
+
+/// The loudness a playback engine measures while it plays a range (issue #1633) is the loudness
+/// the bounce of that range reports, whatever the device's block size.
+#[test]
+fn loudness_measured_while_playing_matches_the_bounce_report() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let s = e.session();
+    let dir = scratch("bounce-live-loudness");
+    let r = Range::new(s.sample_rate.samples(10.0), s.sample_rate.samples(16.0));
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let mut bounce = Bounce::new(e.session_arc(), &dir.join("Mix.wav"), r, &opts, None, false, false).unwrap();
+    let done = loop {
+        if let Some(done) = bounce.step(|| false).unwrap() {
+            break done;
+        }
+    };
+    assert!(done.lufs > -60.0 && done.true_peak_db > -60.0, "the range is not silent: {} LUFS, {} dBTP", done.lufs, done.true_peak_db);
+    for block in [64usize, 480, 512] {
+        let mut live = soundcraft_mix::MixEngine::new(s.sample_rate.as_f64() as f32, 512);
+        live.measure_loudness(true);
+        let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(s)];
+        let mut pos = r.start;
+        while pos < r.end {
+            let n = block.min(usize::try_from(r.end - pos).unwrap());
+            live.render(s, pos, n, &mut out);
+            pos += n as i64;
+        }
+        let l = live.main_loudness;
+        assert!((l.integrated_lufs - done.lufs).abs() < 0.05, "block {block}: integrated {} against the bounce's {}", l.integrated_lufs, done.lufs);
+        assert!(
+            (l.true_peak_db - done.true_peak_db).abs() < 0.05,
+            "block {block}: true peak {} against the bounce's {}",
+            l.true_peak_db,
+            done.true_peak_db
+        );
+        assert!(l.max_momentary_lufs >= l.momentary_lufs && l.short_term_lufs > -60.0, "{l:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
