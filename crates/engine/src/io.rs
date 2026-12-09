@@ -338,7 +338,7 @@ pub struct Bounce {
     /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
-    reads: u64,
+    reads: Vec<(soundcraft_model::SourceId, u64)>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -395,7 +395,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
-        let reads = soundcraft_mix::read_failures_in(&s, Some(r));
+        let reads = soundcraft_mix::read_failures_by_source(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -442,10 +442,12 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    if soundcraft_mix::read_failures_in(&self.session, Some(self.range)) > self.reads {
+                    fill(&mut self.block, chunk, n, self.fold, self.gain);
+                    // Over what was rendered, not only the range: a plugin's latency flush reads past
+                    // its end, and those samples shape the audio inside it.
+                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
                     }
-                    fill(&mut self.block, chunk, n, self.fold, self.gain);
                     self.done += n;
                     if !self.measuring {
                         // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and

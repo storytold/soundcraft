@@ -427,8 +427,30 @@ pub fn read_failures(s: &soundcraft_model::Session) -> u64 {
 /// `None`), so a failed read of another clip (an export running at the same time) is not
 /// counted against a render of `range`.
 pub fn read_failures_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> u64 {
-    let ids: std::collections::BTreeSet<_> = s
-        .tracks
+    sources_in(s, range).into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
+}
+
+/// The read failures of each streamed source in `s` so far, for [`read_failures_since`].
+pub fn read_failures_by_source(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
+    sources_in(s, None).into_iter().filter_map(|id| Some((id, streamed(s.pool.get(id)?)?.read_failures()))).collect()
+}
+
+/// The read failures since `before` ([`read_failures_by_source`]) of the sources of the clips
+/// that play in `range`. Unlike comparing two [`read_failures_in`] counts, the span may grow
+/// between the two calls: a source it takes in later is compared with its own earlier count.
+pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time::Range, before: &[(soundcraft_model::SourceId, u64)]) -> u64 {
+    sources_in(s, Some(range))
+        .into_iter()
+        .filter_map(|id| {
+            let now = streamed(s.pool.get(id)?)?.read_failures();
+            let then = before.iter().find(|(b, _)| *b == id).map_or(0, |(_, n)| *n);
+            Some(now.saturating_sub(then))
+        })
+        .sum()
+}
+
+fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
+    s.tracks
         .iter()
         .flat_map(|t| t.clips())
         .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
@@ -436,8 +458,7 @@ pub fn read_failures_in(s: &soundcraft_model::Session, range: Option<soundcraft_
             soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
             _ => None,
         })
-        .collect();
-    ids.into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
+        .collect()
 }
 
 fn is_stub(audio: &SourceAudio) -> bool {

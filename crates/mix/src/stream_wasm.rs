@@ -68,6 +68,14 @@ pub fn read_failures_in(_: &soundcraft_model::Session, _: Option<soundcraft_time
     0
 }
 
+pub fn read_failures_by_source(_: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
+    Vec::new()
+}
+
+pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Range, _: &[(soundcraft_model::SourceId, u64)]) -> u64 {
+    0
+}
+
 pub fn registry_misses() -> u64 {
     0
 }
