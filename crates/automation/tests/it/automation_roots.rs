@@ -63,9 +63,13 @@ fn server(read: Option<&Path>, write: Option<&Path>) -> Server<Headless> {
 
 /// One `execute` call: whether it failed and the text of the result.
 fn run(s: &mut Server<Headless>, command: &str, params: Value) -> (bool, String) {
+    call_tool(s, "execute", json!({"command": command, "params": params}))
+}
+
+fn call_tool(s: &mut Server<Headless>, tool: &str, arguments: Value) -> (bool, String) {
     let r = s
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "execute", "arguments": {"command": command, "params": params}}}))
+            "params": {"name": tool, "arguments": arguments}}))
         .unwrap();
     let res = &r["result"];
     (res["isError"].as_bool().unwrap(), res["content"][0]["text"].as_str().unwrap().to_string())
@@ -155,6 +159,46 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
         .unwrap();
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("outside the read root"));
+}
+
+#[test]
+fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
+    let f = fixture("named-import");
+    let first = f.read.join("tone.wav");
+    let second = f.read.join("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let paths = json!([s(&first), s(&second)]);
+    let mut srv = server(Some(&f.read), Some(&f.write));
+
+    let creation = |srv: &mut Server<Headless>, name| -> Value {
+        let result = ok(srv, "track.new", json!({"name": name}));
+        serde_json::from_str::<Value>(&result).unwrap()["tracks"][0].clone()
+    };
+    let explicit = creation(&mut srv, "Explicit");
+    let selected = creation(&mut srv, "Selected");
+    let import = |srv: &mut Server<Headless>, args| -> Vec<Value> {
+        let (failed, result) = call_tool(srv, "import_audio", args);
+        assert!(!failed, "{result}");
+        serde_json::from_str::<Value>(&result).unwrap()["imported"].as_array().unwrap().iter().map(|entry| entry["track"].clone()).collect()
+    };
+
+    let auto = import(&mut srv, json!({"paths": paths}));
+    assert_eq!(auto.len(), 2);
+    let session = inspect(&mut srv);
+    assert_eq!(session["tracks"].as_array().unwrap().len(), 4);
+    assert_eq!(auto, [session["tracks"][2]["id"].clone(), session["tracks"][3]["id"].clone()]);
+
+    let on_explicit = import(&mut srv, json!({"path": s(&first), "track": explicit, "new_tracks": false}));
+    assert_eq!(on_explicit, [explicit]);
+    ok(&mut srv, "edit.select", json!({"tracks": ["Selected"]}));
+    let on_selected = import(&mut srv, json!({"paths": paths, "new_tracks": false}));
+    assert_eq!(on_selected, [selected.clone(), selected]);
+    assert_eq!(inspect(&mut srv)["tracks"].as_array().unwrap().len(), 4);
+
+    let before = inspect(&mut srv);
+    let (failed, denied) = call_tool(&mut srv, "import_audio", json!({"paths": [s(f.outside.join("secret.wav"))]}));
+    assert!(failed && denied.contains("outside the read root") && !denied.contains(SECRET), "{denied}");
+    assert_eq!(inspect(&mut srv), before);
 }
 
 /// A clip of the demo session.
