@@ -34,7 +34,6 @@ name table (the OFL copyright notice rides along) and all layout features.
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -110,31 +109,30 @@ def check(points: set[int]) -> int:
 
 
 def regenerate(font: Path, points: set[int], out: Path) -> int:
+    from fontTools import subset
+    from fontTools.varLib import instancer
+
+    font_path = font.resolve()
+    out_path = out.resolve()
     with tempfile.TemporaryDirectory() as tmp:
         instanced = Path(tmp) / "NotoSansSC-400.ttf"
-        subprocess.run(
-            [sys.executable, "-m", "fontTools.varLib.instancer", str(font), "wght=400", "-o", str(instanced)],
-            check=True,
-        )
+        instancer.main([str(font_path), "wght=400", "-o", str(instanced)])
         unicodes = ",".join(f"U+{cp:04X}" for cp in sorted(points))
-        subprocess.run(
-            [
-                sys.executable, "-m", "fontTools.subset", str(instanced),
-                f"--output-file={out}",
-                f"--unicodes={unicodes}",
-                "--layout-features=*",
-                "--glyph-names",
-                "--name-IDs=*",
-                "--name-legacy",
-                "--name-languages=*",
-                "--notdef-glyph",
-                "--notdef-outline",
-                "--recommended-glyphs",
-            ],
-            check=True,
-        )
-    size = out.stat().st_size
-    print(f"wrote {out} ({size} bytes, {len(points)} codepoints)")
+        subset.main([
+            str(instanced),
+            f"--output-file={out_path}",
+            f"--unicodes={unicodes}",
+            "--layout-features=*",
+            "--glyph-names",
+            "--name-IDs=*",
+            "--name-legacy",
+            "--name-languages=*",
+            "--notdef-glyph",
+            "--notdef-outline",
+            "--recommended-glyphs",
+        ])
+    size = out_path.stat().st_size
+    print(f"wrote {out_path} ({size} bytes, {len(points)} codepoints)")
     if size > 2 * 1024 * 1024:
         print("warning: over the 2 MiB web budget enforced by the fonts.rs tests")
         return 1
@@ -153,6 +151,7 @@ def main() -> int:
         return check(points)
     if args.font is None:
         ap.error("a Noto Sans SC variable font is required (or use --check)")
+        return 2
     if not args.font.is_file():
         print(f"error: {args.font} is not a file", file=sys.stderr)
         return 1

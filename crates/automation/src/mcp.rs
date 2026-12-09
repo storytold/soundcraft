@@ -2,19 +2,29 @@
 //! `craft_mcp_server`.
 
 use crate::Backend;
-use craft_mcp_server::{Contents, Info, Options, Tools};
+use craft_mcp_server::{Contents, Effect, Info, Options, Tools};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 pub use craft_mcp_server::PROTOCOL_VERSION;
 const MAX_BATCH_CALLS: usize = 1000;
+/// The tool that says which folders this session may open and save files in (the shared name and
+/// description of every Craft app's MCP server).
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_TOOL: &str = craft_control::agents::FOLDERS_TOOL;
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_DESCRIPTION: &str = craft_control::agents::FOLDERS_TOOL_DESCRIPTION;
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_TOOL: &str = "agent_folders";
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_DESCRIPTION: &str = "The folders this session may open and save files in.";
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the desktop app (`soundcraft --control 0` + `soundcraft-cli mcp --connect PORT`).";
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while the ArtCraft Launcher's Settings › AI agents switch lets agents in). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,
@@ -24,88 +34,128 @@ pub struct Server<B: Backend> {
     inner: craft_mcp_server::Server<SoundcraftTools<B>>,
 }
 
-fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
-    json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    craft_mcp_server::tool(name, title, desc, json!({"type": "object", "properties": props, "required": required}), effect)
 }
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "list_commands",
+            "List Commands",
             "List SoundCraft commands (id, label, menu path, shortcut, params doc, enabled).",
             json!({"filter": {"type": "string", "description": "substring of id or label"}}),
             &[],
+            Effect::ReadOnly,
         ),
         tool(
             "execute",
+            "Run Command",
             "Run one command by id with JSON params. Returns the command's result.",
             json!({"command": {"type": "string"}, "params": {"type": "object"}}),
             &["command"],
+            Effect::Files,
         ),
         tool(
             "batch",
+            "Run Commands",
             "Run up to 1000 commands in order; stops at the first error unless keep_going. Larger batches are rejected before any command runs.",
             json!({"calls": {"type": "array", "maxItems": MAX_BATCH_CALLS, "items": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}}}}, "keep_going": {"type": "boolean"}}),
             &["calls"],
+            Effect::Files,
         ),
         tool(
             "inspect_session",
+            "Inspect Session",
             "The whole session as JSON: tracks (clips, inserts, sends, automation), busses, markers, groups, selection, transport.",
             json!({"detail": {"type": "string", "enum": ["summary", "full"]}}),
             &[],
+            Effect::ReadOnly,
         ),
         tool(
             "new_session",
+            "New Session",
             "Start a new session (optionally the built-in demo).",
             json!({"name": {"type": "string"}, "sample_rate": {"type": "integer"}, "template": {"type": "string", "enum": ["blank", "demo"]}}),
             &[],
+            Effect::Replaces,
         ),
-        tool("open_session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"]),
+        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
             "save_session",
+            "Save Session",
             "Save the session (path required the first time; replace: true to save over another existing file).",
             json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
             &[],
+            Effect::Files,
         ),
         tool(
             "import_audio",
+            "Import Audio",
             "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track.",
             json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}}),
             &["path"],
+            Effect::Files,
         ),
         tool(
             "bounce_mix",
+            "Bounce Mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
             json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
             &["path"],
+            Effect::Files,
         ),
-        tool("parity", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[]),
-        tool("screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[]),
-        tool("ui_inspect", "APP_ONLY. UI state: front window, panels, layout rectangles of tracks, dialogs.", json!({}), &[]),
-        tool("ui_set", "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.", json!({"state": {"type": "object"}}), &["state"]),
+        tool("parity", "Parity Report", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[], Effect::ReadOnly),
+        tool(AGENT_FOLDERS_TOOL, "Agent Folders", AGENT_FOLDERS_DESCRIPTION, json!({}), &[], Effect::ReadOnly),
+        tool("screenshot", "Screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[], Effect::Files),
+        tool(
+            "ui_inspect",
+            "Inspect UI",
+            "APP_ONLY. UI state: front window, panels, layout rectangles of tracks, dialogs.",
+            json!({}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "ui_set",
+            "Set UI State",
+            "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.",
+            json!({"state": {"type": "object"}}),
+            &["state"],
+            // `undo_levels` can drop undo history for good.
+            Effect::Replaces,
+        ),
         tool(
             "menu_invoke",
+            "Invoke Menu Item",
             "APP_ONLY. Invoke a menu item like a click (may open its dialog), e.g. \"Track > New...\".",
             json!({"path": {"type": "string"}}),
             &["path"],
+            Effect::Files,
         ),
         tool(
             "click",
+            "Click",
             "APP_ONLY. Click at window coordinates (points).",
             json!({"x": {"type": "number"}, "y": {"type": "number"}, "button": {"type": "string"}, "count": {"type": "integer"}}),
             &["x", "y"],
+            Effect::Files,
         ),
         tool(
             "drag",
+            "Drag",
             "APP_ONLY. Drag with the primary button.",
             json!({"x": {"type": "number"}, "y": {"type": "number"}, "to_x": {"type": "number"}, "to_y": {"type": "number"}}),
             &["x", "y", "to_x", "to_y"],
+            Effect::Files,
         ),
         tool(
             "key",
+            "Press Key",
             "APP_ONLY. Press a key with modifiers.",
             json!({"key": {"type": "string"}, "cmd": {"type": "boolean"}, "shift": {"type": "boolean"}, "alt": {"type": "boolean"}, "ctrl": {"type": "boolean"}}),
             &["key"],
+            Effect::Files,
         ),
     ]
 }
@@ -174,6 +224,7 @@ impl<B: Backend> SoundcraftTools<B> {
             "import_audio" => self.exec("file.import_audio", args.clone()),
             "bounce_mix" => self.exec("file.bounce_mix", args.clone()),
             "parity" => self.backend.call("engine.parity", json!({})),
+            AGENT_FOLDERS_TOOL => self.backend.call("agent.folders", json!({})),
             "screenshot" => {
                 let r = self.backend.call("ui.screenshot", args.clone());
                 if let Ok(v) = &r
@@ -267,6 +318,29 @@ mod tests {
         let mut out = Vec::new();
         server.serve(line.as_bytes(), &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn listed_tools_have_titles_and_only_lookers_are_read_only() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let v: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = v["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), tool_definitions().len());
+        let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
+        let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
+        let file_readers = ["open_session", "import_audio"];
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");
+            let read_only = t["annotations"]["readOnlyHint"].as_bool();
+            assert_eq!(read_only, Some(lookers.contains(&name)), "{name} readOnlyHint");
+            if writers.contains(&name) {
+                assert_eq!(t["annotations"]["destructiveHint"], true, "{name} destructiveHint");
+            }
+            if file_readers.contains(&name) {
+                assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
+            }
+        }
     }
 
     #[test]
