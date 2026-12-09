@@ -26,6 +26,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send_surround_pan
         ),
         cmd!(
+            "mix.lfe_lowpass",
+            "Set LFE Low-Pass",
+            [],
+            None,
+            "{hz?: 0 (off) | 20..500} → {hz} — low-passes (24 dB/octave) what surround panners send to the LFE (`lfe_db`), on tracks and sends; a track's own LFE channel is not filtered. Without `hz`, reads the setting",
+            always,
+            lfe_lowpass
+        ),
+        cmd!(
             "setup.main_format",
             "Main Output Format",
             [],
@@ -130,6 +139,24 @@ pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
     }
 }
 
+fn lfe_lowpass(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "mix.lfe_lowpass";
+    if let Some(v) = p.get("hz") {
+        let hz = v.as_f64().filter(|hz| hz.is_finite()).ok_or_else(|| bad(id, "`hz` must be a number"))?;
+        let (low, high) = soundcraft_mix::LFE_LOWPASS_RANGE;
+        if hz != 0.0 && !(f64::from(low)..=f64::from(high)).contains(&hz) {
+            return Err(bad(id, format!("`hz` must be 0 (off) or from {low} to {high}")));
+        }
+        let values = &mut e.session_mut().edit.values;
+        if hz == 0.0 {
+            values.remove(soundcraft_mix::LFE_LOWPASS_KEY);
+        } else {
+            values.insert(soundcraft_mix::LFE_LOWPASS_KEY.to_string(), hz);
+        }
+    }
+    Ok(json!({"hz": soundcraft_mix::lfe_lowpass_hz(e.session())}))
+}
+
 fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.main_format";
     let name = str_param(p, "format").ok_or_else(|| bad(id, "`format` required"))?;
@@ -228,5 +255,29 @@ mod tests {
         let (_, buf) = craft_audio::decode(&std::fs::read(&f).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lfe_lowpass_tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    /// Issue #1311: the LFE low-pass is a session setting, off until it is set, undone like any edit.
+    #[test]
+    fn the_lfe_low_pass_is_set_read_and_undone() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 0.0}));
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0);
+        for bad in [json!({"hz": 5}), json!({"hz": 2000}), json!({"hz": "low"})] {
+            assert!(e.execute("mix.lfe_lowpass", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 120.0}), "a refused value changes nothing");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 0.0);
+        e.execute("mix.lfe_lowpass", &json!({"hz": 80})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}));
+        assert!(!e.session().edit.values.contains_key(soundcraft_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
     }
 }

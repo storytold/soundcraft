@@ -81,6 +81,8 @@ pub(crate) struct Strip {
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
     pub(crate) outbuf: Vec<Vec<f32>>,
+    /// The low-passes of this strip's LFE sends, when the session filters them.
+    pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
 
@@ -180,6 +182,7 @@ impl Strip {
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
             outbuf: Vec::new(),
+            lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
         }
     }

@@ -2484,3 +2484,101 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// A mono track playing a `hz` sine at half scale for `frames`, in a 5.1 session.
+fn surround_session_with_sine(hz: f32, frames: usize) -> (Session, TrackId) {
+    let mut s = Session::default();
+    s.outputs[0].format = ChannelFormat::Surround51;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let x: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(1311), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![x] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "sine", SourceId(1311), 0, 0, frames as i64));
+    (s, t)
+}
+
+/// The level of the second half of `x` (past the filter's settling), RMS.
+fn settled_rms(x: &[f32]) -> f32 {
+    let tail = &x[x.len() / 2..];
+    (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt()
+}
+
+/// Issue #1311: with the session's LFE low-pass set, a panner's LFE send carries the low end
+/// only; the speakers get the track as before, and without the setting nothing changes.
+#[test]
+fn the_lfe_low_pass_filters_the_panner_send_and_nothing_else() {
+    let rear_with_lfe = SurroundPan { x: 1.0, y: -1.0, lfe_db: 0.0, ..SurroundPan::default() };
+    let render = |hz: f32, lowpass: Option<f64>| {
+        let (mut s, t) = surround_session_with_sine(hz, 48_000);
+        s.track_mut(t).unwrap().mixer.surround = Some(rear_with_lfe);
+        if let Some(corner) = lowpass {
+            s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), corner);
+        }
+        render_range(&s, Range::new(0, 48_000), 480)
+    };
+    let source = 0.5 / std::f32::consts::SQRT_2;
+    // Off: the send is the track as it is, at any frequency.
+    for hz in [40.0, 1_000.0] {
+        let out = render(hz, None);
+        assert!((settled_rms(&out[3]) - source).abs() < 1e-3, "{hz} Hz unfiltered: {}", settled_rms(&out[3]));
+    }
+    // 120 Hz: 40 Hz passes, 120 Hz is 3 dB down, 1 kHz is more than 60 dB down.
+    let (low, corner, high) = (render(40.0, Some(120.0)), render(120.0, Some(120.0)), render(1_000.0, Some(120.0)));
+    assert!((settled_rms(&low[3]) / source - 1.0).abs() < 0.02, "40 Hz: {}", settled_rms(&low[3]) / source);
+    assert!((settled_rms(&corner[3]) / source - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02, "120 Hz: {}", settled_rms(&corner[3]) / source);
+    assert!(settled_rms(&high[3]) / source < 1e-3, "1 kHz: {}", settled_rms(&high[3]) / source);
+    // The speakers are untouched: the same samples as with the low-pass off.
+    let unfiltered = render(1_000.0, None);
+    for c in [0, 1, 2, 4, 5] {
+        assert_eq!(high[c], unfiltered[c], "channel {c}");
+    }
+    assert!(settled_rms(&high[5]) > 0.3, "the rear right speaker plays the track");
+}
+
+/// The low-pass also takes a send's LFE feed, follows the send's level, and does not depend on
+/// how the render is cut into blocks.
+#[test]
+fn the_lfe_low_pass_filters_send_feeds_in_any_block_size() {
+    let build = |lowpass: bool| {
+        let (mut s, t) = surround_session_with_sine(1_000.0, 24_000);
+        let bus = s.add_bus("Sub", ChannelFormat::Surround51);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let m = &mut s.track_mut(t).unwrap().mixer;
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.level_db = -6.0;
+        send.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+        m.sends[0] = Some(send);
+        if lowpass {
+            s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+        }
+        s
+    };
+    let open = render_range(&build(false), Range::new(0, 24_000), 512);
+    assert!(settled_rms(&open[3]) > 0.15, "the send reaches the LFE: {}", settled_rms(&open[3]));
+    let by_512 = render_range(&build(true), Range::new(0, 24_000), 512);
+    let by_64 = render_range(&build(true), Range::new(0, 24_000), 64);
+    assert!(settled_rms(&by_512[3]) < settled_rms(&open[3]) * 1e-3, "1 kHz is filtered out of the send: {}", settled_rms(&by_512[3]));
+    let apart = by_512[3].iter().zip(&by_64[3]).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(apart < 1e-6, "block size changes the LFE by {apart}");
+}
+
+/// A 5.1 track's own LFE channel goes to the LFE one for one: it is not a panner send, so the
+/// low-pass leaves it alone.
+#[test]
+fn the_lfe_low_pass_leaves_a_surround_tracks_own_lfe_channel_alone() {
+    let mut s = Session::default();
+    s.outputs[0].format = ChannelFormat::Surround51;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround51, None);
+    let tone: Vec<f32> = (0..9_600).map(|i| 0.5 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
+    let mut channels = vec![vec![0.0f32; 9_600]; 6];
+    channels[3] = tone;
+    s.pool.insert(SourceId(1312), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "lfe", SourceId(1312), 0, 0, 9_600));
+    let open = render_range(&s, Range::new(0, 9_600), 512);
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let filtered = render_range(&s, Range::new(0, 9_600), 512);
+    assert!(settled_rms(&open[3]) > 0.3);
+    assert_eq!(filtered, open);
+}

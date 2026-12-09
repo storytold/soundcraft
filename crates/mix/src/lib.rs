@@ -64,6 +64,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod instances;
+mod lfe;
 mod live_midi;
 mod meter;
 mod midi;
@@ -76,6 +77,7 @@ mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
+pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
 use midi::sync_sample;
@@ -120,6 +122,8 @@ pub struct MixEngine {
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
+    /// The session's LFE low-pass corner for the block being rendered, Hz (0: off).
+    lfe_lowpass_hz: f32,
     pub pan_law: PanLaw,
     /// Last rendered position end (to detect seeks).
     last_end: Samples,
@@ -179,6 +183,7 @@ impl MixEngine {
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::default(),
+            lfe_lowpass_hz: 0.0,
             pan_law: PanLaw::Minus3,
             last_end: 0,
             synced: (0, 0, 0),
@@ -283,6 +288,7 @@ impl MixEngine {
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
+            s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -429,9 +435,12 @@ impl MixEngine {
                 work.push((i, st));
             }
         }
-        for (_, st) in work.iter_mut() {
+        for (i, st) in work.iter_mut() {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
+            }
+            if self.lfe_lowpass_hz > 0.0 {
+                st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
             }
         }
         let busses = std::mem::take(&mut self.busses);
@@ -467,6 +476,7 @@ impl MixEngine {
 
     /// Silence what a seek leaves ringing, sync to the session and clear the block's accumulators.
     fn begin_block(&mut self, s: &Session, pos: Samples, frames: usize) {
+        self.lfe_lowpass_hz = lfe_lowpass_hz(s);
         // While stopped (monitoring only) the position stands still: that is not a seek, and
         // notes played live keep sounding.
         if !self.monitor_only {
@@ -575,6 +585,9 @@ impl MixEngine {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
+            if self.lfe_lowpass_hz > 0.0 {
+                st.lfe.prepare(t.mixer.sends.len(), self.max_block);
+            }
             let live_in = self.live_input();
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
@@ -676,6 +689,7 @@ impl MixEngine {
         m.plugin_failures = strip.failures;
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
+        let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
             if strip.muted {
@@ -707,10 +721,32 @@ impl MixEngine {
             // Mono sends use the send's own pan; stereo sends go straight to L/R.
             let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
-            let m = build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &PanSpec { stereo, surround }, law);
+            let spec = PanSpec { stereo, surround };
+            // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
+            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law)).flatten();
+            let m = match &lfe_send {
+                Some(split) => split.rest,
+                None => build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law),
+            };
+            let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
+                (Some(split), Some(feed)) => {
+                    feed.filter(lfe_hz, sample_rate, src, 0..frames, &split.gains);
+                    Some((&feed.buf, lfe::onto(split.channel)))
+                }
+                _ => None,
+            };
             if let Some(mute) = mute {
+                // The filtered send is gated by the same mute, read with a cursor of its own.
+                if let Some((feed, onto)) = filtered
+                    && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))
+                {
+                    send_automation::apply_gated(feed, frames, &mut dst.buf, &onto, gain, clock, mute);
+                }
                 send_automation::apply_gated(src, frames, &mut dst.buf, &m, gain, clock, mute);
             } else {
+                if let Some((feed, onto)) = filtered {
+                    apply_matrix(feed, frames, &mut dst.buf, &onto, gain);
+                }
                 apply_matrix(src, frames, &mut dst.buf, &m, gain);
             }
         }
@@ -743,8 +779,18 @@ impl MixEngine {
         while start < frames {
             let (at, end) = pan_segment(t, pos, start, frames);
             let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
-            let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
-            apply_matrix_span(src, start..end, dst, &m, 1.0);
+            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
+            match lfe_send {
+                Some(split) => {
+                    apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
+                    strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
+                    apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
+                }
+                None => {
+                    let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                    apply_matrix_span(src, start..end, dst, &m, 1.0);
+                }
+            }
             start = end;
         }
     }

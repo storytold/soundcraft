@@ -638,6 +638,9 @@
 	Load Sample…	加载采样…
 	Load and edit sounds in the plugin's own editor.	在插件自带的编辑器中加载与编辑音色。
 	Main output	主输出
+	LFE low-pass	LFE 低通
+	Off	关闭
+	Low-passes what surround panners send to the LFE	对环绕声像器发送到 LFE 的信号进行低通滤波
 	Min strip duration ms	最短去除时长（毫秒）
 	Mix in Separate Window	在单独窗口中混音
 	Move to Folder	移到文件夹
