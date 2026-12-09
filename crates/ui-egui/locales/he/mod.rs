@@ -464,7 +464,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Find Talent" => "איתור מבצע",
         "Flatten Performance..." => "איחוד ביצוע (Flatten)...",
         "Folder Lines" => "קווי תיקייה",
-        "Freeze" => "הקפא",
+        "Freeze" => "הקפאה",
         "Gain" => "הגבר (Gain)",
         "Get Info..." => "פרטים...",
         "Glide Pan Only" => "החלקת צידוד בלבד",
@@ -892,12 +892,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Active plugin instances: {plugins}" => "מופעי תוספים פעילים: {plugins}",
         "Audio: {}" => "שמע: {}",
         "AudioSuite · {title}" => "AudioSuite · {title}",
-        "Bouncing {name}" => "מייצא את {name}",
-        "Bouncing {} ({:.0}%)" => "מייצא {} ({:.0}%)",
+        "Bouncing {name}" => "ייצוא {name}",
+        "Bouncing {} ({:.0}%)" => "ייצוא {} ({:.0}%)",
         "Configuration {n}" => "תצורה {n}",
         "Default ({default})" => "ברירת מחדל ({default})",
         "Device default" => "ברירת מחדל של ההתקן",
-        "Importing {name}{more}" => "מייבא את {name}{more}",
+        "Importing {name}{more}" => "ייבוא {name}{more}",
         "Main output: {}" => "יציאה ראשית: {}",
         "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => "הקלטה ב-24 סיביות צורכת {per_min:.1} MB לדקת רצועת מונו",
         "Revert “{name}” to its last saved version?" => "להחזיר את \"{name}\" לגרסתו השמורה האחרונה?",
@@ -1941,7 +1941,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "חל על בחירת העריכה (קבוע: בנקודת ההוספה; קנה מידה: מקדם = סוף / התחלה; מתיחה: מקדם = התחלה / סוף)."
         }
         "Applies to the selected MIDI clips (or those under the selection)." => "חל על קליפי ה-MIDI שנבחרו (או על אלה שתחת הבחירה).",
-        "Bounces the edit selection, or the whole session when nothing is selected." => "מייצא את בחירת העריכה, או את ההפעלה כולה כשאין בחירה.",
+        "Bounces the edit selection, or the whole session when nothing is selected." => "ייצוא בחירת העריכה, או ההפעלה כולה כשאין בחירה.",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
             "לא ניתן להקליט: לא מחובר התקן קלט MIDI (הגדרות > מנוע ניגון מציג אותם)"
         }
@@ -2031,6 +2031,36 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "{name} ברצועה {track} הוציא שמע לא תקין, ולכן נעקף עד לעצירת הניגון או להפעלתו מחדש."
         }
         "“{name}” has {what} from an earlier run, autosaved {age}." => "ל-״{name}״ יש {what} מהפעלה קודמת, שנשמר אוטומטית {age}.",
+        "AI Agents" => "סוכני AI",
+        "Browse… isn't available on this page yet: type the folder's path." => "\"עיון…\" עדיין אינו זמין בעמוד זה: יש להקליד את נתיב התיקייה.",
+        "Clear Room Tone" => "ניקוי רעש רקע",
+        "Collapsed folder. Clips play at these times. {times}" => "תיקייה מכווצת. הקליפים מתנגנים בזמנים אלה. {times}",
+        "Collapsed folder. No clips in view." => "תיקייה מכווצת. אין קליפים בתצוגה.",
+        "Collapsed folder. No clips on the active playlists." => "תיקייה מכווצת. אין קליפים בפלייליסטים הפעילים.",
+        "Device default ({} samples)" => "ברירת מחדל של ההתקן ({} דגימות)",
+        "Expanded folder. Clips are shown on their tracks." => "תיקייה מורחבת. הקליפים מוצגים על גבי הרצועות.",
+        "Fill Gaps with Room Tone" => "מילוי פערים ברעש רקע",
+        "Flatten" => "שיטוח",
+        "From {start} to {end}." => "מ-{start} עד {end}.",
+        "Let AI agents use this window" => "התרת שימוש בחלון זה לסוכני AI",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "\"הסרה\" מוחקת את חזרות הלולאה ושומרת את קליפ המקור. \"שיטוח\" שומרת כל חזרה של הלולאה כקליפ נפרד."
+        }
+        "Room Tone" => "רעש רקע",
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "שליחה {which} אל {name}: {db} dB\nלחיצה לפיידר השליחה · גרירה אנכית לכוונון · {fine_drag} או Shift-גרירה לשליטה עדינה · Alt-לחיצה ל-0 dB · לחיצה ימנית לאפשרויות"
+        }
+        "Set Room Tone" => "הגדרת רעש רקע",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "הגדרות השמע שונו מחוץ לחלון זה; השינויים שלא הוחלו הוחלפו."
+        }
+        "These settings are saved as you change them; Cancel doesn't undo them." => "הגדרות אלה נשמרות מיד עם השינוי; \"ביטול\" אינו מבטל אותן.",
+        "Unloop" => "ביטול לולאה",
+        "new mono bus" => "באס מונו חדש",
+        "new stereo bus" => "באס סטריאו חדש",
+        "{name} clip preview" => "תצוגה מקדימה של הקליפ {name}",
+        "{} folder" => "תיקיית {}",
+        "{} folder: {}" => "תיקיית {}: {}",
         _ => return error_translation(source),
     })
 }
@@ -2071,6 +2101,7 @@ error_templates! {
     "MIDI file: more than {n} tempo changes" => "קובץ MIDI: יותר מ-{n} שינויי קצב",
     "MIDI file: more than {n} tracks" => "קובץ MIDI: יותר מ-{n} רצועות",
     "MIDI track {n}: longer than 24 hours" => "רצועת MIDI {n}: ארוכה מ-24 שעות",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "קובץ ה-MIDI חורג ממגבלת {events} אירועים, {tracks} רצועות או {bytes} בתים של נתוני SysEx",
     "none of the requested tracks hold MIDI" => "אף אחת מהרצועות המבוקשות אינה מכילה MIDI",
     "Clips/Markers is available only for Grid" => "קליפים/סמנים זמינים במצב רשת בלבד",
     "Grid mode always snaps" => "מצב רשת תמיד מצמיד",
