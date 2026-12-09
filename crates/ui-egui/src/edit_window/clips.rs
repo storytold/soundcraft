@@ -148,8 +148,9 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
 }
 
 /// The MIDI a record pass has recorded on `track` so far, while it records: the record clip it
-/// will make, from where the pass started recording in its range (the record start, or the
-/// punch-in, also one made while a loop plays) to the playhead (the whole loop once the loop went
+/// will make, from where the pass started recording in its range (the record start, an output
+/// latency earlier for a punch-in while playing, as its take; or the punch-in, also one made while
+/// a loop plays) to the playhead (the whole loop once the loop went
 /// round), with the notes played into it; a key still down reaches the playhead. Drawn for every
 /// track that records MIDI in the pass, also before anything arrived. The notes are drawn in every
 /// track view but Blocks, automation views included, as for other clips. Nothing is in the session
@@ -161,6 +162,10 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
         return;
     }
     let r = Rect::from_min_max(pos2(x_of(s, tl, live.shown.start), lane.min.y + 1.0), pos2(x_of(s, tl, live.shown.end), lane.max.y - 1.0));
+    // Scrolled out of view: nothing to draw, and the notes are not gone through.
+    if !r.intersects(painter.clip_rect()) {
+        return;
+    }
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
     painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);

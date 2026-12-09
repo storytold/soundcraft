@@ -166,6 +166,8 @@ impl SoundApp {
         }
         let now = self.position();
         let (range, pass) = self.live_midi_span(now);
+        // Where the record clip starts before a loop pass goes round (see below).
+        let from = if matches!(pass, MidiPass::Linear) { self.midi_record_start() } else { self.record_start };
         let feed = self.midi_inputs.as_ref().map(|m| m.feed());
         let s = self.engine.session();
         let live = &mut self.midi_preview;
@@ -205,21 +207,25 @@ impl SoundApp {
         {
             live.read += arrived.len();
         }
+        // Entries this thread already lost (the take was cut at the cap, or the audio thread
+        // could not hand them over) leave the round of the stop unknown, as at Stop.
+        let held_pass = pass_with_known_stop(pass, self.midi_take_lost);
         for t in &mut live.tracks {
             if !arrived.is_empty() {
                 t.take.read(s, &MidiInput::of(&t.route), &arrived, &live.devices);
             }
-            t.held = t.take.held(s, pass);
+            t.held = t.take.held(s, held_pass);
         }
         live.wrapped = live.tracks.iter().any(|t| t.take.went_round());
         // A loop pass covers the whole loop once it went round; until then the clip runs from
         // where the pass started recording (a punch-in while a loop plays starts inside the
-        // loop) to the playhead.
+        // loop; one in a line starts where its take does, an output latency before the press)
+        // to the playhead.
         live.shown = if live.wrapped {
             range
         } else {
             let end = now.clamp(range.start, range.end);
-            Range::new(self.record_start.clamp(range.start, end), end)
+            Range::new(from.clamp(range.start, end), end)
         };
     }
 
@@ -232,8 +238,16 @@ impl SoundApp {
         let plan = self.take_plan.as_ref();
         let looped = plan.and_then(|p| p.pass.map(|len| Range::new(p.start, p.start.saturating_add(len)))).or(self.play_loop);
         let punch = plan.map_or(self.punch, |p| p.punch);
-        let far = self.record_start.saturating_add(i64::from(self.engine.session().sample_rate.hz()).saturating_mul(86_400));
-        midi_take_span(looped, punch, self.record_start, if looped.is_some() { now } else { far }, looped.map(|_| now))
+        let start = self.midi_record_start();
+        let far = start.saturating_add(i64::from(self.engine.session().sample_rate.hz()).saturating_mul(86_400));
+        midi_take_span(looped, punch, start, if looped.is_some() { now } else { far }, looped.map(|_| now))
+    }
+
+    /// Where the MIDI of a pass that runs in a line without a punch range starts: the record
+    /// start, less the output latency the player was hearing behind it when the pass was punched
+    /// in while playing (what was played from the press on is heard from that much before it).
+    pub(crate) fn midi_record_start(&self) -> Samples {
+        self.record_start.saturating_sub(self.record_heard_lag).max(0)
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
@@ -559,6 +573,56 @@ mod tests {
         assert!(app.engine.transport.recording);
         app.update_midi_preview();
         assert!(notes(&preview(&app, all)).is_empty());
+    }
+
+    #[test]
+    fn a_loop_preview_that_lost_entries_holds_its_keys_to_the_end_of_the_loop_as_stop_does() {
+        let (mut app, all, _) = midi_recording_app();
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.handle_transport(0.75);
+        // A key held from half a second in (960 ticks).
+        app.midi_take.push(key(24_000, 0, 0x90, 60));
+        app.update_midi_preview();
+        let s = app.engine.session();
+        let playhead = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
+        assert_eq!(notes(&preview(&app, all)), [(60, 960, playhead - 960)], "a whole take: to the playhead");
+        // Entries went missing (the take was cut at the cap, or the audio thread dropped them):
+        // the round of the stop is not known, and Stop holds the key to the end of the loop.
+        app.midi_take_lost = 1;
+        app.update_midi_preview();
+        assert_eq!(notes(&preview(&app, all)), [(60, 960, 3840 - 960)]);
+    }
+
+    #[test]
+    fn a_punch_in_while_playing_shows_what_its_take_recovers_from_before_the_press() {
+        let (mut app, all, _) = midi_recording_app();
+        app.run("edit.select", json!({"start": 0, "end": 480_000})).unwrap();
+        app.play_from_selection();
+        app.handle_transport(1.5);
+        assert_eq!(app.position(), 72_000);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        // The player was hearing 2 400 samples behind the press: the take starts that much
+        // earlier, and a key played and released in between is in it.
+        app.record_heard_lag = 2_400;
+        app.handle_transport(0.25);
+        app.midi_take.extend([key(70_000, 0, 0x90, 60), key(71_000, 0, 0x80, 60)]);
+        app.update_midi_preview();
+        let now = app.position();
+        assert_eq!(app.midi_preview.shown, Range::new(69_600, now));
+        assert_eq!(app.midi_preview.start, 69_600);
+        let shown = notes(&preview(&app, all));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        let clip = app.engine.session().track(all).unwrap().clips().first().unwrap().clone();
+        let ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
+        assert_eq!((clip.start, notes(&sequence)), (69_600, shown), "the take holds what was shown");
     }
 
     #[test]

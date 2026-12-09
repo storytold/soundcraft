@@ -129,6 +129,8 @@ pub struct MidiTakeBuilder {
     sample_rate: soundcraft_time::SampleRate,
     tempo: soundcraft_time::TempoMap,
     filter: [bool; MIDI_KINDS.len()],
+    /// The tick of the start of the range, worked out once ([`Self::tick`]).
+    origin: i64,
     /// The round of the loop being played: it goes up at every `WRAP`.
     round: u32,
     /// Keys down: (device, channel, pitch) -> (start tick, velocity, round, the sample the key
@@ -164,6 +166,7 @@ impl MidiTakeBuilder {
             sample_rate: s.sample_rate,
             tempo: s.tempo.clone(),
             filter: midi_filter(s),
+            origin: s.tempo.samples_to_ticks(range.start, s.sample_rate),
             round: 0,
             down: HashMap::new(),
             seq: Sequence::default(),
@@ -200,10 +203,10 @@ impl MidiTakeBuilder {
         &self.seq
     }
 
-    /// The tick of the sample `at`, from the start of the range.
+    /// The tick of the sample `at`, from the start of the range. `s` has the tempo and sample rate
+    /// the builder was made for ([`Self::made_for`]), so the tick of the start is worked out once.
     fn tick(&self, s: &Session, at: Samples) -> i64 {
-        let base = s.tempo.samples_to_ticks(self.range.start, s.sample_rate);
-        s.tempo.samples_to_ticks(at, s.sample_rate).saturating_sub(base).max(0)
+        s.tempo.samples_to_ticks(at, s.sample_rate).saturating_sub(self.origin).max(0)
     }
 
     fn rounds(&self, s: &Session) -> Rounds {
