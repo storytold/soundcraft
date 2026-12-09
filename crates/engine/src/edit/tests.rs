@@ -442,25 +442,27 @@ fn trimmed_clip_stops_where_trim_clip_does_and_changes_nothing() {
     let a = s.track(t).unwrap().clips()[0].id;
     let b = s.new_clip_id();
     s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(b, "b", SourceId(500), 0, 8000, 1000));
-    let before = s.clone();
-    let edges = |c: Clip| (c.start, c.end(), c.source_offset());
+    // The preview has the expected edges, leaves the session alone, and is what the trim stores.
+    let check = |s: &Session, start: Option<Samples>, end: Option<Samples>, want: (Samples, Samples, Samples)| {
+        let before = s.clone();
+        let preview = trimmed_clip(s, a, start, end, false).unwrap();
+        assert_eq!((preview.start, preview.end(), preview.source_offset()), want, "{start:?}..{end:?}");
+        assert_eq!(s, &before, "a preview changes nothing");
+        let mut applied = before;
+        trim_clip(&mut applied, a, start, end, false);
+        assert_eq!(applied.find_clip(a).map(|(_, c)| c), Some(&preview), "the session holds what the preview showed");
+    };
     // Past the neighbour at 8000, and before the file's first sample.
-    assert_eq!(trimmed_clip(&s, a, None, Some(99_999), false).map(edges), Some((1000, 8000, 1000)));
-    assert_eq!(trimmed_clip(&s, a, Some(-99_999), None, false).map(edges), Some((0, 5000, 0)));
+    check(&s, None, Some(99_999), (1000, 8000, 1000));
+    check(&s, Some(-99_999), None, (0, 5000, 0));
     // Inside the file and clear of neighbours, the edge lands where it was dragged.
-    assert_eq!(trimmed_clip(&s, a, Some(1500), Some(4500), false).map(edges), Some((1500, 4500, 1500)));
-    assert_eq!(s, before, "a preview changes nothing");
+    check(&s, Some(1500), Some(4500), (1500, 4500, 1500));
     // Past the file's end once the neighbour is gone.
     s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.retain(|c| c.id == a);
-    assert_eq!(trimmed_clip(&s, a, None, Some(99_999), false).map(edges), Some((1000, 10_000, 1000)));
-    s = before.clone();
-    // What the preview shows is what the trim then does.
-    let preview = trimmed_clip(&s, a, Some(-99_999), Some(99_999), false);
-    assert_eq!(trim_clip(&mut s, a, Some(-99_999), Some(99_999), false), preview);
+    check(&s, None, Some(99_999), (1000, 10_000, 1000));
     // An edit-locked clip has no preview, as it cannot be trimmed.
-    let mut locked = before;
-    locked.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips[0].edit_locked = true;
-    assert_eq!(trimmed_clip(&locked, a, None, Some(4000), false), None);
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips[0].edit_locked = true;
+    assert_eq!(trimmed_clip(&s, a, None, Some(4000), false), None);
 }
 
 #[test]

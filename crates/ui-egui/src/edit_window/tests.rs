@@ -2156,7 +2156,7 @@ fn layered_clips_share_a_seam_only_where_they_really_meet() {
     let same = [test_clip(1, 0, 100), test_clip(2, 0, 100), test_clip(3, 300, 100)];
     assert_eq!(clip_cut_in(&same, &same[1]), ALONE);
     assert_eq!(clip_cut_in(&same, &same[2]), ALONE);
-    assert_eq!(clip_cut_in(&[], &test_clip(9, 0, 100)), ALONE);
+    assert_eq!(clip_cut_in::<Clip>(&[], &test_clip(9, 0, 100)), ALONE);
 }
 
 #[test]
@@ -2568,9 +2568,9 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
-/// One audio track with clips A (48_000..144_000) and B butted after it (144_000..240_000), both
-/// from a 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`.
-fn trim_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
+/// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
+/// 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`. A 96_000 long butts B.
+fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 1})).unwrap();
     let s = engine.session_mut();
@@ -2588,7 +2588,7 @@ fn trim_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
     let (a, b) = (s.new_clip_id(), s.new_clip_id());
     let src = soundcraft_model::SourceId(900);
     let pl = s.tracks[0].playlist_mut().unwrap();
-    pl.clips.push(Clip::audio(a, "A", src, 48_000, 48_000, 96_000));
+    pl.clips.push(Clip::audio(a, "A", src, 48_000, 48_000, a_len));
     pl.clips.push(Clip::audio(b, "B", src, 0, 144_000, 96_000));
     engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
     engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
@@ -2629,9 +2629,16 @@ fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
 
 #[test]
 fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
-    let (mut h, a, b) = trim_harness("slip");
+    let (mut h, a, b) = trim_harness("slip", 96_000);
     let s = h.state().engine.session_arc();
     let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let xb = clip_x(&h, old_b.start);
+    let seam = |h: &Harness<SoundApp>| {
+        h.output().shapes.iter().any(
+            |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
+        )
+    };
+    assert!(seam(&h), "butted clips share a seam");
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
     hold_drag(&mut h, from, from - vec2(60.0, 0.0));
     let s = h.state().engine.session_arc();
@@ -2641,11 +2648,7 @@ fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
     let body_end = clip_bodies(&h, clip_x(&h, old_a.start)).iter().map(|(_, r)| r.max.x).fold(f32::MIN, f32::max);
     assert!((body_end - clip_x(&h, preview.end())).abs() < 1.5, "A is painted ending at the dragged edge: {body_end}");
     // B no longer butts A, so no seam is drawn at its start.
-    let xb = clip_x(&h, old_b.start);
-    let seam = h.output().shapes.iter().any(
-        |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
-    );
-    assert!(!seam, "the seam follows the previewed edge");
+    assert!(!seam(&h), "the seam follows the previewed edge");
     h.drop_at(from - vec2(60.0, 0.0));
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &preview, "no jump on release");
@@ -2653,7 +2656,7 @@ fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
 
 #[test]
 fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
-    let (mut h, a, b) = trim_harness("shuffle");
+    let (mut h, a, b) = trim_harness("shuffle", 96_000);
     let s = h.state().engine.session_arc();
     let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
@@ -2663,11 +2666,52 @@ fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
     // Each clip's body is the first shape painted at its start; A's own overlays follow it.
     let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
     assert!(body(clip_x(&h, old_a.start)) > body(clip_x(&h, old_b.start)), "A is painted after B, over it");
+    let a_body = clip_bodies(&h, clip_x(&h, old_a.start))[0].1;
+    assert!((a_body.max.x - clip_x(&h, preview.end())).abs() < 1.5, "A is painted to its new end");
+    h.drop_at(from + vec2(60.0, 0.0));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).unwrap().1, &preview, "A keeps the previewed edges");
+    assert_eq!(s.find_clip(b).unwrap().1.start, old_b.start + (preview.end() - old_a.end()), "B is pushed along by the extension");
+}
+
+#[test]
+fn outside_shuffle_a_trim_keeps_the_lanes_stacking() {
+    // A overlaps B's start; trimming A's start in Slip leaves B drawn over A, as after release.
+    let (mut h, a, b) = trim_harness("slip", 112_000);
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(20.0, 0.0));
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.start > old_a.start, "the start moved in");
+    let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
+    assert!(body(clip_x(&h, old_b.start)) > body(clip_x(&h, preview.start)), "B stays over A");
+}
+
+#[test]
+fn a_trim_dragged_back_to_where_it_started_changes_nothing() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    // The edge follows the pointer, so grab just inside it and come back to the edge itself.
+    let edge = pos2(clip_x(&h, old_a.end()), row(&h, 0).center().y);
+    let away = edge - vec2(60.0, 0.0);
+    hold_drag(&mut h, edge - vec2(2.0, 0.0), away);
+    for k in 1..=6 {
+        h.hover_at(away + (edge - away) * (k as f32 / 6.0));
+    }
+    h.step();
+    let s = h.state().engine.session_arc();
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert_eq!(preview, old_a, "back at the edge, the preview is the clip as it was");
+    h.drop_at(edge);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a);
 }
 
 #[test]
 fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
-    let (mut h, a, _) = trim_harness("spot");
+    let (mut h, a, _) = trim_harness("spot", 96_000);
     let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
     // Past B, which stops the edge where it is.
@@ -2681,4 +2725,24 @@ fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
         .iter()
         .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5));
     assert!(marked, "the line marks where the Spot dialog will open");
+}
+
+#[test]
+fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
+    let (mut h, a, _) = trim_harness("spot", 96_000);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_a.start) - 40.0, from.y);
+    hold_drag(&mut h, from, to);
+    let line_at = |x: f32| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5))
+    };
+    assert!(line_at(clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
+    assert!(!line_at(to.x), "not at the pointer");
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "Spot mode waits for the dialog");
 }

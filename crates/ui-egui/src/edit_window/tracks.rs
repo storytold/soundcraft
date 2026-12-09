@@ -1,11 +1,11 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_clips};
+use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::{
-    Align2, AutoParam, Clip, Gesture, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
-    pos2, regular, rgb, vec2,
+    Align2, AutoParam, Clip, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2,
+    regular, rgb, vec2,
 };
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
@@ -251,26 +251,34 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
     }
     let auto_view = AutoParam::parse(&track.view);
-    // A trim drag draws the lane as the release would leave it, the trimmed clip on top of its
-    // neighbours so material it brings back stays visible.
-    let trimmed = trim_lane_clips(app, ui.ctx(), &s, track);
-    let on_top = trimmed.as_ref().and(match &app.gesture {
-        Some(Gesture::TrimStart { clip, .. } | Gesture::TrimEnd { clip, .. }) => Some(*clip),
-        _ => None,
-    });
-    let clips = trimmed.as_deref().map_or(track.clips(), Vec::as_slice);
-    let sorted = clips.is_sorted_by_key(|c| c.start);
-    let cut_of = clip_cuts(clips);
-    let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips, sorted, tl, lane };
-    let in_view = |c: &&Clip| c.range().overlaps(&view);
-    for clip in clips.iter().filter(in_view).filter(|c| Some(c.id) != on_top) {
-        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+    // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
+    // place, and in Shuffle an extended clip over the neighbours the release will push along.
+    let preview = trim_lane_preview(app, &s, track);
+    let mut clips: Vec<&Clip> = track.clips().iter().collect();
+    let mut on_top = None;
+    if let Some((p, top)) = &preview {
+        if let Some(slot) = clips.iter_mut().find(|c| c.id == p.id) {
+            *slot = p;
+        }
+        clips.sort_by_key(|c| c.start);
+        on_top = top.then_some(p.id);
     }
-    for clip in clips.iter().filter(in_view).filter(|c| Some(c.id) == on_top) {
+    let sorted = clips.is_sorted_by_key(|c| c.start);
+    let cut_of = clip_cuts(&clips);
+    // Stacking order: the lane's order, with a promoted clip moved to the end.
+    let mut drawn: Vec<&Clip> = clips.iter().copied().filter(|c| c.range().overlaps(&view)).collect();
+    if let Some(top) = on_top
+        && let Some(i) = drawn.iter().position(|c| c.id == top)
+    {
+        let c = drawn.remove(i);
+        drawn.push(c);
+    }
+    let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
+    for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
-    crate::video_track::draw_lane(app, &painter, &s, clips, tl, lane);
+    crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
@@ -317,8 +325,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
+        let clips: Vec<&Clip> = pl.clips.iter().collect();
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, clips: &pl.clips, sorted, tl, lane }, c, cut_of(c), false);
+            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane }, c, cut_of(c), false);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()

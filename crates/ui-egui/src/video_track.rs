@@ -432,8 +432,9 @@ pub fn picture_at(s: &Session, at: Samples) -> Option<(MovieKey, Result<String, 
 
 /// Draw thumbnails inside the video clips of a track lane (called from the Edit window's track row,
 /// after the clip blocks are painted).
-/// `clips`: the lane's clips as drawn, which during a trim drag are the previewed ones.
-pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[Clip], tl: Rect, lane: Rect) {
+/// `clips`: the lane's clips in the order they are drawn, which during a trim drag holds the
+/// previewed clip.
+pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&Clip], tl: Rect, lane: Rect) {
     if !clips.iter().any(|c| c.is_video()) {
         return;
     }
@@ -441,7 +442,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[Cl
     app.video.poll(&ctx);
     let on = online(s);
     let ppp = ctx.pixels_per_point();
-    for clip in clips {
+    for &clip in clips {
         let ClipContent::Video { source, offset } = clip.content else { continue };
         'thumbs: {
             let x0 = x_of(s, tl, clip.start);
