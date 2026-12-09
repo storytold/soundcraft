@@ -50,11 +50,13 @@ pub enum PathRef {
 }
 
 impl PathRef {
-    /// The path a track's input (`input`) or output selector shows; `None` for no route, or for
-    /// an instrument's auxiliary output picked as an input.
+    /// The path a track's input (`input`) or output selector shows; `None` for no route, for an
+    /// instrument's auxiliary output picked as an input, and for the main output on the input side,
+    /// which is not an input path.
     pub fn of_route(route: &Route, input: bool) -> Option<Self> {
         match route {
             Route::None | Route::Instrument { .. } => None,
+            Route::Main if input => None,
             Route::Main => Some(Self::Main),
             Route::Bus(b) => Some(Self::Bus(*b)),
             Route::Hardware(h) if input => Some(Self::Input(h.clone())),
@@ -122,7 +124,8 @@ pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
         (PathRef::Input(name), Route::Hardware(h)) => name.eq_ignore_ascii_case(h),
         _ => false,
     };
-    s.tracks.iter().filter(|t| uses_input(&t.mixer.input) || uses_output(&t.mixer.output)).map(|t| t.id).collect()
+    // A MIDI or instrument track's input is a MIDI device and channel, not an audio path.
+    s.tracks.iter().filter(|t| (!t.kind.is_midi() && uses_input(&t.mixer.input)) || uses_output(&t.mixer.output)).map(|t| t.id).collect()
 }
 
 /// The `path` parameter, with the tracks using it; an error when no track does.
@@ -297,6 +300,34 @@ mod tests {
         e.execute("setup.io", &json!({"action": "rename_output", "name": "Monitor", "new_name": "Studio"})).unwrap();
         assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.output, Route::Hardware("Studio".into()));
         assert_eq!(users(&mut e, json!({"kind": "output", "name": "Studio"})), [t]);
+    }
+
+    /// An output cannot be renamed to another output's name, in any case, since tracks naming
+    /// either would then share one path; changing only the case of its own name is fine.
+    #[test]
+    fn renaming_an_output_to_another_outputs_name_is_refused() {
+        let mut e = Engine::default();
+        let first = e.session().outputs[0].name.clone();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Headphones", "first_channel": 2})).unwrap();
+        let before = e.session().outputs.clone();
+        let clash = first.to_uppercase();
+        assert!(e.execute("setup.io", &json!({"action": "rename_output", "name": "Headphones", "new_name": clash})).is_err());
+        assert_eq!(e.session().outputs, before);
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Headphones", "new_name": "HEADPHONES"})).unwrap();
+        assert!(e.session().outputs.iter().any(|o| o.name == "HEADPHONES"));
+    }
+
+    /// A MIDI or instrument track's stored input is not an audio input path; its output still is.
+    #[test]
+    fn a_midi_tracks_input_does_not_use_an_audio_input() {
+        let mut e = Engine::default();
+        let mic = new_track(&mut e, "Mic", "audio");
+        let synth = new_track(&mut e, "Synth", "instrument");
+        e.execute("track.input", &json!({"tracks": [mic, synth], "input": "In 1"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [mic, synth], "output": "main"})).unwrap();
+        assert_eq!(e.session().track(TrackId(synth)).unwrap().mixer.input, Route::Hardware("In 1".into()));
+        assert_eq!(users(&mut e, json!({"kind": "input", "name": "In 1"})), [mic]);
+        assert_eq!(users(&mut e, json!({"kind": "main"})), [mic, synth]);
     }
 
     #[test]

@@ -239,6 +239,83 @@ mod tests {
         assert!(!h.get_by_role_and_label(Role::Button, "Select tracks using this path").accesskit_node().is_disabled());
     }
 
+    /// The main output picked as a track's input is no input path: every entry is disabled.
+    #[test]
+    fn main_on_an_input_selector_disables_every_entry() {
+        let (mut h, [_, _, _, vox]) = harness(MainWindow::Mix);
+        h.state_mut().run("track.input", json!({"tracks": [vox.0], "input": "main"})).unwrap();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::ComboBox, "Input for Vox").click_secondary();
+        h.run_steps(2);
+        for entry in ENTRIES {
+            assert!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), "{entry}");
+        }
+    }
+
+    /// Paths whose names clash: a hardware input, a bus and an output path all named "In 1", and
+    /// buses named "Main", "Master" and "Out 1-2" beside the main output "Out 1-2". From each
+    /// selector, Select and Show only act on exactly the tracks of the path that selector shows.
+    #[test]
+    fn select_and_show_only_keep_paths_with_clashing_names_apart() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let new = |app: &mut SoundApp, name: &str, kind: &str| {
+            TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap())
+        };
+        let names = ["Mic", "Speaker", "Return", "ToMain", "ToMaster", "ToOut", "Vox"];
+        let ids: Vec<TrackId> = names.iter().map(|n| new(&mut app, n, if *n == "Return" { "aux" } else { "audio" })).collect();
+        let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
+        app.run("track.input", json!({"tracks": all, "input": "none"})).unwrap();
+        app.run("track.output", json!({"tracks": all, "output": "none"})).unwrap();
+        let [mic, speaker, ret, to_main, to_master, to_out, vox] = [0, 1, 2, 3, 4, 5, 6].map(|i| ids[i]);
+        // The hardware input and the output path are set before a bus takes their name.
+        app.run("track.input", json!({"tracks": [mic.0], "input": "In 1"})).unwrap();
+        app.run("setup.io", json!({"action": "create_output", "name": "In 1", "first_channel": 2})).unwrap();
+        app.run("track.output", json!({"tracks": [speaker.0], "output": "In 1", "create_bus": false})).unwrap();
+        app.run("setup.io", json!({"action": "create_bus", "name": "In 1"})).unwrap();
+        app.run("track.input", json!({"tracks": [ret.0], "input": "In 1"})).unwrap();
+        // Buses get reserved names by renaming, as no route command can name them.
+        for (track, bus) in [(to_main, "Main"), (to_master, "Master"), (to_out, "Out 1-2")] {
+            let temp = format!("Temp {bus}");
+            app.run("track.output", json!({"tracks": [track.0], "output": temp})).unwrap();
+            app.run("setup.io", json!({"action": "rename_bus", "name": temp, "new_name": bus})).unwrap();
+        }
+        app.run("track.output", json!({"tracks": [vox.0], "output": "main"})).unwrap();
+        app.ui.window = MainWindow::Mix;
+        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let cases = [
+            ("Input for Mic", mic),
+            ("Output for Speaker", speaker),
+            ("Input for Return", ret),
+            ("Output for ToMain", to_main),
+            ("Output for ToMaster", to_master),
+            ("Output for ToOut", to_out),
+            ("Output for Vox", vox),
+        ];
+        for (selector, track) in cases {
+            h.get_by_role_and_label(Role::ComboBox, selector).click_secondary();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, "Select tracks using this path").click();
+            h.run_steps(2);
+            assert_eq!(selected(&h), [track], "{selector}: Select");
+            h.get_by_role_and_label(Role::ComboBox, selector).click_secondary();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, "Show only tracks using this path").click();
+            h.run_steps(2);
+            let shown: Vec<TrackId> = h.state().engine.session().tracks.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
+            assert_eq!(shown, [track], "{selector}: Show only");
+            assert!(h.state_mut().engine.undo());
+            h.run_steps(2);
+        }
+    }
+
     /// Entries that do not apply to the path are disabled: a track with no output has no path.
     #[test]
     fn no_output_disables_every_entry() {
