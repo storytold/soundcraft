@@ -663,6 +663,12 @@ fn an_omitted_slot_is_chosen_over_every_eligible_track() {
     let skipped: Vec<(&str, &str)> =
         r["skipped"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["reason"].as_str().unwrap())).collect();
     assert_eq!(skipped, [("Full", "no free insert slot"), ("OnlyA", "slot in use")]);
+    // The plugin went where the reply says: b on the half tracks, and OnlyA's free a stays free.
+    let plugin_at = |name: &str, k: usize| e.session().track_by_name(name).unwrap().mixer.inserts[k].as_ref().map(|i| i.plugin.clone());
+    for name in ["Half1", "Half2"] {
+        assert_eq!(plugin_at(name, 1).as_deref(), Some("compressor"), "{name}");
+    }
+    assert_eq!(plugin_at("OnlyA", 0), None);
 }
 
 /// No `slot` and no track that can take the plugin: no slot is chosen, and every track keeps its

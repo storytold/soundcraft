@@ -44,32 +44,13 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     crate::docking::show(app, ui, crate::MainWindow::Mix);
 }
 
-/// The last status message, laid out once for the Mix window's status line.
-#[derive(Clone, Default)]
-struct StatusLayout {
-    text: String,
-    key: (u32, u32, Color32),
-    galley: Option<std::sync::Arc<egui::Galley>>,
-}
-
 /// The status line's text (as the Edit window has it, under its strips: the last message, such as
-/// what inserting on many tracks did and skipped) wrapped to `width`. Laid out again only when the
-/// message, the width, the colour or the scale changes, not every pass.
+/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
+/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
 fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let id = ui.scope_id().with("mix_status_layout");
-    let key = (width.to_bits(), ui.ctx().pixels_per_point().to_bits(), color);
-    let kept = ui.data_mut(|d| {
-        let c = d.get_temp_mut_or_default::<StatusLayout>(id);
-        if c.text == status && c.key == key { c.galley.clone() } else { None }
-    });
-    if let Some(galley) = kept {
-        return galley;
-    }
     let mut text = status.to_owned();
     soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
-    let galley = ui.painter().layout(text, regular(11.0), color, width);
-    ui.data_mut(|d| d.insert_temp(id, StatusLayout { text: status.to_owned(), key, galley: Some(galley.clone()) }));
-    galley
+    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -84,7 +65,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
-        crate::app::status_live_region(ui, &app.ui.status, &app.ui.announcement);
+        crate::app::status_live_region(ui, &app.ui);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }

@@ -138,6 +138,10 @@ pub struct UiState {
     /// line still shows it (see `app::status_live_region`).
     #[serde(skip)]
     pub announcement: String,
+    /// How many announcements were made: each gets a live region of its own, so a message the same
+    /// as the last one is heard again.
+    #[serde(skip)]
+    pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
@@ -221,6 +225,7 @@ impl Default for UiState {
             audiosuite: None,
             status: String::new(),
             announcement: String::new(),
+            announcements: 0,
             show_automation: false,
             show_color_palette: false,
             show_disk_usage: false,

@@ -70,7 +70,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
     egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
-    egui::Panel::bottom("edit_status").exact_size(22.0).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| status_bar(app, ui));
+    status_bar(app, ui);
     egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
     if app.ui.show_universe {
         egui::Panel::top("universe").exact_size(64.0).frame(egui::Frame::NONE.fill(Tokens::current().universe_bg)).show(ui, |ui| universe(app, ui));
@@ -101,9 +101,11 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
+/// The session's details and the last message on the left, wrapped to the room the undo readout
+/// leaves, so a long message (what inserting on many tracks skipped) stays on screen; the bar grows
+/// to fit it.
 fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
-    let r = ui.max_rect();
     let s = app.engine.session();
     let depth = match s.bit_depth {
         soundcraft_model::BitDepthSetting::Int16 => crate::localization::text("16-bit"),
@@ -111,17 +113,21 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
         soundcraft_model::BitDepthSetting::Float32 => crate::localization::text("32-bit float"),
     };
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
-    let mut left = crate::localized_format!("{} · {} Hz · {} · {} · {}", s.name, s.sample_rate.hz(), depth, tracks, app.ui.status);
-    soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
-    ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, left, regular(11.0), t.text_dim);
+    // Each part capped on its own, so a long session name can't push the message out.
+    let (mut name, mut status) = (s.name.clone(), app.ui.status.clone());
+    soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
+    let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
-    ui.painter().text(
-        pos2(r.max.x - 10.0, r.center().y),
-        Align2::RIGHT_CENTER,
-        if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo },
-        regular(11.0),
-        t.text_dim,
-    );
+    let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
+    let right = ui.painter().layout_no_wrap(right, regular(11.0), t.text_dim);
+    let left = ui.painter().layout(left, regular(11.0), t.text_dim, (ui.available_width() - right.size().x - 40.0).max(80.0));
+    let height = (left.size().y + 8.0).max(22.0);
+    egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+        let r = ui.max_rect();
+        ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0), left, t.text_dim);
+        ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
+    });
 }
 
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {

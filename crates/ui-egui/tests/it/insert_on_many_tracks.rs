@@ -109,17 +109,86 @@ fn a_long_summary_stays_inside_a_narrow_mix_window() {
     let summary = "Inserted Compressor/Limiter on 1 track; 3 skipped: slot in use (1), no inserts on this kind of track (1), no free insert slot (1)";
     h.state_mut().ui.status = summary.to_string();
     h.run_steps(3);
-    let shapes: Vec<egui::Rect> = h
-        .output()
+    let shapes = text_shapes(&h, summary);
+    assert_eq!(shapes.len(), 1, "the summary is drawn once");
+    let (rect, clip, _) = &shapes[0];
+    assert!(rect.max.x <= WIDTH, "the summary runs past the window: {rect:?}");
+    assert!(clip.contains_rect(*rect), "the summary is clipped: {rect:?} in {clip:?}");
+}
+
+/// Each painted text holding `text`: its extent, its clip rectangle and its layout.
+fn text_shapes(h: &Harness<SoundApp>, text: &str) -> Vec<(egui::Rect, egui::Rect, std::sync::Arc<egui::Galley>)> {
+    h.output()
         .shapes
         .iter()
         .filter_map(|c| match &c.shape {
-            egui::Shape::Text(t) if t.galley.text() == summary => Some(t.visual_bounding_rect()),
+            egui::Shape::Text(t) if t.galley.text().contains(text) => Some((t.visual_bounding_rect(), c.clip_rect, t.galley.clone())),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// A rebuilt font atlas (new text options, or a full one cleared) moves every glyph, so the Mix
+/// summary is laid out again rather than painted from a layout made against the old atlas.
+#[test]
+fn the_mix_summary_is_laid_out_again_when_the_font_atlas_is_rebuilt() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    let mut h = build(engine, 800.0);
+    let summary = "Inserted Compressor/Limiter on 1 track";
+    h.state_mut().ui.status = summary.to_string();
+    h.run_steps(2);
+    let before = text_shapes(&h, summary).remove(0).2;
+    h.ctx.all_styles_mut(|s| s.visuals.text_options.font_hinting = !s.visuals.text_options.font_hinting);
+    h.run_steps(2);
+    let after = text_shapes(&h, summary).remove(0).2;
+    assert!(!std::sync::Arc::ptr_eq(&before, &after), "the summary was painted from a layout made before the atlas was rebuilt");
+}
+
+/// In the Edit window at its narrowest, a long session name doesn't push the summary off the
+/// status line: the line wraps and the bar grows to hold it.
+#[test]
+fn a_long_session_name_leaves_the_edit_summary_on_screen() {
+    const WIDTH: f32 = 960.0;
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    engine.session_mut().name = "W".repeat(200);
+    let mut h = build(engine, WIDTH);
+    h.state_mut().ui.window = MainWindow::Edit;
+    let summary = "Inserted Compressor/Limiter on 1 track; 2 skipped: slot in use (1), no inserts on this kind of track (1)";
+    h.state_mut().ui.status = summary.to_string();
+    h.run_steps(3);
+    let shapes = text_shapes(&h, summary);
     assert_eq!(shapes.len(), 1, "the summary is drawn once");
-    assert!(shapes[0].max.x <= WIDTH, "the summary runs past the window: {:?}", shapes[0]);
+    let (rect, clip, _) = &shapes[0];
+    assert!(rect.max.x <= WIDTH, "the summary runs past the window: {rect:?}");
+    assert!(clip.contains_rect(*rect), "the summary is clipped: {rect:?} in {clip:?}");
+}
+
+/// The same result twice is heard twice: the second makes a new live region, not an unchanged one.
+#[test]
+fn the_same_summary_twice_is_announced_twice() {
+    let plugin = effect();
+    let mut h = harness();
+    // Every selected track's slot A taken, so each pick changes nothing and says the same thing.
+    let vox = h.state().engine.session().track_by_name("Vox").unwrap().id;
+    h.state_mut().engine.session_mut().track_mut(vox).unwrap().mixer.inserts[0] = Some(Insert::new("gain"));
+    h.run_steps(2);
+    let mut regions = Vec::new();
+    for _ in 0..2 {
+        h.get_by_label("Insert A for Vox").click_secondary();
+        h.run_steps(3);
+        h.get_by_label(&format!("{:?}", plugin.category)).hover();
+        h.run_steps(3);
+        h.get_by_label(plugin.name).click_modifiers(Modifiers::ALT | Modifiers::SHIFT);
+        h.run_steps(3);
+        let status = h.state().ui.status.clone();
+        let node =
+            h.query_all_by_role(Role::Status).find(|n| n.accesskit_node().label().is_some_and(|l| l == status)).map(|n| n.accesskit_node().id());
+        regions.push((status, node.expect("the summary is not in a live region")));
+    }
+    assert_eq!(regions[0].0, regions[1].0);
+    assert_ne!(regions[0].1, regions[1].1, "the repeated summary reuses the last live region");
 }
 
 #[test]

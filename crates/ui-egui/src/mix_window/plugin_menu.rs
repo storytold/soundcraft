@@ -121,6 +121,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
             Ok(r) => {
                 app.ui.status = insert_summary(&r);
                 app.ui.announcement = app.ui.status.clone();
+                app.ui.announcements += 1;
             }
             Err(e) => app.ui.status = e,
         },
