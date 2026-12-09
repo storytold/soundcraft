@@ -3,7 +3,7 @@
 
 use super::{SoundApp, TrackId, Ui, json};
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
-use soundcraft_engine::cmd::{PathRef, tracks_using_path};
+use soundcraft_engine::cmd::{PathRef, path_view};
 
 /// How the menu was opened: at the pointer by a secondary click, or under the selector by the
 /// keyboard, which gives focus back to the selector when the menu closes. Escape gives it back
@@ -22,7 +22,8 @@ struct PathActions {
     /// The bus (`true`) or output (`false`) the Rename… entry renames, by its current name.
     /// Hardware inputs have no name of their own to change.
     rename: Option<(bool, String)>,
-    /// Some track using the path is not shown: hidden, or inside a closed folder.
+    /// Some track using the path is not shown (hidden, or inside a closed folder) and Show can
+    /// show it.
     any_hidden: bool,
     /// Some track not using the path is shown.
     others_visible: bool,
@@ -46,10 +47,9 @@ impl PathActions {
             PathRef::Output(h) => s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| (false, o.name.clone())),
             PathRef::Input(_) => None,
         };
-        let users = tracks_using_path(s, &path);
-        let any_hidden = users.iter().any(|u| s.track(*u).is_some_and(|t| !s.track_shown(t)));
-        let others_visible = s.tracks.iter().any(|t| s.track_shown(t) && !users.contains(&t.id));
-        Self { path: Some(path), rename, any_hidden, others_visible, users: users.len() }
+        // One pass over the session: the menu is built every frame it stays open.
+        let view = path_view(s, &path);
+        Self { path: Some(path), rename, any_hidden: view.any_hidden, others_visible: view.others_visible, users: view.users }
     }
 }
 
@@ -128,8 +128,14 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         if entry.clicked()
             && let Some(path) = &paths.path
         {
-            if let Err(e) = app.run(cmd, json!({"path": path.to_param()})) {
-                app.ui.status = crate::localization::error_text(&e);
+            match app.run(cmd, json!({"path": path.to_param()})) {
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
+                Ok(v) => {
+                    let deep = v["not_shown"].as_array().map_or(0, Vec::len);
+                    if deep > 0 {
+                        app.ui.status = crate::localized_format!("{} tracks using this path are nested too deeply in folders to show", deep);
+                    }
+                }
             }
             ui.close();
         }

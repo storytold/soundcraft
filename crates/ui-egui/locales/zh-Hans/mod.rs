@@ -14,6 +14,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "From {start} to {end}." => "从 {start} 到 {end}。",
         "Collapsed folder. Clips play at these times. {times}" => "文件夹已折叠。片段在以下时间段播放。{times}",
         "{name} clip preview" => "{name} 片段预览",
+        "{} tracks using this path are nested too deeply in folders to show" => "使用此路径的 {} 个轨道在文件夹中嵌套过深，无法显示",
         " \"{name}\" is used by {users}" => " “{name}”被{users}使用",
         " (alternate playlist)" => "（备用播放列表）",
         " (resampled to the device rate)" => "（已重采样至设备采样率）",
