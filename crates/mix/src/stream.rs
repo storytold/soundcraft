@@ -3,7 +3,7 @@ use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 /// Frames per block a streamed source is read and cached in.
 pub const STREAM_BLOCK: usize = 1 << 15;
@@ -27,6 +27,8 @@ const HINT_BUDGET: usize = STREAM_CACHE_BLOCKS - CUES * (CUED as usize + 1);
 const _: () = assert!(HINTS * 3 <= HINT_BUDGET);
 const IDLE: u64 = u64::MAX;
 const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
+/// Times the audio thread tries the two views of a stream's cache before it plays silence.
+const VIEW_TRIES: usize = 8;
 
 type Block = Arc<Vec<Vec<f32>>>;
 
@@ -47,22 +49,18 @@ impl Cache {
         }
     }
 
-    fn insert(&mut self, idx: u64, block: Block) -> Option<Block> {
-        if let Some(at) = self.find(idx) {
-            self.touch(at);
-            return None;
-        }
-        let evicted = if self.blocks.len() >= STREAM_CACHE_BLOCKS {
-            let oldest = self.blocks.iter().enumerate().min_by_key(|(_, b)| b.2).map(|(i, _)| i);
-            oldest.map(|i| self.blocks.swap_remove(i).1)
-        } else {
-            None
-        };
+    fn evict(&mut self) -> Option<Block> {
+        let oldest = self.blocks.iter().enumerate().min_by_key(|(_, b)| b.2).map(|(i, _)| i)?;
+        Some(self.blocks.swap_remove(oldest).1)
+    }
+
+    fn push(&mut self, idx: u64, block: Block) {
         self.tick = self.tick.wrapping_add(1);
         self.blocks.push((idx, block, self.tick));
-        evicted
     }
 }
+
+type View = RwLock<Vec<(u64, Block)>>;
 
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
@@ -76,7 +74,14 @@ pub struct StreamedAudio {
     channels: usize,
     frames: u64,
     reader: Mutex<Option<Decoder<'static>>>,
+    /// The blocks read, with their recency. Only the worker and offline reads use it; the audio
+    /// thread reads [`view`](Self::view) instead.
     cache: Mutex<Cache>,
+    /// Two copies of the cached blocks for the audio thread. Whoever changes `cache` (never the
+    /// audio thread) publishes the change into one copy, turns the front to it, then updates the
+    /// other: one copy is always readable, so a busy cache never plays as silence.
+    view: [View; 2],
+    front: AtomicUsize,
     /// Frames the clips of the latest render rounds play from, each with the round it was
     /// written in ([`StreamedAudio::hint`]).
     hints: [AtomicU64; HINTS],
@@ -139,9 +144,19 @@ impl StreamedAudio {
         &self.power
     }
 
-    /// Bytes of decoded samples the cache holds now.
+    /// Bytes of decoded samples the cache and its views hold now.
     pub fn cached_bytes(&self) -> usize {
-        lock(&self.cache).blocks.iter().map(|(_, b, _)| b.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>()).sum()
+        let size = |b: &Block| b.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>();
+        let cache = lock(&self.cache);
+        let mut held: Vec<(*const Vec<Vec<f32>>, usize)> = cache.blocks.iter().map(|(_, b, _)| (Arc::as_ptr(b), size(b))).collect();
+        for view in &self.view {
+            for (_, b) in view.read().unwrap_or_else(PoisonError::into_inner).iter() {
+                if !held.iter().any(|h| h.0 == Arc::as_ptr(b)) {
+                    held.push((Arc::as_ptr(b), size(b)));
+                }
+            }
+        }
+        held.iter().map(|h| h.1).sum()
     }
 
     /// Bytes the overview holds.
@@ -185,9 +200,48 @@ impl StreamedAudio {
         cache.blocks.get(at).map(|b| Arc::clone(&b.1))
     }
 
+    /// Caches `block`, evicting the least recently wanted block when full, and publishes the
+    /// change to the audio thread. An evicted block is dropped here once neither view holds it, so
+    /// the audio thread never frees one.
     fn store(&self, idx: u64, block: Block) {
-        let evicted = lock(&self.cache).insert(idx, block);
-        drop(evicted);
+        let mut cache = lock(&self.cache);
+        if let Some(at) = cache.find(idx) {
+            cache.touch(at);
+            return;
+        }
+        if cache.blocks.len() >= STREAM_CACHE_BLOCKS {
+            let evicted = cache.evict();
+            self.publish(&cache);
+            drop(evicted);
+        }
+        cache.push(idx, block);
+        self.publish(&cache);
+    }
+
+    /// Copies `cache` into the back view, turns the front to it, then copies it into the other.
+    /// Callers hold the `cache` lock, so one publisher runs at a time, and it writes only the view
+    /// that is not at the front, after letting go of the one it turned to.
+    fn publish(&self, cache: &Cache) {
+        let front = self.front.load(Ordering::Acquire) & 1;
+        for (n, slot) in [1 - front, front].into_iter().enumerate() {
+            let Some(view) = self.view.get(slot) else { continue };
+            {
+                let mut v = view.write().unwrap_or_else(PoisonError::into_inner);
+                v.clear();
+                v.extend(cache.blocks.iter().map(|(i, b, _)| (*i, Arc::clone(b))));
+            }
+            if n == 0 {
+                self.front.store(slot, Ordering::Release);
+            }
+        }
+    }
+
+    fn try_view(&self, slot: usize) -> Option<RwLockReadGuard<'_, Vec<(u64, Block)>>> {
+        match self.view.get(slot)?.try_read() {
+            Ok(v) => Some(v),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     fn load(&self, idx: u64) -> Option<Block> {
@@ -299,10 +353,16 @@ impl StreamedAudio {
 
     fn reader(&self, live: bool) -> Reader<'_> {
         if live {
-            match self.cache.try_lock() {
-                Ok(guard) => Reader::Live { st: self, cache: guard, last: usize::MAX },
-                Err(_) => Reader::Busy(self),
+            // A publisher writes one view at a time, and the other is at the front by then: a
+            // view busy being written means the other one is readable.
+            let front = self.front.load(Ordering::Acquire);
+            for n in 0..VIEW_TRIES {
+                let slot = (front + n) & 1;
+                if let Some(view) = self.try_view(slot) {
+                    return Reader::Live { st: self, view, slot, last: usize::MAX };
+                }
             }
+            Reader::Busy(self)
         } else {
             Reader::Blocking { st: self, cur: None }
         }
@@ -344,7 +404,7 @@ fn read_frames(dec: &mut Decoder<'static>, start: u64, len: usize, channels: usi
 }
 
 enum Reader<'a> {
-    Live { st: &'a StreamedAudio, cache: MutexGuard<'a, Cache>, last: usize },
+    Live { st: &'a StreamedAudio, view: RwLockReadGuard<'a, Vec<(u64, Block)>>, slot: usize, last: usize },
     Busy(&'a StreamedAudio),
     Blocking { st: &'a StreamedAudio, cur: Option<(u64, Option<Block>)> },
 }
@@ -356,23 +416,31 @@ impl Reader<'_> {
         let off = (x % STREAM_BLOCK as u64) as usize;
         let sample = |b: &Block| b.get(ch).and_then(|c| c.get(off)).copied().unwrap_or(0.0);
         match self {
-            Reader::Live { st, cache, last } => {
+            Reader::Live { st, view, slot, last } => {
                 if x >= st.frames {
                     return 0.0;
                 }
-                if cache.blocks.get(*last).is_none_or(|b| b.0 != idx) {
-                    match cache.find(idx) {
-                        Some(at) => {
-                            cache.touch(at);
-                            *last = at;
-                        }
+                if view.get(*last).is_none_or(|b| b.0 != idx) {
+                    let mut found = view.iter().position(|b| b.0 == idx);
+                    // Reading the view behind the front: the block may have been published since.
+                    let front = st.front.load(Ordering::Acquire);
+                    if found.is_none()
+                        && front != *slot
+                        && let Some(newer) = st.try_view(front)
+                    {
+                        *view = newer;
+                        *slot = front;
+                        found = view.iter().position(|b| b.0 == idx);
+                    }
+                    match found {
+                        Some(at) => *last = at,
                         None => {
                             st.misses.fetch_add(1, Ordering::Relaxed);
                             return 0.0;
                         }
                     }
                 }
-                cache.blocks.get(*last).map_or(0.0, |b| sample(&b.1))
+                view.get(*last).map_or(0.0, |b| sample(&b.1))
             }
             Reader::Busy(st) => {
                 if x < st.frames {
@@ -632,6 +700,8 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         frames,
         reader: Mutex::new(Some(dec)),
         cache: Mutex::new(Cache { blocks: Vec::with_capacity(STREAM_CACHE_BLOCKS + 1), tick: 0 }),
+        view: std::array::from_fn(|_| RwLock::new(Vec::with_capacity(STREAM_CACHE_BLOCKS + 1))),
+        front: AtomicUsize::new(0),
         hints: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         hint_rounds: std::array::from_fn(|_| AtomicU64::new(0)),
         round: AtomicU64::new(0),
@@ -823,6 +893,13 @@ mod tests {
         (s, t)
     }
 
+    /// Empties a stream's cache and the views the audio thread reads.
+    fn clear_cache(st: &StreamedAudio) {
+        let mut cache = lock(&st.cache);
+        cache.blocks.clear();
+        st.publish(&cache);
+    }
+
     fn bound(st: &StreamedAudio) -> usize {
         STREAM_CACHE_BLOCKS * STREAM_BLOCK * st.channels() * size_of::<f32>()
     }
@@ -957,7 +1034,7 @@ mod tests {
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(4_096).unwrap();
         let st = streamed(&stub).unwrap();
-        lock(&st.cache).blocks.clear();
+        clear_cache(&st);
         *lock(&st.reader) = None;
         let out = render_clips(&s, t, Range::new(STREAM_BLOCK as i64, STREAM_BLOCK as i64 + 4_096));
         assert!(out.iter().flatten().all(|&v| v == 0.0));
@@ -1055,7 +1132,7 @@ mod tests {
         let want = render_clips(&full, t, range);
         assert!(want[0].iter().any(|v| v.abs() > 0.1));
         let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
-        lock(&st.cache).blocks.clear();
+        clear_cache(&st);
         let worker_period = WORKER_PERIOD;
         {
             let _hold = lock(&st.reader);
@@ -1071,11 +1148,34 @@ mod tests {
         // thread reads it, nor refill what the test clears.
         let _paused = lock(&st.gate);
         assert_eq!(live(disk.clone()), want, "the reader thread fetched what the audio thread asked for");
-        lock(&st.cache).blocks.clear();
+        clear_cache(&st);
         cue_streams(&disk, at);
         assert!(lock(&st.cache).find(block).is_some(), "the cue read the block before it returned");
         assert_eq!(live(disk), want, "a cue fetches blocks before playback asks");
         assert!(st.cached_bytes() <= bound(&st));
+    }
+
+    /// While the worker holds a stream's cache (reading ahead, or storing a block), the audio
+    /// thread still plays the blocks already read: a busy cache is not a buffer of silence.
+    #[test]
+    fn a_busy_cache_still_plays_the_blocks_already_read() {
+        let dir = Scratch::new("busy-cache");
+        let (path, decoded) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let (disk, t) = session(Arc::clone(&stub));
+        let (full, _) = session(decoded);
+        let at = STREAM_BLOCK as i64 + 100;
+        let range = Range::new(at, at + 1024);
+        let want = render_clips(&full, t, range);
+        assert!(want[0].iter().any(|v| v.abs() > 0.1));
+        let _paused = lock(&st.gate);
+        cue_streams(&disk, at);
+        let before = st.misses();
+        let _busy = lock(&st.cache);
+        let got = on_audio_thread(move || render_clips(&disk, t, range));
+        assert_eq!(got, want, "the cached block played while the cache was held");
+        assert_eq!(st.misses(), before);
     }
 
     /// The worker's pass over the registry takes its write lock only to release a dropped
