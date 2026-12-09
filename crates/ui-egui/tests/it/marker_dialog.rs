@@ -351,9 +351,10 @@ fn an_edited_location_survives_save_and_reopen() {
     h.run_steps(2);
     h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
     h.run_steps(1);
+    // Accented Latin, a music sign and an emoji: non-ASCII that egui's bundled fonts draw on every runner, unlike CJK.
     h.event(Event::Text("Première ligne".into()));
     press(&mut h, Key::Enter);
-    h.event(Event::Text("第二行 ♫".into()));
+    h.event(Event::Text("Ça sonne très bien ♫ 🎵".into()));
     h.run_steps(1);
     click(&mut h, Role::Button, "OK");
     assert_eq!(h.state().dialogs.open_name(), None);
@@ -372,7 +373,7 @@ fn an_edited_location_survives_save_and_reopen() {
     assert_eq!(reopened.session().markers, before, "every field comes back as saved");
     let refrao = before.iter().find(|m| m.name == "Refrão").expect("renamed");
     assert_eq!((refrao.kind, refrao.start, refrao.end, refrao.ruler, refrao.color), (MarkerKind::Selection, 12_345, 67_891, 2, Some([1, 2, 3])));
-    assert_eq!(refrao.comments, "Première ligne\n第二行 ♫");
+    assert_eq!(refrao.comments, "Première ligne\nÇa sonne très bien ♫ 🎵");
     assert_eq!(refrao.number, 42);
     assert_eq!(before.iter().find(|m| m.name == "Plain").map(|m| m.color), Some(None));
     let _ = std::fs::remove_dir_all(&dir);
