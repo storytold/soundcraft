@@ -73,8 +73,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   UFX through a cable: 622 samples measured, 623 reported at 256 frames); ALSA through PipeWire
   reports figures (48 kHz, 256 frames: 767 samples out, 257 in), not yet compared with a measured
   round trip. WASAPI's report varies from one callback to the next (a TASCAM Model 12 input in
-  shared mode read 530 samples and, moments later, 49), so the figure shown is the largest report of
-  the last half to one second. A zero report (a Windows virtual input) reads "not reported", no
+  shared mode, 480-frame period: runs at 482–498 samples, runs at 0–116, now and then 48 or 96
+  more), so the figure shown is the typical full-period report of the last half to one second:
+  the median of the reports at least half a period long (the median of all when there are none). A zero report (a Windows virtual input) reads "not reported", no
   input stream yet reads "not open", and a stream that failed stops showing its figures.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), record-offset compensation, ASIO

@@ -302,8 +302,8 @@ impl Recorder {
         self.shared.input_latency.get()
     }
 
-    /// The largest input latency reported over the last half to one second of audio, for
-    /// display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
+    /// The typical full-period input latency reported over the last half to one second of audio,
+    /// for display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
     pub fn recent_input_latency(&self) -> Option<std::time::Duration> {
         self.shared.input_latency.recent()
     }

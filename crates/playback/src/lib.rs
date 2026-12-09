@@ -574,8 +574,8 @@ impl Player {
         self.shared.output_latency.get()
     }
 
-    /// The largest output latency reported over the last half to one second of audio, for
-    /// display: WASAPI's report varies from one callback to the next (see [`latency`]).
+    /// The typical full-period output latency reported over the last half to one second of audio,
+    /// for display: WASAPI's report varies from one callback to the next (see [`latency`]).
     pub fn recent_output_latency(&self) -> Option<std::time::Duration> {
         self.shared.output_latency.recent()
     }
