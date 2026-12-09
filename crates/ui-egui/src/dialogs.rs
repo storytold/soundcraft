@@ -1019,7 +1019,7 @@ fn attribute_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
     soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| names.iter().any(|n| n.as_ref() == a.id)).collect()
 }
 
-/// The name a group attribute's checkbox shows and is read by: "Volume", or for a per-slot
+/// The name a group attribute's checkbox shows and is read by: "Main volume", or for a per-slot
 /// control, its slot's letter in it ("Send C level").
 fn attribute_name(a: &soundcraft_engine::cmd::GroupAttribute) -> String {
     let Some(slot) = a.slot else { return crate::localization::text(a.label).to_owned() };

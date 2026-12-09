@@ -119,7 +119,7 @@ fn group_dialog_attributes_choose_what_the_group_links() {
     h.get_by_role_and_label(Role::CheckBox, "Send C pan").click();
     h.run_steps(2);
     // By keyboard: focus the box and press Space.
-    h.get_by_role_and_label(Role::CheckBox, "Record enable").focus();
+    h.get_by_role_and_label(Role::CheckBox, "Mix record enable").focus();
     h.run_steps(1);
     h.key_press(egui::Key::Space);
     h.run_steps(2);
@@ -148,9 +148,39 @@ fn modify_group_dialog_keeps_untouched_attributes() {
     let st = h.state_mut();
     assert!(st.dialogs.open_modify_group(&st.engine, soundcraft_model::GroupId(g)));
     h.run_steps(3);
-    h.get_by_role_and_label(Role::CheckBox, "Volume").click();
+    h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
     h.run_steps(2);
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(2);
     assert_eq!(h.state().engine.session().groups[0].attributes, ["volume", "pan"]);
+}
+
+/// The Attributes boxes are reached with Tab from the dialog's first control, in order, and Space
+/// toggles the one with focus.
+#[test]
+fn group_dialog_attributes_are_reached_by_tab() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Name").focus();
+    h.run_steps(2);
+    let mut reached = false;
+    for _ in 0..200 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+        if h.query_by_role_and_label(Role::CheckBox, "Mix solo").is_some_and(|n| n.is_focused()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached the Mix solo box");
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
+    assert!(!g.attributes.iter().any(|a| a == "solo"), "Space on the focused box unticked Solo: {:?}", g.attributes);
 }

@@ -182,7 +182,8 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// A control a mix group can link: its id in a group's `attributes`, the section of the group
-/// dialog it is shown in, and its label there. A per-slot control has its `slot`, and its label
+/// dialog it is shown in, and its label there, which names the section and the control
+/// ("Main volume", "Send C level"). A per-slot control has its `slot`, and its label
 /// has a `{}` for the slot's letter.
 pub struct GroupAttribute {
     pub id: &'static str,
@@ -198,9 +199,9 @@ const fn attr(id: &'static str, section: &'static str, label: &'static str, slot
 /// Every control a mix group can link, in dialog order. Insert and send controls are linked per
 /// slot: with `insert_c_controls`, a change in insert C moves insert C on the other members.
 pub const GROUP_ATTRIBUTES: &[GroupAttribute] = &[
-    attr("volume", "Main", "Volume", None),
-    attr("mute", "Main", "Mute", None),
-    attr("pan", "Main", "Pan", None),
+    attr("volume", "Main", "Main volume", None),
+    attr("mute", "Main", "Main mute", None),
+    attr("pan", "Main", "Main pan", None),
     attr("insert_a_controls", "Inserts A–J", "Insert {} controls", Some(0)),
     attr("insert_a_bypass", "Inserts A–J", "Insert {} bypass", Some(0)),
     attr("insert_b_controls", "Inserts A–J", "Insert {} controls", Some(1)),
@@ -251,10 +252,10 @@ pub const GROUP_ATTRIBUTES: &[GroupAttribute] = &[
     attr("send_j_level", "Sends A–J", "Send {} level", Some(9)),
     attr("send_j_mute", "Sends A–J", "Send {} mute", Some(9)),
     attr("send_j_pan", "Sends A–J", "Send {} pan", Some(9)),
-    attr("record", "Mix", "Record enable", None),
-    attr("input_monitor", "Mix", "Input monitoring", None),
-    attr("solo", "Mix", "Solo", None),
-    attr("automation_mode", "Mix", "Automation mode", None),
+    attr("record", "Mix", "Mix record enable", None),
+    attr("input_monitor", "Mix", "Mix input monitoring", None),
+    attr("solo", "Mix", "Mix solo", None),
+    attr("automation_mode", "Mix", "Mix automation mode", None),
 ];
 
 /// The attribute id of a per-slot control: `slot_attribute("send", 2, "level")` is `send_c_level`.
