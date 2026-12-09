@@ -1,4 +1,4 @@
-//! MIDI editing operations (Event Operations): quantize, transpose, velocity, duration, split.
+//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration, split.
 //!
 //! All operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
@@ -128,6 +128,26 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
 pub fn transpose(notes: &mut [Note], semitones: i32) {
     for n in notes.iter_mut() {
         n.pitch = i32::from(n.pitch).saturating_add(semitones).clamp(0, 127) as u8;
+    }
+}
+
+/// Plays the notes backwards within their own span, from the earliest start to the latest end:
+/// the last note to end becomes the first to start. Each note keeps its length, pitch and
+/// velocity, so reversing twice restores the notes. The caller re-sorts.
+pub fn reverse(notes: &mut [Note]) {
+    let (Some(first), Some(last)) = (notes.iter().map(|n| n.start).min(), notes.iter().map(Note::end).max()) else { return };
+    for n in notes.iter_mut() {
+        n.start = first.saturating_add(last.saturating_sub(n.end()));
+    }
+}
+
+/// Mirrors the pitches between the highest and the lowest: those two swap and the rest follow,
+/// so the notes keep their range (and stay within 0..=127). Inverting twice restores the notes.
+pub fn invert(notes: &mut [Note]) {
+    let (Some(low), Some(high)) = (notes.iter().map(|n| n.pitch).min(), notes.iter().map(|n| n.pitch).max()) else { return };
+    for n in notes.iter_mut() {
+        // `high - pitch` and the sum both stay within low..=high, so neither can overflow.
+        n.pitch = low + (high - n.pitch);
     }
 }
 

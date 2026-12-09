@@ -1,5 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
-use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param};
+use super::{
+    CommandSpec, always, bad, clip_id, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param,
+};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -38,6 +40,24 @@ pub fn specs() -> Vec<CommandSpec> {
             let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
             midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
         }),
+        cmd!(
+            "event.reverse_notes",
+            "Reverse Notes",
+            ["Event", "MIDI Operations"],
+            None,
+            "{clips?} | {clip, indices: [n]} — the notes play backwards within their own span (first start to last end); with indices, only those notes of clip, and the result gives their new indices. Controllers and SysEx stay put.",
+            has_selection,
+            |e, p| note_op(e, p, "event.reverse_notes", soundcraft_midi::ops::reverse)
+        ),
+        cmd!(
+            "event.invert_pitches",
+            "Invert Pitches",
+            ["Event", "MIDI Operations"],
+            None,
+            "{clips?} | {clip, indices: [n]} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices",
+            has_selection,
+            |e, p| note_op(e, p, "event.invert_pitches", soundcraft_midi::ops::invert)
+        ),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -215,20 +235,41 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"removed": r.len()}))
 }
 
+/// Runs `f` on the notes of each selected MIDI clip; other clips are skipped. Clips whose notes
+/// don't change are left alone, so a run that changes nothing leaves no undo step.
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
-    let s = e.session_mut();
     let mut n = 0;
-    for id in ids {
-        if let Some(c) = s.find_clip_mut(id)
-            && let ClipContent::Midi { sequence } = &mut c.content
-        {
-            f(&mut sequence.notes);
-            sequence.sort();
-            n += sequence.notes.len();
-        }
+    for id in clip_ids_param(e, p) {
+        n += super::midi::edit_seq(e, id, |seq| {
+            f(&mut seq.notes);
+            seq.sort();
+            seq.notes.len()
+        })
+        .unwrap_or(0);
     }
     Ok(json!({"notes": n}))
+}
+
+/// [`midi_op`], or with `indices` only those notes of `clip`; then the result also gives where
+/// they are after sorting, so the MIDI Editor can keep them selected. Out-of-range and repeated
+/// indices are ignored, as in `midi.notes_move`.
+fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    if p.get("indices").is_none() {
+        return midi_op(e, p, f);
+    }
+    let id = clip_id(p, cmd)?;
+    let idx = super::midi::indices(p);
+    let edited = super::midi::edit_seq(e, id, |seq| {
+        let at: Vec<usize> = (0..seq.notes.len()).filter(|i| idx.contains(i)).collect();
+        let mut picked: Vec<_> = at.iter().map(|&i| seq.notes[i]).collect();
+        f(&mut picked);
+        for (&i, n) in at.iter().zip(&picked) {
+            seq.notes[i] = *n;
+        }
+        let indices = super::midi::sort_and_locate(seq, &picked);
+        json!({"notes": picked.len(), "indices": indices})
+    });
+    edited.ok_or_else(|| bad(cmd, if e.session().find_clip(id).is_some() { "not a MIDI clip" } else { "no such clip" }))
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -627,5 +668,51 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    #[test]
+    fn reverse_with_indices_moves_only_those_notes_and_reports_where_they_went() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let track = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": track.0})).unwrap()["clip"].clone();
+        for (pitch, start) in [(60, 0), (62, 480), (64, 960), (65, 1440)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 240})).unwrap();
+        }
+        let notes = |e: &mut crate::Engine| e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone();
+        let before = notes(&mut e);
+        let r = e.execute("event.reverse_notes", &json!({"clip": clip, "indices": [1, 3]})).unwrap();
+        let after = notes(&mut e);
+        for unselected in [&before[0], &before[2]] {
+            assert!(after.contains(unselected), "{unselected} moved");
+        }
+        let reported: Vec<&serde_json::Value> = r["indices"].as_array().unwrap().iter().map(|i| &after[i.as_u64().unwrap() as usize]).collect();
+        let pitches: Vec<_> = reported.iter().map(|n| n["pitch"].as_u64().unwrap()).collect();
+        assert_eq!(pitches, [65, 62], "the indices point at the two notes, now in reverse order: {after:?}");
+    }
+
+    #[test]
+    fn reverse_or_invert_that_changes_nothing_leaves_no_undo_step_and_keeps_redo() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let track = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": track.0})).unwrap()["clip"].clone();
+        for (pitch, start) in [(60, 0), (64, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 240})).unwrap();
+        }
+        assert!(e.undo(), "Redo now holds the second note");
+        let history = e.undo_history();
+        // With one note, the note alone, the whole clip or no notes at all stay as they are.
+        for (cmd, p) in [
+            ("event.invert_pitches", json!({"clip": clip, "indices": [0]})),
+            ("event.reverse_notes", json!({"clip": clip, "indices": [0]})),
+            ("event.reverse_notes", json!({"clip": clip, "indices": []})),
+            ("event.invert_pitches", json!({"clips": [clip]})),
+            ("event.reverse_notes", json!({"clips": [clip]})),
+        ] {
+            e.execute(cmd, &p).unwrap();
+            assert_eq!(e.undo_history(), history, "{cmd} {p} added an undo step");
+            assert!(e.can_redo(), "{cmd} {p} dropped Redo");
+        }
     }
 }

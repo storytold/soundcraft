@@ -209,8 +209,12 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    ui.painter().text(
-        pos2(header.min.x + 110.0, header.center().y),
+    let grid_ticks = grid_ticks_of(app);
+    let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
+    // The help text stops short of the toolbar instead of running under its buttons.
+    let help = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
+    ui.painter().with_clip_rect(help).text(
+        pos2(help.min.x, header.center().y),
         Align2::LEFT_CENTER,
         crate::localized_format!(
             "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
@@ -221,8 +225,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         regular(11.0),
         t.text_dim,
     );
-    let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -295,13 +297,15 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
-    // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+/// The header toolbar: MIDI operations on the whole clip, or on the selected notes for Reverse
+/// Notes and Invert Pitches. Returns the left edge of its buttons.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
+    // The buttons take what they need from the right, so longer translations still fit.
+    let bar = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.spacing_mut().item_spacing.x = 4.0;
     let mut op: Option<(&str, serde_json::Value)> = None;
+    let mut note_op = None;
     if tb.small_button(crate::localization::text("Legato")).clicked() {
         op = Some(("event.change_duration", json!({"legato": 0})));
     }
@@ -314,9 +318,48 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
+    // Right to left, so on screen they read Reverse Notes, Invert Pitches, Quantize.
+    if tb
+        .small_button(crate::localization::text("Invert Pitches"))
+        .on_hover_text(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))
+        .clicked()
+    {
+        note_op = Some("event.invert_pitches");
+    }
+    if tb
+        .small_button(crate::localization::text("Reverse Notes"))
+        .on_hover_text(crate::localization::text("Play the selected notes (or the whole clip) backwards"))
+        .clicked()
+    {
+        note_op = Some("event.reverse_notes");
+    }
+    let left = tb.min_rect().min.x;
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
+    }
+    if let Some(id) = note_op {
+        run_note_op(app, id, json!({"clips": [cid.0]}));
+    }
+    left
+}
+
+/// The notes selected in the MIDI Editor, as `{clip, indices}`, while it shows them.
+fn selected_notes(app: &SoundApp) -> Option<serde_json::Value> {
+    let cid = app.midi.clip.filter(|_| !app.midi.selected.is_empty() && crate::shortcuts::midi_editor_drawn(app))?;
+    (target_clip(app) == Some(cid)).then(|| json!({"clip": cid.0, "indices": app.midi.selected}))
+}
+
+/// Runs `event.reverse_notes` or `event.invert_pitches` on the notes selected in the MIDI Editor,
+/// keeping them selected, or else with `otherwise`: the editor's clip from its toolbar, the
+/// selected clips from the menu. An error shows in the status bar, as for any command.
+pub fn run_note_op(app: &mut SoundApp, id: &str, otherwise: serde_json::Value) {
+    let params = selected_notes(app).unwrap_or(otherwise);
+    if let Ok(r) = app.run(id, params) {
+        // Without `indices` it ran on whole clips. Their notes are re-sorted by start and pitch,
+        // so both operations can reorder them and the old indices would name other notes.
+        let moved = r.get("indices").and_then(serde_json::Value::as_array);
+        app.midi.selected = moved.map(|m| m.iter().filter_map(serde_json::Value::as_u64).map(|i| i as usize).collect()).unwrap_or_default();
     }
 }
 
