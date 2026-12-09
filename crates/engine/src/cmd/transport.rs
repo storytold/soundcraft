@@ -37,11 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
-    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) {
-        session.edit.playhead
-    } else {
-        cur(e)
-    };
+    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
     let at = if bars {
         adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
     } else {
