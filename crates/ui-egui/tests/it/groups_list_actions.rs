@@ -110,15 +110,28 @@ fn duplicate_opens_the_dialog_and_makes_the_copy_only_on_ok() {
     group_menu(&mut h);
     h.get_by_label("Duplicate…").click();
     h.run_steps(3);
+    // Change every value the dialog shows: the name, the tracks and the Mix link.
+    h.get_by_role_and_label(Role::TextInput, "Name").click();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, "Name").type_text("Backing");
+    h.run_steps(2);
+    for track in ["T04", "T05"] {
+        h.get_by_role_and_label(Role::CheckBox, track).click();
+        h.run_steps(2);
+    }
+    h.get_by_role_and_label(Role::CheckBox, "Mix group").click();
+    h.run_steps(2);
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(3);
     let s = h.state().engine.session();
     assert_eq!(s.groups.len(), 2);
     let (a, b) = (&s.groups[0], &s.groups[1]);
-    assert_eq!(b.members.iter().map(|m| m.0).collect::<Vec<_>>(), pair);
+    assert_eq!(b.name, "Backing", "the name typed in the dialog");
+    assert_eq!(b.members.iter().map(|m| m.0).collect::<Vec<_>>(), vec![pair[0], id(&h, "T05")], "the tracks ticked in the dialog");
+    assert!(b.edit && !b.mix, "the links set in the dialog");
     assert_eq!(b.attributes, attributes, "the copy links the same controls");
     assert_ne!(a.letter, b.letter);
-    assert_ne!(a.name, b.name);
 }
 
 #[test]
@@ -224,6 +237,22 @@ fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
     h.run_steps(3);
     let hidden: Vec<String> = h.state().engine.session().tracks.iter().filter(|t| t.hidden).map(|t| t.name.clone()).collect();
     assert_eq!(hidden, ["T02", "T04"]);
+}
+
+#[test]
+fn shift_f10_puts_the_focus_on_the_menus_first_item() {
+    let mut h = harness(session(5));
+    h.get_by_role_and_label(Role::CheckBox, "Pair").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(3);
+    assert!(h.get_by_label("Select Tracks in Group").is_focused(), "the menu's first item has the focus");
+    // Enter chooses that item; it does not reach the row behind the menu and switch the group off.
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    assert!(s.groups[0].active, "the group is still on");
+    assert_eq!(s.edit.selected_tracks, s.groups[0].members, "Select Tracks in Group ran");
 }
 
 #[test]
