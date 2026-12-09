@@ -259,12 +259,13 @@ fn samples(t: Tick, rate: u32) -> i64 {
 
 fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
     let mut clip = outer;
-    let mut first = 0i64;
     let mut start = Tick::ZERO;
     let mut gain = 1.0;
     for _ in 0..=16 {
-        first = first.checked_add(samples(clip.start, rate)).ok_or_else(|| bad("source offset overflow"))?;
+        // The nested offsets add up exactly and are rounded to samples once: rounding each would
+        // put a clip whose offsets aren't whole samples (29.97 fps at 48 kHz) a sample out.
         start = Tick(start.0.checked_add(clip.start.0).ok_or_else(|| bad("source offset overflow"))?);
+        let first = samples(start, rate);
         if let Some(Gain::Constant(g)) = clip.gain {
             gain *= g;
         }
@@ -273,7 +274,8 @@ fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
         let nested = doc.nested.get(n).ok_or_else(|| bad("edit names a missing nested composition"))?;
         let [track] = nested.tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
         let [CItem::Clip(inner)] = track.items.as_slice() else { return Err(bad("nested sequence needs multiple edits or gaps")) };
-        if track.kind != CKind::Sound || first < 0 || first.checked_add(samples(outer.len, rate)).is_none_or(|end| end > samples(inner.len, rate)) {
+        let end = start.0.checked_add(outer.len.0).ok_or_else(|| bad("source offset overflow"))?;
+        if track.kind != CKind::Sound || first < 0 || samples(Tick(end), rate) > samples(inner.len, rate) {
             return Err(bad("edit outside nested sound slot"));
         }
         clip = inner;
