@@ -220,3 +220,46 @@ fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
         }
     }
 }
+
+/// A focused name plate shows a ring, inside the plate where the folder frames' lines can't cross it, that stands out
+/// 3:1 from the plate: on a track's plate and a folder's, in both themes, wide and narrow. Unfocused, it has none.
+#[test]
+fn a_focused_name_plate_shows_a_focus_ring() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    for theme in ["dark", "light"] {
+        h.state_mut().run("ui.theme", json!({"mode": theme})).unwrap();
+        for narrow in [false, true] {
+            set_narrow(&mut h, narrow);
+            for track in ["Keys", "Drums"] {
+                let what = format!("{theme} {} {track}", if narrow { "narrow" } else { "wide" });
+                let col = column(&h, track);
+                let ring = |h: &Harness<'_, SoundApp>, plate: Rect| {
+                    shapes(h).into_iter().find_map(|s| match s {
+                        Shape::Rect(r)
+                            if r.fill.a() == 0
+                                && r.stroke.width > 1.0
+                                && (r.rect.min - plate.min).length() < 0.6
+                                && (r.rect.max - plate.max).length() < 0.6 =>
+                        {
+                            Some(r)
+                        }
+                        _ => None,
+                    })
+                };
+                h.get_by_role_and_label(Role::Slider, &format!("{track} level")).focus();
+                h.run_steps(2);
+                let (_, fill, plate) = text_on(&h, track, col);
+                assert!(ring(&h, plate).is_none(), "{what}: an unfocused plate has a focus ring");
+                h.get_all_by_role_and_label(Role::Button, track)
+                    .find(|n| col.x_range().contains(n.rect().center().x))
+                    .expect("the name plate")
+                    .focus();
+                h.run_steps(2);
+                let r = ring(&h, plate).unwrap_or_else(|| panic!("{what}: no focus ring on the focused plate"));
+                let ratio = contrast(r.stroke.color, fill);
+                assert!(ratio >= 3.0, "{what}: the focus ring {:?} has {ratio:.2}:1 on the plate", r.stroke.color);
+            }
+        }
+    }
+}

@@ -61,11 +61,25 @@ fn toggle(h: &mut Harness<'_, SoundApp>, folder: &str, open: bool) {
     h.run_steps(3);
 }
 
-/// A strip's column, full height: its fader starts 4 pt in from the column's left edge.
+/// A strip's column, full height, read from the lines painted down its edges: the light line just inside its left
+/// edge and the border on its right, the nearest lines either side of its fader that run past the fader's ends.
+/// Strips nested deeper than the margin holds are wider than others, so the width isn't assumed.
 fn column(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
-    let x = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect().min.x - 4.0;
-    let w = if h.state().ui.narrow_mix { 64.0 } else { 98.0 };
-    Rect::from_min_max(egui::pos2(x, f32::NEG_INFINITY), egui::pos2(x + w, f32::INFINITY))
+    let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
+    let reach = fader.y_range().expand(20.0);
+    let edges: Vec<f32> = shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::LineSegment { points: [a, b], .. } if (a.x - b.x).abs() < 0.01 && a.y.min(b.y) < reach.min && a.y.max(b.y) > reach.max => {
+                Some(a.x)
+            }
+            _ => None,
+        })
+        .collect();
+    let left = edges.iter().copied().filter(|x| *x < fader.min.x).fold(f32::NEG_INFINITY, f32::max) - 0.5;
+    let right = edges.iter().copied().filter(|x| *x > fader.max.x).fold(f32::INFINITY, f32::min);
+    assert!(left.is_finite() && right.is_finite(), "no painted edges round {track}'s strip");
+    Rect::from_min_max(egui::pos2(left, f32::NEG_INFINITY), egui::pos2(right, f32::INFINITY))
 }
 
 /// The centre of a strip's fader, which sits inside that strip's column.
@@ -124,15 +138,17 @@ fn frame_round(h: &Harness<'_, SoundApp>, members: &[&str]) -> RectShape {
     found.into_iter().next().unwrap()
 }
 
-/// Rectangles of the strips' controls: every node narrower than a strip in the Mix, groups aside.
+/// Rectangles of the strips' controls: every node in the Mix no wider than a strip, groups aside. The name plate,
+/// the widest control, spans all but the strip's margins, so it is counted.
 fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
     let mix_left = h.get_all_by_role(Role::Slider).map(|n| n.rect().min.x).fold(f32::INFINITY, f32::min) - 4.0;
+    let strip_w = soundcraft_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
     h.root()
         .children_recursive()
         .filter(|n| n.accesskit_node().role() != Role::Group)
         .filter_map(|n| n.accesskit_node().bounding_box())
         .map(|b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-        .filter(|r| r.min.x >= mix_left && r.width() > 0.0 && r.height() > 0.0 && r.width() < 60.0 && r.height() < 300.0)
+        .filter(|r| r.min.x >= mix_left && r.width() > 0.0 && r.height() > 0.0 && r.width() <= strip_w + 0.5 && r.height() < 300.0)
         .collect()
 }
 
@@ -228,11 +244,13 @@ fn a_track_between_a_folders_members_splits_its_frame_into_two_frames() {
     }
 }
 
-/// Six folders nested in one another: the margin holds three outlines, and the three deeper folders get a bar each
-/// in their colour, on rows of their own, over their members and clear of every control. None is left out.
+/// Six folders nested in one another, and a track outside them all: every folder gets an outline in its colour round
+/// its members, strictly inside its parent's on all four sides and clear of every control. None is left out or
+/// drawn another way. The track outside the folders keeps a plain strip's width.
 #[test]
-fn every_level_of_deep_nesting_is_drawn_apart_and_none_is_dropped() {
+fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Solo"})).unwrap();
     app.run("track.new", json!({"name": "Leaf"})).unwrap();
     let names = ["F1", "F2", "F3", "F4", "F5", "F6"];
     let colours: Vec<[u8; 3]> = (0..6u8).map(|k| [20 + 40 * k, 200 - 30 * k, 90]).collect();
@@ -243,49 +261,30 @@ fn every_level_of_deep_nesting_is_drawn_apart_and_none_is_dropped() {
         inner = (*name).to_owned();
     }
     let mut h = harness(app, 900.0);
-    assert_eq!(strips(&h), ["F1", "F2", "F3", "F4", "F5", "F6", "Leaf"]);
+    assert_eq!(strips(&h), ["Solo", "F1", "F2", "F3", "F4", "F5", "F6", "Leaf"]);
     for narrow in [false, true] {
         set_narrow(&mut h, narrow);
         let what = if narrow { "narrow" } else { "wide" };
-        for (k, name) in names.iter().enumerate() {
-            let members: Vec<&str> = names[k + 1..].iter().copied().chain(["Leaf"]).collect();
-            let label = format!("{name} folder: {}", members.join(", "));
-            assert!(h.query_by_role_and_label(Role::Group, &label).is_some(), "{what}: {name}'s frame is missing");
-        }
-        // Three outlines, each strictly inside the one before.
-        let outlines: Vec<Rect> = (1..4).map(|k| frame_round(&h, &names[k..].iter().copied().chain(["Leaf"]).collect::<Vec<_>>()).rect).collect();
-        for pair in outlines.windows(2) {
-            let (o, i) = (pair[0], pair[1]);
-            assert!(i.min.x > o.min.x && i.min.y > o.min.y && i.max.x < o.max.x && i.max.y < o.max.y, "{what}: {i:?} not inside {o:?}");
-        }
-        // The three deeper folders' bars: filled in each folder's colour, each on its own row.
-        let strip_w = column(&h, "Leaf").width();
-        let bars: Vec<Rect> = colours[3..]
-            .iter()
-            .map(|c| {
-                let colour = Color32::from_rgb(c[0], c[1], c[2]);
-                let found: Vec<Rect> = shapes(&h)
-                    .into_iter()
-                    .filter_map(|s| match s {
-                        // A strip-wide fill in the colour is the folder strip's own colour bar, not a nesting bar.
-                        Shape::Rect(r) if r.fill == colour && r.rect.height() < 6.0 && (r.rect.width() - strip_w).abs() > 0.5 => Some(r.rect),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(found.len(), 1, "{what}: want one bar in {colour:?}, found {found:?}");
-                found[0]
+        let frames: Vec<RectShape> = (0..names.len())
+            .map(|k| {
+                let members: Vec<&str> = names[k + 1..].iter().copied().chain(["Leaf"]).collect();
+                let frame = frame_round(&h, &members);
+                let c = colours[k];
+                assert_eq!(frame.stroke.color, Color32::from_rgb(c[0], c[1], c[2]), "{what}: {}'s outline colour", names[k]);
+                frame
             })
             .collect();
-        for pair in bars.windows(2) {
-            assert!(pair[1].min.y >= pair[0].max.y, "{what}: bars {:?} and {:?} share a row", pair[0], pair[1]);
-            assert!(pair[1].min.x >= pair[0].min.x && pair[1].max.x <= pair[0].max.x, "{what}: a nested bar reaches past its parent's");
+        for pair in frames.windows(2) {
+            let (o, i) = (pair[0].rect, pair[1].rect);
+            let gap = (pair[0].stroke.width + pair[1].stroke.width) / 2.0;
+            for (side, inside) in
+                [("left", i.min.x - o.min.x), ("top", i.min.y - o.min.y), ("right", o.max.x - i.max.x), ("bottom", o.max.y - i.max.y)]
+            {
+                assert!(inside >= gap, "{what}: a nested outline's {side} line is {inside} pt in from its parent's, under {gap} pt");
+            }
         }
-        let innermost = outlines[2];
-        let controls = controls(&h);
-        for bar in &bars {
-            assert!(innermost.contains_rect(*bar), "{what}: the bar {bar:?} is outside the innermost outline");
-            assert!(controls.iter().all(|c| !c.intersects(*bar)), "{what}: the bar {bar:?} runs across a control");
-        }
+        let plain = soundcraft_ui_egui::mix_window::strip_width(narrow);
+        assert!((column(&h, "Solo").width() - plain).abs() < 0.5, "{what}: a strip outside the folders is {} pt wide", column(&h, "Solo").width());
         assert_frames_clear_controls(&h, what);
     }
 }
@@ -303,6 +302,7 @@ fn the_folder_button_opens_and_closes_its_folder_from_the_keyboard() {
     let folder_buttons = h.get_all_by_role(Role::Button).filter(|n| n.accesskit_node().label().unwrap_or_default().contains(" folder, ")).count();
     assert_eq!(folder_buttons, 2, "Rhythm and Drums have one; tracks don't");
 
+    assert!(mark_points_down(&h, &button(true)), "an open folder's button shows the open mark");
     h.get_by_role_and_label(Role::Button, &button(true)).focus();
     h.run_steps(2);
     h.key_press(Key::Enter);
@@ -312,12 +312,29 @@ fn the_folder_button_opens_and_closes_its_folder_from_the_keyboard() {
     let closed = h.get_by_role_and_label(Role::Button, &closed_name);
     assert_eq!(closed.accesskit_node().toggled(), Some(Toggled::False));
     assert!(closed.is_focused(), "focus stays on the button");
+    assert!(!mark_points_down(&h, &closed_name), "a closed folder's button shows the closed mark");
     assert!(!strips(&h).contains(&"Kick".to_owned()));
 
     h.key_press(Key::Space);
     h.run_steps(3);
     assert_eq!(h.get_by_role_and_label(Role::Button, &button(true)).accesskit_node().toggled(), Some(Toggled::True), "Space opened it again");
     assert!(strips(&h).contains(&"Kick".to_owned()));
+    assert!(mark_points_down(&h, &button(true)), "opened again, the button shows the open mark");
+}
+
+/// Whether the mark painted on the named folder button points down, wider than it is tall (open), rather than right,
+/// taller than it is wide (closed).
+fn mark_points_down(h: &Harness<'_, SoundApp>, name: &str) -> bool {
+    let b = h.get_by_role_and_label(Role::Button, name).rect();
+    let marks: Vec<Rect> = shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Path(p) if p.closed && p.points.iter().all(|q| b.contains(*q)) => Some(Rect::from_points(&p.points)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks.len(), 1, "want one mark on {name:?}, found {marks:?}");
+    marks[0].width() > marks[0].height()
 }
 
 /// Each strip's own name node says which folder it sits in, the nearest first, and a folder's strip says it is a
