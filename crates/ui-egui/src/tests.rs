@@ -1781,6 +1781,18 @@ fn a_late_echo_of_an_older_link_does_not_override_a_newer_edit() {
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
 }
 
+/// Snare's editor reports the newer linked value first and the older one late, out of order: the
+/// late report is still an echo and must not take the pair back to the older value.
+#[test]
+fn an_out_of_order_echo_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
 /// A plugin that rounds what it is given may echo the rounded value more than once.
 #[test]
 fn repeated_rounded_echoes_change_nothing() {

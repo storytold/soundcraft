@@ -1111,32 +1111,30 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
     let shown_key = egui::Id::unique("group_attribute_preset_shown");
     let name_key = egui::Id::unique("group_attribute_preset_name");
+    let list_key = egui::Id::unique("group_attribute_preset_list");
     // The preset last loaded or saved, named only while the boxes still match it.
     let shown: Option<String> =
         ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
     let mut chosen = None;
-    egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
+    // The folder is read when the list opens and kept while it stays open, not every frame.
+    let open = egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
         .selected_text(shown.clone().unwrap_or_else(|| crate::localization::text("None").to_owned()))
         .show_ui(ui, |ui| {
+            let names: Vec<String> = ui.ctx().memory(|m| m.data.get_temp(list_key)).unwrap_or_else(|| attribute_preset_names(&dir));
             for n in &names {
                 if ui.selectable_label(shown.as_deref() == Some(n.as_str()), n).clicked() {
                     chosen = Some(n.clone());
                 }
             }
-        });
+            ui.ctx().memory_mut(|m| m.data.insert_temp(list_key, names));
+        })
+        .inner
+        .is_some();
+    if !open {
+        ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
+    }
     if let Some(n) = chosen {
         match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json"))})) {
             Ok(v) => {
@@ -1160,20 +1158,47 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
             let clean = soundcraft_engine::io::sanitize_name(&name);
             let path = dir.join(format!("{clean}.json"));
             let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
-            let saved = attribute_preset_target(&dir, &path).and_then(|()| {
-                app.run("track.group_attributes_save_preset", json!({"path": path, "name": name.trim(), "attributes": on})).map(|_| ())
-            });
+            // Another name can make the same file name ("Vox/Lead", "Vox_Lead"): keep that preset.
+            let taken = path.exists()
+                && app
+                    .run("track.group_attributes_load_preset", json!({"path": path}))
+                    .map_or(true, |held| held["name"].as_str() != Some(name.trim()));
+            let saved = if taken {
+                Err(crate::localization::text("Another preset already uses this file name").to_owned())
+            } else {
+                attribute_preset_target(&dir, &path)
+                    .and_then(|()| {
+                        app.run("track.group_attributes_save_preset", json!({"path": path, "name": name.trim(), "attributes": on})).map(|_| ())
+                    })
+                    .map_err(|_| crate::localization::text("Could not save the preset").to_owned())
+            };
             app.ui.status = match saved {
                 Ok(()) => {
                     let now = flags.to_vec();
                     ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (clean.clone(), now)));
                     crate::localized_format!("Saved preset {clean}", clean = clean)
                 }
-                Err(_) => crate::localization::text("Could not save the preset").into(),
+                Err(why) => why,
             };
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(name_key, name));
+}
+
+/// The presets in `dir`, by file name, sorted.
+fn attribute_preset_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// Make sure a preset save writes inside the preset folder: the folder must be a real directory

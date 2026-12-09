@@ -529,6 +529,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Attribute preset" => "属性预置",
         "Group attributes" => "编组属性",
         "Save preset" => "保存预置",
+        "Another preset already uses this file name" => "另一个预置已使用此文件名",
         "Level" => "电平",
         "Light" => "浅色",
         "Linear" => "线性",

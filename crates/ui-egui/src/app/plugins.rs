@@ -127,6 +127,16 @@ impl SoundApp {
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
             let echo_key = (t, slot, param);
             if self.linked_echoes.is_echo(&echo_key, value) {
+                // A report the guard takes for an echo but that the session no longer holds is a
+                // late echo, or an edit back to a value just linked, which no report can tell
+                // apart. Show the editor the held value again, so the plugin never keeps one the
+                // session dropped.
+                let (_, _, param) = &echo_key;
+                if let Some(held) = insert_value(self.engine.session(), t, slot, param).filter(|h| *h != value)
+                    && let Some(p) = &self.player
+                {
+                    p.editor_set_param(t, slot, param, held);
+                }
                 continue;
             }
             let (_, _, param) = echo_key;
@@ -195,13 +205,11 @@ impl LinkEchoes {
         });
     }
 
-    /// Whether `value` is the echo of a pending link to `key`. The echoes linked before the one it
-    /// matches are dropped; that one stays, as a plugin may report it again.
-    fn is_echo(&mut self, key: &EchoKey, value: f32) -> bool {
-        let Some(q) = self.0.get_mut(key) else { return false };
-        let Some(i) = q.iter().position(|(v, _)| (v - value).abs() <= 1e-4 * (1.0 + v.abs())) else { return false };
-        q.drain(..i);
-        true
+    /// Whether `value` is the echo of a pending link to `key`. Matching drops nothing: a plugin
+    /// may report a value again, and may report an older link's value after a newer one's, so
+    /// each pending value stays until it expires or the session moves off the last one linked.
+    fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
+        self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| (v - value).abs() <= 1e-4 * (1.0 + v.abs())))
     }
 }
 

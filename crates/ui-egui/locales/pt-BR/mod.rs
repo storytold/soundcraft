@@ -807,6 +807,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Attribute preset" => "Preset de atributos",
         "Group attributes" => "Atributos do grupo",
         "Save preset" => "Salvar preset",
+        "Another preset already uses this file name" => "Outro preset já usa este nome de arquivo",
         "Let AI agents use this window" => "Permitir que agentes de IA usem esta janela",
         "These settings are saved as you change them; Cancel doesn't undo them." => {
             "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
