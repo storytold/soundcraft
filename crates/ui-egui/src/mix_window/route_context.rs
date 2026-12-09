@@ -22,10 +22,9 @@ struct PathActions {
     /// The bus (`true`) or output (`false`) the Rename… entry renames, by its current name.
     /// Hardware inputs have no name of their own to change.
     rename: Option<(bool, String)>,
-    /// Some track using the path is not shown: hidden, or inside a closed folder.
-    any_hidden: bool,
-    /// Some track not using the path is shown.
-    others_visible: bool,
+    /// Show, or Show only (`.1`), would change something: the menu enables each by the same
+    /// check its command makes.
+    show: (bool, bool),
     /// The number of tracks using the path.
     users: usize,
 }
@@ -33,7 +32,7 @@ struct PathActions {
 impl PathActions {
     fn of(app: &SoundApp, id: TrackId, input: bool) -> Self {
         let s = app.engine.session();
-        let none = Self { path: None, rename: None, any_hidden: false, others_visible: false, users: 0 };
+        let none = Self { path: None, rename: None, show: (false, false), users: 0 };
         let Some(track) = s.track(id) else { return none };
         // A MIDI or instrument track's input is a MIDI device and channel, not an audio path.
         if input && track.kind.is_midi() {
@@ -48,17 +47,19 @@ impl PathActions {
         };
         // One pass over the session: the menu is built every frame it stays open.
         let view = path_view(s, &path);
-        Self { path: Some(path), rename, any_hidden: view.any_hidden, others_visible: view.others_visible, users: view.users }
+        Self { path: Some(path), rename, show: (view.show, view.show_only), users: view.users }
     }
 }
 
 /// Attaches the path menu to an Input (`input`) or Output selector of track `id`. A secondary
 /// click opens it at the pointer; the context-menu key or Shift+F10 opens it from a focused
-/// selector, with focus on its first entry, and Escape or a choice gives focus back.
+/// selector, with focus on its first entry, and Escape or a choice gives focus back, as does
+/// closing the Rename dialog the menu opened.
 pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: TrackId, input: bool) {
     let ctx = resp.ctx.clone();
     let menu_id = resp.id.with("path-menu");
     let state_id = menu_id.with("opened");
+    let wait_id = menu_id.with("dialog");
     let was_open = Popup::is_id_open(&ctx, menu_id);
     let key =
         resp.has_focus() && !was_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10));
@@ -89,10 +90,15 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
         }
     } else if let Some(o) = opened {
         ctx.data_mut(|d| d.remove::<Opened>(state_id));
-        // A dialog the menu opened (Rename…) takes the focus instead.
-        if (o.keyboard || escaped) && app.dialogs.open.is_none() {
+        if app.dialogs.open.is_some() {
+            // Rename… opened its dialog, which takes the focus; the selector gets it back when
+            // the dialog closes. The mark lives outside the popup, which forgets its state.
+            ctx.data_mut(|d| d.insert_temp(wait_id, true));
+        } else if o.keyboard || escaped {
             resp.request_focus();
         }
+    } else if app.dialogs.open.is_none() && ctx.data_mut(|d| d.remove_temp::<bool>(wait_id)).is_some() {
+        resp.request_focus();
     }
 }
 
@@ -114,8 +120,8 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
     ui.separator();
     let entries = [
         ("Select tracks using this path", "track.select_using_path", used),
-        ("Show tracks using this path", "track.show_using_path", used && paths.any_hidden),
-        ("Show only tracks using this path", "track.show_only_using_path", used && (paths.any_hidden || paths.others_visible)),
+        ("Show tracks using this path", "track.show_using_path", used && paths.show.0),
+        ("Show only tracks using this path", "track.show_only_using_path", used && paths.show.1),
     ];
     let mut focus_next = focus_first && paths.rename.is_none();
     for (label, cmd, enabled) in entries {
@@ -263,6 +269,56 @@ mod tests {
         show.click();
         h.run_steps(3);
         assert!(h.query_by_role_and_label(Role::ComboBox, "Output for Kick").is_some(), "Show brings Kick back");
+    }
+
+    /// From the keyboard, Shift+F10 then Rename… opens the dialog; cancelling it, or confirming a
+    /// new name, gives focus back to the selector the menu was opened from.
+    #[test]
+    fn closing_the_rename_dialog_gives_focus_back_to_the_selector() {
+        let (mut h, _) = harness(MainWindow::Edit);
+        for (confirm, selector) in [(false, "Output for Vox"), (true, "Output for Vox")] {
+            h.get_by_role_and_label(Role::ComboBox, selector).focus();
+            h.run_steps(2);
+            h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+            h.run_steps(3);
+            assert!(h.get_by_role_and_label(Role::Button, "Rename…").is_focused());
+            h.key_press(Key::Enter);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open_name(), Some("rename_path"));
+            if confirm {
+                h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+                h.get_by_role_and_label(Role::TextInput, "Name").type_text("Monitor");
+                h.run_steps(2);
+                h.key_press(Key::Enter);
+            } else {
+                h.key_press(Key::Escape);
+            }
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), None, "confirm {confirm}: the dialog closed");
+            assert!(h.get_by_role_and_label(Role::ComboBox, selector).is_focused(), "confirm {confirm}: focus is back on the selector");
+        }
+        assert_eq!(h.state().engine.session().outputs[0].name, "Monitor", "the confirmed name was applied");
+    }
+
+    /// When the only tracks not using the path sit in a closed folder whose row is hidden, Show
+    /// only is still enabled, since it hides them (so they stay out of view when the folder
+    /// opens), as the command does.
+    #[test]
+    fn show_only_is_enabled_for_tracks_out_of_view_in_a_closed_hidden_folder() {
+        let (mut h, [_, _, _, vox]) = harness(MainWindow::Mix);
+        let app = h.state_mut();
+        let folder = app.run("track.new", json!({"name": "Kit", "kind": "folder"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("track.move_to_folder", json!({"tracks": [vox.0], "folder": folder})).unwrap();
+        app.run("track.folder_toggle", json!({"track": folder, "open": false})).unwrap();
+        app.run("track.hide", json!({"tracks": [folder], "hidden": true})).unwrap();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Kick").click_secondary();
+        h.run_steps(2);
+        let show_only = h.get_by_role_and_label(Role::Button, "Show only tracks using this path");
+        assert!(!show_only.accesskit_node().is_disabled(), "Show only is enabled");
+        show_only.click();
+        h.run_steps(3);
+        assert!(h.state().engine.session().track(vox).unwrap().hidden, "Vox is hidden, so opening Kit keeps it out of view");
     }
 
     /// A hardware input has no name of its own to change: Rename is disabled there, while the

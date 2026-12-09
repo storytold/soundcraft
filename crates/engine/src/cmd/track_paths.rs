@@ -152,75 +152,61 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": tracks}))
 }
 
-/// What `Session::track_shown` answers, read through `index` so each folder level is one lookup;
-/// `on_folder` sees every folder holding the track. The walk stops after 64 levels, as
-/// `track_shown` does, so a cyclic chain in a hostile file cannot loop.
-fn shown(index: &HashMap<TrackId, &Track>, t: &Track, mut on_folder: impl FnMut(&Track)) -> bool {
-    let mut open = true;
-    let mut folder = t.folder;
-    for _ in 0..64 {
-        let Some(parent) = folder.and_then(|id| index.get(&id)) else {
-            return !t.hidden && open;
-        };
-        on_folder(parent);
-        open &= parent.folder_open;
-        folder = parent.folder;
+/// Every folder holding one of `users`, at any level, read through an id index so each level is
+/// one lookup. The walk stops after 64 levels, as `Session::track_shown` does, so a cyclic chain
+/// in a hostile file cannot loop.
+fn folders_holding(s: &Session, users: &HashSet<TrackId>) -> HashSet<TrackId> {
+    let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+    let mut folders = HashSet::new();
+    for t in s.tracks.iter().filter(|t| users.contains(&t.id)) {
+        let mut folder = t.folder;
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| index.get(&id)) else { break };
+            folders.insert(parent.id);
+            folder = parent.folder;
+        }
     }
-    false
+    folders
 }
 
-fn index(s: &Session) -> HashMap<TrackId, &Track> {
-    s.tracks.iter().map(|t| (t.id, t)).collect()
+/// The `(hidden, folder_open)` Show (`only` false) or Show only (`only` true) leaves track `t`
+/// with: users shown, the folders holding them open; with `only`, every other track hidden, those
+/// folders included (an open folder shows its tracks even when its own row is hidden).
+fn show_target(t: &Track, users: &HashSet<TrackId>, folders: &HashSet<TrackId>, only: bool) -> (bool, bool) {
+    let hidden = !users.contains(&t.id) && (only || t.hidden);
+    (hidden, t.folder_open || folders.contains(&t.id))
 }
 
-/// What the path's menu needs to know, in one pass over the session.
+/// What the path's menu needs to know, worked out as the commands work it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PathView {
     /// The number of tracks using the path.
     pub users: usize,
-    /// Some track using the path is not shown: hidden, or inside a closed folder.
-    pub any_hidden: bool,
-    /// Some track not using the path is shown.
-    pub others_visible: bool,
+    /// Show would change something.
+    pub show: bool,
+    /// Show only would change something.
+    pub show_only: bool,
 }
 
-/// The tracks using `path` and how they and the other tracks are shown.
+/// The tracks using `path`, and whether Show and Show only would change anything: one pass over
+/// the session, as the menu is built every frame it stays open.
 pub fn path_view(s: &Session, path: &PathRef) -> PathView {
     let users: HashSet<TrackId> = tracks_using_path(s, path).into_iter().collect();
-    let index = index(s);
-    let mut view = PathView { users: users.len(), ..PathView::default() };
-    for t in &s.tracks {
-        let shown = shown(&index, t, |_| {});
-        if users.contains(&t.id) {
-            view.any_hidden |= !shown;
-        } else {
-            view.others_visible |= shown;
-        }
-    }
-    view
+    let folders = folders_holding(s, &users);
+    let changes = |only| s.tracks.iter().any(|t| show_target(t, &users, &folders, only) != (t.hidden, t.folder_open));
+    PathView { users: users.len(), show: changes(false), show_only: changes(true) }
 }
 
 /// Shows the tracks using the path, opening the folders that hold them; with `only`, also hides
-/// every other track, those folders included (a hidden folder that is open still shows its
-/// tracks). When every track already looks so, the document is left alone, so a repeated call
-/// adds no undo step and keeps the redo history.
+/// every other track (see `show_target`). When every track already looks so, the document is
+/// left alone, so a repeated call adds no undo step and keeps the redo history.
 fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let id = if only { "track.show_only_using_path" } else { "track.show_using_path" };
     let (_, tracks) = users(e, p, id)?;
     let s = e.session();
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
-    let index = index(s);
-    let mut folders = HashSet::new();
-    for t in tracks.iter().filter_map(|t| index.get(t)) {
-        shown(&index, t, |f| {
-            folders.insert(f.id);
-        });
-    }
-    let target = |t: &Track| {
-        let user = users.contains(&t.id);
-        let hidden = if user { false } else { only || t.hidden };
-        (hidden, t.folder_open || folders.contains(&t.id))
-    };
+    let folders = folders_holding(s, &users);
+    let target = |t: &Track| show_target(t, &users, &folders, only);
     let hidden: Vec<TrackId> = s.tracks.iter().filter(|t| only && target(t).0).map(|t| t.id).collect();
     let opened: Vec<TrackId> = s.tracks.iter().filter(|t| !t.folder_open && folders.contains(&t.id)).map(|t| t.id).collect();
     if s.tracks.iter().any(|t| target(t) != (t.hidden, t.folder_open)) {
