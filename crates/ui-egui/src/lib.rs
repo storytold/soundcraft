@@ -67,6 +67,7 @@ pub use panels::windows;
 mod app;
 mod capture;
 mod services;
+mod solo_mute;
 mod state;
 
 #[cfg(test)]
