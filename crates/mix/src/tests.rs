@@ -1306,42 +1306,83 @@ fn a_punch_on_a_track_with_no_input_is_silent() {
 }
 
 /// Clip effects built off the audio thread are put in place with their session, so the block
-/// that first plays the clip (inside a punch, where it is not heard, or not) makes nothing. A
-/// session with nothing new builds nothing; a module added later joins the ones the clip has; a
-/// clip that goes gives its effects back to be dropped elsewhere.
+/// that first plays the clip (inside a punch, where it is not heard, or not) makes nothing, and
+/// taking them fits in the room built with them. A session with nothing new builds nothing. A
+/// module added later joins the ones the clip has, which keep their state. A clip that goes gives
+/// back every module it had.
 #[test]
 fn clip_effects_built_elsewhere_are_taken_and_given_back() {
-    let mut s = Session::default();
-    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] })));
-    let cid = s.new_clip_id();
-    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "dc", SourceId(903), 0, 2048, 2048));
-    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
+    let (mut s, t, cid) = session_with_clip_effects();
     let mut shadow = ClipEffectsShadow::default();
     let mut eng = MixEngine::new(48_000.0, 512);
-    let fx = shadow.prepare(&s);
-    assert!(!fx.is_empty());
-    eng.adopt_clip_effects(&s, fx);
-    let modules = |eng: &MixEngine| eng.strips.get(&t).and_then(|st| st.clip_fx.get(&cid.0)).map(|fx| fx.modules_present());
-    assert_eq!(modules(&eng), Some((false, true)), "the clip's compressor is in place before it plays");
+    let mut fx = shadow.prepare(&s);
+    let (room, built) = (fx.spent.capacity(), fx.tracks.first().map(|t| t.map.capacity()));
+    eng.adopt_clip_effects(&s, &mut fx);
+    let strip = |eng: &MixEngine| {
+        eng.strips.get(&t).map(|st| (st.clip_fx.get(&cid.0).map(|fx| (fx.modules_present(), fx.comp_ptr())), st.clip_fx.capacity()))
+    };
+    let Some((Some(((false, true), comp)), cap)) = strip(&eng) else {
+        panic!("the clip's compressor is in place before it plays: {:?}", strip(&eng))
+    };
+    assert_eq!(Some(cap), built, "in the map built for it");
+    assert_eq!(fx.spent.capacity(), room);
     let buf = |eng: &MixEngine| eng.strips.get(&t).map(|st| st.clipbuf_ptrs()).unwrap_or_default();
     let before = buf(&eng);
     let mut out = vec![vec![0.0; 512]; 2];
     eng.render(&s, 2048, 512, &mut out);
     assert!(out[0].iter().any(|x| x.abs() > 0.05), "the clip plays");
     assert_eq!(buf(&eng), before, "into the buffer made with the strip");
-    assert_eq!(modules(&eng), Some((false, true)));
     assert!(shadow.prepare(&s).is_empty(), "the same session again builds nothing");
-    // An EQ added later joins the compressor the clip has.
+    // An EQ added later joins the compressor the clip has, which carries on as it was.
     s.edit.values.insert(format!("clip_fx.{}.eq.gain1", cid.0), 3.0);
-    eng.adopt_clip_effects(&s, shadow.prepare(&s));
-    assert_eq!(modules(&eng), Some((true, true)));
-    eng.take_retired();
-    // The clip goes: its effects leave the engine through the retired list.
+    let mut fx = shadow.prepare(&s);
+    let room = fx.spent.capacity();
+    eng.adopt_clip_effects(&s, &mut fx);
+    let after = strip(&eng).and_then(|x| x.0);
+    assert_eq!(after.map(|x| x.0), Some((true, true)));
+    assert_eq!(after.map(|x| x.1), Some(comp), "the compressor it had, with its state, stays");
+    assert_eq!(fx.spent_modules(), 1, "the compressor built again goes back");
+    assert_eq!(fx.spent.capacity(), room);
+    // The clip goes: both its modules go back.
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
-    eng.adopt_clip_effects(&s, shadow.prepare(&s));
+    let mut fx = shadow.prepare(&s);
+    let room = fx.spent.capacity();
+    eng.adopt_clip_effects(&s, &mut fx);
     assert!(!eng.has_clip_effects(t, cid.0));
-    assert!(!eng.take_retired().is_empty(), "the EQ and compressor are handed back, not dropped here");
+    assert_eq!(fx.spent_modules(), 2, "the EQ and the compressor go back, not dropped here");
+    assert_eq!(fx.spent.capacity(), room);
+    assert!(eng.take_retired().is_empty());
+}
+
+/// A track with clip effects deleted: its effects go back with the session that deleted it,
+/// before the engine drops its strip. An engine being replaced hands over its clip effects.
+#[test]
+fn clip_effects_of_a_deleted_track_or_a_replaced_engine_go_back() {
+    let (mut s, t, _) = session_with_clip_effects();
+    s.edit.values.insert(format!("clip_fx.{}.eq.gain1", s.track(t).unwrap().clips()[0].id.0), 3.0);
+    let mut shadow = ClipEffectsShadow::default();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.adopt_clip_effects(&s, &mut shadow.prepare(&s));
+    let mut other = MixEngine::new(48_000.0, 512);
+    other.adopt_clip_effects(&s, &mut ClipEffectsShadow::default().prepare(&s));
+    assert_eq!(other.drain_plugins().len(), 2, "the EQ and the compressor leave with the engine");
+    s.tracks.retain(|x| x.id != t);
+    let mut fx = shadow.prepare(&s);
+    eng.adopt_clip_effects(&s, &mut fx);
+    assert_eq!(fx.spent_modules(), 2, "given back with the session that deleted the track");
+    eng.ensure_synced(&s);
+    assert!(eng.take_retired().is_empty(), "nothing was left on the strip");
+}
+
+/// A mono track with one clip at 2048 whose clip effects have a compressor.
+fn session_with_clip_effects() -> (Session, TrackId, soundcraft_model::ClipId) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] })));
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "dc", SourceId(903), 0, 2048, 2048));
+    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
+    (s, t, cid)
 }
 
 /// A clip that spans the punch keeps its clip effects running under the input, so at the

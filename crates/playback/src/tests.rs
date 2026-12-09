@@ -817,9 +817,11 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
 }
 
 /// Clip effects added while playing reach the audio thread with their session, before the block
-/// that plays their clip, and those of a clip that goes leave through the garbage channel.
+/// that plays their clip. Those of a clip that loses them, and of a deleted track, go back to the
+/// UI thread with the session that removed them; an engine replaced for a new sample rate hands
+/// its own over to the garbage channel.
 #[test]
-fn clip_effects_arrive_with_their_session_and_leave_through_the_garbage() {
+fn clip_effects_arrive_with_their_session_and_go_back_with_it() {
     use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -838,17 +840,21 @@ fn clip_effects_arrive_with_their_session_and_leave_through_the_garbage() {
     let (gtx, grx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, gtx);
     let mut side = Side::new(48_000.0, channel().1);
+    side.return_old_sessions(&tx);
     let send = |side: &mut Side, s: &soundcraft_model::Session| {
         for c in session_cmds(side, Arc::new(s.clone())) {
             tx.send(c).unwrap();
         }
     };
+    // What came back to the UI thread since the last look, in modules.
+    let back = |side: &Side| side.spent_clip_fx.as_ref().map_or(0, |r| r.try_iter().map(|f| f.spent_modules()).sum::<usize>());
     send(&mut side, &s);
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * 1024];
     st.fill(&mut out, 2);
     assert!(!st.mix.has_clip_effects(t, id.0));
-    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", id.0), 5.0);
+    let comp = format!("clip_fx.{}.comp.lookahead", id.0);
+    s.edit.values.insert(comp.clone(), 5.0);
     send(&mut side, &s);
     st.fill(&mut out, 2);
     assert!(st.mix.has_clip_effects(t, id.0), "in place long before the clip plays");
@@ -856,7 +862,25 @@ fn clip_effects_arrive_with_their_session_and_leave_through_the_garbage() {
     send(&mut side, &s);
     st.fill(&mut out, 2);
     assert!(!st.mix.has_clip_effects(t, id.0));
-    assert!(grx.try_iter().flatten().count() > 0, "the compressor is dropped off the audio thread");
+    assert_eq!(back(&side), 1, "the compressor goes back to the UI thread");
+    // A deleted track's effects go back too.
+    s.edit.values.insert(comp, 5.0);
+    send(&mut side, &s);
+    st.fill(&mut out, 2);
+    let _ = back(&side);
+    let mut gone = s.clone();
+    gone.tracks.clear();
+    send(&mut side, &gone);
+    st.fill(&mut out, 2);
+    assert_eq!(back(&side), 1, "with the session that deleted the track");
+    // A new sample rate replaces the engine: its clip effects leave through the garbage channel.
+    send(&mut side, &s);
+    st.fill(&mut out, 2);
+    let _ = grx.try_iter().count();
+    s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Default::default())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(grx.try_iter().flatten().count(), 1, "the old engine's compressor is dropped off the audio thread");
 }
 
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.

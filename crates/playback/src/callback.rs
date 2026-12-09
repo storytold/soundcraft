@@ -211,6 +211,8 @@ pub(crate) struct AudioState {
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
+    /// Where adopted clip effects go back ([`Side::return_old_sessions`]).
+    spent_clip_fx: Option<SyncSender<soundcraft_mix::ClipEffects>>,
     /// Meters of blocks rendered while the UI held the shared snapshot (`try_lock` failed), so
     /// their peaks reach it with the next block instead of being lost.
     pub(crate) unsent: MeterSnapshot,
@@ -243,6 +245,7 @@ impl AudioState {
         AudioState {
             garbage,
             old_sessions: None,
+            spent_clip_fx: None,
             fold: fold_gains(&session),
             rx,
             shared,
@@ -353,13 +356,18 @@ impl AudioState {
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
-                    // Built on the UI thread for this session; what they replace leaves through the
-                    // garbage channel.
+                    // Built on the UI thread for this session. They go back there with what the
+                    // engine gave up, to be dropped (and freed) off this thread.
                     if !fx.is_empty() {
-                        self.mix.adopt_clip_effects(&self.session, fx);
+                        let mut fx = fx;
+                        self.mix.adopt_clip_effects(&self.session, &mut fx);
+                        if let Some(tx) = &self.spent_clip_fx {
+                            let _ = tx.try_send(fx);
+                        }
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
+                Cmd::SpentClipEffects(tx) => self.spent_clip_fx = Some(tx),
                 Cmd::Play { from, end, looped } => {
                     self.pos = from;
                     self.heard_from = from;
@@ -1158,6 +1166,7 @@ pub(crate) struct Side {
     pub(crate) refused: HashSet<(TrackId, usize)>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
+    pub(crate) spent_clip_fx: Option<Receiver<soundcraft_mix::ClipEffects>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
     /// The clip effects the audio thread holds, as last sent.
@@ -1174,6 +1183,7 @@ impl Side {
             refused: HashSet::new(),
             garbage,
             old_sessions: None,
+            spent_clip_fx: None,
             clip_fx: soundcraft_mix::ClipEffectsShadow::default(),
             tracks: HashSet::new(),
         }
@@ -1199,12 +1209,21 @@ impl Side {
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);
         }
+        if let Some(rx) = &self.spent_clip_fx {
+            rx.try_iter().for_each(drop);
+        }
     }
 
+    /// Has the audio thread send replaced sessions, and adopted clip effects with what the engine
+    /// gave up, back here to be dropped. Each is emptied before every send
+    /// ([`Side::collect_garbage`]), so the room for [`OLD_SESSIONS`] is never short.
     pub(crate) fn return_old_sessions(&mut self, tx: &Sender<Cmd>) {
         let (otx, orx) = sync_channel(OLD_SESSIONS);
         self.old_sessions = Some(orx);
         let _ = tx.send(Cmd::OldSessions(otx));
+        let (ctx, crx) = sync_channel(OLD_SESSIONS);
+        self.spent_clip_fx = Some(crx);
+        let _ = tx.send(Cmd::SpentClipEffects(ctx));
     }
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {

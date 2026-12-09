@@ -100,6 +100,11 @@ impl ClipFx {
     pub(crate) fn modules_present(&self) -> (bool, bool) {
         (self.eq.is_some(), self.comp.is_some())
     }
+    /// Where its compressor lives, to tell whether it is still the same one.
+    #[cfg(test)]
+    pub(crate) fn comp_ptr(&self) -> Option<*const u8> {
+        self.comp.as_deref().map(|c| (c as *const dyn Plugin).cast::<u8>())
+    }
     /// Hands the modules to `retired`, to be dropped elsewhere.
     fn retire(mut self, retired: &mut Vec<Box<dyn Plugin>>) {
         retired.extend(self.eq.take());
@@ -205,18 +210,38 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
     }
 }
 
-/// Clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]), and the clips whose
-/// effects went, for [`crate::MixEngine::adopt_clip_effects`].
+/// Clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]) for
+/// [`crate::MixEngine::adopt_clip_effects`], with room made beforehand for all the engine does
+/// with them. Once adopted it holds what the engine gave up (its old maps and the modules nobody
+/// uses), to be dropped where it was built: taking it allocates and frees nothing.
 #[derive(Default)]
 pub struct ClipEffects {
-    made: Vec<(TrackId, u64, ClipFx)>,
-    gone: Vec<(TrackId, u64)>,
+    pub(crate) tracks: Vec<TrackClipEffects>,
+    /// Room for every module the engine may give up; filled when adopted.
+    pub(crate) spent: Vec<Box<dyn Plugin>>,
+}
+
+/// One track whose clip effects changed.
+pub(crate) struct TrackClipEffects {
+    track: TrackId,
+    /// The track's new map, with room for every clip that keeps effects and holding those built
+    /// for it. Once adopted: the engine's old map, emptied.
+    pub(crate) map: HashMap<u64, ClipFx>,
+    /// The clips that keep effects, sorted.
+    keep: Vec<u64>,
+    /// Put in place.
+    done: bool,
 }
 
 impl ClipEffects {
-    /// Nothing to hand over.
+    /// Nothing to hand over or to give back.
     pub fn is_empty(&self) -> bool {
-        self.made.is_empty() && self.gone.is_empty()
+        self.tracks.is_empty() && self.spent.is_empty()
+    }
+
+    /// How many modules the engine gave up into it.
+    pub fn spent_modules(&self) -> usize {
+        self.spent.len()
     }
 }
 
@@ -229,9 +254,9 @@ pub struct ClipEffectsShadow {
 }
 
 impl ClipEffectsShadow {
-    /// The clip effects `s` needs that the engine lacks, built and prepared here, and the clips
-    /// whose effects it no longer needs. A session with nothing new gives nothing. A new sample
-    /// rate means a new engine: everything is built again.
+    /// For each track whose clip effects changed since the last call: the effects `s` needs that
+    /// the engine lacks, built and prepared here, and the clips that keep theirs. A session with
+    /// nothing new gives nothing. A new sample rate means a new engine: everything is built again.
     pub fn prepare(&mut self, s: &Session) -> ClipEffects {
         let sr = s.sample_rate.as_f64() as f32;
         if (sr - self.rate).abs() > 0.5 {
@@ -239,46 +264,90 @@ impl ClipEffectsShadow {
             self.rate = sr;
         }
         let main_ch = main_channels(s);
-        let mut want = HashMap::new();
-        let mut out = ClipEffects::default();
+        let mut want: HashMap<(TrackId, u64), (bool, bool, usize)> = HashMap::new();
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
             let ch = strip_channels(t, main_ch);
             for clip in t.clips().iter().filter(|c| c.is_audio()) {
-                let Some(params) = clip_fx_params(s, clip.id.0) else { continue };
-                let (eq, comp) = ClipFx::modules(params.clone());
-                let key = (t.id, clip.id.0);
-                if self.have.get(&key) != Some(&(eq, comp, ch)) {
-                    let mut fx = ClipFx::new(sr, ch);
-                    fx.configure(params);
-                    out.made.push((t.id, clip.id.0, fx));
+                if let Some(params) = clip_fx_params(s, clip.id.0) {
+                    let (eq, comp) = ClipFx::modules(params);
+                    want.insert((t.id, clip.id.0), (eq, comp, ch));
                 }
-                want.insert(key, (eq, comp, ch));
             }
         }
-        out.gone = self.have.keys().filter(|k| !want.contains_key(k)).copied().collect();
+        let changed: std::collections::BTreeSet<TrackId> = want
+            .iter()
+            .filter(|(k, v)| self.have.get(k) != Some(v))
+            .map(|(k, _)| k.0)
+            .chain(self.have.keys().filter(|k| !want.contains_key(k)).map(|k| k.0))
+            .collect();
+        let mut out = ClipEffects::default();
+        let mut room = 0;
+        for track in changed {
+            let mut keep: Vec<u64> = want.keys().filter(|k| k.0 == track).map(|k| k.1).collect();
+            keep.sort_unstable();
+            let mut map = HashMap::with_capacity(keep.len());
+            for &clip in &keep {
+                let key = (track, clip);
+                let Some(&(eq, comp, ch)) = want.get(&key) else { continue };
+                if self.have.get(&key) == Some(&(eq, comp, ch)) {
+                    continue;
+                }
+                if let Some(params) = clip_fx_params(s, clip) {
+                    let mut fx = ClipFx::new(sr, ch);
+                    fx.configure(params);
+                    map.insert(clip, fx);
+                }
+            }
+            // Each clip the engine had, and each built here, gives up at most its two modules.
+            room += 2 * (self.have.keys().filter(|k| k.0 == track).count() + map.len());
+            out.tracks.push(TrackClipEffects { track, map, keep, done: false });
+        }
+        out.spent = Vec::with_capacity(room);
         self.have = want;
         out
     }
 }
 
-/// Puts clip effects built off the audio thread in place ([`crate::MixEngine::adopt_clip_effects`]).
-pub(crate) fn adopt(strips: &mut HashMap<TrackId, Strip>, fx: ClipEffects, retired: &mut Vec<Box<dyn Plugin>>) {
-    let ClipEffects { made, gone } = fx;
-    for (t, clip) in gone {
-        if let Some(old) = strips.get_mut(&t).and_then(|st| st.clip_fx.remove(&clip)) {
-            old.retire(retired);
-        }
-    }
-    for (t, clip, new) in made {
-        let Some(st) = strips.get_mut(&t) else {
-            new.retire(retired);
+/// Puts the clip effects of the tracks that have a strip in place
+/// ([`crate::MixEngine::adopt_clip_effects`]). With `last`, those of a track that has none are
+/// given up. False when a track still waits for its strip. Allocates and frees nothing: the maps
+/// and the room for what is given up come built.
+pub(crate) fn adopt(strips: &mut HashMap<TrackId, Strip>, fx: &mut ClipEffects, last: bool) -> bool {
+    let ClipEffects { tracks, spent } = fx;
+    let mut placed = true;
+    for tf in tracks.iter_mut().filter(|tf| !tf.done) {
+        let Some(strip) = strips.get_mut(&tf.track) else {
+            if last {
+                for (_, made) in tf.map.drain() {
+                    made.retire(spent);
+                }
+                tf.done = true;
+            } else {
+                placed = false;
+            }
             continue;
         };
-        match st.clip_fx.get_mut(&clip) {
-            Some(have) => have.take_modules(new, retired),
-            None => {
-                st.clip_fx.insert(clip, new);
+        // The strip takes the new map; the old one comes back here, its effects moved across.
+        std::mem::swap(&mut strip.clip_fx, &mut tf.map);
+        for (clip, mut old) in tf.map.drain() {
+            if let Some(live) = strip.clip_fx.get_mut(&clip) {
+                // The engine's effects stay (with their state) and take the modules they lack.
+                std::mem::swap(live, &mut old);
+                live.take_modules(old, spent);
+            } else if tf.keep.binary_search(&clip).is_ok() {
+                strip.clip_fx.insert(clip, old);
+            } else {
+                old.retire(spent);
             }
         }
+        tf.done = true;
+    }
+    placed
+}
+
+/// Gives up every clip effect of `strip` into `out`.
+pub(crate) fn retire_all(strip: &mut Strip, out: &mut Vec<Box<dyn Plugin>>) {
+    for (_, fx) in strip.clip_fx.drain() {
+        fx.retire(out);
     }
 }

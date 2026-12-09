@@ -134,6 +134,9 @@ enum Cmd {
     Session(Arc<Session>, Vec<PreparedInstance>, ClipEffects),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
+    /// Where the audio thread returns clip effects once adopted, with what the engine gave up
+    /// in them, to be dropped on the UI thread.
+    SpentClipEffects(SyncSender<ClipEffects>),
     Input(Arc<record::InputRing>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends

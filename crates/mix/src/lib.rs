@@ -238,14 +238,15 @@ impl MixEngine {
         std::mem::take(&mut self.retired)
     }
 
-    /// Every instance this engine holds (strips, instruments, clip effects excluded) plus the
-    /// retired and waiting ones, leaving the engine empty: hand them to another thread to drop
-    /// before replacing the engine.
+    /// Every instance this engine holds (strips, instruments, clip effects) plus the retired and
+    /// waiting ones, leaving the engine empty: hand them to another thread to drop before
+    /// replacing the engine.
     pub fn drain_plugins(&mut self) -> Vec<Box<dyn Plugin>> {
         let mut out = std::mem::take(&mut self.retired);
         for st in self.strips.values_mut() {
             out.extend(st.plugins.iter_mut().filter_map(Option::take).map(|s| s.plugin));
             out.extend(st.instrument.take().map(|s| s.plugin));
+            clips::retire_all(st, &mut out);
         }
         out.extend(self.adopt.drain().map(|(_, p)| p.plugin));
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
@@ -349,6 +350,8 @@ impl MixEngine {
                     cx.retire(p);
                 }
                 cx.retire(st.instrument.take());
+                // Normally given up before, with the session that deleted the track.
+                clips::retire_all(&mut st, cx.retired);
             }
         }
         for t in &s.tracks {
@@ -426,13 +429,16 @@ impl MixEngine {
         }
     }
 
-    /// Takes clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]), after the
-    /// session they were built for: a clip's first block then makes none. Effects of clips that
-    /// went, and modules nobody needs, are retired ([`MixEngine::take_retired`]) to be dropped
-    /// elsewhere.
-    pub fn adopt_clip_effects(&mut self, s: &Session, fx: ClipEffects) {
-        self.ensure_synced(s);
-        clips::adopt(&mut self.strips, fx, &mut self.retired);
+    /// Takes clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]) for `s`, the
+    /// session in place: a clip's first block then makes none. What the engine gives up (its old
+    /// maps, the effects of clips that went, modules nobody needs) goes into `fx`, to be dropped
+    /// where it was built. Allocates and frees nothing, unless a track of `s` has no strip yet:
+    /// then the engine syncs to `s` first, as it would before its next block anyway.
+    pub fn adopt_clip_effects(&mut self, s: &Session, fx: &mut ClipEffects) {
+        if !clips::adopt(&mut self.strips, fx, false) {
+            self.ensure_synced(s);
+            clips::adopt(&mut self.strips, fx, true);
+        }
     }
 
     /// Whether the engine holds clip effects for `clip` of `track`.
