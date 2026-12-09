@@ -34,6 +34,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             }
         }
     }
+    // The left and right locators run through every track (#1969).
+    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+    for x in [x_of(s, tl, l), x_of(s, tl, r)] {
+        if x >= tl.min.x && x <= tl.max.x {
+            painter.line_segment([pos2(x, tl.min.y), pos2(x, tl.max.y)], Stroke::new(1.0, t.text));
+        }
+    }
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.

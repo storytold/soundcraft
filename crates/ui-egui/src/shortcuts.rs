@@ -302,10 +302,18 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(id, json!({}));
             true
         }
-        // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
+        // Down/Up put the left/right locator at the playhead, playing or stopped (#1969).
+        // Over the piano roll the arrows transpose its notes instead.
+        Key::ArrowUp | Key::ArrowDown if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
+            let id = if key == Key::ArrowDown { "edit.left_locator_at_playhead" } else { "edit.right_locator_at_playhead" };
+            let _ = app.run(id, json!({}));
+            true
+        }
+        // Left/Right centre the Edit window on the left/right locator (#1969).
         // Over the piano roll the arrows move its notes instead.
         Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
-            centre_on_selection(app, key == Key::ArrowRight)
+            centre_on_locator(app, key == Key::ArrowRight);
+            true
         }
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
@@ -506,19 +514,14 @@ fn tab_clip(app: &mut SoundApp, back: bool) {
     }
 }
 
-/// Scroll the Edit window so the edit selection's start (or `end`) is in its middle. Returns false, leaving
-/// the key unhandled, when there is only an insertion point.
-fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
+/// Scroll the Edit window so the left locator (or the `right` one) is in its middle.
+fn centre_on_locator(app: &mut SoundApp, right: bool) {
     let s = app.engine.session();
-    let sel = s.edit.selection;
-    if sel.start >= sel.end {
-        return false;
-    }
+    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
     let [x0, _, x1, _] = app.edit_layout.timeline;
     let half = f64::from((x1 - x0).max(0.0)) / 2.0 * s.edit.zoom.samples_per_px.max(0.01);
-    let at = if end { sel.end } else { sel.start };
+    let at = if right { r } else { l };
     let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
-    true
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
@@ -643,17 +646,22 @@ mod tests {
         assert!(crate::dialogs::takes_path("file.export_clips"));
     }
 
+    /// An Edit window 100 px wide at 10 samples/px, with L at 2000, R at 4000 and an edit selection between them.
     fn app_with_selection() -> crate::SoundApp {
         let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Edit;
         app.edit_layout.timeline = [0.0, 0.0, 100.0, 100.0];
         app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
+        for (at, id) in [(2000, "edit.left_locator_at_playhead"), (4000, "edit.right_locator_at_playhead")] {
+            app.run("edit.select", serde_json::json!({"start": at})).unwrap();
+            app.run(id, serde_json::json!({})).unwrap();
+        }
         app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
         app
     }
 
     #[test]
-    fn plain_arrows_centre_selection_but_modified_arrows_do_not() {
+    fn plain_arrows_centre_the_locators_but_modified_arrows_do_not() {
         for mac in [false, true] {
             for (key, expected) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
                 let mut app = app_with_selection();
@@ -669,14 +677,10 @@ mod tests {
     }
 
     #[test]
-    fn selection_arrows_do_not_scroll_the_mix_window_or_an_insertion_point() {
+    fn locator_arrows_do_not_scroll_the_mix_window() {
         for key in [Key::ArrowLeft, Key::ArrowRight] {
             let mut app = app_with_selection();
             app.ui.window = crate::MainWindow::Mix;
-            assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
-            assert_eq!(app.engine.session().edit.zoom.scroll, 0);
-            app.ui.window = crate::MainWindow::Edit;
-            app.run("edit.select", serde_json::json!({"start": 2000, "end": 2000})).unwrap();
             assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
             assert_eq!(app.engine.session().edit.zoom.scroll, 0);
         }
@@ -699,6 +703,44 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (the
+    /// insertion point) or playing (the play position), and the edit selection never moves.
+    #[test]
+    fn down_and_up_put_the_locators_at_the_playhead_without_touching_the_edit_selection() {
+        let mut app = app_with_selection();
+        let edit = app.engine.session().edit.selection;
+        app.run("edit.select", serde_json::json!({"start": 1000})).unwrap();
+        assert!(super::fixed_more(&mut app, Key::ArrowDown, Modifiers::NONE, true));
+        assert_eq!(soundcraft_engine::cmd::locators(&app.engine.session().edit), (1000, 4000), "stopped, L goes to the insertion point");
+        app.run("edit.select", serde_json::json!({"start": edit.start, "end": edit.end})).unwrap();
+
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 30_000;
+        assert!(super::fixed_more(&mut app, Key::ArrowUp, Modifiers::NONE, true));
+        app.engine.transport.playing = false;
+        assert_eq!(soundcraft_engine::cmd::locators(&app.engine.session().edit), (1000, 30_000), "playing, R goes to the play position");
+        assert_eq!(app.engine.session().edit.selection, edit, "the edit selection is not the locators");
+    }
+
+    /// #1969: Left/Right centre the view on L/R, whatever the edit selection (linked to the timeline)
+    /// is, and still do so while the locators are inverted (L after R).
+    #[test]
+    fn left_and_right_centre_on_the_locators() {
+        // The view is 100 px wide at 10 samples/px: centring on a point scrolls to 500 before it.
+        for (l, r) in [(20_000, 30_000), (30_000, 20_000)] {
+            let mut app = app_with_selection();
+            for (at, id) in [(l, "edit.left_locator_at_playhead"), (r, "edit.right_locator_at_playhead")] {
+                app.run("edit.select", serde_json::json!({"start": at})).unwrap();
+                app.run(id, serde_json::json!({})).unwrap();
+            }
+            app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
+            assert!(super::fixed_more(&mut app, Key::ArrowLeft, Modifiers::NONE, true));
+            assert_eq!(app.engine.session().edit.zoom.scroll, l - 500, "Left centres on L ({l}, {r})");
+            assert!(super::fixed_more(&mut app, Key::ArrowRight, Modifiers::NONE, true));
+            assert_eq!(app.engine.session().edit.zoom.scroll, r - 500, "Right centres on R ({l}, {r})");
         }
     }
 }
