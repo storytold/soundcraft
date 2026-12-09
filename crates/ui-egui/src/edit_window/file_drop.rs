@@ -1,0 +1,200 @@
+//! Audio files dragged in from outside the app (a file manager, a sound library): while they
+//! hover over the Edit window a ghost clip shows where the first one would land, and releasing
+//! them places them there. Over an audio track's lane that is on that track at the pointer;
+//! below the last track it is on new tracks at the pointer. Anywhere else the drop is left to the
+//! shell, which imports at the edit selection as before.
+
+use super::drag::drag_snap;
+use super::layout::{sample_at, x_of};
+use crate::SoundApp;
+use crate::theme::{Tokens, regular};
+use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
+use serde_json::json;
+use soundcraft_engine::io::DecodedImport;
+use soundcraft_model::{Track, TrackId, TrackKind};
+use soundcraft_time::Samples;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+
+/// The height of the ghost of a clip that would make a new track.
+const NEW_TRACK_GHOST_H: f32 = 56.0;
+/// The ghost's width while the file's length is not known yet.
+const UNKNOWN_LENGTH_W: f32 = 64.0;
+
+/// Where files dragged in from outside can land, and the file hovering now.
+#[derive(Default)]
+pub struct FileDrops {
+    /// This frame's timeline rect, when the Edit window is drawn.
+    tl: Option<Rect>,
+    /// This frame's audio lanes.
+    lanes: Vec<(Rect, TrackId)>,
+    /// The bottom of the lowest lane of any kind.
+    bottom: f32,
+    /// A file of this drop already went onto the lane under the pointer: the rest make tracks.
+    lane_used: bool,
+    hover: Option<Hover>,
+}
+
+/// The first hovering audio file, decoded in the background for its length. A drop that comes
+/// after the decode places that audio at once instead of reading the file again.
+struct Hover {
+    path: PathBuf,
+    rate: u32,
+    rx: Receiver<Option<DecodedImport>>,
+    decoded: Option<DecodedImport>,
+}
+
+/// Where a file released at the pointer goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Landing {
+    /// The audio track under the pointer and its lane; `None` below the last track (new tracks).
+    pub(crate) track: Option<(TrackId, Rect)>,
+    pub(crate) at: Samples,
+}
+
+impl FileDrops {
+    /// Forget last frame's lanes.
+    pub(crate) fn begin_frame(&mut self) {
+        self.tl = None;
+        self.lanes.clear();
+        self.bottom = f32::NEG_INFINITY;
+        self.lane_used = false;
+    }
+
+    /// The Edit window's timeline is drawn in `tl` this frame.
+    pub(super) fn timeline(&mut self, tl: Rect) {
+        self.tl = Some(tl);
+        self.bottom = self.bottom.max(tl.min.y);
+    }
+
+    /// `track`'s lane is drawn at `lane` this frame.
+    pub(super) fn lane(&mut self, track: &Track, lane: Rect) {
+        self.bottom = self.bottom.max(lane.max.y);
+        if track.kind == TrackKind::Audio {
+            self.lanes.push((lane, track.id));
+        }
+    }
+}
+
+#[cfg(test)]
+impl FileDrops {
+    /// The length of the hovering file, once it is known.
+    pub(crate) fn hover_frames(&self) -> Option<usize> {
+        self.hover.as_ref().and_then(|h| h.decoded.as_ref()).map(DecodedImport::frames)
+    }
+}
+
+/// Where a file released at `p` would land, if the Edit window takes it there. `flip` reverses
+/// grid snapping, as Command/Ctrl does for other drags.
+pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
+    let d = &app.file_drops;
+    let tl = d.tl.filter(|tl| tl.contains(p))?;
+    let s = app.engine.session();
+    let at = drag_snap(s, sample_at(s, tl, p.x).max(0), flip);
+    if let Some((lane, track)) = d.lanes.iter().rev().find(|(lane, _)| lane.contains(p)) {
+        return Some(Landing { track: Some((*track, *lane)), at });
+    }
+    (p.y >= d.bottom).then_some(Landing { track: None, at })
+}
+
+/// A file this app can place from its path: audio by its name, named in full.
+fn placeable(path: &Path) -> bool {
+    path.is_absolute() && crate::sampler_window::is_audio_name(path)
+}
+
+/// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when
+/// the Edit window does not take it there: the shell imports it as before.
+pub(crate) fn take(app: &mut SoundApp, path: &Path, pos: Option<Pos2>, flip: bool) -> bool {
+    if !placeable(path) {
+        return false;
+    }
+    let Some(land) = pos.and_then(|p| landing(app, p, flip)) else { return false };
+    let Ok(text) = crate::dialogs::unicode(path) else { return false };
+    let mut params = json!({"path": text, "at": land.at});
+    // Several files dropped on a lane: the first goes on that track, the others beside it.
+    if let Some((track, _)) = land.track.filter(|_| !app.file_drops.lane_used)
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("track".into(), json!(track.0));
+        o.insert("new_tracks".into(), json!(false));
+        app.file_drops.lane_used = true;
+    }
+    let rate = app.engine.session().sample_rate.hz();
+    let ready = match app.file_drops.hover.take() {
+        Some(mut h) if h.path == path && h.rate == rate => {
+            h.poll();
+            h.decoded
+        }
+        _ => None,
+    };
+    crate::import::place(app, params, ready);
+    true
+}
+
+impl Hover {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(path: &Path, rate: u32, ctx: &egui::Context) -> Option<Hover> {
+        let text = crate::dialogs::unicode(path).ok()?.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let work = move || {
+            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).ok());
+            ctx.request_repaint();
+        };
+        std::thread::Builder::new().name("audio-hover".into()).spawn(work).ok()?;
+        Some(Hover { path: path.to_path_buf(), rate, rx, decoded: None })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start(_: &Path, _: u32, _: &egui::Context) -> Option<Hover> {
+        None
+    }
+
+    fn poll(&mut self) {
+        if self.decoded.is_none()
+            && let Ok(d) = self.rx.try_recv()
+        {
+            self.decoded = d;
+        }
+    }
+}
+
+/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Call it
+/// once a frame, after the drops of the frame were routed.
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let (path, p, flip) = ctx
+        .input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p)), i.pointer.latest_pos(), i.modifiers.command));
+    let Some(path) = path else {
+        // Nothing hovers any more (dropped or taken away): a decode still running ends unheard.
+        app.file_drops.hover = None;
+        return;
+    };
+    let rate = app.engine.session().sample_rate.hz();
+    if app.file_drops.hover.as_ref().is_none_or(|h| h.path != path || h.rate != rate) {
+        app.file_drops.hover = Hover::start(&path, rate, ctx);
+    }
+    let frames = app.file_drops.hover.as_mut().and_then(|h| {
+        h.poll();
+        h.decoded.as_ref().map(DecodedImport::frames)
+    });
+    let Some(land) = p.and_then(|p| landing(app, p, flip)) else { return };
+    let Some(tl) = app.file_drops.tl else { return };
+    let s = app.engine.session();
+    let t = Tokens::current();
+    let row = match land.track {
+        Some((_, lane)) => lane,
+        None => Rect::from_min_max(pos2(tl.min.x, app.file_drops.bottom), pos2(tl.max.x, app.file_drops.bottom + NEW_TRACK_GHOST_H)),
+    };
+    let x0 = x_of(s, tl, land.at);
+    let x1 = frames.map_or(x0 + UNKNOWN_LENGTH_W, |n| x_of(s, tl, land.at + Samples::try_from(n).unwrap_or(Samples::MAX)));
+    let ghost = Rect::from_min_max(pos2(x0, row.min.y), pos2(x1.max(x0 + 2.0), row.max.y)).intersect(tl);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file_drop_ghost"))).with_clip_rect(tl);
+    if land.track.is_some() {
+        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    painter.rect_filled(ghost, 3.0, t.accent.gamma_multiply(0.35));
+    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    if let Some(name) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
+        painter.with_clip_rect(ghost).text(pos2(ghost.min.x + 4.0, ghost.min.y + 3.0), Align2::LEFT_TOP, name, regular(10.0), t.text);
+    }
+}

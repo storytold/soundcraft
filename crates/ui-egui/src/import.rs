@@ -77,6 +77,22 @@ pub fn start(app: &mut SoundApp, params: Value) {
     app.imports.queue.push_back(params);
 }
 
+/// Imports as [`start`] does; with `decoded` (the file of `params`, decoded already for this
+/// session's rate) it is placed now instead of being read again.
+pub(crate) fn place(app: &mut SoundApp, params: Value, decoded: Option<soundcraft_engine::io::DecodedImport>) {
+    let Some(decoded) = decoded else {
+        start(app, params);
+        return;
+    };
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    app.engine.offer_import(decoded);
+    if run_now(app, params) {
+        app.ui.status = crate::localized_format!("Imported {name}", name = name);
+    }
+    app.engine.drop_offered_imports();
+}
+
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]

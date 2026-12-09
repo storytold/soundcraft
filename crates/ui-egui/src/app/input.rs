@@ -131,9 +131,10 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the sampler track under the drop point; leave everything else for
-    /// the native/browser shell to open or import.
-    pub(super) fn route_dropped_files(&mut self) {
+    /// Load dropped audio into the sampler track under the drop point, place audio dropped on the
+    /// Edit window's tracks where it was released, and leave everything else for the
+    /// native/browser shell to open or import.
+    pub(super) fn route_dropped_files(&mut self, flip_snap: bool) {
         if self.pending_drops.is_empty() {
             return;
         }
@@ -143,7 +144,9 @@ impl SoundApp {
             // are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
             let Some(track) = self.drop_track(pos).filter(|_| claim) else {
-                self.host_drops.push(file);
+                if !crate::edit_window::file_drop::take(self, file.path(), pos, flip_snap) {
+                    self.host_drops.push(file);
+                }
                 continue;
             };
             claimed = true;

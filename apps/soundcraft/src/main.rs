@@ -16,6 +16,8 @@ mod build_channel;
 mod build_flavor;
 mod config;
 mod control_server;
+#[cfg(target_os = "macos")]
+mod drag_pointer;
 mod env;
 #[cfg(any(target_os = "windows", test))]
 mod graphics;
@@ -99,6 +101,8 @@ impl eframe::App for App {
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        drag_pointer::feed(ctx, raw);
         self.0.raw_input_hook(ctx, raw);
         self.0.before_input(ctx);
     }
