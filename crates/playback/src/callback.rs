@@ -172,7 +172,9 @@ pub(crate) struct AudioState {
     /// to. A short loop goes round several times in one callback.
     midi_wraps: u8,
     /// The furthest position written to the take in the round of the pass it is writing
-    /// (`Samples::MIN`: none). Where the pass stops is not before it (`TakeWriter::heard`).
+    /// (`Samples::MIN`: none). Where the pass stops is not before it (`TakeWriter::heard`). A
+    /// callback that runs late reads events that are older than it thinks by its lateness: they
+    /// are not written before it either (`TakeWriter::at`).
     midi_reach: Samples,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
@@ -932,7 +934,8 @@ struct Pass {
 struct TakeWriter<'a> {
     feed: &'a midi::MidiFeed,
     /// The furthest position written in the round of the take being written (`Samples::MIN`:
-    /// none yet).
+    /// none yet): an entry is never placed before it, so the take keeps the order things were
+    /// played in.
     reach: Samples,
     /// The playhead at the start of this callback.
     pos: Samples,
@@ -1006,10 +1009,16 @@ impl TakeWriter<'_> {
     /// without an output latency and for an entry less than a frame old. So the capture that
     /// ends a pass, which places its entries before the playhead, never puts one before an
     /// entry an earlier read of the same callback wrote.
+    ///
+    /// An age is counted up to when the callback runs, and the playhead is where it was when it
+    /// should have run: a callback that runs late finds every event older by its lateness, and
+    /// would place them all that much early, before what the callback ahead of it placed last.
+    /// An entry is never placed before the one written ahead of it, in the same round of the
+    /// pass, so the take keeps the order things were played in.
     fn at(&mut self, age: i64) -> Samples {
         let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         let Some(l) = self.looped else {
-            let at = at.max(self.floor);
+            let at = at.max(self.floor).max(self.reach);
             // A pass that is being ended stops at the playhead, and its range ends there: what
             // was played just before the Stop is the last thing inside it, not the first thing
             // outside.
@@ -1021,7 +1030,7 @@ impl TakeWriter<'_> {
         let len = l.len().max(1);
         let back = self.rounds_back(at, l);
         if self.wraps > back {
-            // The take goes on in a new round.
+            // A new round starts in the take: its positions start again from the loop start.
             self.reach = Samples::MIN;
         }
         self.wrapped(self.wraps - back);
@@ -1031,7 +1040,8 @@ impl TakeWriter<'_> {
         // stays there if the pass is stopped first): what is played now is the last thing of
         // this round, not the first of a round that may never start.
         let at = if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at };
-        self.reach = self.reach.max(at);
+        let at = at.max(self.reach).min(l.end.saturating_sub(1).max(l.start));
+        self.reach = at;
         at
     }
 

@@ -89,7 +89,9 @@ belongs to that round. Without a reported output latency, the position the engin
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
 WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
-this.
+this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
+place it up to its lateness early, but never before what was played ahead of it: the take keeps the
+order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
