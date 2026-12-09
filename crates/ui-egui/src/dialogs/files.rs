@@ -98,8 +98,11 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     let _ = app.run("transport.stop", json!({}));
     app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
-            // This path replaces the document without going through `SoundApp::run`.
+            // This path replaces the document without going through `SoundApp::run`. `document_replaced`
+            // has just cleared any older name; keep this file's name with the path it was opened at
+            // (`engine.path` is the future `.scraftz` save target in the browser).
             app.document_replaced();
+            app.opened = Some((name.clone(), app.engine.path.clone()));
             if missing.is_empty() {
                 crate::localized_format!("Opened {name}", name = name)
             } else {

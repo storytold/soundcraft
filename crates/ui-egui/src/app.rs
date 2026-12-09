@@ -35,6 +35,7 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            opened: None,
             engine,
             player,
             recorder: None,
@@ -147,6 +148,17 @@ impl SoundApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
+    }
+
+    /// The window title naming the open document and marking unsaved changes. The document is the
+    /// opened file's name once the session has a path; the session name is the unsaved fallback.
+    pub fn window_title(&self) -> String {
+        let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
+        // The browser's name only while the session still sits at the path it was opened at: Save
+        // As moves `engine.path`, and the title follows it.
+        let opened = self.opened.as_ref().filter(|(_, at)| at == &self.engine.path).map(|(name, _)| name.clone());
+        let name = opened.or_else(|| self.engine.path.as_deref().and_then(file_name)).unwrap_or_else(|| self.engine.session().name.clone());
+        format!("{name}{} — SoundCraft", if self.engine.is_dirty() { " •" } else { "" })
     }
 
     /// Lets agents into this window while the ArtCraft Launcher's switch names SoundCraft.
