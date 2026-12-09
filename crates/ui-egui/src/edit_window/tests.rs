@@ -2655,6 +2655,41 @@ fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
 }
 
 #[test]
+fn a_trim_drag_draws_no_gain_line_past_the_previewed_edge() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.edit.set_flag("view.clip.gain_line", true);
+        let c = s.tracks[0].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == a).unwrap();
+        // A breakpoint at 80 000 of 96 000, which the trim below cuts away.
+        c.gain_env = vec![(80_000, -6.0)];
+    }
+    h.step();
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from - vec2(120.0, 0.0));
+    let s = h.state().engine.session_arc();
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.end() < old_a.start + 80_000, "the breakpoint is past the previewed end");
+    let end = clip_x(&h, preview.end());
+    let gain = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    let r = row(&h, 0);
+    let mut drawn = 0;
+    for c in &h.output().shapes {
+        let ours = match &c.shape {
+            Shape::Circle(k) => k.fill == gain && r.contains(k.center),
+            Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(gain) && p.points.iter().any(|q| r.contains(*q)),
+            _ => false,
+        };
+        if ours {
+            drawn += 1;
+            assert!(c.clip_rect.max.x <= end + 1.0, "gain line shape may show past the previewed end at {end}: {:?}", c.clip_rect);
+        }
+    }
+    assert!(drawn > 0, "the gain line is drawn");
+}
+
+#[test]
 fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
     let (mut h, a, b) = trim_harness("shuffle", 96_000);
     let s = h.state().engine.session_arc();

@@ -371,6 +371,8 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if show_gain && body_r.height() > 12.0 {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
+        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
         for p in pts.iter().skip(1).take(clip.gain_env.len()) {
             painter.circle_filled(*p, 2.5, col);
         }
