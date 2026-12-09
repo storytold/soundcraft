@@ -118,7 +118,11 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(
         pos2(r.max.x - 10.0, r.center().y),
         Align2::RIGHT_CENTER,
-        if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo },
+        if app.ui.show_frame_time && app.frame_ms < 50.0 {
+            crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms)
+        } else {
+            undo
+        },
         regular(11.0),
         t.text_dim,
     );

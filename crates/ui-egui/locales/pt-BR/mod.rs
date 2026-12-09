@@ -1014,6 +1014,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Tracks: {}" => "Faixas: {}",
         "UI frame time: {:.1} ms" => "Tempo do quadro da interface: {:.1} ms",
+        "Show frame time in the status bar" => "Mostrar o tempo do quadro na barra de status",
         "Undo steps: {}" => "Etapas para desfazer: {}",
         "Value in {suffix}" => "Valor em {suffix}",
         "Version {}" => "Versão {}",

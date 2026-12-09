@@ -1400,6 +1400,7 @@ automation	trim	微调
 	Session media: {} files, {:.1} MB in memory (32-bit float)	会话媒体：{} 个文件，内存中 {:.1} MB（32 位浮点）
 	Tracks: {}	轨道：{}
 	UI frame time: {:.1} ms	界面帧时间：{:.1} ms
+	Show frame time in the status bar	在状态栏显示帧时间
 	Undo steps: {}	撤销步数：{}
 	Window configuration could not be restored: {error}	无法恢复窗口配置：{error}
 	{sr} Hz{note}	{sr} Hz{note}
