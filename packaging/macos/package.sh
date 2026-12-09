@@ -116,6 +116,9 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/soundcraft" "$APP/Contents/MacOS/SoundCraft"
+# The CLI too, beside the app: the ArtCraft Launcher finds `soundcraft-cli` next to the app's
+# executable and registers `soundcraft-cli mcp` for agents.
+cp "$WORK/bin/soundcraft-cli" "$APP/Contents/MacOS/soundcraft-cli"
 cp "$ROOT/assets/app-icon/soundcraft.icns" "$APP/Contents/Resources/SoundCraft.icns"
 # Required embedded-font notices are independent of optional font inputs.
 cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
@@ -130,7 +133,9 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 xattr -cr "$APP"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# Today the only nested code is the main executable; frameworks/helpers would be signed here too.
+# The bundled CLI is nested executable code; sign it before sealing the app bundle, with the same
+# entitlements as the standalone CLI (it hosts plugins too).
+sign --options runtime --entitlements "$HERE/entitlements.plist" --identifier ai.storyteller.soundcraft-cli "$APP/Contents/MacOS/soundcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/SoundCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
