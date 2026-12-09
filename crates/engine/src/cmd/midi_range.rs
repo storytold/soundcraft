@@ -93,6 +93,15 @@ pub(super) fn in_force(events: &[CtrlEvent]) -> Vec<CtrlEvent> {
 }
 
 /// The clip's length in its own ticks. Playback sends nothing at or after it.
+/// The tick a controller of the clip must come before to be played: the clip's end, moved by its
+/// track's MIDI real-time delay, which playback adds before it checks the end
+/// (`crates/mix/src/midi.rs`). A negative delay plays some controllers past the end.
+fn played_before(e: &Engine, id: ClipId) -> i64 {
+    let s = e.session();
+    let delay = s.find_clip(id).map_or(0, |(t, _)| super::track_more::rtp_of(s, t).delay_ticks);
+    clip_ticks(e, id).saturating_sub(delay)
+}
+
 pub(super) fn clip_ticks(e: &Engine, id: ClipId) -> i64 {
     let s = e.session();
     s.find_clip(id).map_or(0, |(_, c)| s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate))
@@ -141,12 +150,12 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     // What the range's controllers leave in force still holds after it, so it is kept at the far
     // edge: a pedal released in the range must not stay down. At the clip's end it would not be
     // played, so it goes on the last tick instead.
-    let length = clip_ticks(e, id);
+    let length = played_before(e, id);
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
-    // An event past the clip's end never played, so it must not land inside the clip: neither on
-    // the last tick nor, after a shift, at the range's start.
+    // An event past the clip's end (with the track's delay) never played, so it must not land
+    // inside the clip: neither on the last tick nor, after a shift, at the range's start.
     let inside: Vec<CtrlEvent> =
         seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold >= length || c.tick < length)).copied().collect();
     ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
@@ -324,5 +333,19 @@ mod tests {
         // Nothing past the clip's end ever played, so the value in force inside the clip stays 90.
         let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick < length).map(|c| c.value).collect();
         assert_eq!(played, [90]);
+    }
+
+    #[test]
+    fn a_release_the_tracks_negative_delay_plays_is_kept() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+        e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": -200})).unwrap();
+        seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length - 500, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+        // Past the clip's end, but played 200 ticks earlier: before it.
+        seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length + 100, channel: 0, kind: CtrlKind::Cc(64), value: 0 });
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length - 200, "end_ticks": length + 200, "shift": true})).unwrap();
+        let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick - 200 < length).map(|c| c.value).collect();
+        assert_eq!(played.last(), Some(&0), "the pedal is still released: {played:?}");
     }
 }
