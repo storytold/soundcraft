@@ -270,3 +270,44 @@ fn a_length_typed_before_the_counter_format_changes_is_read_in_its_own_format() 
     assert_eq!(roll(&h).0, SEC, "48000 samples, not 48000 bars");
     assert_eq!(field_text(&h, "Pre-roll"), "0| 2| 000");
 }
+
+#[test]
+fn pressing_a_flag_without_moving_it_keeps_the_length() {
+    let mut h = harness("min_secs");
+    let at = h.get_by_label("Pre-roll flag").rect().center() + vec2(3.0, 0.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    h.event(button(true));
+    h.run_steps(2);
+    h.event(button(false));
+    h.run_steps(2);
+    assert_eq!(roll(&h), (2 * SEC, 2 * SEC));
+}
+
+#[test]
+fn a_pre_roll_flag_dragged_past_zero_stops_at_zero() {
+    let mut h = harness("min_secs");
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, 0);
+    let at = h.get_by_label("Pre-roll flag").rect().center();
+    // The flag is at 2 s, 240 points from zero: 400 points to the left is past it.
+    drag(&mut h, at, at - vec2(400.0, 0.0), Modifiers::NONE);
+    assert_eq!(roll(&h), (4 * SEC, 2 * SEC), "the pre-roll reaches back to zero and no further");
+}
+
+#[test]
+fn both_flags_stay_draggable_when_they_meet() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("edit.select", json!({"start": 4 * SEC, "end": 4 * SEC + 1})).unwrap();
+    h.state_mut().run("options.pre_roll", json!({"length": 0})).unwrap();
+    h.state_mut().run("options.post_roll", json!({"length": 0})).unwrap();
+    h.run_steps(2);
+    let pre = h.get_by_label("Pre-roll flag").rect();
+    let post = h.get_by_label("Post-roll flag").rect();
+    // Each flag is grabbed by its pennant, on its own side of the pole; 60 points are 24000 samples.
+    let pole = pre.center().x.midpoint(post.center().x);
+    drag(&mut h, Pos2::new(pole - 4.0, pre.center().y), Pos2::new(pole - 60.0, pre.center().y), Modifiers::NONE);
+    assert_eq!(roll(&h), (24_000, 0));
+    drag(&mut h, Pos2::new(pole + 4.0, post.center().y), Pos2::new(pole + 60.0, post.center().y), Modifiers::NONE);
+    assert_eq!(roll(&h), (24_000, 24_000 - 1), "the post-roll counts from the selection end, one sample on");
+}

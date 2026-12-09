@@ -163,6 +163,9 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
     if !sel.is_empty() {
         flags.push(("options.post_roll", "Post-roll flag", sel.end.saturating_add(s.edit.post_roll), 1.0));
     }
+    // Close together (a short selection, zero lengths), the flags split the space between them, so
+    // each stays draggable by its own pennant.
+    let between = (flags.len() == 2).then(|| (x_of(s, tl, flags[0].2) + x_of(s, tl, flags[1].2)) / 2.0);
     let painter = ui.painter().with_clip_rect(row);
     for (command, label, at, outward) in flags {
         let x = x_of(s, tl, at);
@@ -172,7 +175,11 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
             continue;
         }
         painter.extend(roll_flag(x, row, outward, colour));
-        let hit = Rect::from_x_y_ranges(x - 5.0..=x + 5.0, row.y_range());
+        let (mut left, mut right) = (x - 5.0, x + 5.0);
+        if let Some(mid) = between {
+            if outward < 0.0 { right = right.min(mid) } else { left = left.max(mid) }
+        }
+        let hit = Rect::from_x_y_ranges(left..=right, row.y_range());
         let resp = ui.interact(hit, id, Sense::drag());
         // The node says whether Pre/Post-Roll is on, as the flag's colour shows it.
         resp.widget_info(|| {
@@ -187,8 +194,9 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         if (resp.dragged() || resp.drag_stopped())
             && let Some(p) = resp.interact_pointer_pos()
         {
+            // Playback never starts before zero, so a pre-roll flag dragged past it stops there.
             let to = snap(s, sample_at(s, tl, p.x));
-            let length = if outward < 0.0 { sel.start - to } else { to - sel.end }.max(0);
+            let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
             // An Alt-drag: Alt held now, or at the press that started the drag (kept for the rest
             // of it). A gesture injected through the control port carries its modifiers on its
             // button events only, so those count as well.
@@ -199,8 +207,25 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
                 ui.ctx().data_mut(|d| d.insert_temp(latched, alt_now));
             }
             let alt = alt_now || ui.ctx().memory(|m| m.data.get_temp::<bool>(latched)).unwrap_or(false);
+            // A press alone changes nothing: the length follows the pointer once it has moved.
+            let (press_x, moved) = (id.with("press_x"), id.with("moved"));
+            if resp.drag_started() {
+                ui.ctx().data_mut(|d| d.insert_temp(press_x, p.x));
+            }
+            let has_moved = ui.ctx().data_mut(|d| {
+                let now = d.get_temp::<bool>(moved).unwrap_or(false) || d.get_temp::<f32>(press_x).is_some_and(|x| x != p.x);
+                d.insert_temp(moved, now);
+                now
+            });
             if resp.drag_stopped() {
-                ui.ctx().data_mut(|d| d.remove::<bool>(latched));
+                ui.ctx().data_mut(|d| {
+                    d.remove::<bool>(latched);
+                    d.remove::<f32>(press_x);
+                    d.remove::<bool>(moved);
+                });
+            }
+            if !has_moved {
+                continue;
             }
             if alt {
                 for both in ["options.pre_roll", "options.post_roll"] {
