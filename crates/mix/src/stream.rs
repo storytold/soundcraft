@@ -701,27 +701,27 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
     if !is_stub(audio) {
         return false;
     }
-    let live = crate::on_audio_thread();
-    let streams = if live {
-        let Ok(streams) = STREAMS.try_read() else {
-            // The audio thread never waits for the lock: the span plays as silence, counted.
-            each(&mut |_, _| {
-                REGISTRY_MISSES.fetch_add(1, Ordering::Relaxed);
-                0.0
-            });
-            return true;
-        };
-        streams
-    } else {
-        STREAMS.read().unwrap_or_else(PoisonError::into_inner)
+    if !crate::on_audio_thread() {
+        // Keep only the stream alive while disk I/O runs. A waiting registry writer can otherwise
+        // prevent the audio callback from looking up even unrelated streams.
+        let Some(st) = streamed(audio) else { return false };
+        let mut reader = st.reader(false);
+        each(&mut |ch, x| reader.at(ch, x));
+        return true;
+    }
+    let Ok(streams) = STREAMS.try_read() else {
+        // The audio thread never waits for the lock: the span plays as silence, counted.
+        each(&mut |_, _| {
+            REGISTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+            0.0
+        });
+        return true;
     };
     let Some(st) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), audio) && w.strong_count() > 0).map(|(_, s)| s) else {
         return false;
     };
-    if live {
-        st.hint(u64::try_from(first).unwrap_or(0), true);
-    }
-    let mut r = st.reader(live);
+    st.hint(u64::try_from(first).unwrap_or(0), true);
+    let mut r = st.reader(true);
     each(&mut |ch, x| r.at(ch, x));
     true
 }
