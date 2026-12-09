@@ -140,7 +140,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
     // The help text stops short of the toolbar instead of running under its buttons.
     let help = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
-    ui.painter().with_clip_rect(help).text(
+    hint_text(
+        ui,
+        help,
         pos2(help.min.x, header.center().y),
         Align2::LEFT_CENTER,
         format!(
@@ -293,6 +295,23 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
         run_note_op(app, id, json!({"clips": [cid.0]}));
     }
     left
+}
+
+/// Paints the header's help text as [`egui::Painter::text`] does, within `bounds`. Text that
+/// doesn't fit ends in "…" instead of being cut mid-word, and hovering it shows the whole text.
+/// Screen readers get the whole text as a label.
+fn hint_text(ui: &Ui, bounds: Rect, pos: egui::Pos2, anchor: Align2, text: String, font: egui::FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width().max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let rect = anchor.anchor_size(pos, galley.size());
+    ui.painter().with_clip_rect(bounds).galley(rect.min, galley, color);
+    let r = ui.interact(rect.intersect(bounds), ui.scope_id().with("midi-editor-hint"), Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    if elided {
+        r.on_hover_text(text);
+    }
 }
 
 /// A toolbar button that scrolls itself into view when it takes the keyboard focus. Returns
