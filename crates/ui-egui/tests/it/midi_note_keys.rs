@@ -83,6 +83,19 @@ fn cut_removes_the_selected_notes_and_leaves_the_clip() {
     }
 }
 
+/// Undo removes the duplicates the selection named. A cut after it must take nothing, not the
+/// notes that moved into the duplicates' indices.
+#[test]
+fn a_cut_after_undoing_a_duplicate_takes_no_other_note() {
+    let mut h = harness();
+    let (before, _) = clip(&h);
+    press(&mut h, Key::D, Modifiers::COMMAND);
+    press(&mut h, Key::Z, Modifiers::COMMAND);
+    assert_eq!(notes(&clip(&h).0), notes(&before), "the duplicate is undone");
+    press(&mut h, Key::X, Modifiers::COMMAND);
+    assert_eq!(notes(&clip(&h).0), notes(&before), "the cut took notes the selection never showed");
+}
+
 #[test]
 fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
     let mut h = harness();
