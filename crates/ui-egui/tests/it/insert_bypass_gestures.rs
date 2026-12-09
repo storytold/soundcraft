@@ -16,6 +16,10 @@ const CMD_ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers
 /// Tracks "One" and "Two" with a plugin in each listed slot; `bypassed` lists One's slots that
 /// start bypassed.
 fn harness(one: &[usize], two: &[usize], bypassed: &[usize]) -> Harness<'static, SoundApp> {
+    harness_sized(one, two, bypassed, vec2(1400.0, 1000.0))
+}
+
+fn harness_sized(one: &[usize], two: &[usize], bypassed: &[usize], size: egui::Vec2) -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     for (name, slots) in [("One", one), ("Two", two)] {
         engine.execute("track.new", &json!({"name": name})).unwrap();
@@ -30,7 +34,7 @@ fn harness(one: &[usize], two: &[usize], bypassed: &[usize]) -> Harness<'static,
     app.ui.window = MainWindow::Mix;
     let mut h =
         // Steps at a frame rate, not kittest's quarter second: the live region holds an announcement that long.
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_step_dt(1.0 / 60.0).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_step_dt(1.0 / 60.0).with_size(size).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -310,4 +314,72 @@ fn a_mouse_bypass_reports_in_the_interface_language() {
     release(&mut h, a, CMD);
     h.run_steps(2);
     assert_eq!(h.state().ui.status, "插入旁通：1 个已旁通，0 个已启用", "a mouse bypass reports in the chosen language");
+}
+
+#[test]
+fn a_press_that_loses_its_release_is_no_click_and_leaves_clicks_alone() {
+    let mut h = harness(&[0, 1], &[], &[]);
+    let a = at(&h, "Insert A for One");
+    press(&mut h, a, CMD_SHIFT);
+    h.run_steps(1);
+    // What the control channel does when it cancels a synthetic press: the button is up, unseen.
+    h.ctx.input_mut(|i| i.pointer = Default::default());
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[..2], [Some(false), Some(false)], "a press with no release is no click");
+    click(&mut h, "Insert B for One", Modifiers::NONE);
+    assert!(!h.state().ui.plugin_windows.is_empty(), "a plain click opens the plugin again");
+}
+
+#[test]
+fn scope_gestures_may_start_on_an_empty_slot() {
+    let mut h = harness(&[1], &[0], &[]);
+    click(&mut h, "Insert A for One", CMD_SHIFT);
+    assert_eq!(states(&h, 0)[..2], [None, Some(true)], "the used slot below the empty one flipped");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "the insert menu stays shut");
+    click(&mut h, "Insert A for One", CMD_ALT);
+    assert_eq!(states(&h, 1)[0], Some(true), "slot A on the other track flipped");
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+
+    h.get_by_label("Insert A for One").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(CMD_SHIFT, Key::Enter);
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[1], Some(false), "Enter with the same keys does the same");
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+}
+
+#[test]
+fn slots_scrolled_out_of_view_during_a_drag_are_not_reached() {
+    let mut h = harness_sized(&[0, 1, 2], &[], &[], vec2(1400.0, 300.0));
+    let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
+    press(&mut h, a, CMD);
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[0], Some(true), "the press bypassed A");
+    // Cmd with the wheel zooms; the gesture keeps the keys of its press.
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..20 {
+        queue(
+            &mut h,
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -3.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        );
+        h.run_steps(1);
+    }
+    h.run_steps(10);
+    assert!(
+        h.query_by_label("Insert C for One").is_none_or(|n| n.rect().bottom() < a.y),
+        "the slots scrolled up past where the drag started: C is at {:?}",
+        h.query_by_label("Insert C for One").map(|n| n.rect())
+    );
+    queue(&mut h, Event::PointerMoved(c));
+    h.run_steps(1);
+    release(&mut h, c, Modifiers::NONE);
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[1..3], [Some(false), Some(false)], "B and C were out of view when the pointer passed their old places");
 }

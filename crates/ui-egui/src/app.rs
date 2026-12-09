@@ -240,7 +240,11 @@ impl SoundApp {
                 self.gesture = None;
             }
             // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
+            if !self.wants_keyboard
+                && self.touched.is_empty()
+                && self.touched_sends.is_empty()
+                && !crate::mix_window::gesture_holds_merge(&self.engine)
+            {
                 self.engine.end_merge();
             }
         }
