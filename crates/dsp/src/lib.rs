@@ -294,6 +294,11 @@ pub trait PluginEditor: Send {
     /// Tells the editor that a parameter changed elsewhere (generic editor, automation), so the
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
+    /// Whether [`Self::set_param`] reaches what the editor shows. An editor that only shows the
+    /// processing instance's values (CLAP) can't be told a value from here.
+    fn shows_host_values(&self) -> bool {
+        false
+    }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it
     /// yourself".

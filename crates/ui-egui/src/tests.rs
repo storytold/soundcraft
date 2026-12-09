@@ -1756,6 +1756,8 @@ fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
         app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
     }
     app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    // Editors that show the values they are given, as VST3 editors do.
+    app.editor_corrections = Some(Vec::new());
     (app, kick, snare)
 }
 
@@ -1791,6 +1793,22 @@ fn an_out_of_order_echo_does_not_override_a_newer_edit() {
     gain_report(&mut app, snare, -6.0);
     gain_report(&mut app, snare, -3.0);
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    // Snare's editor is shown the value the session kept, not left at the late one.
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -6.0)][..]));
+}
+
+/// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
+/// would drop as an old echo is taken as the edit instead: the plugin and the session agree.
+#[test]
+fn an_editor_that_cannot_be_corrected_keeps_plugin_and_session_in_step() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    app.editor_corrections = None;
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(linked_gain(&app, snare), -3.0, "the session holds what Snare's plugin reports");
+    assert_eq!(linked_gain(&app, kick), -3.0, "and links it as an edit");
 }
 
 /// A plugin that rounds what it is given may echo the rounded value more than once.

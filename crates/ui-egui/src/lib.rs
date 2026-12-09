@@ -587,6 +587,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for an editor that shows host values: the corrections it was given.
+    #[cfg(test)]
+    editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,

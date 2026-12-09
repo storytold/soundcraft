@@ -541,11 +541,13 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
-    /// Shows a parameter change made elsewhere in the plugin's open editor.
-    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.set_param(id, value);
-        }
+    /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
+    /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
+    pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
+        let mut side = self.side();
+        let Some(e) = side.editors.get_mut(&(track, slot)) else { return false };
+        e.set_param(id, value);
+        e.shows_host_values()
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it

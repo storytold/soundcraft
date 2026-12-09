@@ -130,14 +130,14 @@ impl SoundApp {
                 // A report the guard takes for an echo but that the session no longer holds is a
                 // late echo, or an edit back to a value just linked, which no report can tell
                 // apart. Show the editor the held value again, so the plugin never keeps one the
-                // session dropped.
+                // session dropped. An editor that can't be shown a value (CLAP) keeps what it
+                // reported, so take that as the edit: plugin and session must agree.
                 let (_, _, param) = &echo_key;
-                if let Some(held) = insert_value(self.engine.session(), t, slot, param).filter(|h| *h != value)
-                    && let Some(p) = &self.player
-                {
-                    p.editor_set_param(t, slot, param, held);
+                match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
+                    None => continue,
+                    Some(held) if self.correct_editor(t, slot, param, held) => continue,
+                    Some(_) => {}
                 }
-                continue;
             }
             let (_, _, param) = echo_key;
             // A report of exactly the value the session holds changes nothing; linking it would
@@ -159,6 +159,23 @@ impl SoundApp {
         }
         self.store_plugin_states(states);
     }
+}
+
+impl SoundApp {
+    /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
+    fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
+        #[cfg(test)]
+        if let Some(log) = self.editor_corrections.as_mut() {
+            log.push((t, slot, param.to_string(), held));
+            return true;
+        }
+        self.player.as_ref().is_some_and(|p| p.editor_set_param(t, slot, param, held))
+    }
+}
+
+/// Whether a plugin's report of `b` is the value `a`, give or take its own rounding.
+fn same_value(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * (1.0 + a.abs())
 }
 
 /// The value of `param` in insert `slot` of track `t`, as the session holds it.
@@ -209,7 +226,7 @@ impl LinkEchoes {
     /// may report a value again, and may report an older link's value after a newer one's, so
     /// each pending value stays until it expires or the session moves off the last one linked.
     fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
-        self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| (v - value).abs() <= 1e-4 * (1.0 + v.abs())))
+        self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| same_value(*v, value)))
     }
 }
 

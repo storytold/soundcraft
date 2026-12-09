@@ -541,6 +541,10 @@ impl PluginEditor for Vst3Editor {
         out
     }
 
+    fn shows_host_values(&self) -> bool {
+        true
+    }
+
     fn set_param(&mut self, id: &str, value: f32) {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
