@@ -1249,12 +1249,44 @@ fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     assert!((out[0][100] - 0.25 * pan).abs() < 1e-3, "{}", out[0][100]);
 }
 
-/// The punch edges need not fall on a block boundary: the input starts and stops at its samples.
+/// The punch edges need not fall on a block boundary: the input starts and stops at its samples,
+/// and each sample of the punch is the input's sample at the same time.
 #[test]
 fn a_punch_switches_to_the_input_at_its_samples() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     s.edit.click = false;
     s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.recording = true;
+    let punch = Range::new(700, 1300);
+    eng.punch = Some(punch);
+    // A ramp: no two input samples of a block are alike, and none is the clip's level.
+    let input_at = |at: i64| 0.1 + at as f32 / 8192.0;
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut pan = 0.0;
+    for b in 0..4i64 {
+        eng.input = vec![(0..512).map(|i| input_at(b * 512 + i)).collect()];
+        eng.render(&s, b * 512, 512, &mut out);
+        if b == 0 {
+            // The track's gain into the left side, from the clip before the punch.
+            pan = out[0][0] / 0.5;
+        }
+        for (i, x) in out[0].iter().enumerate() {
+            let at = b * 512 + i as i64;
+            let want = if punch.contains(at) { input_at(at) } else { 0.5 };
+            assert!((x - want * pan).abs() < 1e-5, "sample {at}: {x}, want {}", want * pan);
+        }
+    }
+}
+
+/// An armed track with no input route is silent inside the punch, though the device has input
+/// and the track has a clip there, and plays its clip around it.
+#[test]
+fn a_punch_on_a_track_with_no_input_is_silent() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.input = Route::None;
     s.track_mut(t).unwrap().mixer.record_arm = true;
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.input = vec![vec![0.25; 512]];
@@ -1267,10 +1299,34 @@ fn a_punch_switches_to_the_input_at_its_samples() {
         eng.render(&s, b * 512, 512, &mut out);
         for (i, x) in out[0].iter().enumerate() {
             let at = b * 512 + i as i64;
-            let want = if punch.contains(at) { 0.25 } else { 0.5 };
-            assert!((x - want * pan).abs() < 1e-3, "sample {at}: {x}");
+            let want = if punch.contains(at) { 0.0 } else { 0.5 * pan };
+            assert!((x - want).abs() < 1e-3, "sample {at}: {x}, want {want}");
         }
     }
+}
+
+/// A clip's effects and their buffer exist once the session is prepared, before the block that
+/// first plays the clip: that block (inside a punch, where the clip is not heard, or not) does not
+/// create them on the audio thread.
+#[test]
+fn clip_effects_are_made_when_the_session_is_prepared() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] })));
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "dc", SourceId(903), 0, 2048, 2048));
+    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.prepare_clip_effects(&s);
+    let fx = |eng: &MixEngine| eng.strips.get(&t).and_then(|st| st.clip_fx.get(&cid.0)).map(|fx| fx.has_smoothed_modules());
+    assert_eq!(fx(&eng), Some(true), "the clip's compressor is made before it plays");
+    let buf = |eng: &MixEngine| eng.strips.get(&t).map(|st| st.clipbuf_ptrs()).unwrap_or_default();
+    let before = buf(&eng);
+    assert!(!before.is_empty(), "and the buffer it renders into");
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 2048, 512, &mut out);
+    assert!(out[0].iter().any(|x| x.abs() > 0.05), "the clip plays");
+    assert_eq!(buf(&eng), before, "through the buffer made beforehand");
 }
 
 /// A clip that spans the punch keeps its clip effects running under the input, so at the

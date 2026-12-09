@@ -240,7 +240,7 @@ impl AudioState {
     ) -> Self {
         let sr = session.sample_rate.as_f64() as f32;
         let nch = main_channels(&session);
-        AudioState {
+        let mut st = AudioState {
             garbage,
             old_sessions: None,
             fold: fold_gains(&session),
@@ -279,7 +279,10 @@ impl AudioState {
             before_capture: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
-        }
+        };
+        // Built before the stream starts: the first session's clip effects are made here.
+        st.mix.prepare_clip_effects(&st.session);
+        st
     }
 
     fn drain(&mut self) {
@@ -392,8 +395,9 @@ impl AudioState {
         }
         if changed {
             // Place adopted instances now (not only once playback starts), so editors see them;
-            // `sync` creates no third-party plugins here.
-            self.mix.ensure_synced(&self.session);
+            // `sync` creates no third-party plugins here. Clip effects are made here too, at a
+            // document edit, not in the block that first plays their clip.
+            self.mix.prepare_clip_effects(&self.session);
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);

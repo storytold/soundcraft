@@ -292,25 +292,45 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 }
 
 /// [`monitor_input`] for frames `from..to` of the block only: they hear the input (or, with no
-/// input, nothing) in place of what the strip held there.
+/// input, nothing) in place of what the strip held there. Each frame of the span is written once.
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
-    for c in strip.buf.iter_mut() {
-        c.iter_mut().take(to).skip(from).for_each(|x| *x = 0.0);
-    }
     let first = match &t.mixer.input {
-        Route::None => return,
+        Route::None => None,
         Route::Hardware(h) => {
-            h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
+            Some(h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1)))
         }
-        _ => 0,
+        _ => Some(0),
     };
     let n_in = live.input.len().max(1);
     for (k, dst) in strip.buf.iter_mut().enumerate() {
-        if let Some(src) = live.input.get((first + k) % n_in) {
-            for (d, x) in dst.iter_mut().zip(src.iter()).take(to).skip(from) {
-                *d = *x;
-            }
+        let src = first.and_then(|f| live.input.get((f + k) % n_in)).map_or(&[][..], Vec::as_slice);
+        for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
+            *d = src.get(i).copied().unwrap_or(0.0);
         }
+    }
+}
+
+#[cfg(test)]
+impl Strip {
+    /// Where the clip-effect buffer's channels live, to tell whether a block reallocated them.
+    pub(crate) fn clipbuf_ptrs(&self) -> Vec<*const f32> {
+        self.clipbuf.iter().map(|c| c.as_ptr()).collect()
+    }
+}
+
+/// Creates the clip effects of the track's audio clips, and the buffer they render into, before
+/// the block that first plays them, so that block does not. Allocates.
+pub(crate) fn prepare_clip_effects(s: &Session, t: &Track, strip: &mut Strip, max_block: usize) {
+    let nch = strip.buf.len();
+    for clip in t.clips() {
+        if !clip.is_audio() {
+            continue;
+        }
+        let Some(params) = clip_fx_params(s, clip.id.0) else { continue };
+        if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < max_block {
+            strip.clipbuf = vec![vec![0.0; max_block.max(strip.scratch.len())]; nch];
+        }
+        strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch)).configure(params);
     }
 }
 

@@ -420,6 +420,18 @@ impl MixEngine {
         }
     }
 
+    /// [`MixEngine::ensure_synced`], then creates the clip effects the session's audio clips use,
+    /// so the first block that plays such a clip (in a punch, say, where nothing is heard of it)
+    /// does not allocate them. Allocates: a realtime host calls it when a session arrives.
+    pub fn prepare_clip_effects(&mut self, s: &Session) {
+        self.ensure_synced(s);
+        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                strip::prepare_clip_effects(s, t, strip, self.max_block);
+            }
+        }
+    }
+
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
         ArmedInput::of_block(self.recording, self.punch, pos, frames)
