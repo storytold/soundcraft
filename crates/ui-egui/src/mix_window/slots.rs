@@ -1,5 +1,5 @@
+use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::reach::Reach;
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: click opens a hosted instrument's plugin window,
@@ -129,8 +129,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let cmd = if mac { "⌘" } else { "Ctrl+" };
     let many = crate::localized_format!(
         "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
-        selected = Reach::Selected.keys(mac),
-        all = Reach::All.keys(mac)
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
     );
     // The slot opens the menu, so screen readers hear the modifiers with the slot as well.
     let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(many.clone()));

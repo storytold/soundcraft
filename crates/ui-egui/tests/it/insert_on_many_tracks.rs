@@ -1,5 +1,5 @@
-//! #2235: a plugin chosen from an insert's menu with Shift held goes in the same slot on the
-//! selected tracks, with Alt+Shift on every track; the status line, a live region, says how many
+//! #2235: a plugin chosen from an insert's menu with Alt+Shift held goes in the same slot on the
+//! selected tracks, with Alt on every track; the status line, a live region, says how many
 //! took it and why the others didn't.
 
 use egui::accesskit::Role;
@@ -57,10 +57,10 @@ fn slot_a(h: &Harness<SoundApp>) -> Vec<Option<String>> {
 }
 
 #[test]
-fn shift_inserts_on_the_selected_tracks_and_says_what_it_skipped() {
+fn alt_shift_inserts_on_the_selected_tracks_and_says_what_it_skipped() {
     let plugin = effect();
     let mut h = harness();
-    pick_on_vox(&mut h, plugin, Modifiers::SHIFT);
+    pick_on_vox(&mut h, plugin, Modifiers::ALT | Modifiers::SHIFT);
     assert_eq!(slot_a(&h), [Some(plugin.id.to_string()), Some("gain".into()), None]);
     assert!(h.state().ui.plugin_windows.is_empty(), "inserting on many tracks opened a window");
     let status = h.state().ui.status.clone();
@@ -70,25 +70,25 @@ fn shift_inserts_on_the_selected_tracks_and_says_what_it_skipped() {
 }
 
 #[test]
-fn alt_shift_inserts_on_every_track() {
+fn alt_inserts_on_every_track() {
     let plugin = effect();
     let mut h = harness();
-    pick_on_vox(&mut h, plugin, Modifiers::ALT | Modifiers::SHIFT);
+    pick_on_vox(&mut h, plugin, Modifiers::ALT);
     assert_eq!(slot_a(&h), [Some(plugin.id.to_string()), Some("gain".into()), Some(plugin.id.to_string())]);
     assert!(h.state_mut().engine.undo(), "nothing to undo");
     assert_eq!(slot_a(&h), [None, Some("gain".into()), None], "one undo didn't take back every insert");
 }
 
-/// From the keyboard: type a search, then Shift+Enter picks the match for the selected tracks.
+/// From the keyboard: type a search, then Alt+Shift+Enter picks the match for the selected tracks.
 #[test]
-fn shift_enter_in_the_search_inserts_on_the_selected_tracks() {
+fn alt_shift_enter_in_the_search_inserts_on_the_selected_tracks() {
     let plugin = effect();
     let mut h = harness();
     h.get_by_label("Insert A for Bass").click();
     h.run_steps(3);
     h.event(egui::Event::Text(plugin.name.into()));
     h.run_steps(2);
-    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::Enter);
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, egui::Key::Enter);
     h.run_steps(3);
     // Bass, whose menu it was, takes the match with the selected Vox; Gtr's slot is in use.
     let [vox, gtr, bass] = <[_; 3]>::try_from(slot_a(&h)).unwrap();
@@ -102,6 +102,6 @@ fn the_slot_describes_the_modifiers() {
     let h = harness();
     let slot = h.get_by_label("Insert A for Vox");
     let description = slot.accesskit_node().description().unwrap_or_default().to_string();
-    assert!(description.contains("Shift") || description.contains('⇧'), "{description:?}");
+    assert!(description.contains("selected tracks") && (description.contains("Alt") || description.contains('⌥')), "{description:?}");
     assert!(description.contains("all tracks"), "{description:?}");
 }

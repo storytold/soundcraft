@@ -10,9 +10,9 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod modifiers;
 mod output;
 mod plugin_menu;
-mod reach;
 mod routing;
 mod sends;
 mod slots;

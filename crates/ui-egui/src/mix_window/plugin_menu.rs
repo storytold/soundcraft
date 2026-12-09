@@ -1,4 +1,4 @@
-use super::reach::Reach;
+use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
@@ -97,11 +97,11 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
-/// it (`SoundApp::open_inserted`). With a [`Reach`] modifier held it goes in the same slot on the
-/// selected tracks (the clicked one too) or on every track instead, opens no window, and the status
-/// line says how many tracks took it and why the others didn't.
+/// it (`SoundApp::open_inserted`). With [`SELECTED_TRACKS`] or [`ALL_TRACKS`] held it goes in the
+/// same slot on the selected tracks (the clicked one too) or on every track instead, opens no
+/// window, and the status line says how many tracks took it and why the others didn't.
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    let tracks = match Reach::from_modifiers(ui.input(|i| i.modifiers)) {
+    let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
         Reach::All => Some(json!("all")),
         Reach::Selected => {
@@ -123,6 +123,24 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         },
     }
     ui.close();
+}
+
+/// The tracks a plugin picked from an insert's menu goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    One,
+    Selected,
+    All,
+}
+
+fn insert_reach(m: egui::Modifiers) -> Reach {
+    if SELECTED_TRACKS.held(m) {
+        Reach::Selected
+    } else if ALL_TRACKS.held(m) {
+        Reach::All
+    } else {
+        Reach::One
+    }
 }
 
 /// The status line after inserting on many tracks: "Inserted EQ on 5 tracks; 2 skipped: slot in use".
@@ -371,6 +389,16 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_track_keys_reach_selected_and_all_and_nothing_else_widens() {
+        use egui::Modifiers;
+        assert_eq!(insert_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
+        assert_eq!(insert_reach(Modifiers::ALT), Reach::All);
+        for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::ALT] {
+            assert_eq!(insert_reach(m), Reach::One, "{m:?}");
+        }
+    }
 
     #[test]
     fn insert_summary_counts_tracks_and_groups_skip_reasons() {
