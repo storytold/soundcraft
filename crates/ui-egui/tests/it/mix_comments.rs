@@ -204,3 +204,35 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").map(|t| t.comments.clone());
     assert_eq!(kick.as_deref(), Some(""), "Tab moves focus rather than typing into the box");
 }
+
+/// A long comment stays in its box: the editor scrolls inside it rather than growing over the colour band and
+/// past the strip, and it stays editable.
+#[test]
+fn a_long_comment_scrolls_inside_its_box() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": text})).unwrap();
+    h.run_steps(4);
+    let Footer { plate, band, .. } = footer(&h, "Keys");
+    let painted: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == text => Some(t.visual_bounding_rect().intersect(s.clip_rect)),
+            _ => None,
+        })
+        .collect();
+    assert!(!painted.is_empty(), "the comment is painted");
+    for visible in painted {
+        assert!(visible.min.y >= plate.max.y && visible.max.y <= band.min.y, "the comment shows at {visible:?}, outside {plate:?}..{band:?}");
+    }
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::End);
+    h.event(egui::Event::Text("last".into()));
+    h.run_steps(3);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, format!("{text}last"), "the long comment stays editable at its end");
+}

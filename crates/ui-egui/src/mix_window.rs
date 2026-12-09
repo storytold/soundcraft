@@ -525,11 +525,20 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, COMMENTS_H));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
+        // A multiline editor grows with its text: it scrolls inside the box instead of drawing over the colour band.
+        child.set_clip_rect(sec.intersect(ui.clip_rect()));
         let hint = if narrow { "" } else { crate::localization::text("comments") };
-        let field = crate::widgets::named_text_field(
-            child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
-            &crate::localized_format!("Comments for {}", track.name),
-        );
+        let field = egui::ScrollArea::vertical()
+            .id_salt(("mix-comments", id.0))
+            .max_height(sec.height())
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                crate::widgets::named_text_field(
+                    ui.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
+                    &crate::localized_format!("Comments for {}", track.name),
+                )
+            })
+            .inner;
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
