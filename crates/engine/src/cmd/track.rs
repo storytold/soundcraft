@@ -19,10 +19,26 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             new_track
         ),
-        cmd!("track.group", "Group...", ["Track"], Some("Cmd+G"), "{name?, tracks?, edit?: true, mix?: true}", has_selection, group),
+        cmd!(
+            "track.group",
+            "Group...",
+            ["Track"],
+            Some("Cmd+G"),
+            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_controls|insert_bypass|send_level|send_mute|send_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
+            has_selection,
+            group
+        ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
-        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?}", always, modify_group),
+        cmd!(
+            "track.group_modify",
+            "Modify Group",
+            [],
+            None,
+            "{group: id|name, name?, tracks?, edit?, mix?, attributes?: [names] (replaces the linked controls)}",
+            always,
+            modify_group
+        ),
         cmd!(
             "track.duplicate",
             "Duplicate...",
@@ -340,6 +356,8 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
 
 fn group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.group", p)?;
+    let attributes = super::mix::attributes_param(p, "track.group")?
+        .unwrap_or_else(|| super::mix::DEFAULT_GROUP_ATTRIBUTES.iter().map(|a| a.to_string()).collect());
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let letter = (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c)).unwrap_or('z');
@@ -354,9 +372,9 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         mix: bool_or(p, "mix", true),
         active: true,
         color,
-        attributes: vec!["volume".into(), "mute".into(), "solo".into(), "record".into()],
+        attributes: attributes.clone(),
     });
-    Ok(json!({"group": id}))
+    Ok(json!({"group": id, "attributes": attributes}))
 }
 
 fn find_group(e: &Engine, p: &Value, cmd: &str) -> Result<GroupId> {
@@ -390,6 +408,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_modify";
     let g = find_group(e, p, CMD)?;
+    let attributes = super::mix::attributes_param(p, CMD)?;
     // Absent `tracks` leaves membership alone; present, it replaces it. Only an array counts, so a
     // mistyped param can't silently swap the members for whatever happens to be selected.
     let members = match p.get("tracks") {
@@ -432,7 +451,11 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix}))
+    // Omitted, a group keeps its saved attributes, also any this build does not know.
+    if let Some(a) = attributes {
+        gr.attributes = a;
+    }
+    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "attributes": gr.attributes}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {

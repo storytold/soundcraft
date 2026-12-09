@@ -1,6 +1,9 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -56,7 +59,7 @@ fn modify_group_dialog_edits_the_existing_group() {
     assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
     assert_eq!(app.dialogs.open_name(), Some("modify_group"));
     // Pre-filled from the group, not from the track selection.
-    let Some(soundcraft_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members }) = &app.dialogs.open else {
+    let Some(soundcraft_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members, .. }) = &app.dialogs.open else {
         panic!("Modify Group… did not open the group dialog");
     };
     assert_eq!((id.map(|i| i.0), name.as_str(), *edit, *mix), (Some(g), "Drums", true, true));
@@ -84,4 +87,69 @@ fn modify_group_dialog_edits_the_existing_group() {
     assert_eq!(gr.id.0, g);
     assert_eq!(gr.name, "Drums");
     assert_eq!(gr.members.iter().map(|m| m.0).collect::<Vec<_>>(), vec![tracks[0].0, tracks[1].0]);
+}
+
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    )
+}
+
+/// #2230: the group dialog's Attributes choose what the new group links, by pointer or keyboard,
+/// and OK passes them to `track.group`.
+#[test]
+fn group_dialog_attributes_choose_what_the_group_links() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    // Every control the engine can link has a named checkbox, and the defaults start ticked.
+    for a in soundcraft_engine::cmd::GROUP_ATTRIBUTES {
+        let on = h.get_by_role_and_label(Role::CheckBox, a.label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+        assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{}` starts wrong", a.label);
+    }
+    h.get_by_role_and_label(Role::CheckBox, "Send pan").click();
+    h.run_steps(2);
+    // By keyboard: focus the box and press Space.
+    h.get_by_role_and_label(Role::CheckBox, "Record enable").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
+    assert_eq!(g.attributes, ["volume", "mute", "send_pan", "solo"]);
+}
+
+/// Modify Group keeps the attributes a group was saved with, also ones this build doesn't know,
+/// unless the user changes them.
+#[test]
+fn modify_group_dialog_keeps_untouched_attributes() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    let g = app.run("track.group", json!({"tracks": [first], "attributes": ["pan"]})).unwrap()["group"].as_u64().unwrap();
+    app.engine.session_mut().groups[0].attributes.push("future_control".into());
+    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().groups[0].attributes, ["pan", "future_control"]);
+
+    // Changed, the dialog sends the boxes it shows.
+    let st = h.state_mut();
+    assert!(st.dialogs.open_modify_group(&st.engine, soundcraft_model::GroupId(g)));
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Volume").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().groups[0].attributes, ["volume", "pan"]);
 }

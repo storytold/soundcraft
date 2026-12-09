@@ -32,32 +32,112 @@ pub mod spot;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
-    Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
-    RenameTrack { id: TrackId, name: String },
-    RenameClip { id: ClipId, name: String },
-    RenameMarker { id: soundcraft_model::MarkerId, name: String },
-    ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    NewSession {
+        name: String,
+        sample_rate: u32,
+        demo: bool,
+    },
+    Bounce {
+        path: String,
+        format: EncodeFormat,
+        bit_depth: String,
+        normalize: bool,
+        dither: bool,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    RenameClip {
+        id: ClipId,
+        name: String,
+    },
+    RenameMarker {
+        id: soundcraft_model::MarkerId,
+        name: String,
+    },
+    ClearClips {
+        clips: Vec<ClipId>,
+        sources: Vec<SourceId>,
+        message: String,
+    },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
-    Unloop { clips: Vec<ClipId> },
-    PathPrompt { cmd: String, title: String, path: String, key: String },
-    Number { cmd: String, title: String, key: String, value: f64, suffix: String },
-    TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
+    Unloop {
+        clips: Vec<ClipId>,
+    },
+    PathPrompt {
+        cmd: String,
+        title: String,
+        path: String,
+        key: String,
+    },
+    Number {
+        cmd: String,
+        title: String,
+        key: String,
+        value: f64,
+        suffix: String,
+    },
+    TempoChange {
+        at: Samples,
+        bpm: f64,
+    }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
-    Fades { shape: String },
-    StripSilence { threshold: f64, min_ms: f64, pre_ms: f64, post_ms: f64 },
+    Fades {
+        shape: String,
+    },
+    StripSilence {
+        threshold: f64,
+        min_ms: f64,
+        pre_ms: f64,
+        post_ms: f64,
+    },
     // Strip Silence › Rename: `strip` holds the Strip Silence values to return to.
-    StripSilenceRename { strip: [f64; 4], names: StripNames },
+    StripSilenceRename {
+        strip: [f64; 4],
+        names: StripNames,
+    },
     // Clip List › Auto Rename: the names that editing gives the clips it separates from `clips`.
-    AutoRename { clips: Vec<ClipId>, names: StripNames },
+    AutoRename {
+        clips: Vec<ClipId>,
+        names: StripNames,
+    },
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
-    Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
-    Session { frame_rate: String, bit_depth: String },
+    // `attributes` has one flag per `GROUP_ATTRIBUTES` entry; `attributes_were` is what the group
+    // linked when the dialog opened, so a Modify that leaves them alone keeps names this build
+    // doesn't know.
+    Group {
+        id: Option<GroupId>,
+        name: String,
+        edit: bool,
+        mix: bool,
+        members: Vec<(u64, String, bool)>,
+        attributes: Vec<bool>,
+        attributes_were: Vec<bool>,
+    },
+    Session {
+        frame_rate: String,
+        bit_depth: String,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
-    Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
-    ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
-    SaveChanges { then: (String, Value) },
+    Loop {
+        by: LoopBy,
+        count: u32,
+        length: String,
+        format: soundcraft_time::TimeFormat,
+        start: Samples,
+        filled: (String, Samples),
+    },
+    ScoreSetup {
+        title: String,
+        composer: String,
+        bars_per_system: u32,
+        show_track_names: bool,
+    },
+    SaveChanges {
+        then: (String, Value),
+    },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -167,7 +247,16 @@ impl Dialogs {
         let s = e.session();
         let Some(g) = s.group(id) else { return false };
         let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
-        self.set(Dialog::Group { id: Some(id), name: g.name.clone(), edit: g.edit, mix: g.mix, members });
+        let attributes = attribute_flags(&g.attributes);
+        self.set(Dialog::Group {
+            id: Some(id),
+            name: g.name.clone(),
+            edit: g.edit,
+            mix: g.mix,
+            members,
+            attributes_were: attributes.clone(),
+            attributes,
+        });
         true
     }
 
@@ -261,7 +350,16 @@ impl Dialogs {
             "track.group" => {
                 let s = e.session();
                 let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
-                Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+                let attributes = attribute_flags(soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES);
+                Dialog::Group {
+                    id: None,
+                    name: format!("Group {}", s.groups.len() + 1),
+                    edit: true,
+                    mix: true,
+                    members,
+                    attributes_were: attributes.clone(),
+                    attributes,
+                }
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {
@@ -720,7 +818,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(auto_rename_action(clips, names));
                     }
                 }
-                Dialog::Group { id, name, edit, mix, members } => {
+                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
                     ui.horizontal(|ui| {
                         ui.label(crate::localization::text("Name"));
                         crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
@@ -735,18 +833,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             crate::widgets::checkbox(ui, on, n.as_str());
                         }
                     });
-                    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
+                    group_attribute_boxes(ui, attributes);
+                    let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
-                        let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => "track.group",
-                        };
-                        action = Some((cmd.into(), params));
+                    if buttons_enabled(ui, "OK", enter, any) {
+                        action = Some(group_action(*id, name, *edit, *mix, members, attributes, attributes_were));
                     }
                 }
                 Dialog::Session { frame_rate, bit_depth } => {
@@ -923,6 +1014,59 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
+/// One flag per `GROUP_ATTRIBUTES` entry: whether `names` holds it.
+fn attribute_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
+    soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| names.iter().any(|n| n.as_ref() == a.id)).collect()
+}
+
+/// The group dialog's Attributes: a heading per section, then a checkbox per control the group
+/// can link. Each box's name is its own label ("Send level"), so it says which control it is
+/// without the section heading.
+fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
+    ui.add_space(4.0);
+    ui.strong(crate::localization::text("Attributes"));
+    let attrs = soundcraft_engine::cmd::GROUP_ATTRIBUTES;
+    let mut i = 0;
+    while let Some(first) = attrs.get(i) {
+        let section = first.section;
+        ui.label(crate::localization::text(section));
+        ui.horizontal_wrapped(|ui| {
+            while let Some(a) = attrs.get(i).filter(|a| a.section == section) {
+                if let Some(on) = flags.get_mut(i) {
+                    crate::widgets::checkbox(ui, on, crate::localization::text(a.label));
+                }
+                i += 1;
+            }
+        });
+    }
+}
+
+/// The command the group dialog's OK runs. A new group always says what it links; a Modify sends
+/// `attributes` only when they changed, so saved names this build doesn't know survive it.
+fn group_action(
+    id: Option<GroupId>,
+    name: &str,
+    edit: bool,
+    mix: bool,
+    members: &[(u64, String, bool)],
+    attributes: &[bool],
+    attributes_were: &[bool],
+) -> (String, Value) {
+    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
+    let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
+    if id.is_none() || attributes != attributes_were {
+        let names: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(attributes).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
+        params["attributes"] = json!(names);
+    }
+    match id {
+        Some(g) => {
+            params["group"] = json!(g.0);
+            ("track.group_modify".into(), params)
+        }
+        None => ("track.group".into(), params),
+    }
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
@@ -1327,7 +1471,15 @@ mod tests {
         app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
         app.document_replaced();
         assert!(app.dialogs.open.is_none());
-        app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
+        app.dialogs.set(Dialog::Group {
+            id: None,
+            name: "Group".into(),
+            edit: true,
+            mix: true,
+            members: vec![(1, "Kick".into(), true)],
+            attributes: Vec::new(),
+            attributes_were: Vec::new(),
+        });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
         app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });

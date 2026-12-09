@@ -550,3 +550,116 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+/// Two mono tracks, each with a Gain insert and a send in slot A, grouped with `attributes`.
+fn linked_pair(attributes: &[&str]) -> Engine {
+    let mut e = Engine::default();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    for name in ["A", "B"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+        e.execute("mix.insert", &json!({"track": name, "slot": 0, "plugin": "gain"})).unwrap();
+        e.execute("mix.send", &json!({"track": name, "slot": 0, "bus": "Verb", "level_db": -10.0})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": ["A", "B"], "attributes": attributes})).unwrap();
+    e
+}
+
+/// The state of track `name` that `attr` links, as text so every control compares alike.
+fn linked_state(e: &Engine, name: &str, attr: &str) -> String {
+    let m = &e.session().track_by_name(name).unwrap().mixer;
+    let ins = m.inserts[0].as_ref().unwrap();
+    let send = m.sends[0].as_ref().unwrap();
+    match attr {
+        "volume" => format!("{}", m.volume_db),
+        "mute" => format!("{}", m.mute),
+        "pan" => format!("{:?}", m.pan),
+        "insert_controls" => format!("{:?}", ins.params),
+        "insert_bypass" => format!("{}", ins.bypass),
+        "send_level" => format!("{}", send.level_db),
+        "send_mute" => format!("{}", send.mute),
+        "send_pan" => format!("{}", send.pan),
+        "record" => format!("{}", m.record_arm),
+        "input_monitor" => format!("{}", m.input_monitor),
+        "solo" => format!("{}", m.solo),
+        "automation_mode" => format!("{:?}", m.automation_mode),
+        other => panic!("no test for group attribute `{other}`"),
+    }
+}
+
+/// The command that changes `attr` on track A.
+fn change_on_a(attr: &str) -> (&'static str, Value) {
+    match attr {
+        "volume" => ("mix.volume", json!({"tracks": ["A"], "db": -6.0})),
+        "mute" => ("mix.mute", json!({"tracks": ["A"], "value": true})),
+        "pan" => ("mix.pan", json!({"tracks": ["A"], "pan": 0.5})),
+        "insert_controls" => ("mix.insert_param", json!({"track": "A", "slot": 0, "param": "gain", "value": -6.0})),
+        "insert_bypass" => ("mix.insert_bypass", json!({"track": "A", "slot": 0, "value": true})),
+        "send_level" => ("mix.send_level", json!({"track": "A", "slot": 0, "db": -4.0})),
+        "send_mute" => ("mix.send_level", json!({"track": "A", "slot": 0, "mute": true})),
+        "send_pan" => ("mix.send_level", json!({"track": "A", "slot": 0, "pan": -0.5})),
+        "record" => ("mix.record_arm", json!({"tracks": ["A"], "value": true})),
+        "input_monitor" => ("mix.input_monitor", json!({"tracks": ["A"], "value": true})),
+        "solo" => ("mix.solo", json!({"tracks": ["A"], "value": true})),
+        "automation_mode" => ("mix.automation_mode", json!({"tracks": ["A"], "mode": "write"})),
+        other => panic!("no test for group attribute `{other}`"),
+    }
+}
+
+#[test]
+fn each_group_attribute_links_only_when_the_group_has_it() {
+    for a in GROUP_ATTRIBUTES {
+        let (cmd, params) = change_on_a(a.id);
+        // Linked: B follows A.
+        let mut e = linked_pair(&[a.id]);
+        let before = linked_state(&e, "B", a.id);
+        e.execute(cmd, &params).unwrap();
+        assert_ne!(linked_state(&e, "A", a.id), before, "`{cmd}` did not change `{}` on A", a.id);
+        assert_ne!(linked_state(&e, "B", a.id), before, "`{}` is linked, but B did not move with A", a.id);
+        // Every other attribute linked, this one not: B stays put.
+        let others: Vec<&str> = GROUP_ATTRIBUTES.iter().map(|x| x.id).filter(|id| *id != a.id).collect();
+        let mut e = linked_pair(&others);
+        e.execute(cmd, &params).unwrap();
+        assert_eq!(linked_state(&e, "B", a.id), before, "`{}` is not linked, but B moved with A", a.id);
+    }
+}
+
+#[test]
+fn group_attributes_are_validated_and_reported() {
+    let mut e = linked_pair(&["volume"]);
+    let err = e.execute("track.group", &json!({"tracks": ["A"], "attributes": ["volume", "fader_flip", "colour"]})).unwrap_err().to_string();
+    assert!(err.contains("fader_flip") && err.contains("colour"), "the error names each unknown attribute: {err}");
+    assert_eq!(e.session().groups.len(), 1, "a refused group is not made");
+    assert!(e.execute("track.group", &json!({"tracks": ["A"], "attributes": "volume"})).is_err(), "a bare string is not a list");
+
+    let r = e.execute("track.group", &json!({"tracks": ["A"]})).unwrap();
+    assert_eq!(r["attributes"], json!(DEFAULT_GROUP_ATTRIBUTES), "a group made without `attributes` links the defaults");
+
+    let g = e.session().groups[0].id.0;
+    let err = e.execute("track.group_modify", &json!({"group": g, "attributes": ["pan", "nope"]})).unwrap_err().to_string();
+    assert!(err.contains("nope"), "{err}");
+    assert_eq!(e.session().groups[0].attributes, ["volume"], "a refused modify changes nothing");
+    let r = e.execute("track.group_modify", &json!({"group": g, "attributes": ["solo", "pan", "solo"]})).unwrap();
+    assert_eq!(r["attributes"], json!(["pan", "solo"]));
+}
+
+#[test]
+fn modifying_a_group_without_attributes_keeps_its_saved_ones() {
+    let mut e = linked_pair(&["volume"]);
+    // A session saved by another build can hold names this one does not link.
+    e.session_mut().groups[0].attributes = vec!["volume".into(), "future_control".into()];
+    let g = e.session().groups[0].id.0;
+    let r = e.execute("track.group_modify", &json!({"group": g, "name": "Pair"})).unwrap();
+    assert_eq!(r["attributes"], json!(["volume", "future_control"]));
+}
+
+#[test]
+fn linked_pan_skips_a_member_with_a_different_channel_count() {
+    let mut e = linked_pair(&["pan"]);
+    e.execute("track.new", &json!({"count": 1, "name": "S", "format": "stereo"})).unwrap();
+    let g = e.session().groups[0].id.0;
+    e.execute("track.group_modify", &json!({"group": g, "tracks": ["A", "B", "S"]})).unwrap();
+    let stereo = e.session().track_by_name("S").unwrap().mixer.pan.clone();
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.5})).unwrap();
+    assert_eq!(e.session().track_by_name("B").unwrap().mixer.pan, [0.5]);
+    assert_eq!(e.session().track_by_name("S").unwrap().mixer.pan, stereo, "a mono pan must not move one side of a stereo pair");
+}
