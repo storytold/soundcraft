@@ -3102,6 +3102,35 @@ fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
     assert!(texts(&h, "Take").is_empty(), "a name from a stop scrolled away is not drawn over it");
 }
 
+/// Whether a stored selection's end at `x` shows: its tick is painted down the ruler, nothing
+/// painted after it covers its middle, and among its strokes one reads (4.5:1) on each of `under`.
+fn tick_shows(h: &Harness<SoundApp>, x: f32, row: Rect, under: &[Color32]) -> Result<(), String> {
+    let shapes = &h.output().shapes;
+    let ticks: Vec<(usize, Color32)> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && (points[1].x - x).abs() < 0.01 && row.contains(points[0]) => {
+                Some((i, stroke.color))
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(&(last, _)) = ticks.last() else { return Err(format!("no tick at {x}")) };
+    let middle = pos2(x, row.center().y);
+    if let Some((i, c)) = shapes.iter().enumerate().skip(last + 1).find(|(_, c)| {
+        !matches!(c.shape, Shape::LineSegment { .. }) && c.clip_rect.contains(middle) && c.shape.visual_bounding_rect().contains(middle)
+    }) {
+        return Err(format!("the tick at {x} is covered by shape {i}: {:?}", c.shape));
+    }
+    for &colour in under {
+        if !ticks.iter().any(|&(_, ink)| contrast(ink, colour) >= 4.5) {
+            return Err(format!("the tick at {x} does not read on {colour:?}: {ticks:?}"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_selection_on_a_band_of_its_own_colour_shows_both_ends() {
     let mut h = harness(3);
@@ -3115,18 +3144,64 @@ fn a_selection_on_a_band_of_its_own_colour_shows_both_ends() {
     h.run_steps(2);
     let (row, s) = (marker_ruler(&h), h.state().engine.session());
     for end in [from, to] {
-        let x = x_of(s, tl, end);
-        let ticks: Vec<Color32> = h
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && row.contains(points[0]) => Some(stroke.color),
-                _ => None,
-            })
-            .collect();
-        assert!(ticks.iter().any(|&ink| contrast(ink, rulers::DEFAULT_MARKER_COLOUR) >= 4.5), "a contrasting tick at {x}: {ticks:?}");
+        tick_shows(&h, x_of(s, tl, end), row, &[rulers::DEFAULT_MARKER_COLOUR]).unwrap();
     }
+}
+
+#[test]
+fn overlapping_selections_each_show_both_ends() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, ends, chorus) = (at(50.0), [at(100.0), at(300.0), at(200.0), at(400.0)], at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    for (name, colour, range) in [("S1", [20, 180, 180], &ends[..2]), ("S2", [180, 20, 180], &ends[2..])] {
+        let id = s.add_marker(name, soundcraft_model::MarkerKind::Selection, range[0], range[1]);
+        s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some(colour);
+    }
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in ends {
+        tick_shows(&h, x_of(s, tl, end), row, &[rgb([200, 40, 40])]).unwrap();
+    }
+}
+
+#[test]
+fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (stop, from, to, chorus) = (at(50.0), at(100.0), at(200.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Light", stop, 1, [255, 255, 255]);
+    point_marker(s, "Dark", stop, 1, [0, 0, 0]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([128, 128, 128]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in [from, to] {
+        tick_shows(&h, x_of(s, tl, end), row, &[Color32::WHITE, Color32::BLACK]).unwrap();
+    }
+}
+
+#[test]
+fn a_band_name_held_at_the_view_edge_wins_over_an_earlier_long_name() {
+    let mut h = harness(3);
+    scroll_by(&mut h, 2_000.0);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (a, verse, c) = (at(-50.0), at(-48.0), at(200.0));
+    let s = h.state_mut().engine.session_mut();
+    let view = s.add_marker("A view-only location with a long name that runs on", soundcraft_model::MarkerKind::None, a, a);
+    s.markers.iter_mut().find(|m| m.id == view).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    point_marker(s, "C", c, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let shown = texts(&h, "Verse");
+    assert!(shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x), "the held band's name is painted: {shown:?}");
 }
 
 #[test]

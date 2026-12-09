@@ -164,13 +164,6 @@ pub(super) fn is_ruler_point_marker(m: &MemoryLocation, lane: u8) -> bool {
     m.kind == MarkerKind::Marker && on_lane(m, lane)
 }
 
-/// `top`, a premultiplied colour that may be translucent, laid over the opaque `ground`.
-fn over(ground: Color32, top: Color32) -> Color32 {
-    let keep = 1.0 - f32::from(top.a()) / 255.0;
-    let mix = |g: u8, t: u8| (f32::from(t) + f32::from(g) * keep).round().min(255.0) as u8;
-    Color32::from_rgb(mix(ground.r(), top.r()), mix(ground.g(), top.g()), mix(ground.b(), top.b()))
-}
-
 /// Black or white, whichever reads better on `fill`: one of them always has at least 4.5:1.
 pub(super) fn ink_on(fill: Color32) -> Color32 {
     let lin = |v: u8| {
@@ -433,6 +426,49 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
 }
 
+/// The pins of `stops` (starting at `xs`), each cut off halfway to its neighbours' starts, as a
+/// press goes to the nearest start. A drawn pin marks every location of its stop as `seen`.
+fn draw_pins(painter: &egui::Painter, stops: &[MarkerStop], xs: &[f32], row: Rect, seen: &mut [Vec<bool>]) {
+    let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+    for (i, stop) in stops.iter().enumerate() {
+        let x = xs[i];
+        // A pin stops halfway to its neighbours' starts, as a press goes to the nearest start.
+        let left = i.checked_sub(1).map_or(x - 5.0, |p| (x - 5.0).max((xs[p] + x) / 2.0));
+        let right = xs.get(i + 1).map_or(x + 5.0, |next| (x + 5.0).min((x + next) / 2.0));
+        if right < row.min.x || left > row.max.x || right <= left {
+            continue;
+        }
+        seen[i].fill(true);
+        let pinned = painter.with_clip_rect(Rect::from_min_max(pos2(left, row.min.y), pos2(right, row.max.y)).intersect(row));
+        let n = stop.markers.len();
+        if n == 1 {
+            let col = marker_colour(stop.markers[0]);
+            let outline = if stop.band.is_some() { Stroke::new(1.0, ink_on(col)) } else { Stroke::NONE };
+            pinned.add(Shape::convex_polygon(pin(x, row), col, outline));
+        } else {
+            // Locations at one sample split their pin into stripes, so the colour under a press
+            // is the location it reaches.
+            for (k, m) in stop.markers.iter().enumerate() {
+                let (y0, y1) = stripe(top, bottom, k, n);
+                pinned.rect_filled(Rect::from_min_max(pos2(x - 5.0, y0), pos2(x + 5.0, y1)), 0.0, marker_colour(m));
+            }
+        }
+    }
+}
+
+/// Each end of a stored selection gets a two-tone tick, dark outside and light inside, so it
+/// reads on any band, stripe or other selection, and over its own pin: ticks go on after every
+/// fill and pin. Names, painted last, may cover them.
+fn draw_ticks(painter: &egui::Painter, selections: &[(Rect, Color32)]) {
+    for (rect, _) in selections {
+        for x in [rect.min.x, rect.max.x] {
+            let ends = [pos2(x, rect.min.y), pos2(x, rect.max.y)];
+            painter.line_segment(ends, Stroke::new(3.0, Color32::BLACK));
+            painter.line_segment(ends, Stroke::new(1.0, Color32::WHITE));
+        }
+    }
+}
+
 /// A name on a marker ruler: the stop it names, where its chip starts, how far right it may
 /// reach, the text, and the chip colour its ink is chosen for.
 struct RulerName {
@@ -449,18 +485,10 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    let ground = if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler };
-    painter.rect_filled(row, 0.0, ground);
+    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
-    // Each band with the colour of its top stripe, to find what lies under a stored selection.
-    let bands: Vec<(Range, Color32)> =
-        stops.iter().filter_map(|stop| Some((stop.band?, marker_colour(stop.markers.iter().find(|m| m.kind == MarkerKind::Marker)?)))).collect();
-    let under = |at: Samples| {
-        let i = bands.partition_point(|(band, _)| band.start <= at);
-        i.checked_sub(1).map(|i| bands[i]).filter(|(band, _)| at < band.end || at == band.start).map_or(ground, |(_, colour)| colour)
-    };
     let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
     let font = bold(11.0);
     let last_band = stops.iter().rposition(|stop| stop.band.is_some());
@@ -470,8 +498,10 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     // `seen` marks each location that painted something in view, for the description: a band
     // its point markers, a selection itself, and a pin or a name every location of its stop.
     let mut seen: Vec<Vec<bool>> = stops.iter().map(|stop| vec![false; stop.markers.len()]).collect();
-    // A stored selection's range, its fill, and the ink of the ticks at its two ends.
-    let mut selections: Vec<(Rect, Color32, [Color32; 2])> = Vec::new();
+    // A stored selection's range and its fill.
+    let mut selections: Vec<(Rect, Color32)> = Vec::new();
+    // The stop whose band's name is held at the view's left edge, if one is.
+    let mut held: Option<usize> = None;
     let mut names: Vec<RulerName> = Vec::new();
     for (i, stop) in stops.iter().enumerate() {
         let x = xs[i];
@@ -493,7 +523,10 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                     painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x1, y1)), if points.len() > 1 { 0.0 } else { 2.0 }, marker_colour(m));
                 }
                 // While its band is in view, a band's name stays in view.
-                name_x = name_x.max(row.min.x + 4.0);
+                if name_x < row.min.x + 4.0 {
+                    name_x = row.min.x + 4.0;
+                    held = Some(i);
+                }
             }
             // The last band's name may run on over the empty ruler after it.
             if Some(i) != last_band {
@@ -504,11 +537,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
             let x1 = x_of(s, tl, m.end);
             if in_row(x, x1) {
                 seen[i][k] = true;
-                let fill = marker_colour(m).gamma_multiply(0.5);
-                // The ends get ticks in ink for what shows there, so the range reads even on a
-                // band of its own colour.
-                let ends = [m.start, m.end].map(|at| ink_on(over(under(at), fill)));
-                selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), fill, ends));
+                selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), marker_colour(m).gamma_multiply(0.5)));
             }
         }
         // A name stops at the first pin it would reach, so it never hides one; pins left of
@@ -518,35 +547,18 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let text = stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ");
         names.push(RulerName { stop: i, x: name_x, limit, text, chip: marker_colour(stop.markers[0]) });
     }
-    for (rect, fill, [start_ink, end_ink]) in selections {
-        painter.rect_filled(rect, 2.0, fill);
-        painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.5, start_ink));
-        painter.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.5, end_ink));
+    for (rect, fill) in &selections {
+        painter.rect_filled(*rect, 2.0, *fill);
     }
-    for (i, stop) in stops.iter().enumerate().take(names.len()) {
-        let x = xs[i];
-        // A pin stops halfway to its neighbours' starts, as a press goes to the nearest start.
-        let left = i.checked_sub(1).map_or(x - 5.0, |p| (x - 5.0).max((xs[p] + x) / 2.0));
-        let right = xs.get(i + 1).map_or(x + 5.0, |next| (x + 5.0).min((x + next) / 2.0));
-        if !in_row(left, right) || right <= left {
-            continue;
-        }
-        seen[i].fill(true);
-        let pinned = painter.with_clip_rect(Rect::from_min_max(pos2(left, row.min.y), pos2(right, row.max.y)).intersect(row));
-        let n = stop.markers.len();
-        if n == 1 {
-            let col = marker_colour(stop.markers[0]);
-            let outline = if stop.band.is_some() { Stroke::new(1.0, ink_on(col)) } else { Stroke::NONE };
-            pinned.add(Shape::convex_polygon(pin(x, row), col, outline));
-        } else {
-            // Locations at one sample split their pin into stripes, so the colour under a press
-            // is the location it reaches.
-            for (k, m) in stop.markers.iter().enumerate() {
-                let (y0, y1) = stripe(top, bottom, k, n);
-                pinned.rect_filled(Rect::from_min_max(pos2(x - 5.0, y0), pos2(x + 5.0, y1)), 0.0, marker_colour(m));
-            }
+    // A name held at the view's edge wins over the names of stops before it, which would
+    // otherwise run in from the left over it.
+    if let Some(held) = held {
+        for name in names.iter_mut().filter(|name| name.stop < held) {
+            name.limit = name.limit.min(row.min.x);
         }
     }
+    draw_pins(painter, &stops[..names.len()], &xs, row, &mut seen);
+    draw_ticks(painter, &selections);
     // Every name sits on a chip of the colour its ink was chosen for, so it keeps its contrast
     // whatever is under it. Names go left to right, and one that would start under a name
     // already drawn (a stop scrolled off to the left, under a band's name kept in view) is left
