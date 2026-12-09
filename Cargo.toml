@@ -48,7 +48,7 @@ proptest = "1"
 # audio
 rustfft = "6"
 # AAF interchange: Compound File Binary (structured storage) container reader.
-cfb = "0.15"
+cfb = "0.17"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.
 zip = { version = "9", default-features = false }
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
@@ -58,7 +58,7 @@ cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e
 # tree). Its Android and web dependencies (jni, android-build, java-locator, dlopen2,
 # process_path, wasm-bindgen) are in Cargo.lock because the lock file covers every target, and
 # are never compiled for SoundCraft.
-midir = "=0.11.1"
+midir = "=0.11.2"
 
 # Which file paths stored in a session may be opened.
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a841cab0cc5ddec1edde041ffb1cdb42de709d0a" }
@@ -101,7 +101,7 @@ eframe = { version = "0.37", default-features = false }
 # Monotonic clock on native and the browser (the `web_time::Instant` panics-free equivalent).
 web-time = "1.1"
 egui_kittest = "0.37"
-rfd = "0.17"
+rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [workspace.lints.rust]
