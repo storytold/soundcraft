@@ -5,89 +5,27 @@ use std::path::{Path, PathBuf};
 
 use soundcraft_ui_egui::docking;
 
-/// Portable mode (#268): this file beside the executable keeps settings, autosaves, presets and
-/// logs in [`PORTABLE_DATA_DIR`] next to it instead of the user profile.
-pub(crate) const PORTABLE_MARKER: &str = "portable.txt";
-pub(crate) const PORTABLE_DATA_DIR: &str = "SoundCraftData";
+pub(crate) use soundcraft_automation::profile::PORTABLE_MARKER;
+use soundcraft_automation::profile::Platform;
 
-/// The portable marker in `dir`, if it is a regular file (never a link or a directory).
-pub(crate) fn portable_marker(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let marker = dir.join(PORTABLE_MARKER);
-    std::fs::symlink_metadata(&marker).ok().filter(|m| m.file_type().is_file()).map(|_| marker)
-}
-
-#[derive(Clone, Copy)]
-enum Platform {
-    Mac,
-    Windows,
-    Other,
-}
-
-/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`).
-/// A nonempty `$SOUNDCRAFT_CONFIG_DIR` overrides the platform default and is the complete
-/// directory; no application-name suffix is appended. An explicitly empty value means no settings
-/// folder instead of a fallback to a personal profile (the documented exception to RFC-0012 rule
-/// 1.7). Otherwise `portable.txt` beside the executable selects `<exe dir>/SoundCraftData`, when
-/// that folder can be written (a read-only medium falls back to the platform default).
+/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`):
+/// a validated Nightly profile, otherwise the Stable folder `soundcraft-cli mcp` also finds
+/// (`soundcraft_automation::profile::config_dir_with`: `$SOUNDCRAFT_CONFIG_DIR`, `portable.txt`
+/// beside the executable, the platform default).
 pub fn resolve_config_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let platform = if cfg!(target_os = "macos") {
-        Platform::Mac
-    } else if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Other
-    };
     let exe = std::env::current_exe().ok();
     // The one place a validated Nightly profile replaces every data root: ui.json, Autosave/,
     // Presets/ and logs/ all hang off this folder, before any of them is first used.
-    config_dir_with(platform, get, exe.as_deref().and_then(Path::parent), crate::launch_profile::current().root())
+    config_dir_with(Platform::current(), get, exe.as_deref().and_then(Path::parent), crate::launch_profile::current().root())
 }
 
 fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>, nightly: Option<&Path>) -> Option<PathBuf> {
-    // The compiled Nightly flavor cannot run without a profile (`build_flavor::require_profile`),
+    // The compiled Nightly flavor always selects an isolated profile (`launch_profile::prepare`),
     // so this is the complete settings folder and never falls back to Stable data.
     if let Some(root) = nightly {
         return Some(root.to_path_buf());
     }
-    if let Some(dir) = env(crate::env::CONFIG_DIR) {
-        return (!dir.is_empty()).then(|| PathBuf::from(dir));
-    }
-    if let Some(exe_dir) = exe_dir.filter(|d| d.join(PORTABLE_MARKER).is_file()) {
-        let data = exe_dir.join(PORTABLE_DATA_DIR);
-        match writable(&data) {
-            Ok(()) => return Some(data),
-            Err(e) => log::warn!("portable mode: {} can't be written ({e}); using the user profile instead", data.display()),
-        }
-    }
-    match platform {
-        Platform::Mac => env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft")),
-        Platform::Windows => env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft")),
-        Platform::Other => {
-            env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
-        }
-    }
-}
-
-/// Create `dir` if needed and prove a file can be written in it. The Nightly profile validator
-/// injects this same exclusive probe.
-///
-/// The probe never replaces an existing entry: `create_new` cannot truncate one, and a name that is
-/// already taken (an interrupted run, or a file someone else made) is left untouched while the next
-/// name is tried. Only a file this call created is removed again.
-pub(crate) fn writable(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    for attempt in 0..8u32 {
-        let probe = dir.join(format!(".write-test-{}-{attempt}", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-            Ok(file) => {
-                drop(file);
-                return std::fs::remove_file(probe);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free write-probe name"))
+    soundcraft_automation::profile::config_dir_with(platform, env, exe_dir)
 }
 
 /// Read bounded settings, recovering unreadable docking metadata independently of other settings.
