@@ -10,6 +10,7 @@ mod bounce;
 mod bounce_dialog;
 mod clip_gain_fader;
 mod clip_gain_line;
+mod clip_list_names;
 mod clip_looping;
 mod clip_menu;
 mod command_reachability;
