@@ -2945,6 +2945,25 @@ fn the_marker_picker_scrolls_to_its_last_marker() {
     assert!(marker_named(&h, "Take 29").is_none() && marker_named(&h, "Take 28").is_some(), "the last one is deleted, and only it");
 }
 
+/// The marker lane takes clicks but is no Tab stop: from the keyboard it could do nothing,
+/// and its named Image node already describes it.
+#[test]
+fn the_marker_lane_is_clickable_but_not_a_tab_stop() {
+    let h = track_lane_harness(|_, _| {});
+    let lane = marker_lane_rect(&h, 0);
+    let covering: Vec<egui::Sense> = h.ctx.viewport(|vp| {
+        vp.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, ws)| ws.iter())
+            .filter(|w| w.rect.contains_rect(lane.shrink(1.0)) && lane.contains_rect(w.rect.shrink(1.0)))
+            .map(|w| w.sense)
+            .collect()
+    });
+    assert!(covering.iter().any(|s| s.senses_click()), "the lane still takes clicks");
+    assert!(!covering.iter().any(|s| s.is_focusable()), "the lane is not in the Tab order");
+}
+
 /// Two markers at one spot with the same name: each Delete in the menu deletes its own.
 #[test]
 fn the_marker_picker_tells_same_named_markers_apart() {

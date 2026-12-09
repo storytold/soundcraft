@@ -115,7 +115,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         band_label(&painter, band.intersect(visible), b, x0.max(lane.min.x) + 4.0, x1.min(lane.max.x) - 2.0, lane.center().y + 0.5);
     }
     describe_marker_lane(ui, &s, track, markers, visible);
-    let resp = ui.interact(lane, ui.scope_id().with(("track_marker_lane", track.id.0)), Sense::click());
+    // Pointer only (no Tab stop): the keyboard reaches these markers through Memory Locations.
+    let resp = ui.interact(lane, ui.scope_id().with(("track_marker_lane", track.id.0)), Sense::CLICK);
     let band_at = |x: f32| band_at(&bands, lane, x).map(|i| &bands[i]);
     let pick_id = ui.scope_id().with(("track_marker_pick", track.id.0));
     if let Some(p) = resp.hover_pos()
