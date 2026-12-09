@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, format}], skipped: [{track, name, reason}]}",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: 0..9 | a..j, plugin: id, params?: {id: value}} → one track: {track, slot, plugin}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}",
             has_selection,
             insert
         ),
@@ -491,7 +491,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             None => {
                 fill.push(tr.id);
                 let format = soundcraft_mix::strip_processing_format(tr, main);
-                inserted.push(json!({"track": tr.id, "name": tr.name, "format": format.label()}));
+                inserted.push(json!({"track": tr.id, "name": tr.name, "slot": slot, "format": format.label()}));
             }
         }
     }

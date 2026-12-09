@@ -33,18 +33,43 @@ pub fn strip_width(narrow: bool) -> f32 {
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     if !app.ui.status.is_empty() {
         let t = Tokens::current();
-        egui::Panel::bottom("mix_status").exact_size(22.0).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| status_line(app, ui));
+        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
+        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let height = (galley.size().y + 8.0).max(22.0);
+        egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        });
     }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
 }
 
-/// The status line under the strips, as the Edit window has (where it follows the session's
-/// details): the last message, such as what inserting on many tracks did and skipped.
-fn status_line(app: &SoundApp, ui: &mut Ui) {
-    let r = ui.max_rect();
-    let mut text = app.ui.status.clone();
+/// The last status message, laid out once for the Mix window's status line.
+#[derive(Clone, Default)]
+struct StatusLayout {
+    text: String,
+    key: (u32, u32, Color32),
+    galley: Option<std::sync::Arc<egui::Galley>>,
+}
+
+/// The status line's text (as the Edit window has it, under its strips: the last message, such as
+/// what inserting on many tracks did and skipped) wrapped to `width`. Laid out again only when the
+/// message, the width, the colour or the scale changes, not every pass.
+fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let id = ui.scope_id().with("mix_status_layout");
+    let key = (width.to_bits(), ui.ctx().pixels_per_point().to_bits(), color);
+    let kept = ui.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<StatusLayout>(id);
+        if c.text == status && c.key == key { c.galley.clone() } else { None }
+    });
+    if let Some(galley) = kept {
+        return galley;
+    }
+    let mut text = status.to_owned();
     soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
-    ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, text, regular(11.0), Tokens::current().text_dim);
+    let galley = ui.painter().layout(text, regular(11.0), color, width);
+    ui.data_mut(|d| d.insert_temp(id, StatusLayout { text: status.to_owned(), key, galley: Some(galley.clone()) }));
+    galley
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can

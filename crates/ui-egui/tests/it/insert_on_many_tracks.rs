@@ -8,6 +8,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Insert;
+use soundcraft_ui_egui::shortcuts::display_shortcut;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const NAMES: [&str; 3] = ["Vox", "Gtr", "Bass"];
@@ -23,16 +24,20 @@ fn harness() -> Harness<'static, SoundApp> {
     let (vox, gtr) = (id(s, "Vox"), id(s, "Gtr"));
     s.track_mut(gtr).unwrap().mixer.inserts[0] = Some(Insert::new("gain"));
     s.edit.selected_tracks = vec![vox, gtr];
+    build(engine, 1400.0)
+}
+
+/// The Mix window over `engine`, `width` points wide.
+fn build(engine: soundcraft_engine::Engine, width: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -83,10 +88,38 @@ fn the_picker_search_describes_the_modifiers() {
     let mut h = harness();
     h.get_by_label("Insert A for Vox").click();
     h.run_steps(3);
-    let described = h
-        .query_all_by_role(Role::TextInput)
-        .any(|n| n.accesskit_node().description().is_some_and(|d| d.contains("selected tracks") && d.contains("all tracks")));
-    assert!(described, "the picker's search field has no modifier description");
+    let mac = h.ctx.os().is_mac();
+    let (selected, all) = (display_shortcut("Alt+Shift", mac), display_shortcut("Alt", mac));
+    let described = h.query_all_by_role(Role::TextInput).any(|n| {
+        n.accesskit_node().description().is_some_and(|d| {
+            d.contains(&format!("{selected} while choosing")) && d.contains(&format!("{all} on all tracks")) && d.contains("selected tracks")
+        })
+    });
+    assert!(described, "the picker's search field doesn't name both shortcuts");
+}
+
+/// At the narrowest Mix window (480 points, as the separate window allows), a long summary wraps
+/// instead of running past the edge, so every skip reason stays on screen.
+#[test]
+fn a_long_summary_stays_inside_a_narrow_mix_window() {
+    const WIDTH: f32 = 480.0;
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    let mut h = build(engine, WIDTH);
+    let summary = "Inserted Compressor/Limiter on 1 track; 3 skipped: slot in use (1), no inserts on this kind of track (1), no free insert slot (1)";
+    h.state_mut().ui.status = summary.to_string();
+    h.run_steps(3);
+    let shapes: Vec<egui::Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == summary => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shapes.len(), 1, "the summary is drawn once");
+    assert!(shapes[0].max.x <= WIDTH, "the summary runs past the window: {:?}", shapes[0]);
 }
 
 #[test]

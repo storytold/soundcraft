@@ -638,40 +638,47 @@ fn inserting_where_every_track_is_skipped_leaves_no_undo_step() {
     assert_eq!(e.undo_history().len(), undo_before);
 }
 
-/// No `slot`: the slot is chosen over every track that can take the plugin, not the first one,
-/// so a full track is skipped with its reason and the others share their common free slot.
+/// No `slot`: the slot is chosen over every track that can take the plugin, not from the first
+/// one or the first with room. OnlyA's single free slot (a) is free on fewer tracks than b.
 #[test]
 fn an_omitted_slot_is_chosen_over_every_eligible_track() {
     let mut s = Session::default();
-    let full = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Full"));
-    let half = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Half"));
-    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Empty"));
-    for slot in &mut s.track_mut(full).unwrap().mixer.inserts {
-        *slot = Some(Insert::new("gain"));
+    let ids: Vec<TrackId> = ["Full", "OnlyA", "Half1", "Half2"].iter().map(|n| s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n))).collect();
+    for (t, keep_free) in ids.iter().zip([None, Some(0), Some(1), Some(1)]) {
+        for (k, slot) in s.track_mut(*t).unwrap().mixer.inserts.iter_mut().enumerate() {
+            // Half tracks keep b onward free; OnlyA only a; Full nothing.
+            let free = match keep_free {
+                Some(0) => k == 0,
+                Some(_) => k >= 1,
+                None => false,
+            };
+            *slot = (!free).then(|| Insert::new("gain"));
+        }
     }
-    s.track_mut(half).unwrap().mixer.inserts[0] = Some(Insert::new("gain"));
     let mut e = Engine::new(s);
-    let r = e.execute("mix.insert", &json!({"tracks": ["Full", "Half", "Empty"], "plugin": "compressor"})).unwrap();
-    // Slot b is free on both Half and Empty; slot a only on Empty.
+    let r = e.execute("mix.insert", &json!({"tracks": ["Full", "OnlyA", "Half1", "Half2"], "plugin": "compressor"})).unwrap();
     assert_eq!(r["slot"], 1);
-    assert_eq!(plugin_in(&e, "Half", 1).as_deref(), Some("compressor"));
-    assert_eq!(plugin_in(&e, "Empty", 1).as_deref(), Some("compressor"));
-    assert_eq!(r["skipped"][0]["name"], "Full");
-    assert!(r["skipped"][0]["reason"].is_string());
+    let inserted: Vec<(&str, &Value)> = r["inserted"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), &t["slot"])).collect();
+    assert_eq!(inserted, [("Half1", &json!(1)), ("Half2", &json!(1))], "each entry names the slot it filled");
+    let skipped: Vec<(&str, &str)> =
+        r["skipped"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["reason"].as_str().unwrap())).collect();
+    assert_eq!(skipped, [("Full", "no free insert slot"), ("OnlyA", "slot in use")]);
 }
 
-/// No `slot` and no track that can take the plugin: every track keeps its reason, no error.
+/// No `slot` and no track that can take the plugin: no slot is chosen, and every track keeps its
+/// own reason, no error.
 #[test]
 fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
     let mut e = many_track_session();
     let r = e.execute("mix.insert", &json!({"tracks": ["Keys", "V"], "plugin": "compressor"})).unwrap();
+    assert!(r["slot"].is_null(), "a slot was chosen: {}", r["slot"]);
     assert!(r["inserted"].as_array().unwrap().is_empty());
-    let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 2);
-    assert!(skipped.iter().all(|t| t["reason"].is_string()), "{skipped:?}");
+    let reasons: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|t| t["reason"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["no inserts on this kind of track"; 2]);
 }
 
-/// The reply gives the width the strip processes: a mono instrument track renders in stereo.
+/// The reply gives the width the strip processes: a mono instrument track renders in stereo, a
+/// mono audio track in mono.
 #[test]
 fn the_reply_reports_the_width_the_strip_processes() {
     let mut s = Session::default();
@@ -680,5 +687,6 @@ fn the_reply_reports_the_width_the_strip_processes() {
     let mut e = Engine::new(s);
     let r = e.execute("mix.insert", &json!({"tracks": ["Synth", "Vox"], "slot": 0, "plugin": "compressor"})).unwrap();
     let format = |name: &str| r["inserted"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["format"].as_str().unwrap().to_string();
-    assert_ne!(format("Synth"), format("Vox"), "a mono instrument strip is not processed in mono");
+    assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
+    assert_eq!(format("Vox"), ChannelFormat::Mono.label());
 }
