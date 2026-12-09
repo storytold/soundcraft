@@ -296,7 +296,11 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
-        soundcraft_engine::file_access::confine(roots.as_ref(), || self.ui_pass(ui));
+        soundcraft_engine::file_access::confine(roots.as_ref(), || {
+            self.ui_pass(ui);
+            // After every insert slot is drawn: the mouse bypass gesture's path and release.
+            crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
+        });
         self.release_agent_input();
     }
 

@@ -613,6 +613,7 @@ fn bypass_refuses_bad_targets_and_reaching_no_plugin() {
         json!({"track": one}),
         json!({"tracks": "some", "slot": "a"}),
         json!({"tracks": 3, "slot": "a"}),
+        json!({"track": one, "tracks": [one], "slot": "a"}),
         json!({"track": one, "slot": "a", "value": "yes"}),
         json!({"tracks": "selected", "slot": "a"}),
         json!({"track": one, "slot": "b"}),

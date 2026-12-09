@@ -423,6 +423,9 @@ const BYPASS: &str = "mix.insert_bypass";
 /// The tracks `mix.insert_bypass` reaches: `tracks` as a list, `"selected"` or `"all"`, else
 /// `track` or the selected tracks.
 fn bypass_tracks(e: &Engine, p: &Value) -> Result<Vec<TrackId>> {
+    if p.get("track").is_some() && p.get("tracks").is_some() {
+        return Err(bad(BYPASS, "pass `track` or `tracks`, not both"));
+    }
     match p.get("tracks") {
         Some(Value::String(s)) if s == "all" => Ok(e.session().tracks.iter().map(|t| t.id).collect()),
         Some(Value::String(s)) if s == "selected" => {
