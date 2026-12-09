@@ -491,6 +491,10 @@ impl SoundApp {
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
                         if let Some(p) = &self.player {
+                            soundcraft_mix::cue_streams(self.engine.session(), at);
+                            if let Some(looped) = self.play_loop.filter(|looped| looped.start != at) {
+                                soundcraft_mix::cue_streams(self.engine.session(), looped.start);
+                            }
                             p.locate(at);
                         }
                         if let Some(sim) = &mut self.sim {
