@@ -214,6 +214,16 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     let stem = saved[0].file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
     assert!(stem.ends_with("drums"), "the preset is named from the field: {stem}");
 
+    // Another preset in the same file: saving is refused, and the dialog says so in a live region.
+    let mut other: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved[0]).unwrap()).unwrap();
+    other["name"] = json!("Another name");
+    std::fs::write(&saved[0], other.to_string()).unwrap();
+    h.get_by_role_and_label(Role::Button, "Save preset").click();
+    h.run_steps(2);
+    let refusal = h.get_by_label("Another preset already uses this file name");
+    assert_eq!(refusal.accesskit_node().live(), egui::accesskit::Live::Polite, "the refusal is announced");
+    assert!(std::fs::read_to_string(&saved[0]).unwrap().contains("Another name"), "the other preset is kept");
+
     // Change the boxes, then pick the preset: it puts them back.
     h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
     h.get_by_role_and_label(Role::CheckBox, "Mix solo").click();

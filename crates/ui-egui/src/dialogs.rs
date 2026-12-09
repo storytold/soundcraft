@@ -1114,6 +1114,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
     let shown_key = egui::Id::unique("group_attribute_preset_shown");
     let name_key = egui::Id::unique("group_attribute_preset_name");
     let list_key = egui::Id::unique("group_attribute_preset_list");
+    let outcome_key = egui::Id::unique("group_attribute_preset_outcome");
     // The preset last loaded or saved, named only while the boxes still match it.
     let shown: Option<String> =
         ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
@@ -1180,9 +1181,17 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 }
                 Err(why) => why,
             };
+            let said = app.ui.status.clone();
+            ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(name_key, name));
+    // What the last save did, in the dialog as a live region, so a screen reader announces a
+    // refusal the status bar alone would only paint.
+    if let Some(said) = ui.ctx().memory(|m| m.data.get_temp::<String>(outcome_key)) {
+        let resp = ui.label(said);
+        let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
 }
 
 /// The presets in `dir`, by file name, sorted.
