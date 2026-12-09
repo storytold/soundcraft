@@ -77,6 +77,7 @@ mod trackpad;
 mod tracks_list_folders;
 mod tracks_scroll_bar;
 mod unloop_dialog;
+mod video_separate;
 mod waveform;
 mod window_shortcuts;
 mod zoom_toggle;

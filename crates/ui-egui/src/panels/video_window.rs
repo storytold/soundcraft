@@ -1,5 +1,5 @@
 //! Window › Video (the picture at the playhead, sized to the movie's aspect, optional timecode
-//! burn-in) and Window › Video Universe (the whole Video track as a strip; click to locate).
+//! burn-in; in the main window or in an OS window of its own, which can go full screen) and Window › Video Universe (the whole Video track as a strip; click to locate).
 
 use crate::SoundApp;
 use crate::theme::{mono, regular};
@@ -11,7 +11,11 @@ use soundcraft_time::TimeFormat;
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ui.show_video {
-        video(app, ctx);
+        if app.ui.video_separate {
+            video_separate(app, ctx);
+        } else {
+            video(app, ctx);
+        }
     }
     if app.ui.show_video_universe {
         universe(app, ctx);
@@ -55,7 +59,28 @@ fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: O
     }
 }
 
-fn video(app: &mut SoundApp, ctx: &egui::Context) {
+/// What the Video window needs while it is its own OS window (Window › Video in Separate Window).
+#[derive(Debug, Default)]
+pub struct SeparateState {
+    /// Where the window opened, `[x, y, width, height]` in points: the place it was left in. Kept
+    /// unchanged while it is open so that the builder never moves a window the user is dragging.
+    start: Option<Option<[f32; 4]>>,
+    /// Bring the window to the front on the next frame.
+    pub(crate) focus: bool,
+    /// Full screen as the OS last reported it, to tell its own change (the green button) from ours.
+    seen_fullscreen: Option<bool>,
+}
+
+/// The picture at the playhead, with what drawing it needs.
+struct Picture {
+    session: std::sync::Arc<soundcraft_model::Session>,
+    pos: i64,
+    pic: Option<(MovieKey, Result<String, String>, f64, f64)>,
+    online: bool,
+    aspect: f32,
+}
+
+fn picture(app: &mut SoundApp, ctx: &egui::Context) -> Picture {
     app.video.poll(ctx);
     let pos = app.position();
     let s = app.engine.session_arc();
@@ -70,44 +95,161 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .or_else(|| first_movie_aspect(&s))
         .unwrap_or(16.0 / 9.0)
         .clamp(0.2, 5.0);
+    Picture { session: s, pos, pic, online: on, aspect }
+}
+
+/// The row over the picture: burn-in, where the window lives, full screen (its own window only) and the movie's format.
+fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
+    ui.horizontal(|ui| {
+        crate::widgets::checkbox(ui, &mut app.ui.video_burn_in, crate::localization::text("Timecode burn-in"));
+        let mut separate = app.ui.video_separate;
+        let own = crate::widgets::checkbox(ui, &mut separate, crate::localization::text("Video in Separate Window"))
+            .on_hover_text(crate::localization::text("Show the picture in its own window, e.g. full screen on a second monitor"));
+        if own.changed() {
+            set_separate(app, separate);
+        }
+        if app.ui.video_separate && ui.button(crate::localization::text("Full Screen")).clicked() {
+            app.ui.video_fullscreen = true;
+        }
+        let text = video_status_text(app, p.pic.as_ref());
+        ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
+    });
+}
+
+/// The picture, fitted inside what is left of `ui` at its own aspect, over black. Returns the area's response.
+fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense) -> egui::Response {
+    let avail = ui.available_rect_before_wrap();
+    let (r, resp) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), sense);
+    let painter = ui.painter_at(r);
+    painter.rect_filled(r, 0.0, Color32::BLACK);
+    let size = fit(r.size(), p.aspect);
+    let img = Rect::from_center_size(r.center(), size);
+    draw_video_surface(app, &painter, img, p.pic.as_ref(), p.online);
+    if app.ui.video_burn_in {
+        let tc = p.session.format_position(p.pos, TimeFormat::Timecode);
+        let size = (size.y / 12.0).clamp(10.0, 36.0);
+        let galley = painter.layout_no_wrap(tc, mono(size), Color32::WHITE);
+        let at = pos2(img.center().x - galley.size().x / 2.0, img.max.y - galley.size().y - size * 0.6);
+        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 2.0)), 2.0, Color32::from_black_alpha(200));
+        painter.galley(at, galley, Color32::WHITE);
+    }
+    resp
+}
+
+/// The largest size of `aspect` (width over height) that fits inside `area`.
+fn fit(area: egui::Vec2, aspect: f32) -> egui::Vec2 {
+    let (w, h) = (area.x, area.x / aspect);
+    if h > area.y { vec2(area.y * aspect, area.y) } else { vec2(w, h) }
+}
+
+fn video(app: &mut SoundApp, ctx: &egui::Context) {
+    let p = picture(app, ctx);
     let mut open = true;
-    let mut burn = app.ui.video_burn_in;
     egui::Window::new(crate::localization::text("Video"))
         .id(egui::Id::unique("Video"))
         .open(&mut open)
-        .default_size(vec2(480.0, 480.0 / aspect + 28.0))
+        .default_size(vec2(480.0, 480.0 / p.aspect + 28.0))
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
-                let text = video_status_text(app, pic.as_ref());
-                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
-            });
-            let avail = ui.available_rect_before_wrap();
-            let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
-            let painter = ui.painter_at(r);
-            painter.rect_filled(r, 0.0, Color32::BLACK);
-            // Fit the picture inside the area, keeping its aspect.
-            let (mut w, mut h) = (r.width(), r.width() / aspect);
-            if h > r.height() {
-                h = r.height();
-                w = h * aspect;
-            }
-            let img = Rect::from_center_size(r.center(), vec2(w, h));
-            draw_video_surface(app, &painter, img, pic.as_ref(), on);
-            if burn {
-                let tc = s.format_position(pos, TimeFormat::Timecode);
-                let size = (h / 12.0).clamp(10.0, 36.0);
-                let galley = painter.layout_no_wrap(tc, mono(size), Color32::WHITE);
-                let at = pos2(img.center().x - galley.size().x / 2.0, img.max.y - galley.size().y - size * 0.6);
-                painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 2.0)), 2.0, Color32::from_black_alpha(200));
-                painter.galley(at, galley, Color32::WHITE);
-            }
+            header(app, ui, &p);
+            surface(app, ui, &p, Sense::hover());
         });
-    app.ui.video_burn_in = burn;
     if !open {
         app.ui.show_video = false;
     }
+}
+
+/// Move the Video window into its own OS window or back into the main one.
+pub fn set_separate(app: &mut SoundApp, on: bool) {
+    app.ui.video_separate = on;
+    app.video_window.focus = on;
+    if on {
+        app.ui.show_video = true;
+    } else {
+        app.ui.video_fullscreen = false;
+    }
+}
+
+/// The separate Video window was closed: the Video window is closed, and opens there again next time.
+pub fn separate_closed(app: &mut SoundApp) {
+    app.ui.show_video = false;
+    app.ui.video_fullscreen = false;
+}
+
+const VIDEO_VIEWPORT: &str = "soundcraft.video";
+/// The separate window's size the first time, before it has been placed anywhere.
+const SEPARATE_WIDTH: f32 = 960.0;
+
+/// The Video window in its own OS window (Window › Video in Separate Window): the picture can sit on a second
+/// monitor and fill it. Double-click the picture for full screen, Esc to leave it. The window's place and size
+/// are remembered. Backends without multiple windows show it as a floating egui window instead.
+fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
+    let start = *app.video_window.start.get_or_insert(app.ui.video_window_rect);
+    let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Video"));
+    let aspect = first_movie_aspect(app.engine.session()).unwrap_or(16.0 / 9.0).clamp(0.2, 5.0);
+    let mut builder = crate::os_window::builder()
+        .with_title(title)
+        .with_min_inner_size([160.0, 90.0])
+        .with_inner_size(start.map_or([SEPARATE_WIDTH, SEPARATE_WIDTH / aspect + 28.0], |r| [r[2], r[3]]))
+        .with_fullscreen(app.ui.video_fullscreen);
+    if let Some([x, y, ..]) = start {
+        builder = builder.with_position([x, y]);
+    }
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIDEO_VIEWPORT), builder, |ui, _class| {
+        ui.set_style(ui.ctx().global_style());
+        if std::mem::take(&mut app.video_window.focus) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let (fullscreen, outer, inner, close) = ui.ctx().input(|i| {
+            let v = i.viewport();
+            (v.fullscreen, v.outer_rect, v.inner_rect, v.close_requested())
+        });
+        // Full screen entered or left from the OS (the window's own button) is followed here.
+        if fullscreen.is_some() && fullscreen != app.video_window.seen_fullscreen {
+            if let (Some(now), Some(_)) = (fullscreen, app.video_window.seen_fullscreen) {
+                app.ui.video_fullscreen = now;
+            }
+            app.video_window.seen_fullscreen = fullscreen;
+        }
+        if app.ui.video_fullscreen && crate::framework::escape_pressed(ui.ctx()) {
+            app.ui.video_fullscreen = false;
+        }
+        // Space, Return and the rest act on the session while the picture has the keyboard.
+        crate::shortcuts::handle(app, ui.ctx());
+        if !app.ui.video_fullscreen
+            && fullscreen != Some(true)
+            && let (Some(outer), Some(inner)) = (outer, inner)
+            && let Some(rect) = remembered_rect(outer, inner)
+        {
+            app.ui.video_window_rect = Some(rect);
+        }
+        let p = picture(app, ui.ctx());
+        egui::Frame::NONE.fill(Color32::BLACK).show(ui, |ui| {
+            if !app.ui.video_fullscreen {
+                egui::Frame::NONE.fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                    header(app, ui, &p);
+                    ui.set_min_width(ui.available_width());
+                });
+            }
+            if surface(app, ui, &p, Sense::click()).double_clicked() {
+                app.ui.video_fullscreen = !app.ui.video_fullscreen;
+            }
+        });
+        if close {
+            separate_closed(app);
+        }
+    });
+    if !(app.ui.show_video && app.ui.video_separate) {
+        app.video_window.start = None;
+        app.video_window.seen_fullscreen = None;
+    }
+}
+
+/// What to remember of a window at `outer` whose content is `inner`: `[x, y, width, height]`, or nothing while
+/// the OS reports a window with no size (minimised, or not yet on screen).
+fn remembered_rect(outer: Rect, inner: Rect) -> Option<[f32; 4]> {
+    let all = [outer.min.x, outer.min.y, inner.width(), inner.height()];
+    (all.iter().all(|v| v.is_finite()) && inner.width() >= 1.0 && inner.height() >= 1.0).then_some(all)
 }
 
 /// Timeline position of strip coordinate `x` (the strip spans `left`..`left + width` and samples

@@ -33,6 +33,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
+    ("window.video_separate", "Video in Separate Window", "", None),
+    ("window.video_fullscreen", "Video Full Screen", "", None),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
@@ -338,6 +340,17 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                         .changed()
                                     {
                                         let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
+                                        ui.close();
+                                    }
+                                    let mut separate = app.ui.video_separate;
+                                    if ui
+                                        .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
+                                        .on_hover_text(crate::localization::text(
+                                            "Show the picture in its own window, e.g. full screen on a second monitor",
+                                        ))
+                                        .changed()
+                                    {
+                                        let _ = run_ui_command(app, "window.video_separate", &json!({"value": separate}));
                                         ui.close();
                                     }
                                 }
@@ -810,7 +823,26 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({})
         }
         "window.universe" => toggle(&mut app.ui.show_universe),
-        "window.video" => toggle(&mut app.ui.show_video),
+        "window.video" => {
+            let v = toggle(&mut app.ui.show_video);
+            app.video_window.focus = app.ui.show_video && app.ui.video_separate;
+            v
+        }
+        "window.video_separate" => {
+            let mut on = app.ui.video_separate;
+            let v = toggle(&mut on);
+            crate::video_window::set_separate(app, on);
+            v
+        }
+        "window.video_fullscreen" => {
+            let mut on = app.ui.video_fullscreen;
+            let v = toggle(&mut on);
+            if on {
+                crate::video_window::set_separate(app, true);
+            }
+            app.ui.video_fullscreen = on;
+            v
+        }
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
             app.ui.show_transport = false;
