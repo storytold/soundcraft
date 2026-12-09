@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
@@ -29,7 +29,8 @@ fn harness(one: &[usize], two: &[usize], bypassed: &[usize]) -> Harness<'static,
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        // Steps at a frame rate, not kittest's quarter second: the live region holds an announcement that long.
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_step_dt(1.0 / 60.0).with_size(vec2(1400.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -101,15 +102,59 @@ fn a_click_below_flips_each_plugin_and_skips_empty_slots_in_one_undo_step() {
 }
 
 #[test]
-fn a_fast_drag_sets_every_slot_it_crosses_alike_as_one_undo_step() {
+fn a_fast_drag_sets_every_slot_it_crosses_alike_as_it_reaches_them_in_one_undo_step() {
     let mut h = harness(&[0, 1, 2, 3], &[], &[1]);
     let before = states(&h, 0);
     let steps = undo_steps(&h);
-    drag(&mut h, "Insert A for One", "Insert D for One", CMD);
-    assert_eq!(states(&h, 0)[..4], [Some(true); 4], "A turned bypassed, and B to D took its state, though the pointer jumped over B and C");
+    let (a, d) = (at(&h, "Insert A for One"), at(&h, "Insert D for One"));
+    press(&h, a, CMD);
+    h.run_steps(1);
+    h.event(Event::PointerMoved(d));
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4], "B to D took A's new state as the pointer reached them, before the release");
+    release(&h, d, CMD);
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
     assert_eq!(undo_steps(&h), steps + 1);
     h.state_mut().engine.undo();
     assert_eq!(states(&h, 0), before);
+}
+
+#[test]
+fn the_gesture_starts_on_the_pressed_slot_when_the_pointer_moves_on_in_the_same_pass() {
+    let mut h = harness(&[0, 1, 2, 3], &[], &[3]);
+    let (a, d) = (at(&h, "Insert A for One"), at(&h, "Insert D for One"));
+    press(&h, a, CMD);
+    h.event(Event::PointerMoved(d));
+    h.run_steps(1);
+    release(&h, d, CMD);
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4], "A, active, was pressed: the run takes its new state, bypassed");
+}
+
+#[test]
+fn going_back_within_one_pass_bypasses_only_the_slots_reached() {
+    let mut h = harness(&[0, 1, 2, 3], &[], &[]);
+    let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
+    press(&h, a, CMD_SHIFT);
+    h.run_steps(1);
+    h.event(Event::PointerMoved(c));
+    release(&h, a, CMD_SHIFT);
+    h.run_steps(1);
+    assert_eq!(states(&h, 0)[..4], [Some(true), Some(true), Some(true), Some(false)], "a flip-drag to C and back, not a click on A");
+}
+
+#[test]
+fn keys_let_go_of_in_the_press_pass_still_pick_the_gesture() {
+    let mut h = harness(&[0, 1], &[], &[]);
+    let a = at(&h, "Insert A for One");
+    press(&h, a, CMD_SHIFT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(1);
+    release(&h, a, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[..2], [Some(true), Some(true)], "the press event carried Cmd+Shift: A and the slots below");
+    assert!(h.state().ui.plugin_windows.is_empty());
 }
 
 #[test]
@@ -171,13 +216,11 @@ fn letting_go_of_the_keys_before_the_button_keeps_the_gesture_from_the_press() {
 }
 
 #[test]
-fn a_new_press_right_after_a_release_starts_afresh() {
+fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
     let mut h = harness(&[0, 1, 2], &[], &[]);
     let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
     press(&h, a, CMD);
     release(&h, a, CMD);
-    h.event(Event::ModifiersChanged(Modifiers::NONE));
-    h.run_steps(1);
     press(&h, c, Modifiers::NONE);
     h.run_steps(1);
     release(&h, c, Modifiers::NONE);
@@ -237,4 +280,24 @@ fn enter_on_a_focused_slot_bypasses_and_the_slot_reports_it() {
     h.run_steps(3);
     assert_eq!(states(&h, 0)[..2], [Some(false), Some(true)], "Shift reaches the slots below too");
     assert!(h.get_by_label("Insert A for One").is_focused(), "focus stays on the slot");
+}
+
+#[test]
+fn a_bypass_is_announced_and_in_the_interface_language() {
+    let mut h = harness(&[0, 1], &[], &[]);
+    h.get_by_label("Insert A for One").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(CMD_SHIFT, Key::Enter);
+    h.run_steps(2);
+    let said =
+        |h: &Harness<SoundApp>, text: &str| h.query_all_by_role(Role::Status).any(|n| n.accesskit_node().label().is_some_and(|l| l.contains(text)));
+    assert!(said(&h, "Insert bypass: 2 bypassed, 0 active"), "B changed away from the focus, so the result is announced");
+
+    h.state_mut().run("ui.language", json!({"language": "zh-Hans"})).unwrap();
+    h.run_steps(2);
+    let a = at(&h, "插入 A（One）");
+    press(&h, a, CMD);
+    release(&h, a, CMD);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.status, "插入旁通：0 个已旁通，1 个已启用", "a mouse bypass reports in the chosen language");
 }

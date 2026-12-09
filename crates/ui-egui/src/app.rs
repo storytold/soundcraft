@@ -299,6 +299,7 @@ impl SoundApp {
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release.
+            let _language = crate::localization::enter(self.ui.language);
             crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
         });
         self.release_agent_input();
