@@ -7,6 +7,12 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
+        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
+        // (craft-libs scraft-format). Named by its track and output number.
+        Route::Instrument { track, bus } => {
+            let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
+            format!("{name} — Out {}", u16::from(*bus) + 1)
+        }
     }
 }
 
