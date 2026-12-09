@@ -873,14 +873,17 @@ fn clip_effects_arrive_with_their_session_and_go_back_with_it() {
     send(&mut side, &gone);
     st.fill(&mut out, 2);
     assert_eq!(back(&side), 1, "with the session that deleted the track");
-    // A new sample rate replaces the engine: its clip effects leave through the garbage channel.
+    // A new sample rate replaces the engine: the new one takes the effects built for it, and the
+    // old one's go back to the UI thread.
     send(&mut side, &s);
     st.fill(&mut out, 2);
-    let _ = grx.try_iter().count();
+    let _ = back(&side);
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Default::default())).unwrap();
+    send(&mut side, &s);
     st.fill(&mut out, 2);
-    assert_eq!(grx.try_iter().flatten().count(), 1, "the old engine's compressor is dropped off the audio thread");
+    assert!(st.mix.has_clip_effects(t, id.0), "the new engine has the compressor before the clip plays");
+    assert_eq!(back(&side), 1, "the old engine's compressor goes back to the UI thread");
+    assert_eq!(grx.try_iter().flatten().count(), 0, "and not through the plugin garbage");
 }
 
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.

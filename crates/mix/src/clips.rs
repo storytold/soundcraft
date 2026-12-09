@@ -234,9 +234,9 @@ pub(crate) struct TrackClipEffects {
 }
 
 impl ClipEffects {
-    /// Nothing to hand over or to give back.
+    /// Nothing to hand over, and no room for anything to give back.
     pub fn is_empty(&self) -> bool {
-        self.tracks.is_empty() && self.spent.is_empty()
+        self.tracks.is_empty() && self.spent.capacity() == 0
     }
 
     /// How many modules the engine gave up into it.
@@ -257,9 +257,15 @@ impl ClipEffectsShadow {
     /// For each track whose clip effects changed since the last call: the effects `s` needs that
     /// the engine lacks, built and prepared here, and the clips that keep theirs. A session with
     /// nothing new gives nothing. A new sample rate means a new engine: everything is built again.
+    ///
+    /// A new rate also makes room for the replaced engine's clip effects
+    /// ([`crate::MixEngine::give_clip_effects`]).
     pub fn prepare(&mut self, s: &Session) -> ClipEffects {
         let sr = s.sample_rate.as_f64() as f32;
+        // Each clip the engine has gives up at most its two modules.
+        let mut room = 0;
         if (sr - self.rate).abs() > 0.5 {
+            room += 2 * self.have.len();
             self.have.clear();
             self.rate = sr;
         }
@@ -274,16 +280,23 @@ impl ClipEffectsShadow {
                 }
             }
         }
-        let changed: std::collections::BTreeSet<TrackId> = want
-            .iter()
-            .filter(|(k, v)| self.have.get(k) != Some(v))
-            .map(|(k, _)| k.0)
-            .chain(self.have.keys().filter(|k| !want.contains_key(k)).map(|k| k.0))
-            .collect();
+        // Per track: the clips that keep effects, whether any changed, and how many the engine had.
+        let mut per_track: std::collections::BTreeMap<TrackId, (Vec<u64>, bool, usize)> = std::collections::BTreeMap::new();
+        for (k, v) in &want {
+            let e = per_track.entry(k.0).or_default();
+            e.0.push(k.1);
+            e.1 |= self.have.get(k) != Some(v);
+        }
+        for k in self.have.keys() {
+            let e = per_track.entry(k.0).or_default();
+            e.1 |= !want.contains_key(k);
+            e.2 += 1;
+        }
         let mut out = ClipEffects::default();
-        let mut room = 0;
-        for track in changed {
-            let mut keep: Vec<u64> = want.keys().filter(|k| k.0 == track).map(|k| k.1).collect();
+        for (track, (mut keep, changed, had)) in per_track {
+            if !changed {
+                continue;
+            }
             keep.sort_unstable();
             let mut map = HashMap::with_capacity(keep.len());
             for &clip in &keep {
@@ -298,8 +311,7 @@ impl ClipEffectsShadow {
                     map.insert(clip, fx);
                 }
             }
-            // Each clip the engine had, and each built here, gives up at most its two modules.
-            room += 2 * (self.have.keys().filter(|k| k.0 == track).count() + map.len());
+            room += 2 * (had + map.len());
             out.tracks.push(TrackClipEffects { track, map, keep, done: false });
         }
         out.spent = Vec::with_capacity(room);

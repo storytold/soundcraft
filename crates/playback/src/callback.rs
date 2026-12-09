@@ -336,10 +336,12 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances, fx) => {
+                Cmd::Session(s, instances, mut fx) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        // Into the room the UI thread made for them, to go back with `fx`.
+                        old.give_clip_effects(&mut fx);
                         let _ = self.garbage.send(old.drain_plugins());
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
@@ -359,7 +361,6 @@ impl AudioState {
                     // Built on the UI thread for this session. They go back there with what the
                     // engine gave up, to be dropped (and freed) off this thread.
                     if !fx.is_empty() {
-                        let mut fx = fx;
                         self.mix.adopt_clip_effects(&self.session, &mut fx);
                         if let Some(tx) = &self.spent_clip_fx {
                             let _ = tx.try_send(fx);

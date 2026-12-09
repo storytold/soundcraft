@@ -441,6 +441,15 @@ impl MixEngine {
         }
     }
 
+    /// Gives up every clip effect this engine holds into `fx`, built for the engine that replaces
+    /// it at a new sample rate ([`ClipEffectsShadow::prepare`] made room for them), so they are
+    /// dropped where `fx` was built. Allocates nothing.
+    pub fn give_clip_effects(&mut self, fx: &mut ClipEffects) {
+        for st in self.strips.values_mut() {
+            clips::retire_all(st, &mut fx.spent);
+        }
+    }
+
     /// Whether the engine holds clip effects for `clip` of `track`.
     pub fn has_clip_effects(&self, track: TrackId, clip: u64) -> bool {
         self.strips.get(&track).is_some_and(|st| st.clip_fx.contains_key(&clip))

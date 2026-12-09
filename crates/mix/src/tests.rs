@@ -1355,7 +1355,8 @@ fn clip_effects_built_elsewhere_are_taken_and_given_back() {
 }
 
 /// A track with clip effects deleted: its effects go back with the session that deleted it,
-/// before the engine drops its strip. An engine being replaced hands over its clip effects.
+/// before the engine drops its strip. An engine replaced at a new sample rate gives its clip
+/// effects into the room built for them with the new engine's; one drained hands them over too.
 #[test]
 fn clip_effects_of_a_deleted_track_or_a_replaced_engine_go_back() {
     let (mut s, t, _) = session_with_clip_effects();
@@ -1366,6 +1367,19 @@ fn clip_effects_of_a_deleted_track_or_a_replaced_engine_go_back() {
     let mut other = MixEngine::new(48_000.0, 512);
     other.adopt_clip_effects(&s, &mut ClipEffectsShadow::default().prepare(&s));
     assert_eq!(other.drain_plugins().len(), 2, "the EQ and the compressor leave with the engine");
+    let mut other_shadow = ClipEffectsShadow::default();
+    let mut replaced = MixEngine::new(48_000.0, 512);
+    replaced.adopt_clip_effects(&s, &mut other_shadow.prepare(&s));
+    // The new rate comes with an edit that removes the effects: only the room made for the
+    // replaced engine's can hold them.
+    let mut s44 = s.clone();
+    s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    s44.edit.values.clear();
+    let mut fx = other_shadow.prepare(&s44);
+    let room = fx.spent.capacity();
+    replaced.give_clip_effects(&mut fx);
+    assert_eq!(fx.spent_modules(), 2, "the replaced engine's EQ and compressor go back");
+    assert_eq!(fx.spent.capacity(), room, "into the room built for them");
     s.tracks.retain(|x| x.id != t);
     let mut fx = shadow.prepare(&s);
     eng.adopt_clip_effects(&s, &mut fx);
