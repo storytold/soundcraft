@@ -48,7 +48,7 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     Ok(audio.buffer.channels.iter().map(|c| c.iter().skip(start).take(len).copied().collect()).collect())
 }
 
-pub fn cue_streams(_: &soundcraft_model::Session, _: soundcraft_time::Samples) {}
+pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)

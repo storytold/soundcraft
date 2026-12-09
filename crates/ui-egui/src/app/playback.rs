@@ -32,9 +32,10 @@ impl SoundApp {
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
-            soundcraft_mix::cue_streams(self.engine.session(), from);
-            if let Some(l) = looped {
-                soundcraft_mix::cue_streams(self.engine.session(), l.start);
+            // One round for both places: a second call would replace the first one's cues.
+            match looped {
+                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
+                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
             p.play(from, end, looped);
         } else {
@@ -453,7 +454,7 @@ impl SoundApp {
                     if self.is_playing() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), at);
+                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {
@@ -491,9 +492,10 @@ impl SoundApp {
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
                         if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), at);
-                            if let Some(looped) = self.play_loop.filter(|looped| looped.start != at) {
-                                soundcraft_mix::cue_streams(self.engine.session(), looped.start);
+                            // One round for both places, so the loop start keeps the destination's cue.
+                            match self.play_loop.filter(|looped| looped.start != at) {
+                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
                             }
                             p.locate(at);
                         }
