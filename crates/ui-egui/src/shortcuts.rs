@@ -240,7 +240,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 if plain => {
+        // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
+        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -375,7 +376,7 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F10 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
@@ -386,8 +387,17 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",
-        Key::F9 => "scrubber",
-        _ => "pencil",
+        // F9.
+        _ => "scrubber",
+    }
+}
+
+/// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
+/// menu bar's, #2164).
+pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
+    match tool {
+        soundcraft_model::Tool::Pencil => Some("Cmd+6"),
+        _ => tool.fkey(),
     }
 }
 
