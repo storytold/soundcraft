@@ -118,7 +118,9 @@ impl AafExport {
             ui.label(crate::localization::text("A file with this name already exists."));
         }
         if let Some(error) = &self.error {
-            ui.label(error);
+            // Announced when it appears: focus stays on the button that failed.
+            let resp = ui.label(error);
+            let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
         }
         let ready = !self.path.trim().is_empty() && !nothing_selected;
         // Enter exports to a new file only; replacing takes a click on Replace.

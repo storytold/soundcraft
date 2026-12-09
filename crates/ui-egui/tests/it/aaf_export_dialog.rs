@@ -26,11 +26,27 @@ fn harness(path: &Path, selected_only: bool) -> Harness<'static, SoundApp> {
     h
 }
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch folder that is removed when the test ends, also when an assertion fails.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("soundcraft-ui-aaf-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 #[test]
@@ -48,7 +64,6 @@ fn enter_never_replaces_an_existing_file_and_replace_does() {
     h.run_steps(3);
     assert_ne!(std::fs::read(&path).unwrap(), b"older file");
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -64,7 +79,6 @@ fn export_waits_for_a_track_when_only_selected_tracks_are_wanted() {
     h.run_steps(3);
     assert!(!path.exists());
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -79,6 +93,6 @@ fn a_failed_export_keeps_the_form_open_and_says_why() {
     let Some(Dialog::AafExport(form)) = &h.state().dialogs.open else { panic!("the form closed: {:?}", h.state().dialogs.open) };
     assert!(form.embedded, "the choices stay");
     let error = form.error.clone().expect("the form says why it failed");
-    h.get_by_label(&error);
-    let _ = std::fs::remove_dir_all(&dir);
+    let live = h.get_by_label(&error).accesskit_node().data().live();
+    assert_eq!(live, Some(egui::accesskit::Live::Assertive), "a screen reader hears why without moving focus");
 }
