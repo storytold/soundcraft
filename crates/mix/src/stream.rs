@@ -625,8 +625,9 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
             st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
             st.next_cue.store(0, Ordering::Relaxed);
         }
-        let mut cued = Vec::new();
-        for &pos in positions {
+        // (place, about to start, stream, frame) for every clip near each place.
+        let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
+        for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
                 for c in t.clips() {
                     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
@@ -636,14 +637,21 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
                     let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
                     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
                     let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
-                    let frame = (offset as f64 + rel).max(0.0) as u64;
-                    if st.cue(frame) {
-                        cued.push((st, frame / STREAM_BLOCK as u64));
-                    }
+                    near.push((n, c.start > pos, st, (offset as f64 + rel).max(0.0) as u64));
                 }
             }
         }
-        cued
+        // A stream has only [`CUES`] slots. Each place takes one per stream before any place
+        // takes a second, and a clip playing there comes before one about to start, so two clips
+        // of one source at the destination leave the loop start its slot.
+        near.sort_by_key(|c| (c.0, c.1));
+        let mut ranked: Vec<(bool, usize, bool, Arc<StreamedAudio>, u64)> = Vec::with_capacity(near.len());
+        for (n, upcoming, st, frame) in near {
+            let again = ranked.iter().any(|r| r.1 == n && Arc::ptr_eq(&r.3, &st));
+            ranked.push((again, n, upcoming, st, frame));
+        }
+        ranked.sort_by_key(|r| (r.0, r.1, r.2));
+        ranked.into_iter().filter(|r| r.3.cue(r.4)).map(|r| (r.3, r.4 / STREAM_BLOCK as u64)).collect()
     };
     let start = std::time::Instant::now();
     for k in 0..=CUED {
@@ -663,8 +671,10 @@ fn worker_step() {
     // Tier by tier: every stream's most urgent missing block is read before any stream's next
     // one, so many streams starting at once each get their next block in time. Each tier asks
     // again what is wanted, so a stream that starts or moves meanwhile is served in the next.
+    // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
+    // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = vec![Vec::new(); live.len()];
-    loop {
+    for _ in 0..STREAM_CACHE_BLOCKS {
         let mut read_any = false;
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
             #[cfg(test)]
@@ -784,6 +794,13 @@ pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`REGISTRY_MISSES`] counted on this thread only: another test's registry changes don't
+    /// move it.
+    static REGISTRY_MISSES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// Mixer blocks rendered on this thread: a block that renders the same position again (a
     /// short loop) still starts a new hint round.
@@ -831,6 +848,8 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
         // The audio thread never waits for the lock: the span plays as silence, counted.
         each(&mut |_, _| {
             REGISTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            REGISTRY_MISSES_HERE.with(|m| m.set(m.get() + 1));
             0.0
         });
         return true;
@@ -1203,6 +1222,54 @@ mod tests {
         assert!(st.cached_bytes() <= bound(&st));
     }
 
+    /// The audio thread reads a stream's views while a publisher writes them back to back: a
+    /// cached block is found whichever view is being written.
+    #[test]
+    fn a_reader_racing_publications_always_finds_a_cached_block() {
+        let dir = Scratch::new("race");
+        let (path, decoded) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let _paused = lock(&st.gate);
+        assert!(st.load(1).is_some());
+        let x = STREAM_BLOCK as i64 + 5;
+        let want = decoded.buffer.channels[0][x as usize];
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let publisher = {
+            let (st, stop) = (Arc::clone(&st), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut published = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let cache = lock(&st.cache);
+                    st.publish(&cache);
+                    published += 1;
+                }
+                published
+            })
+        };
+        let before = st.misses();
+        let wrong = (0..200_000).filter(|_| st.reader(true).at(0, x) != want).count();
+        stop.store(true, Ordering::Relaxed);
+        assert!(publisher.join().unwrap() > 0);
+        assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
+    }
+
+    /// Two clips of one source playing where playback starts leave a cue slot for where the loop
+    /// starts again.
+    #[test]
+    fn the_loop_start_keeps_a_cue_when_two_clips_of_a_source_play_at_the_start() {
+        let dir = Scratch::new("loop-cue");
+        let (mut s, st) = shared_source(&dir, 40);
+        one_clip_tracks(&mut s, &[(0, block_offset(10)), (0, block_offset(20))]);
+        let loop_start = 500_000;
+        one_clip_tracks(&mut s, &[(loop_start, block_offset(30))]);
+        let _paused = lock(&st.gate);
+        cue_streams(&s, &[0, loop_start]);
+        let want = st.wanted();
+        assert!(want.contains(&30), "the loop start is cued: {want:?}");
+        assert!(want.contains(&10) || want.contains(&20), "so is where playback starts: {want:?}");
+    }
+
     /// While the worker holds a stream's cache (reading ahead, or storing a block), the audio
     /// thread still plays the blocks already read: a busy cache is not a buffer of silence.
     #[test]
@@ -1405,12 +1472,14 @@ mod tests {
         let callbacks = 6 * STREAM_BLOCK / CALLBACK;
         let misses = |streams: &[Arc<StreamedAudio>]| streams.iter().map(|st| st.misses()).sum::<u64>();
         // Another test that registers or drops a source holds the registry for a moment, and the
-        // audio thread then plays silence on purpose; run again when that happened.
+        // audio thread then plays silence on purpose; play again from cold caches when that
+        // happened on this test's audio thread.
         for attempt in 0.. {
-            let (before, registry_before) = (misses(&streams), registry_misses());
+            streams.iter().for_each(|st| clear_cache(st));
+            let before = misses(&streams);
             cue_streams(&s, &[0]);
             let played = s.clone();
-            std::thread::spawn(move || {
+            let registry_here = std::thread::spawn(move || {
                 crate::mark_audio_thread();
                 let mut eng = crate::MixEngine::new(48_000.0, CALLBACK);
                 let mut out = vec![vec![0.0; CALLBACK]; 2];
@@ -1422,12 +1491,13 @@ mod tests {
                     }
                     eng.render(&played, (n * CALLBACK) as i64, CALLBACK, &mut out);
                 }
+                REGISTRY_MISSES_HERE.with(std::cell::Cell::get)
             })
             .join()
             .unwrap();
             assert_eq!(misses(&streams) - before, 0, "every streamed sample was cached when the audio thread played it");
-            if registry_misses() == registry_before || attempt == 3 {
-                assert_eq!(registry_misses(), registry_before, "the audio thread always reached the streams");
+            if registry_here == 0 || attempt == 3 {
+                assert_eq!(registry_here, 0, "the audio thread always reached the streams");
                 break;
             }
         }
