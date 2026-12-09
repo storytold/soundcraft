@@ -177,7 +177,15 @@ fn every_subcommand_has_help_listing_its_arguments() {
         (
             "mcp",
             "mcp [OPTIONS]",
-            &["--connect <PORT>", "--demo", "--automation-read-root <DIR>", "--automation-write-root <DIR>", "conflict with --connect"],
+            &[
+                "--connect <PORT>",
+                "--demo",
+                "--headless",
+                "--when-closed <WHAT>",
+                "--automation-read-root <DIR>",
+                "--automation-write-root <DIR>",
+                "conflict with --connect",
+            ],
         ),
         ("parity", "parity [OPTIONS]", &["--write <PATH>"]),
         ("plugins", "plugins", &[]),
