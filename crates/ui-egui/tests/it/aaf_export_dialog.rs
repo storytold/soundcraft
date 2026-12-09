@@ -1,0 +1,84 @@
+//! File › Export › Selected Tracks as New AAF/OMF: Enter never replaces a file, Export waits for a
+//! track when only selected ones are wanted, and a failed export keeps the form open with why.
+use egui::accesskit::Role;
+use egui::vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog};
+use std::path::{Path, PathBuf};
+
+fn harness(path: &Path, selected_only: bool) -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    assert!(app.dialogs.open_for_command(&app.engine, "file.export_aaf"));
+    let Some(Dialog::AafExport(form)) = &mut app.dialogs.open else { panic!("no export form") };
+    form.path = path.to_string_lossy().into_owned();
+    form.embedded = true;
+    form.selected_only = selected_only;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-aaf-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn enter_never_replaces_an_existing_file_and_replace_does() {
+    let dir = scratch("replace");
+    let path = dir.join("Song.aaf");
+    std::fs::write(&path, b"older file").unwrap();
+    let mut h = harness(&path, false);
+    assert!(h.query_by_role_and_label(Role::Button, "Export").is_none(), "an existing file is offered as Replace");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(std::fs::read(&path).unwrap(), b"older file");
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
+    h.get_by_role_and_label(Role::Button, "Replace").click();
+    h.run_steps(3);
+    assert_ne!(std::fs::read(&path).unwrap(), b"older file");
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_waits_for_a_track_when_only_selected_tracks_are_wanted() {
+    let dir = scratch("selected");
+    let path = dir.join("Song.aaf");
+    let mut h = harness(&path, true);
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Export").accesskit_node().is_disabled());
+    h.get_by_label("No tracks are selected.");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!path.exists());
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_export_keeps_the_form_open_and_says_why() {
+    let dir = scratch("failed");
+    // A file where the folder should be: nothing can be written under it.
+    std::fs::write(dir.join("not a folder"), b"").unwrap();
+    let path = dir.join("not a folder").join("Song.aaf");
+    let mut h = harness(&path, false);
+    h.get_by_role_and_label(Role::Button, "Export").click();
+    h.run_steps(3);
+    let Some(Dialog::AafExport(form)) = &h.state().dialogs.open else { panic!("the form closed: {:?}", h.state().dialogs.open) };
+    assert!(form.embedded, "the choices stay");
+    let error = form.error.clone().expect("the form says why it failed");
+    h.get_by_label(&error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
