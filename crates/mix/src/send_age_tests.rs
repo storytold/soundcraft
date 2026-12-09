@@ -5,7 +5,7 @@ use craft_audio::AudioBuffer;
 use soundcraft_dsp::Plugin;
 
 use super::send_automation::SignalAge;
-use super::strip::{Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
+use super::strip::{ArmedInput, Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
 use super::*;
 
 #[test]
@@ -90,7 +90,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     strip.scratch = vec![0.0; 16];
     strip.plugins = vec![Some(slot(MAX_LATENCY + 5)), Some(slot(MAX_LATENCY + 9))];
     let busses = HashMap::new();
-    let live = LiveInput { input: &[], midi: &[], ports: None, midi_lost: 0, monitor_only: false, recording: false, auto_input: false };
+    let live = LiveInput { input: &[], midi: &[], ports: None, midi_lost: 0, monitor_only: false, recording: false, armed_input: ArmedInput::Clips };
     let blk = Block { pos: 0, frames: 16, any_solo: false };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;

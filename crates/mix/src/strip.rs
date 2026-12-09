@@ -241,8 +241,34 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) midi_lost: u64,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
-    /// Recording, and inside the punch range if there is one: record-armed tracks hear their input.
-    pub(crate) auto_input: bool,
+    /// Where in the block record-armed tracks hear their input while recording.
+    pub(crate) armed_input: ArmedInput,
+}
+
+/// Where in a block record-armed audio tracks hear their input instead of their clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmedInput {
+    /// Not recording, or a block outside the punch range: they play their clips.
+    Clips,
+    /// Recording with no punch range: their input for the whole block.
+    Input,
+    /// A punch range covers frames `from..to` of the block: their input there, their clips
+    /// around it. The clips (and their clip effects) are rendered across the whole block, so a
+    /// clip that spans the punch comes back at the punch-out with its effects up to date.
+    Punch { from: usize, to: usize },
+}
+
+impl ArmedInput {
+    /// Where the block of `frames` at `pos` hears the input: `recording`, into `punch` if any.
+    pub(crate) fn of_block(recording: bool, punch: Option<Range>, pos: Samples, frames: usize) -> Self {
+        if !recording {
+            return Self::Clips;
+        }
+        let Some(p) = punch else { return Self::Input };
+        let at = |x: Samples| usize::try_from(x.saturating_sub(pos).max(0)).unwrap_or(usize::MAX).min(frames);
+        let (from, to) = (at(p.start), at(p.end));
+        if from < to { Self::Punch { from, to } } else { Self::Clips }
+    }
 }
 
 /// The block being rendered: where it starts, its length, and whether any track is soloed.
@@ -262,6 +288,15 @@ fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
 /// Input monitoring: the track hears its hardware input instead of its clips. With no input
 /// (`Route::None`) it hears nothing.
 fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usize) {
+    monitor_input_span(t, strip, live, 0, frames);
+}
+
+/// [`monitor_input`] for frames `from..to` of the block only: they hear the input (or, with no
+/// input, nothing) in place of what the strip held there.
+fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
+    for c in strip.buf.iter_mut() {
+        c.iter_mut().take(to).skip(from).for_each(|x| *x = 0.0);
+    }
     let first = match &t.mixer.input {
         Route::None => return,
         Route::Hardware(h) => {
@@ -272,7 +307,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
     let n_in = live.input.len().max(1);
     for (k, dst) in strip.buf.iter_mut().enumerate() {
         if let Some(src) = live.input.get((first + k) % n_in) {
-            for (d, x) in dst.iter_mut().zip(src.iter()).take(frames) {
+            for (d, x) in dst.iter_mut().zip(src.iter()).take(to).skip(from) {
                 *d = *x;
             }
         }
@@ -502,10 +537,19 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
-        TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.auto_input))) => {
+        TrackKind::Audio
+            if !live.input.is_empty()
+                && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input))) =>
+        {
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
+        TrackKind::Audio if t.mixer.record_arm && !live.input.is_empty() && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
+            render_audio_clips(s, t, strip, blk);
+            if let ArmedInput::Punch { from, to } = live.armed_input {
+                monitor_input_span(t, strip, live, from, to);
+            }
+        }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}

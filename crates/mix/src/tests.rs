@@ -1249,6 +1249,64 @@ fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     assert!((out[0][100] - 0.25 * pan).abs() < 1e-3, "{}", out[0][100]);
 }
 
+/// The punch edges need not fall on a block boundary: the input starts and stops at its samples.
+#[test]
+fn a_punch_switches_to_the_input_at_its_samples() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    let punch = Range::new(700, 1300);
+    eng.punch = Some(punch);
+    let pan = std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..4i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+        for (i, x) in out[0].iter().enumerate() {
+            let at = b * 512 + i as i64;
+            let want = if punch.contains(at) { 0.25 } else { 0.5 };
+            assert!((x - want * pan).abs() < 1e-3, "sample {at}: {x}");
+        }
+    }
+}
+
+/// A clip that spans the punch keeps its clip effects running under the input, so at the
+/// punch-out it sounds as it would have had it played straight through.
+#[test]
+fn a_clip_comes_back_after_the_punch_with_its_effects_up_to_date() {
+    let n = 4096usize;
+    let mut s = Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let ramp: Vec<f32> = (0..n).map(|i| 0.5 * i as f32 / n as f32).collect();
+    s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp] })));
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "ramp", SourceId(902), 0, 0, n as i64));
+    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let punch = Range::new(1024, 2048);
+    let mut armed = MixEngine::new(48_000.0, 512);
+    armed.input = vec![vec![0.0; 512]];
+    armed.recording = true;
+    armed.punch = Some(punch);
+    let mut played = MixEngine::new(48_000.0, 512);
+    let (mut a, mut p) = (vec![vec![0.0; 512]; 2], vec![vec![0.0; 512]; 2]);
+    for b in 0..(n as i64 / 512) {
+        armed.render(&s, b * 512, 512, &mut a);
+        played.render(&s, b * 512, 512, &mut p);
+        for i in 0..512 {
+            let at = b * 512 + i as i64;
+            if !punch.contains(at) {
+                assert!((a[0][i] - p[0][i]).abs() < 1e-6, "sample {at}: {} after the punch, {} played through", a[0][i], p[0][i]);
+            }
+        }
+    }
+}
+
 #[test]
 fn empty_session_is_silent() {
     let s = Session::default();
