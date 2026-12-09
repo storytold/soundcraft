@@ -420,6 +420,29 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
     catalog::implemented_by(path, extra).or_else(|| MENU_WINDOWS.iter().find(|(p, _)| *p == path).map(|(_, w)| w.to_string()))
 }
 
+const TRANSPORT_VIEW_FLAGS: [(&str, &str); 4] = [
+    ("View > Transport > Counters", "view.transport.counters"),
+    ("View > Transport > MIDI Controls", "view.transport.midi_controls"),
+    ("View > Transport > Output Meters", "view.transport.output_meters"),
+    ("View > Transport > Expanded", "view.transport.expanded"),
+];
+
+/// Only the View actions that have a corresponding section in the Transport window.
+pub(crate) fn transport_view_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
+    for (path, _) in TRANSPORT_VIEW_FLAGS {
+        let label = path.rsplit(" > ").next().unwrap_or(path);
+        let command = command_for_path(path, &[]);
+        let (enabled, mut checked) = item_state(app, path, command.as_deref());
+        let choice = egui::Checkbox::new(&mut checked, crate::localization::text(label));
+        if ui.add_enabled(enabled, choice).changed()
+            && let Some(command) = command
+        {
+            invoke_menu(app, &command, path);
+            ui.close();
+        }
+    }
+}
+
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
     let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
@@ -438,7 +461,11 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
             None => false,
         }
     };
-    (enabled, checked_state(app, path, id))
+    let checked = TRANSPORT_VIEW_FLAGS
+        .iter()
+        .find(|(item, _)| *item == path)
+        .map_or_else(|| checked_state(app, path, id), |(_, flag)| app.engine.session().edit.flags.contains(*flag));
+    (enabled, checked)
 }
 
 /// Preferences cannot replace audio resources while transport is active or another Preferences

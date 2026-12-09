@@ -6,12 +6,15 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    egui::Window::new(crate::localization::text("Transport"))
+    if let Some(window) = egui::Window::new(crate::localization::text("Transport"))
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button(crate::localization::text("Show"), |ui| crate::menus::transport_view_menu(app, ui));
+            });
             let flags = app.engine.session().edit.flags.clone();
             let expanded = flags.contains("view.transport.expanded");
             ui.horizontal(|ui| {
@@ -99,7 +102,10 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         .color(t.counter_text),
                 );
             }
-        });
+        })
+    {
+        window.response.container_context_menu(|ui| crate::menus::transport_view_menu(app, ui));
+    }
     app.ui.show_transport = open;
 }
 
