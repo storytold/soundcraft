@@ -7,6 +7,7 @@
 use super::drag::drag_snap;
 use super::layout::{sample_at, x_of};
 use crate::SoundApp;
+use crate::import::Prepared;
 use crate::theme::{Tokens, regular};
 use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
 use serde_json::json;
@@ -33,6 +34,12 @@ pub struct FileDrops {
     /// A file of this drop already went onto the lane under the pointer: the rest make tracks.
     lane_used: bool,
     hover: Option<Hover>,
+    /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
+    /// are dragged in and out.
+    decoding: std::sync::Arc<()>,
+    /// How many hover decodes were started.
+    #[cfg(test)]
+    pub(crate) hover_starts: usize,
 }
 
 /// The first hovering audio file, decoded in the background for its length. A drop that comes
@@ -40,7 +47,8 @@ pub struct FileDrops {
 struct Hover {
     path: PathBuf,
     rate: u32,
-    rx: Receiver<Option<DecodedImport>>,
+    /// The worker's answer to come; `None` once it came (or the worker is gone).
+    rx: Option<Receiver<Result<DecodedImport, String>>>,
     decoded: Option<DecodedImport>,
 }
 
@@ -82,6 +90,17 @@ impl FileDrops {
     pub(crate) fn hover_frames(&self) -> Option<usize> {
         self.hover.as_ref().and_then(|h| h.decoded.as_ref()).map(DecodedImport::frames)
     }
+
+    /// Stands in for a hover decode that is still running, until the returned value is dropped.
+    pub(crate) fn hold_decoder(&self) -> std::sync::Arc<()> {
+        self.decoding.clone()
+    }
+}
+
+/// Whether something lies over the Edit window at `p`: a modal, a dialog, a floating window or a menu. A file
+/// released there was not aimed at the track underneath.
+fn covered(app: &SoundApp, ctx: &egui::Context, p: Pos2) -> bool {
+    crate::framework::overlay_open(app, ctx) || ctx.layer_id_at(p).is_some_and(|layer| layer.order != egui::Order::Background)
 }
 
 /// Where a file released at `p` would land, if the Edit window takes it there. `flip` reverses
@@ -109,11 +128,11 @@ fn placeable(path: &Path) -> bool {
 
 /// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when
 /// the Edit window does not take it there: the shell imports it as before.
-pub(crate) fn take(app: &mut SoundApp, path: &Path, pos: Option<Pos2>, flip: bool) -> bool {
+pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Option<Pos2>, flip: bool) -> bool {
     if !placeable(path) {
         return false;
     }
-    let Some(land) = pos.and_then(|p| landing(app, p, flip)) else { return false };
+    let Some(land) = pos.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip)) else { return false };
     let Ok(text) = crate::dialogs::unicode(path) else { return false };
     let mut params = json!({"path": text, "at": land.at});
     // Several files dropped on a lane: the first goes on that track, the others beside it.
@@ -125,41 +144,53 @@ pub(crate) fn take(app: &mut SoundApp, path: &Path, pos: Option<Pos2>, flip: boo
         app.file_drops.lane_used = true;
     }
     let rate = app.engine.session().sample_rate.hz();
-    let ready = match app.file_drops.hover.take() {
+    // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
+    let prepared = match app.file_drops.hover.take() {
         Some(mut h) if h.path == path && h.rate == rate => {
             h.poll();
-            h.decoded
+            match (h.decoded, h.rx) {
+                (Some(decoded), _) => Prepared::Ready(decoded),
+                #[cfg(not(target_arch = "wasm32"))]
+                (None, Some(rx)) => Prepared::Decoding { rate, rx },
+                _ => Prepared::No,
+            }
         }
-        _ => None,
+        _ => Prepared::No,
     };
-    crate::import::place(app, params, ready);
+    crate::import::place(app, params, prepared);
     true
 }
 
 impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
-    fn start(path: &Path, rate: u32, ctx: &egui::Context) -> Option<Hover> {
+    /// Starts decoding `path` on a worker that holds `running` until it is done.
+    fn start(path: &Path, rate: u32, ctx: &egui::Context, running: std::sync::Arc<()>) -> Option<Hover> {
         let text = crate::dialogs::unicode(path).ok()?.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let work = move || {
-            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).ok());
+            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).map_err(|e| e.to_string()));
+            drop(running);
             ctx.request_repaint();
         };
         std::thread::Builder::new().name("audio-hover".into()).spawn(work).ok()?;
-        Some(Hover { path: path.to_path_buf(), rate, rx, decoded: None })
+        Some(Hover { path: path.to_path_buf(), rate, rx: Some(rx), decoded: None })
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start(_: &Path, _: u32, _: &egui::Context) -> Option<Hover> {
+    fn start(_: &Path, _: u32, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
         None
     }
 
     fn poll(&mut self) {
-        if self.decoded.is_none()
-            && let Ok(d) = self.rx.try_recv()
-        {
-            self.decoded = d;
+        let Some(rx) = &self.rx else { return };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.decoded = done.ok();
+                self.rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 }
@@ -170,19 +201,35 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let (path, p, flip) = ctx
         .input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p)), i.pointer.latest_pos(), i.modifiers.command));
     let Some(path) = path else {
-        // Nothing hovers any more (dropped or taken away): a decode still running ends unheard.
-        app.file_drops.hover = None;
+        // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
+        // is kept until it ends, so the same file dragged back in does not start another.
+        if let Some(h) = &mut app.file_drops.hover {
+            h.poll();
+            if h.rx.is_none() {
+                app.file_drops.hover = None;
+            }
+        }
         return;
     };
     let rate = app.engine.session().sample_rate.hz();
-    if app.file_drops.hover.as_ref().is_none_or(|h| h.path != path || h.rate != rate) {
-        app.file_drops.hover = Hover::start(&path, rate, ctx);
+    if app.file_drops.hover.as_ref().is_some_and(|h| h.path != path || h.rate != rate) {
+        // Another file: a decode of the last one ends unheard, and this one's waits for it.
+        app.file_drops.hover = None;
+    }
+    let land = p.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip));
+    // Decoded only over a place that would take it, and one file at a time.
+    if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
+        app.file_drops.hover = Hover::start(&path, rate, ctx, app.file_drops.decoding.clone());
+        #[cfg(test)]
+        if app.file_drops.hover.is_some() {
+            app.file_drops.hover_starts += 1;
+        }
     }
     let frames = app.file_drops.hover.as_mut().and_then(|h| {
         h.poll();
         h.decoded.as_ref().map(DecodedImport::frames)
     });
-    let Some(land) = p.and_then(|p| landing(app, p, flip)) else { return };
+    let Some(land) = land else { return };
     let Some(tl) = app.file_drops.tl else { return };
     let s = app.engine.session();
     let t = Tokens::current();

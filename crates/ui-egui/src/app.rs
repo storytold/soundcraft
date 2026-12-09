@@ -410,7 +410,7 @@ impl SoundApp {
         self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         // Command/Ctrl held at the release reverses grid snapping, as for other drags.
-        self.route_dropped_files(ctx.input(|i| i.modifiers.command));
+        self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.

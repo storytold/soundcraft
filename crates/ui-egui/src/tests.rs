@@ -1843,3 +1843,112 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     drop_frame(&mut app, &ctx, Some(p), &[], &[]);
     assert_eq!(app.file_drops.hover_frames(), None);
 }
+
+/// A point over the audio track's lane of [`drop_app`].
+fn drop_lane_point(app: &super::SoundApp, audio: soundcraft_model::TrackId) -> egui::Pos2 {
+    use crate::edit_window::file_drop::landing;
+    (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > 48_000))
+        .expect("the audio track's lane takes files")
+}
+
+/// A file released over a dialog that covers a lane was not aimed at the track underneath: it is left to the shell,
+/// and no ghost decode starts for it.
+#[test]
+fn a_file_dropped_on_a_window_over_a_lane_is_left_to_the_shell() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("covered.wav");
+    let p = drop_lane_point(&app, audio);
+    app.ui.show_preferences = true;
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "nothing would land here: nothing is decoded");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
+    assert!(!app.imports.busy());
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
+}
+
+/// A file dropped on a track is not placed in another session opened before its audio was read, even when that
+/// session has a track with the same id.
+#[test]
+fn a_file_dropped_on_a_track_is_not_placed_in_a_session_opened_meanwhile() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("other-session.wav");
+    let p = drop_lane_point(&app, audio);
+    // Queued, not read yet: the route runs after this frame's imports were stepped.
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    assert!(app.imports.busy());
+    app.document_replaced();
+    drop_settle(&mut app, &ctx);
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty(), "the track of the session now open is untouched");
+    assert_eq!(app.imports.spawned, 0, "and the file was not read for it");
+}
+
+/// Hovering decodes one file at a time and only where the file would land; a drop made while that decode runs waits
+/// for it instead of reading the file again.
+#[test]
+fn hover_decodes_are_bounded_and_a_drop_waits_for_the_one_under_way() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("bounded.wav");
+    let p = drop_lane_point(&app, audio);
+    // Over the aux lane no file lands, so none is decoded.
+    let below = (0..900).map(|y| egui::pos2(p.x, y as f32)).find(|q| landing(&app, *q, false).is_some_and(|l| l.track.is_none())).unwrap();
+    let aux = (p.y as i32..below.y as i32).map(|y| egui::pos2(p.x, y as f32)).find(|q| landing(&app, *q, false).is_none()).expect("the aux lane");
+    drop_frame(&mut app, &ctx, Some(aux), &[&wav], &[]);
+    assert_eq!(app.file_drops.hover_starts, 0);
+    // While an earlier decode still runs, dragging in and out starts no other.
+    let earlier = app.file_drops.hold_decoder();
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+        drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0);
+    drop(earlier);
+    drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    assert_eq!(app.file_drops.hover_starts, 1);
+    // Released at once: ready or not, the hover's decode is the only read of the file.
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1);
+    assert_eq!((app.file_drops.hover_starts, app.imports.spawned), (1, 0));
+}
+
+/// In playlists view the alternate lanes belong to their track: a file released on one lands on that track, not on
+/// a new one.
+#[test]
+fn a_file_dropped_on_an_alternate_playlist_lane_lands_on_its_track() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.run("track.new", serde_json::json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+    let audio = app.engine.session().tracks[0].id;
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let on_track = |app: &super::SoundApp| {
+        (0..900).filter(|y| landing(app, egui::pos2(700.0, *y as f32), false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio))).count()
+    };
+    let main_only = on_track(&app);
+    let track = app.engine.session_mut().tracks.first_mut().unwrap();
+    track.view = "playlists".into();
+    track.playlists.push(soundcraft_model::Playlist::new("alt"));
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    assert!(on_track(&app) > main_only, "the alternate lane takes files for its track: {} rows, {main_only} before", on_track(&app));
+    // The lowest row of the track is the alternate lane.
+    let y = (0..900).rev().find(|y| landing(&app, egui::pos2(700.0, *y as f32), false).is_some_and(|l| l.track.is_some())).unwrap();
+    let wav = drop_tone("alt-lane.wav");
+    drop_frame(&mut app, &ctx, Some(egui::pos2(700.0, y as f32)), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!((s.tracks.len(), s.track(audio).unwrap().clips().len()), (1, 1));
+}
