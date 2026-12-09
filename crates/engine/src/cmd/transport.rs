@@ -139,9 +139,10 @@ mod tests {
         tempo.set_tempo(0, 999.0).unwrap();
         tempo.set_meter(0, 1, 64).unwrap();
 
+        // A 1/64 bar is 1/16 of a quarter note, or about 30.030 samples here.
         assert_step(&mut e, 299, "transport.fast_forward", json!({}), 300);
-        assert_step(&mut e, 300, "transport.fast_forward", json!({}), 308);
-        assert_step(&mut e, 300, "transport.rewind", json!({}), 293);
+        assert_step(&mut e, 300, "transport.fast_forward", json!({}), 330);
+        assert_step(&mut e, 300, "transport.rewind", json!({}), 270);
         assert_step(&mut e, 301, "transport.rewind", json!({}), 300);
     }
 
