@@ -1713,3 +1713,35 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// #2230: an edit in one member's plugin window links to the group, as one undo step per gesture.
+/// The members' windows then report the linked value back; that echo must not link again.
+#[test]
+fn plugin_window_edits_link_to_the_group_without_echoing_back() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    let gain =
+        |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"];
+    let undo = app.engine.undo_history().len();
+
+    // One gesture on Kick's editor: two reports, merged into one undo step, both linked to Snare.
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -3.0)], Vec::new());
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(gain(&app, snare), -6.0, "the linked member follows the editor");
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "one gesture is one undo step");
+
+    // Snare's editor echoes what the link gave it, slightly rounded by the plugin: nothing changes.
+    let revision = app.engine.revision;
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -6.000_01), (kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(app.engine.revision, revision, "an echo of a link is not a new edit");
+    assert_eq!(gain(&app, kick), -6.0);
+
+    // A real edit on Snare's editor links back to Kick.
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -2.0)], Vec::new());
+    assert_eq!(gain(&app, kick), -2.0);
+}

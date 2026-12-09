@@ -112,10 +112,11 @@ fn group_dialog_attributes_choose_what_the_group_links() {
     h.run_steps(3);
     // Every control the engine can link has a named checkbox, and the defaults start ticked.
     for a in soundcraft_engine::cmd::GROUP_ATTRIBUTES {
-        let on = h.get_by_role_and_label(Role::CheckBox, a.label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
-        assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{}` starts wrong", a.label);
+        let name = a.slot.map_or(a.label.to_string(), |s| a.label.replace("{}", &char::from(b'A' + s as u8).to_string()));
+        let on = h.get_by_role_and_label(Role::CheckBox, &name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+        assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{name}` starts wrong");
     }
-    h.get_by_role_and_label(Role::CheckBox, "Send pan").click();
+    h.get_by_role_and_label(Role::CheckBox, "Send C pan").click();
     h.run_steps(2);
     // By keyboard: focus the box and press Space.
     h.get_by_role_and_label(Role::CheckBox, "Record enable").focus();
@@ -125,7 +126,7 @@ fn group_dialog_attributes_choose_what_the_group_links() {
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(2);
     let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
-    assert_eq!(g.attributes, ["volume", "mute", "send_pan", "solo"]);
+    assert_eq!(g.attributes, ["volume", "mute", "send_c_pan", "solo"]);
 }
 
 /// Modify Group keeps the attributes a group was saved with, also ones this build doesn't know,

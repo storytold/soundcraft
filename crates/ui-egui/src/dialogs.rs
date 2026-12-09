@@ -1019,23 +1019,78 @@ fn attribute_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
     soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| names.iter().any(|n| n.as_ref() == a.id)).collect()
 }
 
-/// The group dialog's Attributes: a heading per section, then a checkbox per control the group
-/// can link. Each box's name is its own label ("Send level"), so it says which control it is
-/// without the section heading.
+/// The name a group attribute's checkbox shows and is read by: "Volume", or for a per-slot
+/// control, its slot's letter in it ("Send C level").
+fn attribute_name(a: &soundcraft_engine::cmd::GroupAttribute) -> String {
+    let Some(slot) = a.slot else { return crate::localization::text(a.label).to_owned() };
+    let letter = char::from(b'A' + slot as u8);
+    match a.label {
+        "Insert {} controls" => crate::localized_format!("Insert {} controls", letter),
+        "Insert {} bypass" => crate::localized_format!("Insert {} bypass", letter),
+        "Send {} level" => crate::localized_format!("Send {} level", letter),
+        "Send {} mute" => crate::localized_format!("Send {} mute", letter),
+        "Send {} pan" => crate::localized_format!("Send {} pan", letter),
+        other => other.replace("{}", &letter.to_string()),
+    }
+}
+
+/// The group attributes shown under `section`, with their index in `GROUP_ATTRIBUTES`.
+fn in_section(section: &str) -> impl Iterator<Item = (usize, &'static soundcraft_engine::cmd::GroupAttribute)> + '_ {
+    soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().enumerate().filter(move |(_, a)| a.section == section)
+}
+
+/// The group dialog's Attributes: a checkbox per control the group can link, under its section's
+/// heading. Per-slot sections (Inserts A–J, Sends A–J) sit side by side, a row per slot. Each box
+/// is named by its own label, which says the slot and control ("Insert A bypass").
 fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
+    let attrs = soundcraft_engine::cmd::GROUP_ATTRIBUTES;
+    let mut sections: Vec<&'static str> = Vec::new();
+    for a in attrs {
+        if !sections.contains(&a.section) {
+            sections.push(a.section);
+        }
+    }
     ui.add_space(4.0);
     ui.strong(crate::localization::text("Attributes"));
-    let attrs = soundcraft_engine::cmd::GROUP_ATTRIBUTES;
     let mut i = 0;
-    while let Some(first) = attrs.get(i) {
-        let section = first.section;
-        ui.label(crate::localization::text(section));
-        ui.horizontal_wrapped(|ui| {
-            while let Some(a) = attrs.get(i).filter(|a| a.section == section) {
-                if let Some(on) = flags.get_mut(i) {
-                    crate::widgets::checkbox(ui, on, crate::localization::text(a.label));
+    while let Some(&section) = sections.get(i) {
+        let per_slot = in_section(section).any(|(_, a)| a.slot.is_some());
+        if !per_slot {
+            ui.label(crate::localization::text(section));
+            ui.horizontal_wrapped(|ui| {
+                for (k, a) in in_section(section) {
+                    if let Some(on) = flags.get_mut(k) {
+                        crate::widgets::checkbox(ui, on, attribute_name(a));
+                    }
                 }
-                i += 1;
+            });
+            i += 1;
+            continue;
+        }
+        // The per-slot sections that follow each other, side by side.
+        let mut run = Vec::new();
+        while let Some(&next) = sections.get(i).filter(|n| in_section(n).any(|(_, a)| a.slot.is_some())) {
+            run.push(next);
+            i += 1;
+        }
+        ui.horizontal_top(|ui| {
+            for section in run {
+                ui.vertical(|ui| {
+                    ui.label(crate::localization::text(section));
+                    egui::Grid::new(("group_attributes", section)).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
+                        let mut row = None;
+                        for (k, a) in in_section(section) {
+                            if row.is_some() && row != a.slot {
+                                ui.end_row();
+                            }
+                            row = a.slot;
+                            if let Some(on) = flags.get_mut(k) {
+                                crate::widgets::checkbox(ui, on, attribute_name(a));
+                            }
+                        }
+                        ui.end_row();
+                    });
+                });
             }
         });
     }

@@ -551,25 +551,42 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
-/// Two mono tracks, each with a Gain insert and a send in slot A, grouped with `attributes`.
+/// Two mono tracks, each with a Gain insert and a send in every slot, grouped with `attributes`.
 fn linked_pair(attributes: &[&str]) -> Engine {
     let mut e = Engine::default();
     e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
     for name in ["A", "B"] {
         e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
-        e.execute("mix.insert", &json!({"track": name, "slot": 0, "plugin": "gain"})).unwrap();
-        e.execute("mix.send", &json!({"track": name, "slot": 0, "bus": "Verb", "level_db": -10.0})).unwrap();
+        for slot in 0..INSERT_SLOTS {
+            e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": "gain"})).unwrap();
+        }
+        for slot in 0..SEND_SLOTS {
+            e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb", "level_db": -10.0})).unwrap();
+        }
     }
     e.execute("track.group", &json!({"tracks": ["A", "B"], "attributes": attributes})).unwrap();
     e
 }
 
-/// The state of track `name` that `attr` links, as text so every control compares alike.
-fn linked_state(e: &Engine, name: &str, attr: &str) -> String {
+/// `insert_c_bypass` is ("insert_bypass", slot 2); `mute` is ("mute", 0).
+fn kind_and_slot(a: &GroupAttribute) -> (String, usize) {
+    match a.slot {
+        Some(slot) => {
+            let mut parts = a.id.split('_');
+            let (kind, _, control) = (parts.next().unwrap(), parts.next(), parts.next().unwrap());
+            (format!("{kind}_{control}"), slot)
+        }
+        None => (a.id.to_string(), 0),
+    }
+}
+
+/// The state of track `name` that `a` links, as text so every control compares alike.
+fn linked_state(e: &Engine, name: &str, a: &GroupAttribute) -> String {
     let m = &e.session().track_by_name(name).unwrap().mixer;
-    let ins = m.inserts[0].as_ref().unwrap();
-    let send = m.sends[0].as_ref().unwrap();
-    match attr {
+    let (kind, slot) = kind_and_slot(a);
+    let ins = m.inserts[slot].as_ref().unwrap();
+    let send = m.sends[slot].as_ref().unwrap();
+    match kind.as_str() {
         "volume" => format!("{}", m.volume_db),
         "mute" => format!("{}", m.mute),
         "pan" => format!("{:?}", m.pan),
@@ -586,17 +603,18 @@ fn linked_state(e: &Engine, name: &str, attr: &str) -> String {
     }
 }
 
-/// The command that changes `attr` on track A.
-fn change_on_a(attr: &str) -> (&'static str, Value) {
-    match attr {
+/// The command that changes `a` on track A.
+fn change_on_a(a: &GroupAttribute) -> (&'static str, Value) {
+    let (kind, slot) = kind_and_slot(a);
+    match kind.as_str() {
         "volume" => ("mix.volume", json!({"tracks": ["A"], "db": -6.0})),
         "mute" => ("mix.mute", json!({"tracks": ["A"], "value": true})),
         "pan" => ("mix.pan", json!({"tracks": ["A"], "pan": 0.5})),
-        "insert_controls" => ("mix.insert_param", json!({"track": "A", "slot": 0, "param": "gain", "value": -6.0})),
-        "insert_bypass" => ("mix.insert_bypass", json!({"track": "A", "slot": 0, "value": true})),
-        "send_level" => ("mix.send_level", json!({"track": "A", "slot": 0, "db": -4.0})),
-        "send_mute" => ("mix.send_level", json!({"track": "A", "slot": 0, "mute": true})),
-        "send_pan" => ("mix.send_level", json!({"track": "A", "slot": 0, "pan": -0.5})),
+        "insert_controls" => ("mix.insert_param", json!({"track": "A", "slot": slot, "param": "gain", "value": -6.0})),
+        "insert_bypass" => ("mix.insert_bypass", json!({"track": "A", "slot": slot, "value": true})),
+        "send_level" => ("mix.send_level", json!({"track": "A", "slot": slot, "db": -4.0})),
+        "send_mute" => ("mix.send_level", json!({"track": "A", "slot": slot, "mute": true})),
+        "send_pan" => ("mix.send_level", json!({"track": "A", "slot": slot, "pan": -0.5})),
         "record" => ("mix.record_arm", json!({"tracks": ["A"], "value": true})),
         "input_monitor" => ("mix.input_monitor", json!({"tracks": ["A"], "value": true})),
         "solo" => ("mix.solo", json!({"tracks": ["A"], "value": true})),
@@ -608,19 +626,56 @@ fn change_on_a(attr: &str) -> (&'static str, Value) {
 #[test]
 fn each_group_attribute_links_only_when_the_group_has_it() {
     for a in GROUP_ATTRIBUTES {
-        let (cmd, params) = change_on_a(a.id);
+        let (cmd, params) = change_on_a(a);
         // Linked: B follows A.
         let mut e = linked_pair(&[a.id]);
-        let before = linked_state(&e, "B", a.id);
+        let before = linked_state(&e, "B", a);
         e.execute(cmd, &params).unwrap();
-        assert_ne!(linked_state(&e, "A", a.id), before, "`{cmd}` did not change `{}` on A", a.id);
-        assert_ne!(linked_state(&e, "B", a.id), before, "`{}` is linked, but B did not move with A", a.id);
-        // Every other attribute linked, this one not: B stays put.
+        assert_ne!(linked_state(&e, "A", a), before, "`{cmd}` did not change `{}` on A", a.id);
+        assert_ne!(linked_state(&e, "B", a), before, "`{}` is linked, but B did not move with A", a.id);
+        // Every other attribute linked, this one not, also the same control in other slots: B stays put.
         let others: Vec<&str> = GROUP_ATTRIBUTES.iter().map(|x| x.id).filter(|id| *id != a.id).collect();
         let mut e = linked_pair(&others);
         e.execute(cmd, &params).unwrap();
-        assert_eq!(linked_state(&e, "B", a.id), before, "`{}` is not linked, but B moved with A", a.id);
+        assert_eq!(linked_state(&e, "B", a), before, "`{}` is not linked, but B moved with A", a.id);
     }
+}
+
+/// Six vocals with the same plugin in insert A: one key change reaches every one of them, but
+/// never a different plugin or an empty slot, and the reply counts those skips.
+#[test]
+fn linked_plugin_controls_reach_only_the_same_plugin_in_the_same_slot() {
+    let mut e = Engine::default();
+    let names = ["V1", "V2", "V3", "V4", "Other", "Empty"];
+    for name in names {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    for name in &names[..4] {
+        e.execute("mix.insert", &json!({"track": name, "slot": 0, "plugin": "gain"})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Other", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("track.group", &json!({"tracks": names, "attributes": ["insert_a_controls"]})).unwrap();
+    let other = e.session().track_by_name("Other").unwrap().mixer.inserts[0].clone();
+    let undo = e.undo_history().len();
+
+    let r = e.execute("mix.insert_param", &json!({"track": "V1", "slot": 0, "param": "gain", "value": -6.0})).unwrap();
+    assert_eq!(r["linked"].as_array().map(Vec::len), Some(3), "{r}");
+    assert_eq!(r["skipped"], 2, "the compressor and the empty slot are skipped: {r}");
+    for name in &names[..4] {
+        assert_eq!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0, "{name}");
+    }
+    assert_eq!(e.session().track_by_name("Other").unwrap().mixer.inserts[0], other, "another plugin keeps its controls");
+    assert!(e.session().track_by_name("Empty").unwrap().mixer.inserts[0].is_none(), "an empty slot stays empty");
+    assert_eq!(e.undo_history().len(), undo + 1, "one change and its links are one undo step");
+    e.execute("edit.undo", &json!({})).unwrap();
+    for name in &names[..4] {
+        assert_eq!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], 0.0, "{name}");
+    }
+
+    // Preset recall links its values too.
+    let r = e.execute("mix.insert_params", &json!({"track": "V2", "slot": 0, "params": {"gain": 3.0}})).unwrap();
+    assert_eq!((r["linked"].as_array().map(Vec::len), r["skipped"].as_u64()), (Some(3), Some(2)));
+    assert_eq!(e.session().track_by_name("V4").unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], 3.0);
 }
 
 #[test]

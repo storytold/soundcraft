@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group...",
             ["Track"],
             Some("Cmd+G"),
-            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_controls|insert_bypass|send_level|send_mute|send_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
+            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_<a..j>_controls|insert_<a..j>_bypass|send_<a..j>_level|send_<a..j>_mute|send_<a..j>_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
             has_selection,
             group
         ),

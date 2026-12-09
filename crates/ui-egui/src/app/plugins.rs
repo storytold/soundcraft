@@ -121,8 +121,33 @@ impl SoundApp {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
             }
+            // An edit to the value the session already holds changes nothing, and linking it would
+            // only bounce it between members' editors.
+            let held = self.engine.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)?.as_ref()?.params.get(&param).copied());
+            if held == Some(value) {
+                continue;
+            }
+            // A member's editor reporting the value a linked edit just gave it is that link's echo.
+            if let Some(expected) = self.linked_echoes.remove(&(t, slot, param.clone()))
+                && (expected - value).abs() <= 1e-4 * (1.0 + expected.abs())
+            {
+                continue;
+            }
             let key = format!("param:{}:{slot}:{param}", t.0);
-            let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
+            let Ok(r) = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key)
+            else {
+                continue;
+            };
+            let linked = r["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(v) = r["value"].as_f64() {
+                // Only the latest links matter; a member whose editor never echoes must not grow this.
+                if self.linked_echoes.len() > 256 {
+                    self.linked_echoes.clear();
+                }
+                for id in linked.iter().filter_map(serde_json::Value::as_u64) {
+                    self.linked_echoes.insert((TrackId(id), slot, param.clone()), v as f32);
+                }
+            }
         }
         self.store_plugin_states(states);
     }
