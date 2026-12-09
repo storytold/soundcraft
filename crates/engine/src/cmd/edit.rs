@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             shuffle_lock
         ),
-        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F10, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
+        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F9, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
             let t = str_param(p, "tool").and_then(soundcraft_model::Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
             e.session_mut().edit.tool = t;
             Ok(json!({"tool": t}))
@@ -259,7 +259,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let follow = e.session().edit.automation_follows_edit;
     for t in &tracks {
         // Cut carries only what it removes; a locked clip stays where it is (see `ops::take_range`).
-        cb.tracks.push(if cut { ops::take_range(e.session(), *t, range) } else { ops::copy_range(e.session(), *t, range) });
+        let s = e.session();
+        let clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
+        cb.push_clips(s, range.start, clips);
         let lanes = e
             .session()
             .track(*t)
@@ -559,7 +561,8 @@ fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
 /// Adds the nearest track above (`dir` < 0) or below the selected ones that the Edit window shows.
 fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session();
-    let shown = |t: &&soundcraft_model::Track| !t.hidden && t.folder.and_then(|f| s.track(f)).is_none_or(|f| f.folder_open);
+    // Every folder above must be open, not only the nearest: a track in an open folder inside a closed one is hidden.
+    let shown = |t: &&soundcraft_model::Track| s.track_shown(t);
     let idxs: Vec<usize> = s.edit.selected_tracks.iter().filter_map(|t| s.track_index(*t)).collect();
     let next = match (idxs.iter().min(), idxs.iter().max()) {
         (Some(&top), _) if dir < 0 => s.tracks.iter().take(top).rev().find(shown),
@@ -1217,9 +1220,9 @@ mod tests {
         let (mut e, t, at) = keys();
         let s = e.session_mut();
         let cc = soundcraft_midi::CtrlEvent { tick: 0, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 };
-        let a = soundcraft_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ctrls: vec![], sysex: vec![] };
-        let b = soundcraft_midi::Sequence { notes: vec![note(0, 1, 64)], ctrls: vec![], sysex: vec![] };
-        let c = soundcraft_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc], sysex: vec![] };
+        let a = soundcraft_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ..Default::default() };
+        let b = soundcraft_midi::Sequence { notes: vec![note(0, 1, 64)], ..Default::default() };
+        let c = soundcraft_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc], ..Default::default() };
         for (start, end, seq, muted) in [(0, 4, a, false), (6, 8, b, true), (8, 12, c, false)] {
             let id = s.new_clip_id();
             let mut clip = Clip::midi(id, "Keys", at(start), at(end) - at(start), seq);
@@ -1330,5 +1333,25 @@ mod tests {
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
+    }
+
+    /// Extend Edit skips a track whose nearest folder is open when a folder above that one is closed: the Edit and
+    /// Mix windows hide it, so the selection must not grow into it.
+    #[test]
+    fn extending_the_selection_skips_tracks_inside_a_closed_outer_folder() {
+        let mut e = Engine::default();
+        for name in ["T", "After"] {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["T"], "name": "G"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["G"], "name": "F"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+        let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+        let f = id(&e, "F");
+        e.session_mut().edit.selected_tracks = vec![f];
+        e.execute("edit.extend_selection_down", &json!({})).unwrap();
+        let selected = e.session().edit.selected_tracks.clone();
+        assert!(!selected.contains(&id(&e, "T")) && !selected.contains(&id(&e, "G")), "hidden tracks joined: {selected:?}");
+        assert!(selected.contains(&id(&e, "After")), "the next shown track joins: {selected:?}");
     }
 }
