@@ -75,6 +75,7 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
+pub use clips::{ClipEffects, ClipEffectsShadow};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
@@ -356,6 +357,11 @@ impl MixEngine {
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
             }
+            // The buffer clip effects render into, made with the strip's so a clip's first block
+            // does not make it.
+            if t.kind == TrackKind::Audio && (strip.clipbuf.len() != ch || strip.clipbuf.first().map_or(0, Vec::len) < mb) {
+                strip.clipbuf = vec![vec![0.0; mb]; ch];
+            }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);
@@ -420,16 +426,18 @@ impl MixEngine {
         }
     }
 
-    /// [`MixEngine::ensure_synced`], then creates the clip effects the session's audio clips use,
-    /// so the first block that plays such a clip (in a punch, say, where nothing is heard of it)
-    /// does not allocate them. Allocates: a realtime host calls it when a session arrives.
-    pub fn prepare_clip_effects(&mut self, s: &Session) {
+    /// Takes clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]), after the
+    /// session they were built for: a clip's first block then makes none. Effects of clips that
+    /// went, and modules nobody needs, are retired ([`MixEngine::take_retired`]) to be dropped
+    /// elsewhere.
+    pub fn adopt_clip_effects(&mut self, s: &Session, fx: ClipEffects) {
         self.ensure_synced(s);
-        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
-            if let Some(strip) = self.strips.get_mut(&t.id) {
-                strip::prepare_clip_effects(s, t, strip, self.max_block);
-            }
-        }
+        clips::adopt(&mut self.strips, fx, &mut self.retired);
+    }
+
+    /// Whether the engine holds clip effects for `clip` of `track`.
+    pub fn has_clip_effects(&self, track: TrackId, clip: u64) -> bool {
+        self.strips.get(&track).is_some_and(|st| st.clip_fx.contains_key(&clip))
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.

@@ -69,7 +69,7 @@ pub(crate) struct Strip {
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
-    clipbuf: Vec<Vec<f32>>,
+    pub(crate) clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
     /// Sample ages of the selected send taps after their actual applied alignment.
@@ -315,22 +315,6 @@ impl Strip {
     /// Where the clip-effect buffer's channels live, to tell whether a block reallocated them.
     pub(crate) fn clipbuf_ptrs(&self) -> Vec<*const f32> {
         self.clipbuf.iter().map(|c| c.as_ptr()).collect()
-    }
-}
-
-/// Creates the clip effects of the track's audio clips, and the buffer they render into, before
-/// the block that first plays them, so that block does not. Allocates.
-pub(crate) fn prepare_clip_effects(s: &Session, t: &Track, strip: &mut Strip, max_block: usize) {
-    let nch = strip.buf.len();
-    for clip in t.clips() {
-        if !clip.is_audio() {
-            continue;
-        }
-        let Some(params) = clip_fx_params(s, clip.id.0) else { continue };
-        if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < max_block {
-            strip.clipbuf = vec![vec![0.0; max_block.max(strip.scratch.len())]; nch];
-        }
-        strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch)).configure(params);
     }
 }
 

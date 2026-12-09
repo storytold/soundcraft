@@ -1,4 +1,5 @@
-use super::{Bound, Clip, ClipContent, Plugin, Range, Samples, Session, db_to_gain};
+use super::strip::Strip;
+use super::{Bound, Clip, ClipContent, HashMap, Plugin, Range, Samples, Session, TrackId, TrackKind, db_to_gain, main_channels, strip_channels};
 
 /// Clip Effects: an EQ and a compressor per clip, configured from `edit.values`
 /// (`clip_fx.<clip>.eq.<param>`, `clip_fx.<clip>.comp.<param>`, `clip_fx.<clip>.gain`).
@@ -72,11 +73,42 @@ impl ClipFx {
             p
         })
     }
+    /// Which modules (EQ, compressor) these parameters need: one exists only when one of its
+    /// parameters is set.
+    fn modules<'a>(params: impl Iterator<Item = (&'a str, f32)> + Clone) -> (bool, bool) {
+        (params.clone().any(|(k, _)| k.starts_with("eq.")), params.clone().any(|(k, _)| k.starts_with("comp.")))
+    }
+    /// Takes the modules of `made` (built for the same clip off the audio thread) that this one
+    /// lacks, and gives up those `made` has no use for, keeping the state of the modules both have.
+    /// What it gives up, and what `made` brought twice, goes to `retired`, to be dropped elsewhere.
+    fn take_modules(&mut self, mut made: ClipFx, retired: &mut Vec<Box<dyn Plugin>>) {
+        if made.ch != self.ch || (made.sr - self.sr).abs() > 0.5 {
+            std::mem::swap(self, &mut made);
+            made.retire(retired);
+            return;
+        }
+        for (mine, theirs) in [(&mut self.eq, made.eq.take()), (&mut self.comp, made.comp.take())] {
+            match (mine.is_some(), theirs) {
+                (false, theirs) => *mine = theirs,
+                (true, Some(extra)) => retired.push(extra),
+                (true, None) => retired.extend(mine.take()),
+            }
+        }
+    }
+    /// Whether it has an EQ and a compressor.
+    #[cfg(test)]
+    pub(crate) fn modules_present(&self) -> (bool, bool) {
+        (self.eq.is_some(), self.comp.is_some())
+    }
+    /// Hands the modules to `retired`, to be dropped elsewhere.
+    fn retire(mut self, retired: &mut Vec<Box<dyn Plugin>>) {
+        retired.extend(self.eq.take());
+        retired.extend(self.comp.take());
+    }
     /// Modules exist only when one of their parameters is set.
     pub(crate) fn configure<'a>(&mut self, params: impl Iterator<Item = (&'a str, f32)> + Clone) {
         self.gain_db = 0.0;
-        let has_eq = params.clone().any(|(k, _)| k.starts_with("eq."));
-        let has_comp = params.clone().any(|(k, _)| k.starts_with("comp."));
+        let (has_eq, has_comp) = Self::modules(params.clone());
         if has_eq && self.eq.is_none() {
             self.eq = self.make("eq_7band");
         } else if !has_eq {
@@ -169,6 +201,84 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
                 }
             }
             i = seg_end;
+        }
+    }
+}
+
+/// Clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]), and the clips whose
+/// effects went, for [`crate::MixEngine::adopt_clip_effects`].
+#[derive(Default)]
+pub struct ClipEffects {
+    made: Vec<(TrackId, u64, ClipFx)>,
+    gone: Vec<(TrackId, u64)>,
+}
+
+impl ClipEffects {
+    /// Nothing to hand over.
+    pub fn is_empty(&self) -> bool {
+        self.made.is_empty() && self.gone.is_empty()
+    }
+}
+
+/// What the audio thread's engine holds of clip effects, as last handed over: for each clip,
+/// whether it has an EQ and a compressor, and its channels. Kept where sessions are sent from.
+#[derive(Default)]
+pub struct ClipEffectsShadow {
+    rate: f32,
+    have: HashMap<(TrackId, u64), (bool, bool, usize)>,
+}
+
+impl ClipEffectsShadow {
+    /// The clip effects `s` needs that the engine lacks, built and prepared here, and the clips
+    /// whose effects it no longer needs. A session with nothing new gives nothing. A new sample
+    /// rate means a new engine: everything is built again.
+    pub fn prepare(&mut self, s: &Session) -> ClipEffects {
+        let sr = s.sample_rate.as_f64() as f32;
+        if (sr - self.rate).abs() > 0.5 {
+            self.have.clear();
+            self.rate = sr;
+        }
+        let main_ch = main_channels(s);
+        let mut want = HashMap::new();
+        let mut out = ClipEffects::default();
+        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+            let ch = strip_channels(t, main_ch);
+            for clip in t.clips().iter().filter(|c| c.is_audio()) {
+                let Some(params) = clip_fx_params(s, clip.id.0) else { continue };
+                let (eq, comp) = ClipFx::modules(params.clone());
+                let key = (t.id, clip.id.0);
+                if self.have.get(&key) != Some(&(eq, comp, ch)) {
+                    let mut fx = ClipFx::new(sr, ch);
+                    fx.configure(params);
+                    out.made.push((t.id, clip.id.0, fx));
+                }
+                want.insert(key, (eq, comp, ch));
+            }
+        }
+        out.gone = self.have.keys().filter(|k| !want.contains_key(k)).copied().collect();
+        self.have = want;
+        out
+    }
+}
+
+/// Puts clip effects built off the audio thread in place ([`crate::MixEngine::adopt_clip_effects`]).
+pub(crate) fn adopt(strips: &mut HashMap<TrackId, Strip>, fx: ClipEffects, retired: &mut Vec<Box<dyn Plugin>>) {
+    let ClipEffects { made, gone } = fx;
+    for (t, clip) in gone {
+        if let Some(old) = strips.get_mut(&t).and_then(|st| st.clip_fx.remove(&clip)) {
+            old.retire(retired);
+        }
+    }
+    for (t, clip, new) in made {
+        let Some(st) = strips.get_mut(&t) else {
+            new.retire(retired);
+            continue;
+        };
+        match st.clip_fx.get_mut(&clip) {
+            Some(have) => have.take_modules(new, retired),
+            None => {
+                st.clip_fx.insert(clip, new);
+            }
         }
     }
 }

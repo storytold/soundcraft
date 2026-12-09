@@ -1305,28 +1305,43 @@ fn a_punch_on_a_track_with_no_input_is_silent() {
     }
 }
 
-/// A clip's effects and their buffer exist once the session is prepared, before the block that
-/// first plays the clip: that block (inside a punch, where the clip is not heard, or not) does not
-/// create them on the audio thread.
+/// Clip effects built off the audio thread are put in place with their session, so the block
+/// that first plays the clip (inside a punch, where it is not heard, or not) makes nothing. A
+/// session with nothing new builds nothing; a module added later joins the ones the clip has; a
+/// clip that goes gives its effects back to be dropped elsewhere.
 #[test]
-fn clip_effects_are_made_when_the_session_is_prepared() {
+fn clip_effects_built_elsewhere_are_taken_and_given_back() {
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] })));
     let cid = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "dc", SourceId(903), 0, 2048, 2048));
     s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), 5.0);
+    let mut shadow = ClipEffectsShadow::default();
     let mut eng = MixEngine::new(48_000.0, 512);
-    eng.prepare_clip_effects(&s);
-    let fx = |eng: &MixEngine| eng.strips.get(&t).and_then(|st| st.clip_fx.get(&cid.0)).map(|fx| fx.has_smoothed_modules());
-    assert_eq!(fx(&eng), Some(true), "the clip's compressor is made before it plays");
+    let fx = shadow.prepare(&s);
+    assert!(!fx.is_empty());
+    eng.adopt_clip_effects(&s, fx);
+    let modules = |eng: &MixEngine| eng.strips.get(&t).and_then(|st| st.clip_fx.get(&cid.0)).map(|fx| fx.modules_present());
+    assert_eq!(modules(&eng), Some((false, true)), "the clip's compressor is in place before it plays");
     let buf = |eng: &MixEngine| eng.strips.get(&t).map(|st| st.clipbuf_ptrs()).unwrap_or_default();
     let before = buf(&eng);
-    assert!(!before.is_empty(), "and the buffer it renders into");
     let mut out = vec![vec![0.0; 512]; 2];
     eng.render(&s, 2048, 512, &mut out);
     assert!(out[0].iter().any(|x| x.abs() > 0.05), "the clip plays");
-    assert_eq!(buf(&eng), before, "through the buffer made beforehand");
+    assert_eq!(buf(&eng), before, "into the buffer made with the strip");
+    assert_eq!(modules(&eng), Some((false, true)));
+    assert!(shadow.prepare(&s).is_empty(), "the same session again builds nothing");
+    // An EQ added later joins the compressor the clip has.
+    s.edit.values.insert(format!("clip_fx.{}.eq.gain1", cid.0), 3.0);
+    eng.adopt_clip_effects(&s, shadow.prepare(&s));
+    assert_eq!(modules(&eng), Some((true, true)));
+    eng.take_retired();
+    // The clip goes: its effects leave the engine through the retired list.
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
+    eng.adopt_clip_effects(&s, shadow.prepare(&s));
+    assert!(!eng.has_clip_effects(t, cid.0));
+    assert!(!eng.take_retired().is_empty(), "the EQ and compressor are handed back, not dropped here");
 }
 
 /// A clip that spans the punch keeps its clip effects running under the input, so at the

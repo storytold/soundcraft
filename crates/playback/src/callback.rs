@@ -240,7 +240,7 @@ impl AudioState {
     ) -> Self {
         let sr = session.sample_rate.as_f64() as f32;
         let nch = main_channels(&session);
-        let mut st = AudioState {
+        AudioState {
             garbage,
             old_sessions: None,
             fold: fold_gains(&session),
@@ -279,10 +279,7 @@ impl AudioState {
             before_capture: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
-        };
-        // Built before the stream starts: the first session's clip effects are made here.
-        st.mix.prepare_clip_effects(&st.session);
-        st
+        }
     }
 
     fn drain(&mut self) {
@@ -336,7 +333,7 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances, fx) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
@@ -355,6 +352,11 @@ impl AudioState {
                     let old = std::mem::replace(&mut self.session, s);
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
+                    }
+                    // Built on the UI thread for this session; what they replace leaves through the
+                    // garbage channel.
+                    if !fx.is_empty() {
+                        self.mix.adopt_clip_effects(&self.session, fx);
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
@@ -395,9 +397,8 @@ impl AudioState {
         }
         if changed {
             // Place adopted instances now (not only once playback starts), so editors see them;
-            // `sync` creates no third-party plugins here. Clip effects are made here too, at a
-            // document edit, not in the block that first plays their clip.
-            self.mix.prepare_clip_effects(&self.session);
+            // `sync` creates no third-party plugins here.
+            self.mix.ensure_synced(&self.session);
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
@@ -1159,6 +1160,8 @@ pub(crate) struct Side {
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
+    /// The clip effects the audio thread holds, as last sent.
+    pub(crate) clip_fx: soundcraft_mix::ClipEffectsShadow,
 }
 
 impl Side {
@@ -1171,6 +1174,7 @@ impl Side {
             refused: HashSet::new(),
             garbage,
             old_sessions: None,
+            clip_fx: soundcraft_mix::ClipEffectsShadow::default(),
             tracks: HashSet::new(),
         }
     }
