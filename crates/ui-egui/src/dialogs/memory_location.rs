@@ -5,7 +5,7 @@ use egui::{Color32, Id, Sense, Stroke, StrokeKind, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::{MarkerId, MarkerKind, Session};
-use soundcraft_time::{Samples, TimeFormat};
+use soundcraft_time::{MAX_POSITION, Samples, TimeFormat};
 
 /// Colours offered for a memory location, each with the name its swatch is announced by.
 pub const SWATCHES: [(&str, [u8; 3]); 8] = [
@@ -170,11 +170,21 @@ impl Location {
 
     /// The position typed in field `i` (0 start, 1 end); the exact one it opened with while unchanged.
     fn position(&self, s: &Session, i: usize) -> Option<Samples> {
+        self.typed(s, i).filter(|v| (0..=MAX_POSITION).contains(v))
+    }
+
+    /// Field `i`'s text as a position, whether or not a location can be there.
+    fn typed(&self, s: &Session, i: usize) -> Option<Samples> {
         let text = if i == 0 { &self.start } else { &self.end };
         if *text == self.filled[i].0 {
             return Some(self.filled[i].1);
         }
-        s.parse_position(text, self.format).ok().filter(|v| *v >= 0)
+        s.parse_position(text, self.format).ok()
+    }
+
+    /// Whether field `i` holds a position later than any a location can have, which the engine would move.
+    fn too_late(&self, s: &Session, i: usize) -> bool {
+        self.typed(s, i).is_some_and(|v| v > MAX_POSITION)
     }
 
     /// Why OK can't be pressed yet, if it can't.
@@ -182,9 +192,13 @@ impl Location {
         if s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
             return Some("Another memory location already has this number.");
         }
+        if self.too_late(s, 0) {
+            return Some("The start is later than a session can reach.");
+        }
         let Some(start) = self.position(s, 0) else { return Some("The start is not a position.") };
         if self.kind == MarkerKind::Selection {
             match self.position(s, 1) {
+                None if self.too_late(s, 1) => return Some("The end is later than a session can reach."),
                 None => return Some("The end is not a position."),
                 Some(end) if end < start => return Some("The end is before the start."),
                 Some(_) => {}
@@ -228,13 +242,18 @@ impl Location {
         if self.ruler != was.ruler {
             p["ruler"] = json!(self.ruler);
         }
-        if self.kind != was.kind {
+        let reshaped = self.kind != was.kind || start != was.start || (self.kind == MarkerKind::Selection && end != was.end);
+        // When another command moved or retyped the location while the dialog was open, a change to
+        // its place sends the whole place shown, so the engine saves the range checked here rather than
+        // one half typed and the other half from the moved location.
+        let moved = s.marker(id).is_some_and(|m| (m.kind, m.start, m.end) != (was.kind, was.start, was.end));
+        if self.kind != was.kind || (reshaped && moved) {
             p["kind"] = json!(kind);
         }
-        if self.kind != was.kind || start != was.start {
+        if self.kind != was.kind || start != was.start || (reshaped && moved) {
             p["start"] = json!(start);
         }
-        if self.kind == MarkerKind::Selection && (self.kind != was.kind || end != was.end) {
+        if self.kind == MarkerKind::Selection && (self.kind != was.kind || end != was.end || (reshaped && moved)) {
             p["end"] = json!(end);
         }
         Some(("markers.edit".into(), p))

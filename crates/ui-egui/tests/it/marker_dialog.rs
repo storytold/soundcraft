@@ -484,3 +484,33 @@ fn toggling_type_twice_keeps_an_existing_markers_start() {
     let m = named(&h, "Verse 2");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 96_000, 96_000), "the marker stays where it was");
 }
+
+#[test]
+fn a_start_past_the_latest_position_keeps_ok_from_adding() {
+    let mut engine = engine();
+    engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    retype(&mut h, "Start", &(soundcraft_time::MAX_POSITION + 1).to_string());
+    assert!(h.query_by_label("The start is later than a session can reach.").is_some());
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(markers(&h).len(), 1, "OK adds nothing the engine would move to another position");
+}
+
+#[test]
+fn a_range_moved_while_the_dialog_is_open_saves_the_range_it_shows() {
+    let mut engine = engine();
+    engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+    let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
+    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, id));
+    let mut h = harness(app);
+    // Another client moves the end while the dialog still shows 1000 to 5000.
+    h.state_mut().engine.execute("markers.edit", &json!({"id": id.0, "end": 2000})).unwrap();
+    retype(&mut h, "Start", "3000");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Sel");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 3000, 5000), "the range OK accepted");
+}
