@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Group",
             [],
             None,
-            "{group: id|name, name?} — a new group with the same tracks and settings and the next free letter",
+            "{group: id|name, name?, tracks?, edit?, mix?} — a new group with the same tracks and settings (or those given) and the next free letter",
             has_free_group_letter,
             duplicate_group
         ),
@@ -41,6 +41,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{group: id|name} — shows the group's tracks and hides every other track",
             has_groups,
             show_only_group
+        ),
+        cmd!(
+            "track.reveal",
+            "Reveal Track",
+            [],
+            None,
+            "{track} — un-hides the track and un-hides and opens the folders it is in",
+            has_tracks,
+            reveal_track
         ),
         cmd!("track.show_all", "Show All Tracks", [], None, "{} — shows every hidden track", has_hidden_tracks, show_all_tracks),
         cmd!(
@@ -473,31 +482,93 @@ fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
 }
 
+/// The name a copy of the group named `source` gets: "<source> copy", then "<source> copy 2" and
+/// so on, the first no group has. The source part is shortened so the suffix always fits within
+/// `MAX_NAME_CHARS`, so the name is never cut back into one that is taken.
+pub fn duplicate_group_name(s: &Session, source: &str) -> String {
+    let max = soundcraft_model::MAX_NAME_CHARS;
+    let taken = |n: &str| s.groups.iter().any(|x| x.name == n);
+    let mut first = None;
+    for i in 1..=s.groups.len() + 1 {
+        let suffix = if i == 1 { " copy".to_string() } else { format!(" copy {i}") };
+        let mut base = source.to_string();
+        soundcraft_model::truncate_chars(&mut base, max.saturating_sub(suffix.chars().count()));
+        let name = format!("{base}{suffix}");
+        if !taken(&name) {
+            return name;
+        }
+        first.get_or_insert(name);
+    }
+    // More names are taken than there are groups only if names repeat; any of the candidates will do.
+    first.unwrap_or_default()
+}
+
 /// A copy of a group: its tracks, linking, attributes and active state, under the next free letter
-/// and a name no other group has, so `find_group` can still tell them apart.
+/// and a name no other group has, so `find_group` can still tell them apart. `name`, `tracks`,
+/// `edit` and `mix` replace the copied values, as the Create Group dialog submits them.
 fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_duplicate";
     let g = find_group(e, p, CMD)?;
     let s = e.session();
     let Some(letter) = free_group_letter(s) else { return Err(bad(CMD, "every group letter is in use")) };
-    let Some(source) = s.groups.iter().find(|x| x.id == g).cloned() else { return Err(bad(CMD, "unknown `group`")) };
-    let taken = |n: &str| s.groups.iter().any(|x| x.name == n);
-    let name = match str_param(p, "name").map(str::trim) {
-        Some("") => return Err(bad(CMD, "`name` must not be empty")),
-        Some(n) if taken(n) => return Err(bad(CMD, format!("a group named `{n}` already exists"))),
-        Some(n) => n.to_string(),
-        None => {
-            let base = format!("{} copy", source.name);
-            (1..=s.groups.len() + 1).map(|i| if i == 1 { base.clone() } else { format!("{base} {i}") }).find(|n| !taken(n)).unwrap_or(base)
+    let Some(mut copy) = s.groups.iter().find(|x| x.id == g).cloned() else { return Err(bad(CMD, "unknown `group`")) };
+    // Cut to length first, then check: two names that differ only past the limit are the same name.
+    let name = match str_param(p, "name") {
+        Some(n) => {
+            let mut n = n.trim().to_string();
+            soundcraft_model::truncate_chars(&mut n, soundcraft_model::MAX_NAME_CHARS);
+            if n.is_empty() {
+                return Err(bad(CMD, "`name` must not be empty"));
+            }
+            if s.groups.iter().any(|x| x.name == n) {
+                return Err(bad(CMD, format!("a group named `{n}` already exists")));
+            }
+            n
         }
+        None => duplicate_group_name(s, &copy.name),
     };
-    let mut name = name;
-    soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+    match p.get("tracks") {
+        None => {}
+        Some(Value::Array(_)) => {
+            let mut t = tracks_param(e, CMD, p)?;
+            let mut seen = std::collections::HashSet::new();
+            t.retain(|id| seen.insert(*id));
+            if t.is_empty() {
+                return Err(bad(CMD, "a group needs at least one track"));
+            }
+            copy.members = t;
+        }
+        Some(_) => return Err(bad(CMD, "`tracks` must be an array of track ids or names")),
+    }
+    copy.edit = bool_or(p, "edit", copy.edit);
+    copy.mix = bool_or(p, "mix", copy.mix);
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let color = s.next_track_color();
-    s.groups.push(Group { id, name: name.clone(), letter, color, ..source });
+    s.groups.push(Group { id, name: name.clone(), letter, color, ..copy });
     Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
+}
+
+/// Show a track where the Edit and Mix windows can reach it: un-hide it, and un-hide and open
+/// every folder it sits in.
+fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.reveal";
+    let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
+    let s = e.session_mut();
+    let mut next = Some(t);
+    let mut first = true;
+    // Folders nest at most 64 deep (`Session::track_shown`), which also stops a cycle.
+    for _ in 0..=64 {
+        let Some(id) = next else { break };
+        let Some(tr) = s.track_mut(id) else { break };
+        tr.hidden = false;
+        if !first {
+            tr.folder_open = true;
+        }
+        first = false;
+        next = tr.folder;
+    }
+    Ok(json!({"track": t}))
 }
 
 /// The group's tracks, in session order.
@@ -1283,6 +1354,65 @@ mod tests {
         let before = e.session().groups.len();
         assert!(e.execute("track.group_duplicate", &json!({"group": g})).is_err());
         assert_eq!(e.session().groups.len(), before);
+    }
+
+    #[test]
+    fn duplicated_group_names_stay_unique_after_cutting_to_length() {
+        let max = soundcraft_model::MAX_NAME_CHARS;
+        for ch in ['A', 'é', '鼓'] {
+            let mut e = crate::demo::demo_engine();
+            let long: String = std::iter::repeat_n(ch, max).collect();
+            let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": long})).unwrap()["group"].as_u64().unwrap();
+            let a = e.execute("track.group_duplicate", &json!({"group": g})).unwrap()["name"].as_str().unwrap().to_string();
+            let b = e.execute("track.group_duplicate", &json!({"group": g})).unwrap()["name"].as_str().unwrap().to_string();
+            let names: Vec<&str> = e.session().groups.iter().map(|x| x.name.as_str()).collect();
+            assert!(names.iter().all(|n| n.chars().count() <= max), "{ch}: every name fits: {names:?}");
+            let unique: std::collections::HashSet<&&str> = names.iter().collect();
+            assert_eq!(unique.len(), names.len(), "{ch}: every name is its own: {names:?}");
+            assert!(a.ends_with(" copy") && b.ends_with(" copy 2"), "{ch}: the copies say what they are: {a:?}, {b:?}");
+            // A given name that differs from a taken one only past the limit is that name.
+            let past = format!("{long}zz");
+            assert!(e.execute("track.group_duplicate", &json!({"group": g, "name": past})).is_err(), "{ch}");
+            assert_eq!(e.session().groups.len(), 3, "{ch}: a refused copy adds nothing");
+        }
+    }
+
+    #[test]
+    fn group_duplicate_takes_the_first_free_letter_and_keeps_every_setting() {
+        let mut e = crate::demo::demo_engine();
+        let mut ids = Vec::new();
+        for n in ["A", "B", "C"] {
+            ids.push(e.execute("track.group", &json!({"tracks": ["Kick"], "name": n})).unwrap()["group"].as_u64().unwrap());
+        }
+        e.execute("track.ungroup", &json!({"group": ids[1]})).unwrap();
+        let attributes: Vec<String> = vec!["mute".into(), "pan".into()];
+        if let Some(gr) = e.session_mut().groups.iter_mut().find(|x| x.id.0 == ids[2]) {
+            gr.attributes = attributes.clone();
+        }
+        let r = e.execute("track.group_duplicate", &json!({"group": ids[2]})).unwrap();
+        assert_eq!(r["letter"], "b", "the letter b's deleted group left free");
+        let copy = e.session().groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap();
+        assert_eq!(copy.attributes, attributes, "the linked controls are copied too");
+        // The dialog's values replace the copied ones.
+        let r = e.execute("track.group_duplicate", &json!({"group": ids[2], "name": "D", "tracks": ["Snare"], "edit": false})).unwrap();
+        let copy = e.session().groups.iter().find(|x| Some(x.id.0) == r["group"].as_u64()).unwrap();
+        assert_eq!(
+            (copy.name.as_str(), copy.members.clone(), copy.edit, copy.mix),
+            ("D", vec![e.session().track_by_name("Snare").unwrap().id], false, true)
+        );
+    }
+
+    #[test]
+    fn reveal_shows_a_hidden_track_and_opens_its_folders() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+        e.execute("track.hide", &json!({"tracks": ["Kick", "F"], "hidden": true})).unwrap();
+        let shown = |e: &Engine| e.session().track_shown(e.session().track_by_name("Kick").unwrap());
+        assert!(!shown(&e));
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert!(shown(&e), "the track and its folder are shown, and the folder is open");
+        assert!(e.execute("track.reveal", &json!({"track": "Nope"})).is_err());
     }
 
     #[test]
