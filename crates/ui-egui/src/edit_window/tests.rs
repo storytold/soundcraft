@@ -581,6 +581,72 @@ fn double_clicking_a_selected_tracks_strip_keeps_the_selection() {
     assert!(h.state().ui.show_color_palette, "a Cmd double click on the strip opens the palette");
 }
 
+/// #2020: a nested track's colour strip shifts right past its folder's band, and it still opens
+/// the Color Palette where it is drawn, past where an unnested strip ends.
+#[test]
+fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
+    let mut h = harness(2);
+    let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+    h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap();
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+    h.run_steps(2);
+    let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+    let (s, head) = (h.state().engine.session(), row(&h, i));
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
+    assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
+    assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
+/// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
+/// clear of the controls beside them: clicks where they are drawn reach them, not Freeze, the
+/// track view selector or (on a track tall enough to show it) the timebase key.
+#[test]
+fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_beside_them() {
+    // 80 shows Freeze; 100 also shows the row with the timebase key.
+    for height in [80, 100] {
+        let mut h = harness(2);
+        let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+        let e = &mut h.state_mut().engine;
+        e.execute("track.height", &json!({"tracks": [child.0], "height": height})).unwrap();
+        let mut inner = child;
+        for _ in 0..3 {
+            let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap();
+            inner = TrackId(folder);
+        }
+        e.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+        h.run_steps(2);
+        let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+        let (s, head) = (h.state().engine.session(), row(&h, i));
+        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+        assert!(head.height() >= 76.0, "the track is too short to show Freeze");
+
+        // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
+        // under Freeze before the controls beside it moved over.
+        let toggle = pos2(strip.min.x + 10.0, head.max.y - 10.0);
+        click(&mut h, toggle);
+        let track = h.state().engine.session().track(child).unwrap();
+        assert!(!track.frozen, "a click on the lane toggle froze the track (height {height})");
+        assert_eq!(track.view, "volume", "a click on the lane toggle did not show automation (height {height})");
+
+        // The strip's right edge, at the height of the view selector, of Freeze and of the timebase key.
+        let rows: &[f32] = if head.height() >= 94.0 { &[47.0, 65.0, 83.0] } else { &[47.0, 65.0] };
+        for &y in rows {
+            h.state_mut().ui.show_color_palette = false;
+            h.run_steps(30);
+            let at = pos2(strip.max.x - 1.5, head.min.y + y);
+            click(&mut h, at);
+            click(&mut h, at);
+            assert!(!h.state().engine.session().track(child).unwrap().frozen, "a double click on the strip at y {y} froze the track");
+            assert!(h.state().ui.show_color_palette, "a double click on the strip at y {y} did not open the palette (height {height})");
+        }
+    }
+}
+
 #[test]
 fn a_quick_drag_from_a_clip_edge_trims_it() {
     let mut h = smart_demo();

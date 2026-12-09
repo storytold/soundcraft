@@ -31,6 +31,49 @@ pub(super) fn folder_depth(s: &Session, track: &Track) -> usize {
     depth
 }
 
+/// Width of the band each enclosing folder adds left of a nested track's colour strip.
+const NEST_BAND_W: f32 = 3.0;
+
+/// Folder levels that shift the colour strip; deeper tracks keep that shift, so the strip's
+/// buttons stay clear of the record key, and their names keep indenting.
+const NEST_BANDS: usize = 3;
+
+/// The colours of the outermost folders a track sits in, outermost first, at most [`NEST_BANDS`]:
+/// one band each, left of the track's colour strip. Each band lines up with that folder's own
+/// strip, so a folder's colour runs down beside everything inside it.
+pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
+    let mut colors = Vec::new();
+    let mut current = track.folder;
+    // Bounded by the track count, so a folder chain that loops cannot hang the frame.
+    while let Some(folder) = current.and_then(|folder| s.track(folder))
+        && colors.len() < s.tracks.len()
+    {
+        colors.push(folder.color);
+        current = folder.folder;
+    }
+    colors.reverse();
+    colors.truncate(NEST_BANDS);
+    colors
+}
+
+/// Where a track header's colour strip sits: shifted right past its folder bands.
+pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
+    let bands = nest_bands(s, track).len() as f32;
+    Rect::from_min_size(pos2(head.min.x + bands * NEST_BAND_W, head.min.y), vec2(STRIP_W, head.height()))
+}
+
+/// Paint a track header's folder bands and colour strip.
+fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
+    let t = Tokens::current();
+    for (i, color) in nest_bands(s, track).into_iter().enumerate() {
+        let band = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_BAND_W, head.min.y), vec2(NEST_BAND_W, head.height()));
+        ui.painter().rect_filled(band, 0.0, rgb(color));
+        // An edge keeps neighbouring bands apart, and a band beside a strip of the same colour.
+        ui.painter().vline(band.max.x - 0.5, head.y_range(), Stroke::new(1.0, t.border));
+    }
+    ui.painter().rect_filled(strip_rect(s, track, head), 0.0, rgb(track.color));
+}
+
 /// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
 pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers, shown: impl Fn(&Session, &Track) -> bool) {
     let s = app.engine.session();
@@ -77,9 +120,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let main_h = track.height.points();
     let lane = lane_rect(track, row, tl);
     ui.painter().rect_filled(head, 0.0, head_bg);
-    ui.painter().rect_filled(Rect::from_min_size(head.min, vec2(STRIP_W, head.height())), 0.0, rgb(track.color));
+    paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
-    ui.painter().hline(head.min.x + STRIP_W..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
+    ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
     track_header(app, ui, track, head, selected, head_bg);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
