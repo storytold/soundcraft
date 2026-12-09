@@ -141,7 +141,22 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         };
         ui.label(tip);
     });
-    let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
+    // A used slot's menu is a right-click away; Shift+F10 on the focused slot opens it from the keyboard,
+    // under the slot, as the platforms' context-menu shortcut does.
+    let popup_id = egui::Popup::default_response_id(&menu_resp);
+    let keyed = popup_id.with("keyboard");
+    let by_keyboard = ins.is_some() && resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if by_keyboard || resp.secondary_clicked() {
+        ui.data_mut(|d| d.insert_temp(keyed, by_keyboard));
+    }
+    let keyboard_menu = by_keyboard || (egui::Popup::is_id_open(ui.ctx(), popup_id) && ui.data(|d| d.get_temp(keyed).unwrap_or(false)));
+    let popup = if ins.is_none() {
+        egui::Popup::menu(&menu_resp)
+    } else if keyboard_menu {
+        egui::Popup::menu(&menu_resp).open_memory(by_keyboard.then_some(egui::SetOpenCommand::Bool(true)))
+    } else {
+        egui::Popup::context_menu(&menu_resp)
+    };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
 }

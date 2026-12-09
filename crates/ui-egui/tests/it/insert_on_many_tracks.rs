@@ -218,6 +218,27 @@ fn alt_shift_enter_in_the_search_inserts_on_the_selected_tracks() {
     assert_eq!(gtr.as_deref(), Some("gain"));
 }
 
+/// From the keyboard alone, a used slot's menu opens with Shift+F10 (Enter opens its plugin), and
+/// Alt+Shift+Enter in its search inserts on the selected tracks with room in that slot.
+#[test]
+fn shift_f10_on_a_used_slot_opens_its_picker_from_the_keyboard() {
+    let plugin = effect();
+    let mut h = harness();
+    h.get_by_label("Insert A for Gtr").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    h.event(egui::Event::Text(plugin.name.into()));
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, egui::Key::Enter);
+    h.run_steps(3);
+    // Gtr's own slot is in use; the selected Vox has room and takes the plugin, Bass isn't selected.
+    let [vox, gtr, bass] = <[_; 3]>::try_from(slot_a(&h)).unwrap();
+    assert_eq!(vox.as_deref(), Some(plugin.id), "the picker didn't open from the keyboard");
+    assert_eq!(gtr.as_deref(), Some("gain"));
+    assert_eq!(bass, None);
+}
+
 /// The slot that opens the menu tells screen readers about both modifiers.
 #[test]
 fn the_slot_describes_the_modifiers() {
