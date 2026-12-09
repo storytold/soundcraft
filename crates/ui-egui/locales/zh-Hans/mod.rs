@@ -519,6 +519,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Legato" => "连奏",
         "Length" => "长度",
         "Length ratio" => "长度比例",
+        "Let AI agents use this window" => "允许 AI 代理使用此窗口",
         "Level" => "电平",
         "Light" => "浅色",
         "Linear" => "线性",
