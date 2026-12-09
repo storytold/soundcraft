@@ -1,7 +1,12 @@
 use super::{SoundApp, Ui, json, mono};
 
-/// One recallable memory-location row: number button, editable name, time, length, kind and delete.
-fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, n: u32, name: &str, loc: &str, len: &str, kind: &str) {
+/// Number, name, location, length, kind and track of one memory location.
+type Row = (u32, String, String, String, String, String);
+
+/// One recallable memory-location row: number button, editable name, time, length, kind, the
+/// track a track marker belongs to, and delete.
+fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
+    let (n, name, loc, len, kind, track) = (row.0, row.1.as_str(), row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str());
     if ui.button(n.to_string()).on_hover_text(crate::localization::text("Recall")).clicked() {
         let _ = app.run("markers.recall", json!({"number": n}));
     }
@@ -18,6 +23,7 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, n: u32, name: &str, loc:
     ui.label(egui::RichText::new(loc).font(mono(11.0)));
     ui.label(egui::RichText::new(len).font(mono(11.0)));
     ui.label(crate::localization::text(kind));
+    ui.label(track);
     if crate::widgets::close_button(ui, "Delete marker").clicked() {
         let _ = app.run("markers.delete", json!({"number": n}));
     }
@@ -33,7 +39,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
             let _ = app.run("markers.add", json!({"kind": "selection"}));
         }
     });
-    let rows: Vec<(u32, String, String, String, String)> = {
+    let rows: Vec<Row> = {
         let s = app.engine.session();
         let f = |x: i64| s.format_position(x, s.edit.main_counter);
         s.markers
@@ -45,18 +51,19 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
                     soundcraft_model::MarkerKind::None => "none",
                 };
                 let len = if m.kind == soundcraft_model::MarkerKind::Selection { f(m.end - m.start) } else { String::new() };
-                (m.number, m.name.clone(), f(m.start), len, kind.to_string())
+                let track = m.track.and_then(|t| s.track(t)).map_or_else(String::new, |t| t.name.clone());
+                (m.number, m.name.clone(), f(m.start), len, kind.to_string(), track)
             })
             .collect()
     };
     egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("mem_grid").striped(true).num_columns(6).show(ui, |ui| {
-            for h in ["#", "Name", "Location", "Length", "Type", ""] {
+        egui::Grid::new("mem_grid").striped(true).num_columns(7).show(ui, |ui| {
+            for h in ["#", "Name", "Location", "Length", "Type", "Track", ""] {
                 ui.label(egui::RichText::new(crate::localization::text(h)).strong());
             }
             ui.end_row();
-            for (n, name, loc, len, kind) in &rows {
-                memory_location_row(app, ui, *n, name, loc, len, kind);
+            for row in &rows {
+                memory_location_row(app, ui, row);
             }
         });
     });

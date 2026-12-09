@@ -687,5 +687,42 @@ mod tests {
         assert!(track_of(&e, ruler).is_some(), "ruler markers stay");
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(track_of(&e, on_a), Some(Some(a)), "undo brings it back on its track");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(track_of(&e, on_a), None, "redo deletes it with its track again");
+    }
+
+    #[test]
+    fn track_markers_follow_their_track_through_edits_and_saves() {
+        let mut e = demo_engine();
+        let names: Vec<_> = e.session().tracks.iter().map(|t| (t.id, t.name.clone())).take(2).collect();
+        let ((a, a_name), (b, _)) = (names[0].clone(), names[1].clone());
+        let id = e.execute("markers.add", &json!({"name": "Hit", "at": 4800, "track": a_name})).unwrap()["id"].as_u64().unwrap();
+        let track_of = |e: &crate::Engine| e.session().markers.iter().find(|m| m.id.0 == id).and_then(|m| m.track);
+        assert_eq!(track_of(&e), Some(a), "`track` takes a name as well as an id");
+
+        e.execute("track.move", &json!({"track": a.0, "to": 1})).unwrap();
+        assert!(e.session().track_index(a) > e.session().track_index(b));
+        assert_eq!(track_of(&e), Some(a), "moving the track keeps its marker on it");
+
+        let dup = e.execute("track.duplicate", &json!({"tracks": [a.0]})).unwrap();
+        let dup = soundcraft_model::TrackId(dup["tracks"][0].as_u64().unwrap());
+        assert_eq!(track_of(&e), Some(a), "the original keeps its markers after a duplicate");
+        assert!(e.session().markers.iter().all(|m| m.track != Some(dup)), "a duplicate starts without markers");
+
+        // Next and Previous Marker stop at track markers too: they are memory locations like the rest.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(4799);
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(4800));
+        e.session_mut().edit.selection = soundcraft_time::Range::point(4801);
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(4800));
+
+        let dir = std::env::temp_dir().join(format!("sc-track-markers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Markers.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut reopened = crate::Engine::default();
+        reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(track_of(&reopened), Some(a), "save and reopen keep the marker on its track");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
