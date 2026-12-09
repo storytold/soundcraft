@@ -368,28 +368,40 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         db.clamp(-144.0, 12.0)
     };
-    // Tracks already moved as a group sibling of an earlier target must not move again.
+    // Each target moves its group siblings by its own move, so offsets inside a group are kept.
+    // A track moves once: a target already moved as an earlier target's sibling keeps that move,
+    // but its own siblings in other groups still follow it ({A, B} and {B, C}: targets A and B
+    // move C too, in either order).
+    let starts: Vec<(TrackId, f32)> = s.tracks.iter().map(|tr| (tr.id, tr.mixer.volume_db)).collect();
+    let start = |id: TrackId| starts.iter().find(|(t, _)| *t == id).map(|(_, v)| *v);
     let mut done: Vec<TrackId> = Vec::new();
     for t in &tracks {
-        if done.contains(t) {
-            continue;
-        }
-        // A member of two groups is reached from both; it moves with the first only.
-        let ids: Vec<TrackId> = grouped_ids(s, *t, "volume").into_iter().filter(|id| id == t || !done.contains(id)).collect();
-        let cur = s.track(*t).map_or(0.0, |tr| tr.mixer.volume_db);
-        let new = match (abs, delta) {
-            (Some(a), _) => a as f32,
-            (None, Some(d)) => cur + d as f32,
-            _ => cur,
-        };
-        let new = if new.is_finite() { fader(new) } else { cur };
-        let d = new - cur;
-        for id in &ids {
-            if let Some(tr) = s.track_mut(*id) {
-                tr.mixer.volume_db = if id == t { new } else { fader(tr.mixer.volume_db + d) };
+        let Some(cur) = start(*t) else { continue };
+        let new = if done.contains(t) {
+            s.track(*t).map_or(cur, |tr| tr.mixer.volume_db)
+        } else {
+            let new = match (abs, delta) {
+                (Some(a), _) => a as f32,
+                (None, Some(d)) => cur + d as f32,
+                _ => cur,
+            };
+            let new = if new.is_finite() { fader(new) } else { cur };
+            if let Some(tr) = s.track_mut(*t) {
+                tr.mixer.volume_db = new;
             }
+            done.push(*t);
+            new
+        };
+        let d = new - cur;
+        for id in grouped_ids(s, *t, "volume") {
+            if done.contains(&id) {
+                continue;
+            }
+            if let Some(tr) = s.track_mut(id) {
+                tr.mixer.volume_db = fader(tr.mixer.volume_db + d);
+            }
+            done.push(id);
         }
-        done.extend(ids);
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
@@ -422,24 +434,32 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = idx.unwrap_or(0);
     // A linked pan moves each sibling by the same amount, as linked faders do, and only siblings
     // with as many panners as the moved track: a mono pan says nothing about a stereo pair.
-    // A track already moved as an earlier target's sibling is not moved again.
+    // As for volume, a track moves once, and a target already moved as an earlier target's
+    // sibling keeps that move while its own siblings in other groups follow it.
+    let starts: Vec<(TrackId, Option<f32>)> = s.tracks.iter().map(|tr| (tr.id, tr.mixer.pan.get(idx).copied())).collect();
+    let start = |id: TrackId| starts.iter().find(|(t, _)| *t == id).and_then(|(_, v)| *v);
     let mut done: Vec<TrackId> = Vec::new();
     for t in &tracks {
-        if done.contains(t) {
-            continue;
-        }
-        let Some((width, cur)) = s.track(*t).and_then(|tr| Some((tr.mixer.pan.len(), *tr.mixer.pan.get(idx)?))) else { continue };
-        let d = v - cur;
+        let (Some(cur), Some(width)) = (start(*t), s.track(*t).map(|tr| tr.mixer.pan.len())) else { continue };
+        let new = if done.contains(t) {
+            s.track(*t).and_then(|tr| tr.mixer.pan.get(idx).copied()).unwrap_or(cur)
+        } else {
+            if let Some(slot) = s.track_mut(*t).and_then(|tr| tr.mixer.pan.get_mut(idx)) {
+                *slot = v;
+            }
+            done.push(*t);
+            v
+        };
+        let d = new - cur;
         for id in grouped_ids(s, *t, "pan") {
-            // A member of two groups is reached from both; it moves with the first only.
-            if id != *t && done.contains(&id) {
+            if done.contains(&id) {
                 continue;
             }
             if let Some(tr) = s.track_mut(id)
                 && tr.mixer.pan.len() == width
                 && let Some(slot) = tr.mixer.pan.get_mut(idx)
             {
-                *slot = if id == *t { v } else { (*slot + d).clamp(-1.0, 1.0) };
+                *slot = (*slot + d).clamp(-1.0, 1.0);
                 done.push(id);
             }
         }

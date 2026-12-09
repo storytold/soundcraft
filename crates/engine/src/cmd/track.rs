@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Group Attribute Preset",
             [],
             None,
-            "{path, name?, attributes?: [names] | group?: id|name} — writes the attributes (or the group's) as a preset file",
+            "{path, name?, attributes?: [names] | group?: id|name, replace?} — writes the attributes (or the group's) as a preset file; a file holding another preset is kept unless replace is true",
             always,
             save_attribute_preset
         ),
@@ -478,6 +478,8 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The `format` of a group attribute preset file.
 const ATTRIBUTE_PRESET_FORMAT: &str = "soundcraft-group-attributes";
+/// The preset file version this build writes and reads.
+const ATTRIBUTE_PRESET_VERSION: u64 = 1;
 
 /// Save a group attribute preset: the `attributes` given, or the `group`'s.
 fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -495,7 +497,21 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         || std::path::Path::new(&path).file_stem().map_or_else(|| "Preset".to_string(), |s| s.to_string_lossy().into_owned()),
         str::to_string,
     );
-    let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": 1, "name": name, "attributes": attributes});
+    // Two names can make one file name ("Vox/Lead", "Vox_Lead"): never write over another preset,
+    // or a file that is no preset, unless asked to.
+    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false)
+        && let Ok(text) = crate::io::read_text(&path)
+    {
+        let held = serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT))
+            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
+        if held.as_deref() != Some(name.as_str()) {
+            let what = held.map_or_else(|| "a file that is not this preset".to_string(), |n| format!("the preset `{n}`"));
+            return Err(bad(CMD, format!("`{path}` already holds {what}: pass `replace: true` to write over it")));
+        }
+    }
+    let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
@@ -510,6 +526,13 @@ fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
     let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
     if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {
         return Err(crate::EngineError::Io(format!("{path}: not a group attribute preset")));
+    }
+    match v.get("version").and_then(Value::as_u64) {
+        Some(ATTRIBUTE_PRESET_VERSION) => {}
+        Some(n) if n > ATTRIBUTE_PRESET_VERSION => {
+            return Err(crate::EngineError::Io(format!("{path}: preset version {n} is newer than this SoundCraft reads")));
+        }
+        _ => return Err(crate::EngineError::Io(format!("{path}: the preset has no version this SoundCraft reads"))),
     }
     let attributes = super::mix::attributes_param(&json!({"attributes": v.get("attributes").cloned().unwrap_or(Value::Null)}), CMD)?
         .ok_or_else(|| crate::EngineError::Io(format!("{path}: the preset lists no attributes")))?;

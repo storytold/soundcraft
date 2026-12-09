@@ -741,6 +741,29 @@ fn track<'a>(e: &'a Engine, name: &str) -> &'a soundcraft_model::Track {
     e.session().track_by_name(name).unwrap()
 }
 
+/// With groups {A, B} and {B, C}, targeting A and B moves C too, in either order: B's move reaches
+/// its other group even when B already moved as A's sibling.
+#[test]
+fn overlapping_groups_move_the_same_whatever_the_target_order() {
+    let positions = |e: &Engine| ["A", "B", "C"].map(|n| (track(e, n).mixer.volume_db, track(e, n).mixer.pan[0]));
+    let mut results = Vec::new();
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut e = overlapping_groups(&["pan", "volume"]);
+        let c = e.session().track_by_name("C").unwrap().id;
+        let tc = e.session_mut().track_mut(c).unwrap();
+        tc.mixer.volume_db = -6.0;
+        tc.mixer.pan[0] = -0.2;
+        e.execute("mix.volume", &json!({"tracks": order, "db": -3.0})).unwrap();
+        e.execute("mix.pan", &json!({"tracks": order, "pan": 0.4})).unwrap();
+        results.push(positions(&e));
+    }
+    assert_eq!(results[0], results[1], "the target order changed the result");
+    let [a, b, c] = results[0];
+    assert_eq!((a, b), ((-3.0, 0.4), (-3.0, 0.4)), "A and B start level, so both end at the value asked for");
+    assert_eq!(c.0, -9.0, "C follows B's 3 dB move from its own level");
+    assert!((c.1 - 0.2).abs() < 1e-6, "C follows B's pan move from its own position: {}", c.1);
+}
+
 /// A track in two groups moves once when both its groups' targets move, not once per group.
 #[test]
 fn overlapping_groups_move_a_shared_member_once() {
@@ -759,21 +782,23 @@ fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
     let b = e.session().track_by_name("B").unwrap().id;
     let tb = e.session_mut().track_mut(b).unwrap();
     tb.mixer.pan[0] = 0.8;
-    tb.mixer.sends[0].as_mut().unwrap().level_db = -20.0;
+    // B's send A sits 5 dB above A's (-10) and left of it (A's is centred).
+    let sb = tb.mixer.sends[0].as_mut().unwrap();
+    sb.level_db = -5.0;
+    sb.pan = -0.5;
     e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.5})).unwrap();
     assert_eq!(track(&e, "B").mixer.pan[0], 1.0, "0.8 moved by +0.5 stops at the right end");
     e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.0})).unwrap();
     assert_eq!(track(&e, "B").mixer.pan[0], 0.5, "the move back is by the same amount, from where B stopped");
 
+    let send_b = |e: &Engine| track(e, "B").mixer.sends[0].clone().unwrap();
     e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -4.0, "pan": 0.25})).unwrap();
-    let (a, b) = (track(&e, "A").mixer.sends[0].clone().unwrap(), track(&e, "B").mixer.sends[0].clone().unwrap());
-    assert_eq!((a.level_db, b.level_db), (-4.0, -14.0), "B keeps its 10 dB offset from A");
-    assert_eq!(b.pan, 0.25);
-    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "pan": 0.0})).unwrap();
-    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": 12.0})).unwrap();
-    assert_eq!(track(&e, "B").mixer.sends[0].as_ref().unwrap().level_db, 2.0);
-    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -144.0})).unwrap();
-    assert_eq!(track(&e, "B").mixer.sends[0].as_ref().unwrap().level_db, -144.0, "a send stops at silence");
+    assert_eq!(track(&e, "A").mixer.sends[0].as_ref().unwrap().level_db, -4.0);
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (1.0, -0.25), "B keeps its offsets from A: +5 dB and 0.5 to the left");
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": 12.0, "pan": 1.0})).unwrap();
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (12.0, 0.5), "B's send stops at +12 dB, 5 dB short of its offset");
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -144.0, "pan": -1.0})).unwrap();
+    assert_eq!((send_b(&e).level_db, send_b(&e).pan), (-144.0, -1.0), "a send stops at silence and at the left end");
     for name in ["A", "B"] {
         let other = track(&e, name).mixer.sends[1].clone().unwrap();
         assert_eq!((other.level_db, other.pan), (-10.0, 0.0), "send B of {name} is not linked");
@@ -819,5 +844,28 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     assert!(err.contains("warp"), "a name this build can't link is named: {err}");
     std::fs::write(dir.join("other.json"), r#"{"format":"soundcraft-plugin-preset"}"#).unwrap();
     assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("other.json")})).is_err());
+    for (version, why) in [("999", "newer"), ("0", "older than any"), ("null", "missing")] {
+        let text = format!(r#"{{"format":"soundcraft-group-attributes","version":{version},"name":"V","attributes":["volume"]}}"#);
+        std::fs::write(dir.join("versioned.json"), text).unwrap();
+        assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("versioned.json")})).is_err(), "a {why} version is refused");
+    }
+
+    // "Vox/Lead" and "Vox_Lead" share a file name: the second save keeps the first preset
+    // unless told to replace it. Saving a preset under its own name again updates it.
+    let save = |e: &mut Engine, name: &str, attributes: &[&str], replace: bool| {
+        e.execute(
+            "track.group_attributes_save_preset",
+            &json!({"path": path("Vox_Lead.json"), "name": name, "attributes": attributes, "replace": replace}),
+        )
+    };
+    let loaded = |e: &mut Engine| e.execute("track.group_attributes_load_preset", &json!({"path": path("Vox_Lead.json")})).unwrap();
+    save(&mut e, "Vox/Lead", &["volume"], false).unwrap();
+    let err = save(&mut e, "Vox_Lead", &["mute"], false).unwrap_err().to_string();
+    assert!(err.contains("Vox/Lead"), "the refusal names the preset it keeps: {err}");
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]));
+    save(&mut e, "Vox/Lead", &["pan"], false).unwrap();
+    assert_eq!(loaded(&mut e)["attributes"], json!(["pan"]), "the same name updates its preset");
+    save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
+    assert_eq!((loaded(&mut e)["name"].as_str(), loaded(&mut e)["attributes"].clone()), (Some("Vox_Lead"), json!(["mute"])));
     let _ = std::fs::remove_dir_all(&dir);
 }
