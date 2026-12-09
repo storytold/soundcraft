@@ -8,6 +8,7 @@ use soundcraft_model::{ClipId, SourceId};
 
 mod about;
 mod clips;
+mod escape;
 mod history;
 mod memory;
 mod plugins;
@@ -84,8 +85,9 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     }
 }
 
-/// Floating windows.
+/// Floating windows. Escape closes the topmost of them ([`escape`]).
 pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
+    escape::begin(app, ctx);
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
@@ -93,4 +95,15 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
+}
+
+/// End of the pass, after every window that can hold a text field has drawn: records whether a menu or a text
+/// field holds the keyboard, so the next pass leaves its Escape to them.
+pub(crate) fn floating_end(ctx: &egui::Context) {
+    escape::end(ctx);
+}
+
+/// After a floating window's `show` outside this module: closes it on this pass's Escape when it is on top.
+pub(crate) fn escape_window<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, open: &mut bool) {
+    escape::window(ctx, shown, open);
 }

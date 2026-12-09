@@ -405,6 +405,8 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
+        panels::floating_end(&ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
