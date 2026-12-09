@@ -2642,6 +2642,10 @@ fn markers_at_one_sample_share_a_stop_in_number_order() {
     let names: Vec<&str> = stops[0].markers.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["Intro", "Take", "Hook"]);
     assert_eq!(stops[0].band.unwrap().end, 6_000);
+    s.markers.reverse();
+    let reversed = rulers::marker_stops(&s.markers, 1, 9_000);
+    let names: Vec<&str> = reversed[0].markers.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Intro", "Take", "Hook"], "number order, whatever order they are stored in");
 }
 
 #[test]
@@ -2788,10 +2792,17 @@ fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
     let row = marker_ruler(&h);
     assert!(!rects_in(&h, rgb([220, 120, 20]), row).is_empty() && !rects_in(&h, rgb([120, 20, 220]), row).is_empty(), "both colours show");
     assert_eq!(texts(&h, "Intro / Hook").len(), 1, "both names show");
-    let mut stripes: Vec<Rect> = [[220, 120, 20], [120, 20, 220]].iter().flat_map(|&c| rects_in(&h, rgb(c), row)).map(|(_, r)| r).collect();
-    stripes.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
-    assert!(stripes.windows(2).all(|w| w[0].max.y <= w[1].min.y + 0.01 || w[0].min.x != w[1].min.x), "stripes don't overlap: {stripes:?}");
     let x = x_of(h.state().engine.session(), tl, at);
+    let colours = [rgb([220, 120, 20]), rgb([120, 20, 220])];
+    let (bands, pins) = stripes(&h, &colours, row, x);
+    for (what, stripes) in [("band", bands), ("pin", pins)] {
+        assert_eq!(stripes.len(), 2, "{what}: one stripe per marker: {stripes:?}");
+        assert_eq!(stripes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), colours, "{what}: number order, top to bottom");
+        let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+        assert!((stripes[0].0.min.y - top).abs() < 0.01 && (stripes[1].0.max.y - bottom).abs() < 0.01, "{what}: the stripes fill the band's height");
+        assert!((stripes[0].0.max.y - stripes[1].0.min.y).abs() < 0.01, "{what}: they meet without overlapping");
+        assert!((stripes[0].0.height() - stripes[1].0.height()).abs() < 0.01, "{what}: equal shares");
+    }
     double_click(&mut h, pos2(x, row.min.y + 4.0));
     assert_eq!(renaming(&h), Some(ids[0]), "the upper stripe is the first marker");
     h.state_mut().dialogs.open = None;
@@ -2897,6 +2908,7 @@ fn a_marker_name_reads_in_the_contrast_ink_and_an_uncoloured_band_in_the_default
 fn opaque_under(h: &Harness<SoundApp>, p: Pos2, before: usize) -> Option<(usize, Color32)> {
     h.output().shapes[..before].iter().enumerate().rev().find_map(|(i, c)| match &c.shape {
         Shape::Rect(r) if r.fill.a() == 255 && r.rect.contains(p) && c.clip_rect.contains(p) => Some((i, r.fill)),
+        Shape::Path(path) if path.fill.a() == 255 && Rect::from_points(&path.points).contains(p) && c.clip_rect.contains(p) => Some((i, path.fill)),
         _ => None,
     })
 }
@@ -2914,6 +2926,9 @@ fn every_location_at_one_sample_is_reached_by_the_colour_under_the_press() {
         h.run_steps(2);
         let row = marker_ruler(&h);
         let x = x_of(h.state().engine.session(), tl, at);
+        let (band, pin) = stripes(&h, &[rgb([200, 40, 40]), rgb(colour)], row, x);
+        assert_eq!(band.iter().map(|(_, c)| *c).collect::<Vec<_>>(), [rgb([200, 40, 40])], "{kind:?}: only the point marker stripes the band");
+        assert_eq!(pin.len(), 2, "{kind:?}: both stripe the pin");
         for (i, y) in [row.min.y + 4.0, row.max.y - 4.0].into_iter().enumerate() {
             let p = pos2(x, y);
             let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
@@ -2942,10 +2957,13 @@ fn a_name_under_a_stored_selection_keeps_its_contrast() {
     h.run_steps(2);
     let shown = texts(&h, "Verse");
     assert!(!shown.is_empty());
+    let row = marker_ruler(&h);
+    let (selection, _) = rects_in(&h, rgb([255, 255, 255]).gamma_multiply(0.5), row)[0];
     for (pos, ink, clip, index) in shown {
-        let p = pos2(pos.x + 2.0, marker_ruler(&h).center().y);
+        let p = pos2(pos.x + 2.0, row.center().y);
         assert!(clip.contains(p));
-        let (_, behind) = opaque_under(&h, p, index).expect("an opaque chip sits behind the name");
+        let (chip, behind) = opaque_under(&h, p, index).expect("an opaque chip sits behind the name");
+        assert!(chip > selection, "what is behind the name is painted over the translucent selection, so it is all that shows");
         assert!(contrast(ink, behind) >= 4.5, "{ink:?} on {behind:?}");
     }
 }
@@ -2975,6 +2993,84 @@ fn a_notch_fits_the_shorter_of_unequal_rows_and_skips_hidden_tracks() {
         .collect();
     assert_eq!(notches.len(), 1, "one gap between the two shown rows");
     assert!(notches[0].height() <= shorter / 2.0 + 0.01, "the notch reaches at most a quarter of the shorter row each way");
+}
+
+/// The rectangles painted in `colours` inside `row`, top to bottom: the band's (starting at `x`)
+/// and the pin's (centred on `x`), each with its colour.
+fn stripes(h: &Harness<SoundApp>, colours: &[Color32], row: Rect, x: f32) -> (Vec<(Rect, Color32)>, Vec<(Rect, Color32)>) {
+    let mut found: Vec<(Rect, Color32)> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if colours.contains(&r.fill) && row.contains(r.rect.center()) => Some((r.rect, r.fill)),
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
+    let band = found.iter().copied().filter(|(r, _)| (r.min.x - x).abs() < 0.01).collect();
+    let pin = found.into_iter().filter(|(r, _)| (r.center().x - x).abs() < 0.01 && (r.width() - 10.0).abs() < 0.01).collect();
+    (band, pin)
+}
+
+#[test]
+fn a_last_band_scrolled_past_leaves_no_name_and_no_description() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
+    let end = h.state().engine.session().content_end().max(at);
+    point_marker(h.state_mut().engine.session_mut(), "Last", at, 1, [200, 40, 40]);
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    zoom.scroll = end + (300.0 * zoom.samples_per_px) as Samples;
+    h.run_steps(2);
+    assert!(texts(&h, "Last").is_empty(), "the name does not follow the view past the band");
+    use egui_kittest::kittest::NodeT;
+    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let description = node.accesskit_node().description().unwrap_or_default().to_owned();
+    assert!(!description.contains("Last"), "a marker wholly left of the view is not described: {description}");
+}
+
+#[test]
+fn a_long_name_leaves_the_next_pin_showing_where_a_press_reaches_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let (a, b) = {
+        let s = h.state().engine.session();
+        (sample_at(s, tl, tl.min.x + 200.0), sample_at(s, tl, tl.min.x + 230.0))
+    };
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "A very long marker name that runs on", a, 1, [200, 40, 40]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let p = pos2(x_of(h.state().engine.session(), tl, b) - 3.0, row.center().y);
+    let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+    assert_eq!(painted, Some(rgb([40, 40, 200])), "B's pin shows at the press point");
+    click(&mut h, p);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(b));
+}
+
+#[test]
+fn close_pins_split_where_a_press_switches_between_them() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let (a, b) = {
+        let s = h.state().engine.session();
+        (sample_at(s, tl, tl.min.x + 300.0), sample_at(s, tl, tl.min.x + 306.0))
+    };
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "A", a, 1, [200, 40, 40]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (xa, xb) = (x_of(h.state().engine.session(), tl, a), x_of(h.state().engine.session(), tl, b));
+    for (p, want, colour) in [(pos2(xa + 2.0, row.center().y), a, [200, 40, 40]), (pos2(xb - 2.0, row.center().y), b, [40, 40, 200])] {
+        let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+        assert_eq!(painted, Some(rgb(colour)), "the pin shown at {p:?} is the nearer one");
+        h.run_steps(30);
+        click(&mut h, p);
+        assert_eq!(h.state().engine.session().edit.selection, Range::point(want), "and a press there reaches it");
+    }
 }
 
 #[test]
