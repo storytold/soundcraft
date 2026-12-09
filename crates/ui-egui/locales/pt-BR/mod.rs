@@ -1,6 +1,12 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
+        "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
+        "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
+        "From {start} to {end}." => "De {start} a {end}.",
+        "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
+        "{name} clip preview" => "{name}, prévia dos clipes",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
