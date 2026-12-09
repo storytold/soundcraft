@@ -89,8 +89,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
   **not yet on macOS or Windows** (type-checked only).
 - **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
-  as a device called "MIDI Keyboard": record-enabled and monitored instruments play it and a MIDI
-  pass records it, also with no MIDI device connected (#1752).
+  as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
+  record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
+  device connected (#1752).
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
