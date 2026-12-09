@@ -198,6 +198,12 @@ const SEPARATE_WIDTH: f32 = 960.0;
 /// monitor and fill it. Double-click the picture for full screen, Esc to leave it. The window's place and size
 /// are remembered. Backends without multiple windows show it as a floating egui window instead.
 fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
+    // No OS window of its own on this backend: asked for a viewport, egui would put an egui window in the main one,
+    // whose input, place and full-screen state are the main window's. The panel is that window already.
+    if ctx.embed_viewports() {
+        video(app, ctx);
+        return;
+    }
     let start = *app.video_window.start.get_or_insert(app.ui.video_window_rect);
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Video"));
     let aspect = first_movie_aspect(app.engine.session()).unwrap_or(16.0 / 9.0).clamp(0.2, 5.0);
@@ -209,13 +215,9 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some([x, y, ..]) = start {
         builder = builder.with_position([x, y]);
     }
-    let mut embedded = false;
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(VIDEO_VIEWPORT), builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
         if class == egui::ViewportClass::EmbeddedWindow {
-            // No OS window of its own on this backend: this pass is the main window's, whose input, place and
-            // full-screen state are not the picture's. The panel is drawn instead, below.
-            embedded = true;
             return;
         }
         if std::mem::take(&mut app.video_window.focus) {
@@ -252,7 +254,8 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.set_min_width(ui.available_width());
                 });
             }
-            if surface(app, ui, &p, Sense::click()).double_clicked() {
+            // Double-click only: not a Tab stop, so the picture never holds the keyboard away from the shortcuts.
+            if surface(app, ui, &p, Sense::CLICK).double_clicked() {
                 app.ui.video_fullscreen = !app.ui.video_fullscreen;
             }
         });
@@ -260,9 +263,6 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
             separate_closed(app);
         }
     });
-    if embedded {
-        video(app, ctx);
-    }
 }
 
 /// What to remember of a window at `outer` whose content is `inner`: `[x, y, width, height]`, or nothing while
