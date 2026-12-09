@@ -373,7 +373,8 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         if done.contains(t) {
             continue;
         }
-        done.extend(grouped_ids(s, *t, "volume"));
+        // A member of two groups is reached from both; it moves with the first only.
+        let ids: Vec<TrackId> = grouped_ids(s, *t, "volume").into_iter().filter(|id| id == t || !done.contains(id)).collect();
         let cur = s.track(*t).map_or(0.0, |tr| tr.mixer.volume_db);
         let new = match (abs, delta) {
             (Some(a), _) => a as f32,
@@ -382,7 +383,12 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         let new = if new.is_finite() { fader(new) } else { cur };
         let d = new - cur;
-        set_grouped(s, *t, "volume", |tr| tr.mixer.volume_db = if tr.id == *t { new } else { fader(tr.mixer.volume_db + d) });
+        for id in &ids {
+            if let Some(tr) = s.track_mut(*id) {
+                tr.mixer.volume_db = if id == t { new } else { fader(tr.mixer.volume_db + d) };
+            }
+        }
+        done.extend(ids);
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
@@ -424,6 +430,10 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some((width, cur)) = s.track(*t).and_then(|tr| Some((tr.mixer.pan.len(), *tr.mixer.pan.get(idx)?))) else { continue };
         let d = v - cur;
         for id in grouped_ids(s, *t, "pan") {
+            // A member of two groups is reached from both; it moves with the first only.
+            if id != *t && done.contains(&id) {
+                continue;
+            }
             if let Some(tr) = s.track_mut(id)
                 && tr.mixer.pan.len() == width
                 && let Some(slot) = tr.mixer.pan.get_mut(idx)

@@ -718,3 +718,69 @@ fn linked_pan_skips_a_member_with_a_different_channel_count() {
     assert_eq!(e.session().track_by_name("B").unwrap().mixer.pan, [0.5]);
     assert_eq!(e.session().track_by_name("S").unwrap().mixer.pan, stereo, "a mono pan must not move one side of a stereo pair");
 }
+
+/// A, B and C (mono), each with a Gain insert and a send to "Verb" in slots A and B, in two
+/// overlapping groups {A, B} and {B, C} that both link `attributes`.
+fn overlapping_groups(attributes: &[&str]) -> Engine {
+    let mut e = Engine::default();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    for name in ["A", "B", "C"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+        for slot in 0..2 {
+            e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": "gain"})).unwrap();
+            e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb", "level_db": -10.0})).unwrap();
+        }
+        e.execute("mix.volume", &json!({"tracks": [name], "db": 0.0})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": ["A", "B"], "attributes": attributes})).unwrap();
+    e.execute("track.group", &json!({"tracks": ["B", "C"], "attributes": attributes})).unwrap();
+    e
+}
+
+fn track<'a>(e: &'a Engine, name: &str) -> &'a soundcraft_model::Track {
+    e.session().track_by_name(name).unwrap()
+}
+
+/// A track in two groups moves once when both its groups' targets move, not once per group.
+#[test]
+fn overlapping_groups_move_a_shared_member_once() {
+    let mut e = overlapping_groups(&["pan", "volume"]);
+    e.execute("mix.pan", &json!({"tracks": ["A", "C"], "pan": 0.4})).unwrap();
+    assert_eq!([track(&e, "A").mixer.pan[0], track(&e, "B").mixer.pan[0], track(&e, "C").mixer.pan[0]], [0.4, 0.4, 0.4]);
+    e.execute("mix.volume", &json!({"tracks": ["A", "C"], "delta_db": -3.0})).unwrap();
+    assert_eq!([track(&e, "A").mixer.volume_db, track(&e, "B").mixer.volume_db, track(&e, "C").mixer.volume_db], [-3.0, -3.0, -3.0]);
+}
+
+/// Relative links keep each member's offset, stop at the control's end, and leave other slots alone.
+#[test]
+fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
+    let mut e = linked_pair(&["pan", "send_a_level", "send_a_pan"]);
+    // Unequal starts, set past the link.
+    let b = e.session().track_by_name("B").unwrap().id;
+    let tb = e.session_mut().track_mut(b).unwrap();
+    tb.mixer.pan[0] = 0.8;
+    tb.mixer.sends[0].as_mut().unwrap().level_db = -20.0;
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.5})).unwrap();
+    assert_eq!(track(&e, "B").mixer.pan[0], 1.0, "0.8 moved by +0.5 stops at the right end");
+    e.execute("mix.pan", &json!({"tracks": ["A"], "pan": 0.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.pan[0], 0.5, "the move back is by the same amount, from where B stopped");
+
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -4.0, "pan": 0.25})).unwrap();
+    let (a, b) = (track(&e, "A").mixer.sends[0].clone().unwrap(), track(&e, "B").mixer.sends[0].clone().unwrap());
+    assert_eq!((a.level_db, b.level_db), (-4.0, -14.0), "B keeps its 10 dB offset from A");
+    assert_eq!(b.pan, 0.25);
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "pan": 0.0})).unwrap();
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": 12.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.sends[0].as_ref().unwrap().level_db, 2.0);
+    e.execute("mix.send_level", &json!({"track": "A", "slot": 0, "db": -144.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.sends[0].as_ref().unwrap().level_db, -144.0, "a send stops at silence");
+    for name in ["A", "B"] {
+        let other = track(&e, name).mixer.sends[1].clone().unwrap();
+        assert_eq!((other.level_db, other.pan), (-10.0, 0.0), "send B of {name} is not linked");
+    }
+
+    let mut e = linked_pair(&["insert_a_controls"]);
+    e.execute("mix.insert_param", &json!({"track": "A", "slot": 0, "param": "gain", "value": -6.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);
+    assert_eq!(track(&e, "B").mixer.inserts[1].as_ref().unwrap().params["gain"], 0.0, "insert B of B is not linked");
+}
