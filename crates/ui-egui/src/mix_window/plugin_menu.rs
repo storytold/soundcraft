@@ -5,6 +5,9 @@ use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 /// Bypass and removal and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
     let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
+    // The picker says how to reach more tracks, as its slot does: focus starts in this field.
+    let mac = ui.ctx().os().is_mac();
+    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac)));
     if search.typing() {
         if let Some(plugin) = plugin_search(ui, &search, false) {
             pick_insert(app, ui, id, slot, &plugin);
@@ -123,6 +126,15 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         },
     }
     ui.close();
+}
+
+/// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
+pub(super) fn many_tracks_hint(mac: bool) -> String {
+    crate::localized_format!(
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
+    )
 }
 
 /// The tracks a plugin picked from an insert's menu goes on.
@@ -254,6 +266,11 @@ impl MenuSearch {
         let keys = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter].map(|k| focused && ui.input(|i| i.key_pressed(k)));
         ui.data_mut(|d| d.insert_temp(id, (text.clone(), highlight, pass)));
         Self { id, query: text.trim().to_lowercase(), highlight, keys }
+    }
+
+    /// The search field's widget id, for its accessibility node.
+    pub(super) fn field_id(&self) -> egui::Id {
+        self.id.with("field")
     }
 
     pub(super) fn typing(&self) -> bool {

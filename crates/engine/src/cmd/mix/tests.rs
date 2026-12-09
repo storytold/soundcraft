@@ -637,3 +637,48 @@ fn inserting_where_every_track_is_skipped_leaves_no_undo_step() {
     assert!(r["inserted"].as_array().unwrap().is_empty());
     assert_eq!(e.undo_history().len(), undo_before);
 }
+
+/// No `slot`: the slot is chosen over every track that can take the plugin, not the first one,
+/// so a full track is skipped with its reason and the others share their common free slot.
+#[test]
+fn an_omitted_slot_is_chosen_over_every_eligible_track() {
+    let mut s = Session::default();
+    let full = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Full"));
+    let half = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Half"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Empty"));
+    for slot in &mut s.track_mut(full).unwrap().mixer.inserts {
+        *slot = Some(Insert::new("gain"));
+    }
+    s.track_mut(half).unwrap().mixer.inserts[0] = Some(Insert::new("gain"));
+    let mut e = Engine::new(s);
+    let r = e.execute("mix.insert", &json!({"tracks": ["Full", "Half", "Empty"], "plugin": "compressor"})).unwrap();
+    // Slot b is free on both Half and Empty; slot a only on Empty.
+    assert_eq!(r["slot"], 1);
+    assert_eq!(plugin_in(&e, "Half", 1).as_deref(), Some("compressor"));
+    assert_eq!(plugin_in(&e, "Empty", 1).as_deref(), Some("compressor"));
+    assert_eq!(r["skipped"][0]["name"], "Full");
+    assert!(r["skipped"][0]["reason"].is_string());
+}
+
+/// No `slot` and no track that can take the plugin: every track keeps its reason, no error.
+#[test]
+fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
+    let mut e = many_track_session();
+    let r = e.execute("mix.insert", &json!({"tracks": ["Keys", "V"], "plugin": "compressor"})).unwrap();
+    assert!(r["inserted"].as_array().unwrap().is_empty());
+    let skipped = r["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    assert!(skipped.iter().all(|t| t["reason"].is_string()), "{skipped:?}");
+}
+
+/// The reply gives the width the strip processes: a mono instrument track renders in stereo.
+#[test]
+fn the_reply_reports_the_width_the_strip_processes() {
+    let mut s = Session::default();
+    s.add_track(TrackKind::Instrument, ChannelFormat::Mono, Some("Synth"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let mut e = Engine::new(s);
+    let r = e.execute("mix.insert", &json!({"tracks": ["Synth", "Vox"], "slot": 0, "plugin": "compressor"})).unwrap();
+    let format = |name: &str| r["inserted"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["format"].as_str().unwrap().to_string();
+    assert_ne!(format("Synth"), format("Vox"), "a mono instrument strip is not processed in mono");
+}

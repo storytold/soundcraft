@@ -31,7 +31,20 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    if !app.ui.status.is_empty() {
+        let t = Tokens::current();
+        egui::Panel::bottom("mix_status").exact_size(22.0).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| status_line(app, ui));
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// The status line under the strips, as the Edit window has (where it follows the session's
+/// details): the last message, such as what inserting on many tracks did and skipped.
+fn status_line(app: &SoundApp, ui: &mut Ui) {
+    let r = ui.max_rect();
+    let mut text = app.ui.status.clone();
+    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
+    ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, text, regular(11.0), Tokens::current().text_dim);
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can

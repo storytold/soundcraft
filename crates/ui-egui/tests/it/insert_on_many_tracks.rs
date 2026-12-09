@@ -2,7 +2,7 @@
 //! selected tracks, with Alt on every track; the status line, a live region, says how many
 //! took it and why the others didn't.
 
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -65,8 +65,28 @@ fn alt_shift_inserts_on_the_selected_tracks_and_says_what_it_skipped() {
     assert!(h.state().ui.plugin_windows.is_empty(), "inserting on many tracks opened a window");
     let status = h.state().ui.status.clone();
     assert!(status.contains("1 track") && status.contains("1 skipped") && status.contains("slot in use"), "{status}");
-    let spoken = h.query_all_by_role(Role::Status).any(|n| n.accesskit_node().label().is_some_and(|l| l == status));
-    assert!(spoken, "the summary is not in a live region");
+    let spoken = h
+        .query_all_by_role(Role::Status)
+        .any(|n| n.accesskit_node().label().is_some_and(|l| l == status) && n.accesskit_node().live() == Live::Polite);
+    assert!(spoken, "the summary is not in a polite live region");
+    assert!(painted(&h, &status), "the Mix window doesn't show the summary");
+}
+
+/// Whether some painted text in the last frame holds `text`.
+fn painted(h: &Harness<SoundApp>, text: &str) -> bool {
+    h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text().contains(text)))
+}
+
+/// The picker, where focus starts, says how to reach more tracks too.
+#[test]
+fn the_picker_search_describes_the_modifiers() {
+    let mut h = harness();
+    h.get_by_label("Insert A for Vox").click();
+    h.run_steps(3);
+    let described = h
+        .query_all_by_role(Role::TextInput)
+        .any(|n| n.accesskit_node().description().is_some_and(|d| d.contains("selected tracks") && d.contains("all tracks")));
+    assert!(described, "the picker's search field has no modifier description");
 }
 
 #[test]

@@ -2092,6 +2092,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Inserted {plugin} on {n} tracks" => "{plugin} inserido em {n} faixas",
         "{head}; {n} skipped: {why}" => "{head}; {n} ignoradas: {why}",
         "slot in use" => "slot em uso",
+        "no free insert slot" => "nenhum slot de insert livre",
         "no inserts on this kind of track" => "este tipo de faixa não tem inserts",
         "an instrument needs an instrument track" => "um instrumento precisa de uma faixa de instrumento",
         "Click to choose a plugin. {many}" => "Clique para escolher um plugin. {many}",

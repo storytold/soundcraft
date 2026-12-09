@@ -415,6 +415,20 @@ fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::Plugin
     }
 }
 
+/// With no `slot` given, the slot free on the most of `tracks` (the lowest such one), so every
+/// track that can take the plugin counts; `None` when none of them has a free slot.
+fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track>) -> Option<usize> {
+    let mut free = [0usize; INSERT_SLOTS];
+    for tr in tracks {
+        for (n, ins) in free.iter_mut().zip(&tr.mixer.inserts) {
+            *n += usize::from(ins.is_none());
+        }
+    }
+    // The lowest slot among those free on the most tracks.
+    let best = free.iter().copied().max().filter(|n| *n > 0)?;
+    free.iter().position(|n| *n == best)
+}
+
 /// The plugin with its default parameters and any `params` given, checked before anything changes.
 fn new_insert(p: &Value, info: &soundcraft_dsp::PluginInfo) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
@@ -434,9 +448,10 @@ fn new_insert(p: &Value, info: &soundcraft_dsp::PluginInfo) -> Result<Insert> {
 }
 
 /// Inserts a plugin on one track, or on many at once (`tracks`: ids/names, `"selected"` or `"all"`).
-/// Many tracks get the same slot: `slot`, or else the first slot free on the first of them.
+/// Many tracks get the same slot: `slot`, or else the slot free on the most of those that can take
+/// the plugin (the lowest of equals); the reply's `slot` is null when none has a free slot.
 /// Tracks whose slot is in use or that can't take the plugin are skipped and listed with the
-/// reason; the whole call is one undo step. Each insert runs at its own track's channel width.
+/// reason; the whole call is one undo step. Each reply entry gives the width its strip processes.
 fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
     let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
@@ -457,29 +472,30 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         InsertTargets::Many(ids) => ids,
     };
-    let first_free = || {
-        let s = e.session();
-        let tr = ids.iter().filter_map(|t| s.track(*t)).find(|tr| insert_unsuitable(tr, info).is_none())?;
-        tr.mixer.inserts.iter().position(Option::is_none)
-    };
-    let slot = match explicit.or_else(first_free) {
-        Some(slot) => slot,
-        None => return Err(bad("mix.insert", "no free insert slot on the first track that can take this plugin: pass `slot`")),
-    };
-    // Decide every track first, so a call that skips them all leaves the document (and undo) alone.
     let s = e.session();
+    let tracks: Vec<&soundcraft_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
+    let slot = explicit.or_else(|| shared_free_slot(tracks.iter().copied().filter(|tr| insert_unsuitable(tr, info).is_none())));
+    // Decide every track first, so a call that skips them all leaves the document (and undo) alone.
+    let main = soundcraft_mix::main_channels(s);
     let (mut fill, mut inserted, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
-    for tr in ids.iter().filter_map(|t| s.track(*t)) {
-        let in_use = tr.mixer.inserts.get(slot).is_some_and(Option::is_some);
-        match insert_unsuitable(tr, info).or_else(|| in_use.then_some("slot in use")) {
+    for tr in tracks {
+        let full = tr.mixer.inserts.iter().all(Option::is_some);
+        let reason = insert_unsuitable(tr, info).or(match slot {
+            Some(k) if tr.mixer.inserts.get(k).is_some_and(Option::is_none) => None,
+            _ if full => Some("no free insert slot"),
+            _ => Some("slot in use"),
+        });
+        // With no slot, every track has a reason (none of them has a free slot).
+        match reason {
             Some(reason) => skipped.push(json!({"track": tr.id, "name": tr.name, "reason": reason})),
             None => {
                 fill.push(tr.id);
-                inserted.push(json!({"track": tr.id, "name": tr.name, "format": tr.format.label()}));
+                let format = soundcraft_mix::strip_processing_format(tr, main);
+                inserted.push(json!({"track": tr.id, "name": tr.name, "format": format.label()}));
             }
         }
     }
-    if !fill.is_empty() {
+    if let (false, Some(slot)) = (fill.is_empty(), slot) {
         let s = e.session_mut();
         for t in fill {
             if let Some(sl) = s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
