@@ -40,6 +40,10 @@ fn bits_param(session: &Session, p: &Value, notes: &mut Vec<String>) -> Result<u
 fn samples<'a>(session: &'a Session, media: &Media) -> Result<Cow<'a, [f32]>> {
     let gone = || bad("the audio to export is no longer loaded");
     match media {
+        // On wasm32 a `Vec<f32>` holds at most `isize::MAX` bytes: refuse instead of aborting.
+        Media::Stretched { frames, .. } if *frames > isize::MAX as usize / std::mem::size_of::<f32>() => {
+            Err(bad("a stretched clip is too long to render on this platform: export it unstretched"))
+        }
         Media::Stretched { .. } => media.render(session).map(Cow::Owned).ok_or_else(gone),
         Media::Pool { source, channel } => session.pool.get(*source).and_then(|a| a.channel(*channel)).map(Cow::Borrowed).ok_or_else(gone),
     }
