@@ -34,4 +34,4 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlE
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["soundcraft-engine/wingman", "soundcraft-ui-egui/wingman"]

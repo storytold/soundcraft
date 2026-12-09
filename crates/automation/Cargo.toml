@@ -26,3 +26,6 @@ craft-automation = { workspace = true, features = ["agents"] }
 
 [lints]
 workspace = true
+
+[features]
+wingman = ["soundcraft-engine/wingman"]

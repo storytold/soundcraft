@@ -43,5 +43,5 @@ zip.workspace = true
 workspace = true
 
 [features]
-default = ["wingman"]
+default = []
 wingman = []

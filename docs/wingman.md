@@ -10,8 +10,8 @@ Adding or removing the sibling checkout changes Cargo's dependency graph. Run th
 
 Enable **Preferences → Display → Show Wingman pane**, then select **Wingman** on the Edit toolbar or Mix ribbon. Use `@session` to include the sample rate and playhead.
 
-This branch preserves authored Muz source and opaque project extensions through stock saves, bundles and recovery copies; retaining them does not require Wingman. The MIDI remains independently editable. Keep the original `.muz` when exchanging files with older builds that lack this preservation support.
+With the adjacent integration present, native session serialization retains authored Muz source even when the chat pane is hidden or disabled. Wingman-enabled saves, bundles and recovery also retain opaque project extensions. The MIDI remains independently editable. Older or stock builds without the integration can discard metadata when resaving; keep the original `.muz` when exchanging files with them.
 
 [SoundCraft tool guide](https://github.com/CommanderTurtle/craft-ai-integrations/blob/feat/wingman/integrations/wingman/editors/soundcraft/docs/wingman.md)
 
-`cargo build --release --features wingman` explicitly selects the default-enabled integration; `--all-features` includes it too. The adjacent checkout is still required: no Wingman code is downloaded or bundled when it is absent, and Cargo reports that the feature was skipped. Plain `cargo build --release` continues to include it automatically when present.
+Plain `cargo build --release` automatically includes Wingman when the adjacent checkout is present. The application’s default-enabled `wingman` feature forwards through its internal dependencies; `--features wingman` selects it explicitly and `--all-features` includes it. `--no-default-features` disables it for the selected application package. Without the adjacent checkout, Cargo reports that Wingman was skipped and builds the stock application. No Wingman implementation is fetched as a substitute; the declared official `craft-ai-agents` permissions dependency and ordinary native dependencies can still require Cargo’s normal Git/registry fetches.

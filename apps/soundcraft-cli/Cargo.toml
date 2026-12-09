@@ -36,4 +36,4 @@ clap_mangen.workspace = true
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["soundcraft-automation/wingman", "soundcraft-engine/wingman"]

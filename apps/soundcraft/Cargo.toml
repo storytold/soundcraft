@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["soundcraft-automation/wingman", "soundcraft-engine/wingman", "soundcraft-ui-egui/wingman"]
 # ASIO audio devices on Windows (see soundcraft-playback's `asio` feature).
 asio = ["soundcraft-playback/asio"]
 
