@@ -1233,3 +1233,22 @@ mod selector_visual_regressions {
         }
     }
 }
+
+/// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
+/// Opened that way it sits below the control, and the focus moves on into it, so Tab walks its items
+/// and Enter or Space chooses one.
+pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = &resp.ctx;
+    let popup_id = egui::Popup::default_response_id(resp);
+    let by_key = resp.has_focus() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if by_key {
+        egui::Popup::open_id(ctx, popup_id);
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+    }
+    let mut popup = egui::Popup::context_menu(resp);
+    // A menu the pointer opened stays where it was clicked; one the keyboard opened has no such point.
+    if egui::Popup::is_id_open(ctx, popup_id) && egui::Popup::position_of_id(ctx, popup_id).is_none() {
+        popup = popup.anchor(resp.rect);
+    }
+    popup.show(add_contents);
+}

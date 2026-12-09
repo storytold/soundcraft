@@ -2,12 +2,12 @@
 //! actions.
 
 use egui::accesskit::Role;
-use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
@@ -92,17 +92,33 @@ fn new_group_button_opens_the_dialog_with_the_selection_and_takes_the_focus_back
 }
 
 #[test]
-fn duplicate_makes_a_copy_and_opens_it_for_changes() {
-    let mut h = harness(session(5));
+fn duplicate_opens_the_dialog_and_makes_the_copy_only_on_ok() {
+    let mut app = session(5);
+    let attributes: Vec<String> = vec!["mute".into(), "pan".into()];
+    app.engine.session_mut().groups[0].attributes = attributes.clone();
+    let mut h = harness(app);
     group_menu(&mut h);
     h.get_by_label("Duplicate…").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups.len(), 1, "nothing is made before OK");
+    let pair = vec![id(&h, "T02"), id(&h, "T04")];
+    assert_eq!(create_group_members(h.state()), Some(pair.clone()), "filled in from the group");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups.len(), 1, "Escape leaves nothing behind");
+
+    group_menu(&mut h);
+    h.get_by_label("Duplicate…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(3);
     let s = h.state().engine.session();
     assert_eq!(s.groups.len(), 2);
     let (a, b) = (&s.groups[0], &s.groups[1]);
-    assert_eq!(a.members, b.members);
+    assert_eq!(b.members.iter().map(|m| m.0).collect::<Vec<_>>(), pair);
+    assert_eq!(b.attributes, attributes, "the copy links the same controls");
     assert_ne!(a.letter, b.letter);
-    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Group { id: Some(g), .. }) if *g == b.id), "Modify Group opens on the copy");
+    assert_ne!(a.name, b.name);
 }
 
 #[test]
@@ -130,19 +146,106 @@ fn hide_show_only_and_show_all_change_which_tracks_are_shown() {
     assert!(hidden(&h).is_empty());
 }
 
+/// The centre of a Mix strip's name plate, at the bottom of the strip, when it is drawn.
+fn plate(h: &Harness<'_, SoundApp>, name: &str) -> Option<Pos2> {
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(text) if text.galley.job.text == name && text.pos.y > 900.0 - 40.0 => Some(text.pos + text.galley.size() / 2.0),
+        _ => None,
+    })
+}
+
 #[test]
-fn choosing_a_track_in_the_tracks_submenu_scrolls_to_it() {
+fn choosing_a_hidden_track_in_the_tracks_submenu_shows_it_and_scrolls_to_it() {
     let mut app = session(30);
     app.run("track.group", json!({"tracks": ["T28"], "name": "Far"})).unwrap();
     let mut h = harness(app);
-    assert_eq!(h.state().edit_layout.scroll_y, 0.0);
-    let at = h.get_by_role_and_label(Role::CheckBox, "Far").rect().center();
-    right_click(&mut h, at);
+    let far = |h: &mut Harness<'_, SoundApp>| {
+        let at = h.get_by_role_and_label(Role::CheckBox, "Far").rect().center();
+        right_click(h, at);
+    };
+    far(&mut h);
+    h.get_by_label("Hide Tracks in Group").click();
+    h.run_steps(3);
+    assert!(h.state().engine.session().tracks.iter().any(|t| t.name == "T28" && t.hidden));
+    far(&mut h);
     h.get_by_label("Tracks").click();
     h.run_steps(3);
     // The Tracks list has a T28 row too; the submenu's item is the one furthest right.
     let item = h.get_all_by_role_and_label(Role::Button, "T28").max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x)).unwrap();
     item.click();
     h.run_steps(4);
-    assert!(h.state().edit_layout.scroll_y > 0.0, "the Edit window scrolled down to T28");
+    let t28 = id(&h, "T28");
+    assert!(h.state().engine.session().tracks.iter().any(|t| t.id.0 == t28 && !t.hidden), "the track is shown again");
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == t28).expect("T28 has a row").1;
+    let view = h.state().edit_layout.timeline;
+    assert!(row[1] >= view[1] && row[3] <= view[3], "T28's row {row:?} is inside the Edit window's track area {view:?}");
+
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let at = plate(&h, "T28").expect("T28's strip is drawn in the Mix window");
+    assert!((0.0..1400.0).contains(&at.x), "T28's strip is on screen: {at:?}");
+}
+
+#[test]
+fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
+    let mut h = harness(session(5));
+    h.get_by_label("<ALL>").focus();
+    h.run_steps(1);
+    // Back past the button to the control before it, then forward again with Tab.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(1);
+    assert!(h.get_by_label_contains("New Group").is_focused(), "Shift+Tab from <ALL> reaches the button");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(1);
+    assert!(!h.get_by_label_contains("New Group").is_focused());
+    h.key_press(Key::Tab);
+    h.run_steps(1);
+    assert!(h.get_by_label_contains("New Group").is_focused(), "Tab reaches the button from the control before it");
+
+    // On to the group's row, open its menu with Shift+F10, Tab to an action and choose it with Enter.
+    h.key_press(Key::Tab);
+    h.run_steps(1);
+    h.key_press(Key::Tab);
+    h.run_steps(1);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(3);
+    let mut found = false;
+    for _ in 0..12 {
+        if h.query_by_label("Hide Tracks in Group").is_some_and(|n| n.is_focused()) {
+            found = true;
+            break;
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(found, "Tab walks the menu's items");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let hidden: Vec<String> = h.state().engine.session().tracks.iter().filter(|t| t.hidden).map(|t| t.name.clone()).collect();
+    assert_eq!(hidden, ["T02", "T04"]);
+}
+
+#[test]
+fn closing_the_dialog_from_a_track_menu_gives_the_focus_back_to_the_track() {
+    let mut h = harness(session(5));
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id(&h, "T03")).unwrap().1;
+    let at = egui::pos2(row[0] + 60.0, row[1] + 10.0);
+    right_click(&mut h, at);
+    h.get_by_label("Group...").click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_some());
+    // Work in the dialog, so the focus has left the track, then close it.
+    h.get_by_role_and_label(Role::TextInput, "Name").click();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused());
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    let focused = h.ctx.memory(|m| m.focused()).expect("a control has the focus");
+    let rect = h.ctx.read_response(focused).expect("the focused control is drawn").rect;
+    // Not just any control under the point (the whole Session view takes a lost focus): one on the track's row.
+    assert!(
+        rect.contains(at) && rect.height() <= row[3] - row[1] + 1.0,
+        "the focus is on the control the menu was opened from: {rect:?}, row {row:?}"
+    );
 }

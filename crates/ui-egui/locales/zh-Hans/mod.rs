@@ -650,7 +650,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide Tracks in Group" => "隐藏编组中的轨道",
         "Show Only Tracks in Group" => "仅显示编组中的轨道",
         "Show All Tracks" => "显示所有轨道",
-        "Hidden" => "已隐藏",
         "New Group… ({})" => "新建编组… ({})",
         "New MIDI Clip" => "新建 MIDI 片段",
         "New Memory Location" => "新建记忆位置",

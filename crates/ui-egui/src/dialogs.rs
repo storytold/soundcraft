@@ -86,6 +86,10 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The control that opened the dialog, which takes the keyboard focus back when it closes.
+    return_focus: Option<egui::Id>,
+    /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
+    duplicate_of: Option<GroupId>,
 }
 
 impl Dialogs {
@@ -191,6 +195,28 @@ impl Dialogs {
     pub(crate) fn set(&mut self, d: Dialog) {
         self.open = Some(d);
         self.shown = false;
+        self.duplicate_of = None;
+    }
+
+    /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
+    /// control they started at.
+    pub(crate) fn return_focus_to(&mut self, opener: egui::Id) {
+        if self.open.is_some() {
+            self.return_focus = Some(opener);
+        }
+    }
+
+    /// Groups list › Duplicate…: Create Group, filled in from group `source` (its tracks, linking and a free name).
+    /// Nothing is made until OK, which copies the group with these values and its other settings. False when the
+    /// group is gone.
+    pub fn open_duplicate_group(&mut self, e: &Engine, source: GroupId) -> bool {
+        let s = e.session();
+        let Some(g) = s.group(source) else { return false };
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
+        let name = soundcraft_engine::cmd::duplicate_group_name(s, &g.name);
+        self.set(Dialog::Group { id: None, name, edit: g.edit, mix: g.mix, members });
+        self.duplicate_of = Some(source);
+        true
     }
 
     /// Clip List › Auto Rename: the clips' naming scheme, filled in from the first clip's. False
@@ -507,6 +533,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
+        app.dialogs.duplicate_of = None;
+        if let Some(opener) = app.dialogs.return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(opener));
+        }
         return;
     };
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
@@ -751,7 +781,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                 params["group"] = json!(g.0);
                                 "track.group_modify"
                             }
-                            None => "track.group",
+                            None => match app.dialogs.duplicate_of {
+                                Some(source) => {
+                                    params["group"] = json!(source.0);
+                                    "track.group_duplicate"
+                                }
+                                None => "track.group",
+                            },
                         };
                         action = Some((cmd.into(), params));
                     }

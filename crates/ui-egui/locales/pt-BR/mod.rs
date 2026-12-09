@@ -168,7 +168,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide Tracks in Group" => "Ocultar faixas do grupo",
         "Show Only Tracks in Group" => "Mostrar só as faixas do grupo",
         "Show All Tracks" => "Mostrar todas as faixas",
-        "Hidden" => "Oculta",
         "New Group… ({})" => "Novo grupo… ({})",
         "New..." => "Novo...",
         "No background tasks are running." => "Nenhuma tarefa em segundo plano está em execução.",
