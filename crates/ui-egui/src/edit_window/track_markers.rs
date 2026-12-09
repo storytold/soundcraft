@@ -12,8 +12,10 @@ use std::sync::Arc;
 pub const MARKER_LANE_H: f32 = 18.0;
 /// Markers whose start lines are closer than this share one band, so neither hides the other.
 const SHARE_PX: f32 = 4.0;
-/// A band can be grabbed this far left of its start line, where the line is drawn.
-const GRAB_PX: f32 = 3.0;
+/// A visible start line's stroke reaches this far left of its marker's time.
+const LINE_PX: f32 = 1.0;
+/// The tallest the menu for markers that share a band grows before it scrolls.
+const PICKER_MAX_H: f32 = 240.0;
 
 /// Whether `track` shows a marker lane. With Track Lane on, every track that holds clips gets one,
 /// so its first marker can be added by double-clicking there; any other track gets one only while
@@ -110,22 +112,11 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         for m in &b.markers {
             painter.vline(x_of(&s, tl, m.start), band.y_range(), Stroke::new(2.0, marker_colour(m)));
         }
-        // The name sits at the band's visible left edge, so a band scrolled in from the left still
-        // says whose it is, and is cut short with an ellipsis where the band ends.
-        let left = x0.max(lane.min.x) + 4.0;
-        let right = x1.min(lane.max.x) - 2.0;
-        if right - left > 6.0 {
-            let name = if b.markers.len() > 1 { format!("{} +{}", first.name, b.markers.len() - 1) } else { first.name.clone() };
-            let mut job = egui::text::LayoutJob::simple_singleline(name, regular(10.5), t.marker_text);
-            job.wrap = egui::text::TextWrapping { max_width: right - left, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let galley = painter.layout_job(job);
-            let y = lane.center().y + 0.5 - galley.size().y / 2.0;
-            painter.with_clip_rect(band.intersect(visible)).galley(pos2(left, y), galley, t.marker_text);
-        }
+        band_label(&painter, band.intersect(visible), b, x0.max(lane.min.x) + 4.0, x1.min(lane.max.x) - 2.0, lane.center().y + 0.5);
     }
     describe_marker_lane(ui, &s, track, markers, visible);
     let resp = ui.interact(lane, ui.scope_id().with(("track_marker_lane", track.id.0)), Sense::click());
-    let band_at = |x: f32| bands.iter().rposition(|b| x >= b.x - GRAB_PX).map(|i| &bands[i]);
+    let band_at = |x: f32| band_at(&bands, lane, x).map(|i| &bands[i]);
     let pick_id = ui.scope_id().with(("track_marker_pick", track.id.0));
     if let Some(p) = resp.hover_pos()
         && let Some(b) = band_at(p.x)
@@ -149,8 +140,10 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
                 }
             }
         } else if resp.clicked()
+            && !modifiers.shift
             && let Some(b) = hit
         {
+            // A Shift click is the first half of a Shift double-click, which adds a marker.
             if b.markers.len() > 1 {
                 open_picker(ui, pick_id, b, lane);
             } else {
@@ -159,7 +152,41 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
             }
         }
     }
-    show_picker(app, ui, &s, pick_id);
+    show_picker(app, ui, &s, &bands, pick_id);
+}
+
+/// The band under `x`: each band runs from its start line up to the next one, so a point just
+/// left of a marker is still the band before it. Only a visible start line also catches the
+/// pixel just left of it, where its stroke is drawn.
+fn band_at(bands: &[Band], lane: Rect, x: f32) -> Option<usize> {
+    let on_line = |b: &Band| (lane.min.x..=lane.max.x).contains(&b.x) && (b.x - LINE_PX..b.x).contains(&x);
+    bands.iter().position(on_line).or_else(|| bands.iter().rposition(|b| x >= b.x))
+}
+
+/// The band's name from `left` to `right`, cut short with an ellipsis. When markers share the
+/// band, their count follows the name and keeps its room however short the name gets.
+fn band_label(painter: &egui::Painter, clip: Rect, b: &Band, left: f32, right: f32, y_mid: f32) {
+    let t = Tokens::current();
+    if right - left <= 6.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+    let count = (b.markers.len() > 1).then(|| painter.layout_no_wrap(format!("+{}", b.markers.len() - 1), regular(10.5), t.marker_text));
+    let reserved = count.as_ref().map_or(0.0, |c| c.size().x + 3.0);
+    let mut x = left;
+    if right - left - reserved > 6.0 {
+        let mut job = egui::text::LayoutJob::simple_singleline(b.markers[0].name.clone(), regular(10.5), t.marker_text);
+        job.wrap =
+            egui::text::TextWrapping { max_width: right - left - reserved, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let name = painter.layout_job(job);
+        let size = name.size();
+        painter.galley(pos2(left, y_mid - size.y / 2.0), name, t.marker_text);
+        x += size.x + 3.0;
+    }
+    if let Some(count) = count {
+        let size = count.size();
+        painter.galley(pos2(x, y_mid - size.y / 2.0), count, t.marker_text);
+    }
 }
 
 fn position_line(s: &Session, m: &MemoryLocation) -> String {
@@ -175,33 +202,54 @@ fn open_picker(ui: &Ui, id: egui::Id, b: &Band, lane: Rect) {
     egui::Popup::open_id(ui.ctx(), id);
 }
 
-fn show_picker(app: &mut SoundApp, ui: &Ui, s: &Session, id: egui::Id) {
+/// A picker button whose visible label is `action` and whose accessible name also names its marker.
+fn picker_button(ui: &mut Ui, action: &str, m: &MemoryLocation) -> bool {
+    let action = crate::localization::text(action);
+    let resp = ui.button(action);
+    let name = format!("{action} #{} {}", m.number, m.name);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    resp.clicked()
+}
+
+/// The picker for the markers captured when it opened that still share one band on this track;
+/// it closes once none are left.
+fn show_picker(app: &mut SoundApp, ui: &Ui, s: &Session, bands: &[Band], id: egui::Id) {
     if !egui::Popup::is_id_open(ui.ctx(), id) {
         return;
     }
     let Some((ids, at)) = ui.ctx().memory(|m| m.data.get_temp::<(Vec<MarkerId>, Pos2)>(id)) else { return };
+    let live: Vec<&MemoryLocation> = bands
+        .iter()
+        .find(|b| b.markers.iter().any(|m| ids.contains(&m.id)))
+        .map_or_else(Vec::new, |b| b.markers.iter().copied().filter(|m| ids.contains(&m.id)).collect());
+    if live.is_empty() {
+        egui::Popup::close_id(ui.ctx(), id);
+        return;
+    }
     egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(at), ui.layer_id())
         .kind(egui::PopupKind::Menu)
         .open_memory(None)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            egui::Grid::new(id.with("grid")).num_columns(4).show(ui, |ui| {
-                for m in ids.iter().filter_map(|id| s.markers.iter().find(|m| m.id == *id)) {
-                    ui.label(position_line(s, m));
-                    if ui.button(crate::localization::text("Recall")).clicked() {
-                        let _ = app.run("markers.recall", json!({"number": m.number}));
-                        ui.close();
+            egui::ScrollArea::vertical().max_height(PICKER_MAX_H).show(ui, |ui| {
+                egui::Grid::new(id.with("grid")).num_columns(4).show(ui, |ui| {
+                    for m in live {
+                        ui.label(format!("#{} {}", m.number, position_line(s, m)));
+                        if picker_button(ui, "Recall", m) {
+                            let _ = app.run("markers.recall", json!({"number": m.number}));
+                            ui.close();
+                        }
+                        if picker_button(ui, "Edit", m) {
+                            app.dialogs.open_rename_marker(m.id, &m.name);
+                            ui.close();
+                        }
+                        if picker_button(ui, "Delete", m) {
+                            let _ = app.run("markers.delete", json!({"number": m.number}));
+                            ui.close();
+                        }
+                        ui.end_row();
                     }
-                    if ui.button(crate::localization::text("Edit")).clicked() {
-                        app.dialogs.open_rename_marker(m.id, &m.name);
-                        ui.close();
-                    }
-                    if ui.button(crate::localization::text("Delete")).clicked() {
-                        let _ = app.run("markers.delete", json!({"number": m.number}));
-                        ui.close();
-                    }
-                    ui.end_row();
-                }
+                });
             });
         });
 }

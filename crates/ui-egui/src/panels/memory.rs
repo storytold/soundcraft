@@ -7,7 +7,11 @@ type Row = (u32, String, String, String, String, String);
 /// track a track marker belongs to, and delete.
 fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     let (n, name, loc, len, kind, track) = (row.0, row.1.as_str(), row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str());
-    if ui.button(n.to_string()).on_hover_text(crate::localization::text("Recall")).clicked() {
+    // The recall button's name says which memory location it is, and the track a track marker is on.
+    let recall = ui.button(n.to_string());
+    let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
+    recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+    if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
         let _ = app.run("markers.recall", json!({"number": n}));
     }
     let key = egui::Id::unique(("mem_name", n));
