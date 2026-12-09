@@ -1254,6 +1254,28 @@ mod tests {
         assert!(app.engine.path.is_none() && app.dialogs.open.is_none());
     }
 
+    /// Issue #2237: a movie dropped on the window (or opened from the command line) imports as
+    /// File › Import › Video does. It went down the audio import, which left out the picture
+    /// and failed for a movie without sound.
+    #[test]
+    fn a_dropped_movie_imports_its_picture_even_without_audio() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-movie-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The upper-case extension is as some cameras and exports write it.
+        let movie = dir.join("Picture.MP4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
+        open_path(&mut app, &movie);
+        assert!(!app.imports.busy(), "nothing was queued for the audio import");
+        let s = app.engine.session();
+        let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
+        assert_eq!(video.len(), 1, "status line: {}", app.ui.status);
+        assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "at the edit selection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn file_commands_get_path_prompts_with_sensible_names() {
         let e = soundcraft_engine::demo::demo_engine();

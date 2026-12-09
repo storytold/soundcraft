@@ -44,9 +44,14 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
     path.to_str().ok_or_else(|| NotUnicode(path.to_path_buf()))
 }
 
+/// The extensions of the movie files File › Import › Video reads (MP4 and QuickTime containers).
+const MOVIE_EXTENSIONS: [&str; 3] = [".mp4", ".mov", ".m4v"];
+
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
-/// first), an AAF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// first), an AAF opens the Session Data window, MIDI imports, a movie imports as File › Import ›
+/// Video does (its picture on the Video track and its audio, #2237), and anything else imports as
+/// audio, decoded in the background so a long file doesn't freeze the window (#597). A name that
+/// is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     let p = match unicode(path) {
         Ok(p) => p,
@@ -63,6 +68,9 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("window.import_aaf", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
+    } else if MOVIE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        let at = app.engine.session().edit.selection.start;
+        app.run("file.import_video", json!({"path": p, "at": at}))
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));
