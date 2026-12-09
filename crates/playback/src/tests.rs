@@ -248,6 +248,24 @@ fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
     assert!((more.integrated_lufs - l.integrated_lufs).abs() < 0.2 && more.true_peak_db >= l.true_peak_db, "{more:?} after {l:?}");
 }
 
+/// A session at another sample rate is another programme on a new mix engine: the old reading does not stay on
+/// screen while stopped.
+#[test]
+fn a_session_at_another_rate_clears_the_loudness_shown_while_stopped() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0);
+    let other = soundcraft_model::Session { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
+    tx.send(Cmd::Session(Arc::new(other), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default());
+}
+
 #[test]
 fn resetting_the_loudness_shows_at_once_even_while_stopped() {
     let (shared, mut st, tx) = tone_session();

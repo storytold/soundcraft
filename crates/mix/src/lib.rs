@@ -351,14 +351,18 @@ impl MixEngine {
     pub fn sync(&mut self, s: &Session) {
         let mb = self.max_block;
         let main_ch = main_channels(s);
-        self.main_fmt = s.main_format();
+        let fmt = s.main_format();
+        // Another main format is another programme: what was measured no longer applies.
         if self.main.len() != main_ch {
             self.main = vec![vec![0.0; mb]; main_ch];
-            // Another main format is another programme: what was measured no longer applies.
             if self.loudness.is_some() {
                 self.measure_loudness(true);
             }
+        } else if fmt != self.main_fmt {
+            // As many channels in another layout (7.1.2 to 5.1.4): the meter fits, its reading does not.
+            self.reset_loudness();
         }
+        self.main_fmt = fmt;
         let mut cx =
             SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
         let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();

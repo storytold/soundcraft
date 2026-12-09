@@ -841,6 +841,9 @@ impl AudioState {
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
+            // Nothing is measured while stopped, but the mix may have started its measurement again (another
+            // main format, a session at another rate): what it holds now is what is shown.
+            self.unsent.loudness = self.mix.main_loudness;
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
                 m.loudness = self.unsent.loudness;
