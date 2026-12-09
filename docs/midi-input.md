@@ -99,7 +99,10 @@ parameter change sent during the pass goes into the clip at the place it began, 
 as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
 1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
 last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
-point (Reference Guide p.1057). In loop recording that is in the round it began in. A SysEx message has no channel, so a track
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
+(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
+only once it is whole, so there such a message is placed where its last part arrived; Windows
+hands over each part as it comes. A SysEx message has no channel, so a track
 takes the SysEx of the device its input listens to (of every device when the input is *All*),
 whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
 recorded: SysEx sent while the transport is stopped is not kept. A message longer than one

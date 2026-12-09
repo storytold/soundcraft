@@ -40,7 +40,8 @@
 //! channel message, stamped with when the `F0` arrived: the audio thread gives it the timeline
 //! position where the message began (a long one arrives over its transfer time: a 4 KiB dump over
 //! DIN takes about 1.3 s) and writes it into the take, without playing it and without touching
-//! the bytes. The UI thread gets the bytes back with
+//! the bytes. (midir hands a message that arrives in several parts over part by part on WinMM,
+//! but whole on CoreMIDI and ALSA: there its `F0` arrives here with its `F7`.) The UI thread gets the bytes back with
 //! [`MidiFeed::take_recorded_sysex`]. A message that does not fit the store
 //! ([`MAX_SYSEX_BYTES`] for the messages kept and the ones still coming in together, at most
 //! [`MAX_SYSEX_MESSAGES`] in a pass), whose placeholder does not fit the full queue (the port
