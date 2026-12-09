@@ -97,9 +97,14 @@ pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
     (p.y >= d.bottom).then_some(Landing { track: None, at })
 }
 
-/// A file this app can place from its path: audio by its name, named in full.
+/// Containers that usually hold a picture: the shell decides what a dropped one is, so that a movie is not
+/// taken for its soundtrack (the audio decoder reads these too).
+const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
+
+/// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
 fn placeable(path: &Path) -> bool {
-    path.is_absolute() && crate::sampler_window::is_audio_name(path)
+    let movie = path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)));
+    path.is_absolute() && !movie && crate::sampler_window::is_audio_name(path)
 }
 
 /// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when
@@ -196,5 +201,23 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
     if let Some(name) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
         painter.with_clip_rect(ghost).text(pos2(ghost.min.x + 4.0, ghost.min.y + 3.0), Align2::LEFT_TOP, name, regular(10.0), t.text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placeable;
+    use std::path::Path;
+
+    #[test]
+    fn audio_is_placed_at_the_pointer_and_movies_are_left_to_the_shell() {
+        let root = if cfg!(windows) { "C:\\drops\\" } else { "/drops/" };
+        for name in ["door.wav", "door.AIF", "door.flac", "door.m4a"] {
+            assert!(placeable(Path::new(&format!("{root}{name}"))), "{name}");
+        }
+        for name in ["reel.mp4", "reel.MOV", "reel.m4v", "reel.mkv", "reel.webm", "notes.txt"] {
+            assert!(!placeable(Path::new(&format!("{root}{name}"))), "{name}");
+        }
+        assert!(!placeable(Path::new("door.wav")), "a bare name cannot be read");
     }
 }
