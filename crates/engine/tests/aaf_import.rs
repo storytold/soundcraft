@@ -583,6 +583,9 @@ fn embedded_selection_copies_the_complete_source_and_retains_each_edit_offset() 
     }
 }
 
+/// The sample rate of a composition that [`DocAaf::clock_sound_slots_at_29_97`] changes.
+const MARKER: i64 = 47_999;
+
 /// A folder holding one AAF written by the shared `craft-aaf` writer from a document built here.
 struct DocAaf {
     dir: PathBuf,
@@ -635,6 +638,27 @@ impl DocAaf {
             craft_aaf::aaf::write(doc, &craft_aaf::aaf::WriteOptions { identity, small_sectors: false }, &mut craft_aaf::Report::default()).unwrap();
         std::fs::write(self.path(), bytes).unwrap();
     }
+    /// Clocks the written file's sound slots at 29.97 fps, as an editor does. The shared writer
+    /// clocks them at the composition's sample rate, so compositions built at [`MARKER`] have that
+    /// rate changed in the file: the slots' to 30000/1001, the compositions' to `sample_rate`.
+    fn clock_sound_slots_at_29_97(&self, sample_rate: u32) {
+        fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+            let mut count = 0;
+            let mut at = 0;
+            while let Some(i) = bytes[at..].windows(from.len()).position(|w| w == from) {
+                bytes[at + i..at + i + to.len()].copy_from_slice(to);
+                at += i + to.len();
+                count += 1;
+            }
+            count
+        }
+        let rational = |n: i32, d: i32| [n.to_le_bytes(), d.to_le_bytes()].concat();
+        let utf16 = |s: String| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let mut bytes = std::fs::read(self.path()).unwrap();
+        assert!(replace(&mut bytes, &rational(MARKER as i32, 1), &rational(30000, 1001)) > 0, "the sound slots' edit rate");
+        assert!(replace(&mut bytes, &utf16(MARKER.to_string()), &utf16(sample_rate.to_string())) > 0, "the compositions' sample rate");
+        std::fs::write(self.path(), bytes).unwrap();
+    }
 }
 impl Drop for DocAaf {
     fn drop(&mut self) {
@@ -674,25 +698,11 @@ fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
 /// At 29.97 fps a frame is not a whole number of 48 kHz samples, so an edit's rounded timeline edges
 /// can span one sample more than the edit lasts. A tail edit whose exact end, rounded once, is the
 /// source's end still imports, with its window inside the source; a source one sample shorter is a
-/// real overrun and is refused. The shared writer clocks sound slots at the sample rate, so the
-/// sound slot is written at a marker rate that is then changed to 30000/1001 in the file.
+/// real overrun and is refused.
 #[test]
 fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_does_not() {
     use craft_aaf::model::{CItem, Document};
     use craft_aaf::time::{FrameRate, Tick};
-    const MARKER: i64 = 47_999;
-    fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
-        let mut count = 0;
-        let mut at = 0;
-        while let Some(i) = bytes[at..].windows(from.len()).position(|w| w == from) {
-            bytes[at + i..at + i + to.len()].copy_from_slice(to);
-            at += i + to.len();
-            count += 1;
-        }
-        count
-    }
-    let rational = |n: i32, d: i32| [n.to_le_bytes(), d.to_le_bytes()].concat();
-    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
     // Four frames of filler, then two frames from source sample 100: exactly 3203.2 samples, whose
     // rounded timeline edges are 3204 samples apart.
     let (offset, exact) = (100, 2.0 * 48000.0 * 1001.0 / 30000.0_f64);
@@ -703,10 +713,7 @@ fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_
         let mut c = sound_composition("NTSC", FrameRate::FPS_29_97, vec![CItem::Filler(Tick::from_units(4, MARKER)), CItem::Clip(tail)]);
         c.sample_rate = MARKER as u32;
         f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", frames, true)], ..Default::default() });
-        let mut bytes = std::fs::read(f.path()).unwrap();
-        assert!(replace(&mut bytes, &rational(MARKER as i32, 1), &rational(30000, 1001)) > 0, "the sound slot's edit rate");
-        assert!(replace(&mut bytes, &utf16(&MARKER.to_string()), &utf16("48000")) > 0, "the composition's sample rate");
-        std::fs::write(f.path(), bytes).unwrap();
+        f.clock_sound_slots_at_29_97(48000);
         let mut e = Engine::default();
         let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
         let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
@@ -720,8 +727,53 @@ fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_
     assert!(clip.source_offset() >= 0 && clip.source_offset() + clip.length <= source as i64, "{} + {}", clip.source_offset(), clip.length);
     let (overrun, clips) = import(source - 1);
     let err = overrun.unwrap_err();
-    assert!(err.contains("out-of-range edit"), "{err}");
+    assert!(err.contains("outside its source's audio"), "{err}");
     assert!(clips.is_empty(), "nothing is imported");
+}
+
+/// Source offsets through nested compositions add up before they are rounded to samples, so a clip
+/// of frame-clocked nests starts where the exact sum does: rounding each 29.97 fps offset is a
+/// sample late at 48 kHz and a sample early at 44.1 kHz. A nested edit that ends where its slot
+/// does imports, and one a frame past it is refused.
+#[test]
+fn nested_source_offsets_are_rounded_once() {
+    use craft_aaf::model::{CClip, CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let frames = |n: i64| Tick::from_units(n, MARKER);
+    // Two frames, each nest offsetting them by one more; the inner slot lasts `slot` frames.
+    let import = |rate: u32, slot: i64| {
+        let edit = |source: usize, start: i64, len: i64| {
+            let item = CItem::Clip(CClip { len: frames(len), source, start: frames(start), gain: None, name: "Nested".into() });
+            let mut c = sound_composition(&format!("Level {source}"), FrameRate::FPS_29_97, vec![item]);
+            c.sample_rate = MARKER as u32;
+            c
+        };
+        let f = DocAaf::new();
+        let nest = |n: usize| {
+            let mut s = f.source(&format!("Nest {n}"), 48000, true);
+            (s.embedded, s.nested) = (None, Some(n));
+            s
+        };
+        let mut audio = f.source("Embedded", 48000, true);
+        audio.sample_rate = rate;
+        f.write(&Document {
+            compositions: vec![edit(1, 1, 2)],
+            nested: vec![edit(2, 1, 10), edit(0, 0, slot)],
+            sources: vec![audio, nest(0), nest(1)],
+        });
+        f.clock_sound_slots_at_29_97(rate);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
+        result.map(|_| e.session().tracks[0].clips()[0].source_offset()).map_err(|e| e.to_string())
+    };
+    for rate in [48000, 44100] {
+        let exact = (2.0 * f64::from(rate) * 1001.0 / 30000.0).round() as i64;
+        assert_eq!(import(rate, 10), Ok(exact), "{rate} Hz");
+        assert_eq!(import(rate, 4), Ok(exact), "{rate} Hz, to the end of the nested slot");
+        let err = import(rate, 3).unwrap_err();
+        assert!(err.contains("outside nested sound slot"), "{err}");
+    }
 }
 
 /// The embedded reader is chosen by what the chosen composition uses, through nested compositions
@@ -968,7 +1020,7 @@ fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_i
     assert_eq!(tracks[0]["importable"], json!(true), "{p}");
     assert!(tracks[0].get("problem").is_none(), "{p}");
     let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    let expected = ["nested sequence", "requires supported embedded PCM", "different sample rate", "mixed channel layouts"];
+    let expected = ["nested sequence", "requires supported embedded PCM", "not the composition's", "mixed channel layouts"];
     for (t, reason) in tracks[1..].iter().zip(expected) {
         assert_eq!(t["importable"], json!(false), "{t}");
         let problem = t["problem"].as_str().unwrap();
@@ -1088,4 +1140,143 @@ fn an_omf_with_external_media_is_refused_clearly() {
     let err = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap_err().to_string();
     assert!(err.contains("OMF") && err.contains("embedded"), "{err}");
     assert!(e.session().tracks.is_empty());
+}
+
+/// Constant clip gain comes in as the clip's gain: zero mutes the clip, an ordinary gain keeps its
+/// level, and a gain past the editor's range is limited to that range and reported. The reader gives
+/// a clip whose static gain is combined with a gain envelope only the envelope; such a clip, direct
+/// or inside a nested composition, comes in without either, and the notice says so. A static gain
+/// outside the nested composition is kept.
+#[test]
+fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_reported_whole() {
+    use craft_aaf::model::{CClip, CItem, Composition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let with_gain = |item: CItem, gain: Gain| match item {
+        CItem::Clip(c) => CItem::Clip(CClip { gain: Some(gain), ..c }),
+        other => other,
+    };
+    // Each clip's (muted, gain in dB), and the preview's and the import's warnings.
+    let import = |items: Vec<CItem>, nested: Vec<Composition>| {
+        let f = DocAaf::new();
+        let mut inner = f.source("Nested", 96000, true);
+        (inner.embedded, inner.nested) = (None, Some(0));
+        let doc = craft_aaf::model::Document {
+            compositions: vec![sound_composition("Gain", FrameRate::FPS_25, items)],
+            sources: vec![f.source("Embedded", 96000, true), inner],
+            nested,
+        };
+        f.write(&doc);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+        let clips: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.muted, c.gain_db)).collect();
+        (clips, strings(&p["warnings"]), strings(&imported["warnings"]))
+    };
+    let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
+    let half_db = (20.0 * 0.5f64.log10()) as f32;
+
+    let (clips, preview, report) = import(
+        vec![
+            with_gain(cut(0, 0, 10), Gain::Constant(0.0)),
+            with_gain(cut(0, 19200, 10), Gain::Constant(0.5)),
+            with_gain(cut(0, 38400, 10), Gain::Constant(1e6)),
+        ],
+        Vec::new(),
+    );
+    assert!(clips[0].0, "zero gain mutes the clip");
+    assert!(!clips[1].0 && (clips[1].1 - half_db).abs() < 1e-3, "{clips:?}");
+    assert!(!clips[2].0 && clips[2].1 > clips[1].1 && clips[2].1 <= 36.0, "{clips:?}");
+    assert!(has(&report, "outside the editor's range"), "{report:?}");
+    assert!(!has(&preview, "Varying clip gain") && !has(&report, "Varying clip gain"));
+
+    // -6 dB combined into a ramp: only the ramp is in the file's model.
+    let combined = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.25), (Tick::from_units(10, 25), 0.5)] };
+    let whole = "any static clip gain combined with it";
+    let (clips, preview, report) = import(vec![with_gain(cut(0, 0, 10), combined.clone())], Vec::new());
+    assert_eq!(clips, [(false, 0.0)], "no static gain is inferred from the envelope");
+    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
+    assert!(!has(&report, "outside the editor's range"), "{report:?}");
+
+    let inner = sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), combined)]);
+    let (clips, preview, report) = import(vec![with_gain(cut(1, 0, 10), Gain::Constant(0.5))], vec![inner]);
+    assert!(clips.len() == 1 && !clips[0].0 && (clips[0].1 - half_db).abs() < 1e-3, "the outer static gain is kept: {clips:?}");
+    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
+}
+
+/// A sound slot with no name gets the name the external reader gives the same slot, in the preview
+/// and the session, and both say so; a named slot keeps its name. The composition's markers and
+/// picture tracks, which neither import brings in, are noted only when the composition has them.
+#[test]
+fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_markers_and_picture_are_noted() {
+    use craft_aaf::model::{CKind, CMarker, CTrack, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    // The preview's track names, the new session tracks' names, and the preview's and import's warnings.
+    let run = |embedded: bool, extras: bool| {
+        let f = DocAaf::new();
+        let mut c = sound_composition("Names", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+        c.tracks[0].name = "Dialogue".into();
+        c.tracks.push(CTrack { kind: CKind::Sound, name: String::new(), number: 2, channels: 1, items: vec![cut(0, 9600, 10)] });
+        let mut sources = vec![f.source("Sound.wav", 48000, embedded)];
+        if extras {
+            c.tracks.push(CTrack { kind: CKind::Picture, name: "V1".into(), number: 1, channels: 0, items: vec![cut(1, 0, 10)] });
+            let mut picture = f.source("Picture", 48000, true);
+            picture.kind = CKind::Picture;
+            sources.push(picture);
+            let marker =
+                |at: i64| CMarker { start: Tick::from_units(at, 25), duration: Tick::ZERO, name: "Fix".into(), comment: String::new(), color: None };
+            c.markers = vec![marker(2), marker(6)];
+        }
+        f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
+        let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+        let listed: Vec<_> = p["tracks"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let created: Vec<_> = e.session().tracks.iter().map(|t| t.name.clone()).collect();
+        (listed, created, strings(&p["warnings"]), strings(&imported["warnings"]))
+    };
+    let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
+
+    let (external, _, _, _) = run(false, false);
+    let (listed, created, preview, report) = run(true, false);
+    assert_eq!(listed, external, "the embedded preview names the tracks as the external one does");
+    assert_eq!(listed[0], "Dialogue", "a named slot keeps its name");
+    assert!(!listed[1].trim().is_empty() && listed[1] != listed[0], "{listed:?}");
+    assert_eq!(created, listed, "the session's tracks have the names the preview listed");
+    let assigned = format!("assigned {}", listed[1]);
+    assert!(has(&preview, &assigned) && has(&report, &assigned), "{preview:?} {report:?}");
+    for w in [&preview, &report] {
+        assert!(!has(w, "markers") && !has(w, "Picture tracks"), "nothing to note without them: {w:?}");
+    }
+
+    let (listed, created, preview, report) = run(true, true);
+    assert_eq!(listed.len(), 2, "only sound tracks are listed: {listed:?}");
+    assert_eq!(created, listed);
+    for w in [&preview, &report] {
+        assert!(has(w, "markers are not imported (2 occurrences)"), "{w:?}");
+        assert!(has(w, "Picture tracks are not imported (1 occurrences)"), "{w:?}");
+    }
+}
+
+/// A source at another rate than the composition is refused for its rate, not as an edit outside
+/// its audio, and the preview says the two rates differ.
+#[test]
+fn a_source_at_another_rate_is_refused_for_its_rate_and_the_preview_names_both_rates() {
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut source = f.source("Embedded", 96000, true);
+    (source.sample_rate, source.length) = (96000, Tick::from_units(96000, 96000));
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Other rate", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![source],
+        ..Default::default()
+    };
+    f.write(&doc);
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let problem = p["tracks"][0]["problem"].as_str().unwrap_or_default();
+    assert!(problem.contains("96000 Hz") && !problem.contains("outside"), "{problem}");
+    let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.contains("its audio is 96000 Hz")), "{warnings:?}");
 }

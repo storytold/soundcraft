@@ -99,36 +99,39 @@ struct Opened {
     preview: Media,
     token: Value,
     warnings: Vec<String>,
+    /// The file's size and modification time when it was opened, with a handle to check them again.
+    stamp: crate::io::AafStamp,
 }
 
 fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     let (file, path) = crate::io::open_aaf(path, media_dir)?;
-    let meta = file.metadata().map_err(|e| bad(e.to_string()))?;
-    let modified = meta.modified().map_err(|e| bad(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
-    let modified_ns = match modified {
-        Ok(value) => value.as_nanos().to_string(),
-        Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
-    };
+    let stamp = crate::io::AafStamp::new(&file)?;
     let mut report = craft_aaf::Report::default();
-    let preview = if is_omf(&file, meta.len())? {
-        Media::omf(file, meta.len(), &mut report)?
+    let preview = if is_omf(&file, stamp.bytes)? {
+        Media::omf(file, stamp.bytes, &mut report)?
     } else {
         match Preview::open(file, &Default::default(), &mut report) {
             Ok(reader) => Media::Aaf(Box::new(reader)),
-            Err(_) if meta.len() <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
+            Err(_) if stamp.bytes <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
             Err(e) => return Err(bad(e.to_string())),
         }
     };
     if matches!(preview, Media::Aaf(_)) && !(0..preview.document().sources.len()).any(|i| preview.is_embedded(i)) {
         return Ok(None);
     }
-    let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences)", e.message, e.count)).collect();
-    Ok(Some(Opened { preview, warnings, token: json!({"path":path,"bytes":meta.len(),"modified_ns":modified_ns}) }))
+    // The reader reports what it skips over the whole file, not only the chosen composition's tracks.
+    let warnings: Vec<_> = report.entries.into_iter().map(|e| format!("{} ({} occurrences in the whole file)", e.message, e.count)).collect();
+    // The token carries the checked, canonical path as JSON text, so it must be UTF-8.
+    let path =
+        path.to_str().ok_or_else(|| bad("The AAF file's location contains characters that are not valid UTF-8; move or rename it and try again"))?;
+    let token = json!({"path":path,"bytes":stamp.bytes,"modified_ns":stamp.modified_ns});
+    Ok(Some(Opened { preview, warnings, token, stamp }))
 }
 
 /// Notes what the import approximates on these sound tracks, only when they have it: transitions
-/// become equal-power fades and varying clip gain is bypassed. Pan and plugins are effects, which
-/// the reader already reports.
+/// become equal-power fades and varying clip gain is bypassed. The reader combines a clip's static
+/// gain into its gain envelope, so such a clip loses both. Pan and plugins are effects, which the
+/// reader already reports.
 fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
     let (mut transitions, mut varying) = (0usize, 0usize);
     for item in tracks.into_iter().flat_map(|t| &t.items) {
@@ -142,7 +145,34 @@ fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrac
         warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
     }
     if varying > 0 {
-        warnings.push(format!("Varying clip gain is bypassed; static clip gain is kept ({varying} occurrences)"));
+        warnings.push(format!(
+            "Varying clip gain is bypassed: each such clip loses its gain envelope and any static clip gain combined with it ({varying} occurrences)"
+        ));
+    }
+}
+
+/// Notes what the composition holds that no import carries over: its markers and its picture
+/// tracks. The counts are the reader's own.
+fn omissions(c: &Composition, warnings: &mut Vec<String>) {
+    if !c.markers.is_empty() {
+        warnings.push(format!("Composition markers are not imported ({} occurrences)", c.markers.len()));
+    }
+    let pictures = c.tracks.iter().filter(|t| t.kind == CKind::Picture).count();
+    if pictures > 0 {
+        warnings.push(format!("Picture tracks are not imported ({pictures} occurrences)"));
+    }
+}
+
+/// A sound track's name. The reader gives a slot without a name an empty one; like the external
+/// reader, the import calls it `Audio N` after its track number, and says so.
+fn track_name(t: &CTrack) -> String {
+    if t.name.trim().is_empty() { format!("Audio {}", t.number) } else { t.name.clone() }
+}
+
+/// Notes each of these sound tracks that [`track_name`] names.
+fn unnamed<'a>(tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
+    for t in tracks.into_iter().filter(|t| t.name.trim().is_empty()) {
+        warnings.push(format!("Unnamed AAF sound track {}: assigned {}", t.number, track_name(t)));
     }
 }
 
@@ -269,18 +299,33 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             used.extend(leaves.iter().copied());
             let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
             // The checks the import makes, from the file's metadata: no audio is read here.
+            let name = track_name(t);
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
-                Ok(_) => json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":true}),
+                Ok(_) => json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true}),
                 Err(e) => {
                     let problem = e.to_string();
-                    refused.push(format!("Track {} ({}) cannot be imported: {problem}", index + 1, t.name));
-                    json!({"index":index,"name":t.name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
+                    refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
+                    json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
                 }
             }
         })
         .collect();
+    unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     opened.warnings.extend(refused);
+    // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
+    // the composition. Audio all at one other rate then has every track refused for its rate.
+    let mut rates = used.iter().map(|&i| doc.sources[i].sample_rate);
+    if let Some(rate) = rates.next()
+        && rate != c.sample_rate
+        && rates.all(|r| r == rate)
+    {
+        opened.warnings.push(format!(
+            "The composition's sample rate reads as {} Hz but its audio is {rate} Hz; the file may not state the composition's rate",
+            c.sample_rate
+        ));
+    }
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    omissions(c, &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"warnings":opened.warnings}),
@@ -300,12 +345,13 @@ fn samples(t: Tick, rate: u32) -> i64 {
 
 fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
     let mut clip = outer;
-    let mut first = 0i64;
     let mut start = Tick::ZERO;
     let mut gain = 1.0;
     for _ in 0..=16 {
-        first = first.checked_add(samples(clip.start, rate)).ok_or_else(|| bad("source offset overflow"))?;
+        // The nested offsets add up exactly and are rounded to samples once: rounding each would
+        // put a clip whose offsets aren't whole samples (29.97 fps at 48 kHz) a sample out.
         start = Tick(start.0.checked_add(clip.start.0).ok_or_else(|| bad("source offset overflow"))?);
+        let first = samples(start, rate);
         if let Some(Gain::Constant(g)) = clip.gain {
             gain *= g;
         }
@@ -314,7 +360,8 @@ fn leaf(doc: &Document, outer: &CClip, rate: u32) -> Result<Leaf> {
         let nested = doc.nested.get(n).ok_or_else(|| bad("edit names a missing nested composition"))?;
         let [track] = nested.tracks.as_slice() else { return Err(bad("nested edit does not address one sound slot")) };
         let [CItem::Clip(inner)] = track.items.as_slice() else { return Err(bad("nested sequence needs multiple edits or gaps")) };
-        if track.kind != CKind::Sound || first < 0 || first.checked_add(samples(outer.len, rate)).is_none_or(|end| end > samples(inner.len, rate)) {
+        let end = start.0.checked_add(outer.len.0).ok_or_else(|| bad("source offset overflow"))?;
+        if track.kind != CKind::Sound || first < 0 || samples(Tick(end), rate) > samples(inner.len, rate) {
             return Err(bad("edit outside nested sound slot"));
         }
         clip = inner;
@@ -336,21 +383,37 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
     let selected = selection(params, tracks.len())?;
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
+    unnamed(chosen.clone(), &mut opened.warnings);
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
-    let mut builder =
-        Builder { reader: &opened.preview, session: session(c, &mut opened.warnings)?, sources: HashMap::new(), handles: Vec::new(), samples: 0 };
+    omissions(c, &mut opened.warnings);
+    let mut builder = Builder {
+        reader: &opened.preview,
+        session: session(c, &mut opened.warnings)?,
+        sources: HashMap::new(),
+        handles: Vec::new(),
+        samples: 0,
+        limited: 0,
+    };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, t.name)))?;
+        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
+    }
+    if builder.limited > 0 {
+        opened.warnings.push(format!(
+            "Clip gain outside the editor's range ({CLIP_GAIN_DB_MIN} to +{CLIP_GAIN_DB_MAX} dB) was limited to it ({} occurrences)",
+            builder.limited
+        ));
     }
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
-    let preview = opened.preview;
+    let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {
             let buffer = decode(&preview, index)?;
             incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
         }
-        Ok(())
+        // A save in place during the reads changes the open file's size or modification time;
+        // the caller then discards the staged audio.
+        stamp.check_unchanged()
     });
     Ok((Imported { session, report: Report { warnings: opened.warnings, handles } }, read_audio))
 }
@@ -448,6 +511,9 @@ fn source_window(reader: &Media, sr: u32, leaf: &mut Leaf, len: i64, exact_len: 
     let s = &reader.document().sources[leaf.index];
     let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
     let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
+    if s.sample_rate != sr {
+        return Err(bad(format!("{} is {} Hz, not the composition's {sr} Hz", s.name, s.sample_rate)));
+    }
     let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
     // The offset and the two timeline edges are rounded to samples separately. At a frame rate
     // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
@@ -457,8 +523,8 @@ fn source_window(reader: &Media, sr: u32, leaf: &mut Leaf, len: i64, exact_len: 
         leaf.first -= end - frames;
         end = frames;
     }
-    if len <= 0 || leaf.first < 0 || end > frames || s.sample_rate != sr {
-        return Err(bad(format!("{} has an out-of-range edit or a different sample rate", s.name)));
+    if len <= 0 || leaf.first < 0 || end > frames {
+        return Err(bad(format!("{} has an edit outside its source's audio", s.name)));
     }
     Ok(frames)
 }
@@ -469,7 +535,12 @@ struct Builder<'a> {
     sources: HashMap<usize, SourceId>,
     handles: Vec<HandleReport>,
     samples: u64,
+    /// Clips whose gain was limited to the editor's range.
+    limited: usize,
 }
+/// The clip gain range the editor allows (`clip.gain`).
+const CLIP_GAIN_DB_MIN: f64 = -144.0;
+const CLIP_GAIN_DB_MAX: f64 = 36.0;
 impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
         let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
@@ -478,8 +549,12 @@ impl Builder<'_> {
             let id = self.source_for_edit(edit)?;
             let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
             clip.muted = edit.leaf.gain == 0.0;
+            // `check_track` refused a gain that is not finite or is negative; zero mutes the clip.
             if edit.leaf.gain > 0.0 {
-                clip.gain_db = (20.0 * edit.leaf.gain.log10()) as f32;
+                let db = 20.0 * edit.leaf.gain.log10();
+                let limited = db.clamp(CLIP_GAIN_DB_MIN, CLIP_GAIN_DB_MAX);
+                self.limited += usize::from(limited != db);
+                clip.gain_db = limited as f32;
             }
             clip.fade_in.len = edit.fade_in;
             clip.fade_out.len = edit.fade_out;
@@ -487,7 +562,7 @@ impl Builder<'_> {
         }
         let mut track = Track::new(
             TrackId(self.session.alloc()),
-            &t.name,
+            track_name(t),
             TrackKind::Audio,
             checked.layout.unwrap_or(ChannelFormat::Mono),
             self.session.next_track_color(),

@@ -246,7 +246,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                 for (i,t) in tracks.iter().enumerate() {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
-                                    let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>"Mono",Some(2)=>"Stereo",Some(_)=>"Multichannel",None=>"Unspecified"});
+                                    let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>crate::localization::text("Mono"),Some(2)=>crate::localization::text("Stereo"),Some(_)=>crate::localization::text("Multichannel"),None=>crate::localization::text("Unspecified")});
                                     // A track the import would refuse is listed but cannot be selected.
                                     let ok=t["importable"].as_bool().unwrap_or(true);
                                     if let Some(on)=state.selected.get_mut(i){ *on&=ok; ui.add_enabled(ok,egui::Checkbox::new(on,label)); }else{ui.label(label);}
@@ -289,7 +289,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ctx,
             |ui| {
                 ui.heading("Session data imported");
-                ui.label(format!("{} new tracks • {} audio sources", report["tracks"].as_array().map_or(0, Vec::len), report["sources"]));
+                ui.label(crate::localized_format!(
+                    "{tracks} new tracks • {sources} audio sources",
+                    tracks = report["tracks"].as_array().map_or(0, Vec::len),
+                    sources = report["sources"].as_u64().unwrap_or(0)
+                ));
                 ui.label("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.button("Go to first imported clip").clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()

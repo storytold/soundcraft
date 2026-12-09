@@ -55,8 +55,16 @@ pub fn install(ctx: &egui::Context, forced_x11: bool) -> Result<(), String> {
 }
 
 /// Installs the runtime on a context with no native window of its own: the browser build's canvas and test windows.
+/// The shell takes egui's OS, which a browser sets from its user agent, so a Mac browser shows and takes Cmd keys.
 pub fn install_headless(ctx: &egui::Context) {
-    if let Err(error) = install_with(ctx, ShellInfo::default(), Arc::new(craft_window::system::NoWindows)) {
+    use craft_host::target::Os;
+    use egui::os::OperatingSystem;
+    let os = match ctx.os() {
+        OperatingSystem::Mac | OperatingSystem::IOS => Os::Mac,
+        OperatingSystem::Windows => Os::Windows,
+        OperatingSystem::Nix | OperatingSystem::Android | OperatingSystem::Unknown => Os::Linux,
+    };
+    if let Err(error) = install_with(ctx, ShellInfo::default().os(os), Arc::new(craft_window::system::NoWindows)) {
         log::warn!("{error}");
     }
 }
@@ -91,17 +99,22 @@ impl SoundApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale).
     pub fn before_input(&mut self, ctx: &egui::Context) {
-        embed::before_input(ctx, |output| self.frame_input(output));
+        let mac = ctx.os().is_mac();
+        embed::before_input(ctx, |output| self.frame_input(output, mac));
     }
 
-    /// The root values of this frame. SoundCraft registers no commands with the runtime and lets it toggle no
-    /// chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
+    /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
+    /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
+    fn frame_input(&mut self, _output: FrameOutput, mac: bool) -> FrameInput {
         let mode = if crate::theme::is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event.
         let root = RootEnv::new().mode(mode).scale(Scale::new(self.extra.applied_scale())).ctrl_wheel_pinch(false);
-        FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
+        let mut commands = CommandInput::new().overrides(command_overrides());
+        if let Some(catalog) = crate::palette::catalog(mac) {
+            commands = commands.catalog(catalog);
+        }
+        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
