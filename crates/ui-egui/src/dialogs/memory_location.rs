@@ -180,9 +180,9 @@ impl Location {
 
     /// Which of kind, start and end OK sends: all three for a new location; for an edit, those
     /// changed. When the user changed the location's place after another command moved it, OK sends
-    /// the kind and each position the dialog shows that differs from the moved location's, so the
-    /// engine saves the range checked here rather than one half typed and the other half moved, and a
-    /// position the move left as shown stays the engine's.
+    /// the kind and each position the dialog shows that differ from the moved location's, so the
+    /// engine saves the range checked here rather than one half typed and the other half moved, while
+    /// what the move left as shown stays the engine's: a kind sent unchanged would make a ranged marker a point.
     fn sends(&self, s: &Session, start: Samples, end: Samples) -> [bool; 3] {
         let selection = self.kind == MarkerKind::Selection;
         let Some((id, was)) = self.id.zip(self.was.as_ref()) else { return [true; 3] };
@@ -190,7 +190,7 @@ impl Location {
         let reshaped = kind || start != was.start || (selection && end != was.end);
         let moved = s.marker(id).filter(|m| reshaped && (m.kind, m.start, m.end) != (was.kind, was.start, was.end));
         match moved {
-            Some(m) => [true, start != m.start, selection && end != m.end],
+            Some(m) => [self.kind != m.kind, start != m.start, selection && end != m.end],
             None => [kind, kind || start != was.start, selection && (kind || end != was.end)],
         }
     }

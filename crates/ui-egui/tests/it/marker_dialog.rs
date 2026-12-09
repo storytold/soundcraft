@@ -581,3 +581,19 @@ fn a_start_typed_after_another_command_moved_it_keeps_an_end_past_the_latest_pos
     let m = named(&h, "Far");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, max - 2000, max + 4000), "the typed start, the end it had");
 }
+
+#[test]
+fn a_start_another_command_already_set_keeps_a_ranged_markers_end() {
+    let mut engine = engine();
+    engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+    let r = engine.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    let mut h = harness(app);
+    h.state_mut().engine.execute("markers.edit", &json!({"id": id, "start": 2000})).unwrap();
+    retype(&mut h, "Start", "2000");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Long");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 2000, 5000), "the end stays");
+}
