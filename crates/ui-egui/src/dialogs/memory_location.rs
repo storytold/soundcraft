@@ -168,13 +168,9 @@ impl Location {
         Some(d.with_rulers(s))
     }
 
-    /// The position typed in field `i` (0 start, 1 end); the exact one it opened with while unchanged.
+    /// The position typed in field `i` (0 start, 1 end), parsed once; the exact one it opened with
+    /// while unchanged. It may be one no location can have, which `checked` refuses when it is sent.
     fn position(&self, s: &Session, i: usize) -> Option<Samples> {
-        self.typed(s, i).filter(|v| (0..=MAX_POSITION).contains(v))
-    }
-
-    /// Field `i`'s text as a position, whether or not a location can be there.
-    fn typed(&self, s: &Session, i: usize) -> Option<Samples> {
         let text = if i == 0 { &self.start } else { &self.end };
         if *text == self.filled[i].0 {
             return Some(self.filled[i].1);
@@ -182,40 +178,56 @@ impl Location {
         s.parse_position(text, self.format).ok()
     }
 
-    /// Whether field `i` holds a position later than any a location can have, which the engine would move.
-    fn too_late(&self, s: &Session, i: usize) -> bool {
-        self.typed(s, i).is_some_and(|v| v > MAX_POSITION)
+    /// Which of kind, start and end OK sends: all three for a new location; for an edit, those
+    /// changed, or all three when the user changed the location's place after another command moved
+    /// it, so the engine saves the range checked here rather than one half typed and the other half
+    /// from the moved location.
+    fn sends(&self, s: &Session, start: Samples, end: Samples) -> [bool; 3] {
+        let selection = self.kind == MarkerKind::Selection;
+        let Some((id, was)) = self.id.zip(self.was.as_ref()) else { return [true; 3] };
+        let kind = self.kind != was.kind;
+        let reshaped = kind || start != was.start || (selection && end != was.end);
+        let moved = reshaped && s.marker(id).is_some_and(|m| (m.kind, m.start, m.end) != (was.kind, was.start, was.end));
+        [kind || moved, kind || start != was.start || moved, selection && (kind || end != was.end || moved)]
+    }
+
+    /// The start and end OK would save and which of kind, start and end it sends, or why OK can't be
+    /// pressed yet. Only what OK sends is checked, so an edit is not held up by a field it leaves alone.
+    fn checked(&self, s: &Session) -> Result<(Samples, Samples, [bool; 3]), &'static str> {
+        let renumbered = self.was.as_ref().is_none_or(|w| w.number != self.number);
+        if renumbered && s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
+            return Err("Another memory location already has this number.");
+        }
+        let selection = self.kind == MarkerKind::Selection;
+        let start = self.position(s, 0).ok_or("The start is not a position.")?;
+        let end = if selection { self.position(s, 1).ok_or("The end is not a position.")? } else { start };
+        let sends = self.sends(s, start, end);
+        let refused = |v: Samples, sent: bool, not: &'static str, late: &'static str| match v {
+            _ if !sent => Ok(()),
+            v if v < 0 => Err(not),
+            v if v > MAX_POSITION => Err(late),
+            _ => Ok(()),
+        };
+        refused(start, sends[1], "The start is not a position.", "The start is later than a session can reach.")?;
+        if selection {
+            refused(end, sends[2], "The end is not a position.", "The end is later than a session can reach.")?;
+            if end < start {
+                return Err("The end is before the start.");
+            }
+        }
+        Ok((start, end, sends))
     }
 
     /// Why OK can't be pressed yet, if it can't.
     fn problem(&self, s: &Session) -> Option<&'static str> {
-        if s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
-            return Some("Another memory location already has this number.");
-        }
-        if self.too_late(s, 0) {
-            return Some("The start is later than a session can reach.");
-        }
-        let Some(start) = self.position(s, 0) else { return Some("The start is not a position.") };
-        if self.kind == MarkerKind::Selection {
-            match self.position(s, 1) {
-                None if self.too_late(s, 1) => return Some("The end is later than a session can reach."),
-                None => return Some("The end is not a position."),
-                Some(end) if end < start => return Some("The end is before the start."),
-                Some(_) => {}
-            }
-        }
-        None
+        self.checked(s).err()
     }
 
     /// The command OK runs: `markers.add` with every field for a new location, so it is one undo
     /// step, or `markers.edit` with only the fields changed for an existing one, so a rename keeps a
     /// range the dialog does not show. An edit that changed nothing is `markers.edit` with only `id`.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
-        if self.problem(s).is_some() {
-            return None;
-        }
-        let start = self.position(s, 0)?;
-        let end = if self.kind == MarkerKind::Selection { self.position(s, 1)? } else { start };
+        let (start, end, sends) = self.checked(s).ok()?;
         let kind = match self.kind {
             MarkerKind::Marker => "marker",
             MarkerKind::Selection => "selection",
@@ -242,19 +254,10 @@ impl Location {
         if self.ruler != was.ruler {
             p["ruler"] = json!(self.ruler);
         }
-        let reshaped = self.kind != was.kind || start != was.start || (self.kind == MarkerKind::Selection && end != was.end);
-        // When another command moved or retyped the location while the dialog was open, a change to
-        // its place sends the whole place shown, so the engine saves the range checked here rather than
-        // one half typed and the other half from the moved location.
-        let moved = s.marker(id).is_some_and(|m| (m.kind, m.start, m.end) != (was.kind, was.start, was.end));
-        if self.kind != was.kind || (reshaped && moved) {
-            p["kind"] = json!(kind);
-        }
-        if self.kind != was.kind || start != was.start || (reshaped && moved) {
-            p["start"] = json!(start);
-        }
-        if self.kind == MarkerKind::Selection && (self.kind != was.kind || end != was.end || (reshaped && moved)) {
-            p["end"] = json!(end);
+        for (sent, key, value) in [(sends[0], "kind", json!(kind)), (sends[1], "start", json!(start)), (sends[2], "end", json!(end))] {
+            if sent {
+                p[key] = value;
+            }
         }
         Some(("markers.edit".into(), p))
     }

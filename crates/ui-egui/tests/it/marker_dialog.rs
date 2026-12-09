@@ -514,3 +514,50 @@ fn a_range_moved_while_the_dialog_is_open_saves_the_range_it_shows() {
     let m = named(&h, "Sel");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 3000, 5000), "the range OK accepted");
 }
+
+#[test]
+fn a_selection_ending_past_the_latest_position_can_still_be_renamed() {
+    let mut engine = engine();
+    let r = engine.execute("markers.add", &json!({"name": "Far", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    // A move keeps the length, so the end lands past the latest position a start can have.
+    engine.execute("markers.edit", &json!({"id": id, "at": soundcraft_time::MAX_POSITION})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    let mut h = harness(app);
+    retype(&mut h, "Name", "Farther");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Farther");
+    assert!(m.end > soundcraft_time::MAX_POSITION, "a rename leaves the range alone");
+}
+
+#[test]
+fn a_number_taken_while_the_dialog_is_open_does_not_block_a_rename() {
+    let mut engine = engine();
+    let a = engine.execute("markers.add", &json!({"name": "A", "at": 1000, "number": 7})).unwrap()["id"].as_u64().unwrap();
+    let b = engine.execute("markers.add", &json!({"name": "B", "at": 2000, "number": 8})).unwrap()["id"].as_u64().unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(a)));
+    let mut h = harness(app);
+    // Another client gives A a new number and A's old one to B.
+    h.state_mut().engine.execute("markers.edit", &json!({"id": a, "renumber": 9})).unwrap();
+    h.state_mut().engine.execute("markers.edit", &json!({"id": b, "renumber": 7})).unwrap();
+    retype(&mut h, "Name", "A2");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(named(&h, "A2").number, 9, "renamed, keeping the number it was given");
+}
+
+#[test]
+fn a_rename_after_another_command_moves_the_range_keeps_the_move() {
+    let mut engine = engine();
+    let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    let mut h = harness(app);
+    h.state_mut().engine.execute("markers.edit", &json!({"id": id, "end": 2000})).unwrap();
+    retype(&mut h, "Name", "Sel 2");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Sel 2");
+    assert_eq!((m.start, m.end), (1000, 2000), "a rename does not put back the range the dialog opened with");
+}
