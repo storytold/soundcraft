@@ -152,27 +152,21 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": tracks}))
 }
 
-/// How far up a track's folder chain reaches, read through `index` so each step is one lookup.
-/// `shown` is what `Session::track_shown` answers; `reachable` is whether opening the folders and
-/// clearing Hide would show the track, false when the chain does not end within the 64 levels
-/// `track_shown` walks (a hostile or very deep file).
-struct Reach {
-    shown: bool,
-    reachable: bool,
-}
-
-fn reach(index: &HashMap<TrackId, &Track>, t: &Track, mut on_folder: impl FnMut(&Track)) -> Reach {
+/// What `Session::track_shown` answers, read through `index` so each folder level is one lookup;
+/// `on_folder` sees every folder holding the track. The walk stops after 64 levels, as
+/// `track_shown` does, so a cyclic chain in a hostile file cannot loop.
+fn shown(index: &HashMap<TrackId, &Track>, t: &Track, mut on_folder: impl FnMut(&Track)) -> bool {
     let mut open = true;
     let mut folder = t.folder;
     for _ in 0..64 {
         let Some(parent) = folder.and_then(|id| index.get(&id)) else {
-            return Reach { shown: !t.hidden && open, reachable: true };
+            return !t.hidden && open;
         };
         on_folder(parent);
         open &= parent.folder_open;
         folder = parent.folder;
     }
-    Reach { shown: false, reachable: false }
+    false
 }
 
 fn index(s: &Session) -> HashMap<TrackId, &Track> {
@@ -184,7 +178,7 @@ fn index(s: &Session) -> HashMap<TrackId, &Track> {
 pub struct PathView {
     /// The number of tracks using the path.
     pub users: usize,
-    /// Some track using the path is not shown and Show can show it.
+    /// Some track using the path is not shown: hidden, or inside a closed folder.
     pub any_hidden: bool,
     /// Some track not using the path is shown.
     pub others_visible: bool,
@@ -196,11 +190,11 @@ pub fn path_view(s: &Session, path: &PathRef) -> PathView {
     let index = index(s);
     let mut view = PathView { users: users.len(), ..PathView::default() };
     for t in &s.tracks {
-        let r = reach(&index, t, |_| {});
+        let shown = shown(&index, t, |_| {});
         if users.contains(&t.id) {
-            view.any_hidden |= !r.shown && r.reachable;
+            view.any_hidden |= !shown;
         } else {
-            view.others_visible |= r.shown;
+            view.others_visible |= shown;
         }
     }
     view
@@ -209,7 +203,7 @@ pub fn path_view(s: &Session, path: &PathRef) -> PathView {
 /// Shows the tracks using the path, opening the folders that hold them; with `only`, also hides
 /// every other track, those folders included (a hidden folder that is open still shows its
 /// tracks). When every track already looks so, the document is left alone, so a repeated call
-/// adds no undo step and keeps the redo history. `not_shown` lists users nested too deep to show.
+/// adds no undo step and keeps the redo history.
 fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let id = if only { "track.show_only_using_path" } else { "track.show_using_path" };
     let (_, tracks) = users(e, p, id)?;
@@ -217,14 +211,10 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
     let index = index(s);
     let mut folders = HashSet::new();
-    let mut not_shown = Vec::new();
     for t in tracks.iter().filter_map(|t| index.get(t)) {
-        let mut chain = Vec::new();
-        if reach(&index, t, |f| chain.push(f.id)).reachable {
-            folders.extend(chain);
-        } else {
-            not_shown.push(t.id);
-        }
+        shown(&index, t, |f| {
+            folders.insert(f.id);
+        });
     }
     let target = |t: &Track| {
         let user = users.contains(&t.id);
@@ -238,7 +228,7 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
             (t.hidden, t.folder_open) = target(t);
         }
     }
-    Ok(json!({"tracks": tracks, "hidden": hidden, "opened": opened, "not_shown": not_shown}))
+    Ok(json!({"tracks": tracks, "hidden": hidden, "opened": opened}))
 }
 
 #[cfg(test)]
@@ -373,26 +363,6 @@ mod tests {
         now.sort_unstable();
         assert_eq!(now, [kick, snare, verb], "Show only shows exactly the tracks using the path");
         assert!(open(&e, outer) && open(&e, inner), "the folders holding Kick are open");
-    }
-
-    /// `Session::track_shown` walks 64 folder levels: a track under 63 folders can be shown, one
-    /// under 64 cannot. Show reports that one as not shown, and the menu does not offer Show for it.
-    #[test]
-    fn a_track_nested_too_deep_to_show_is_reported_and_not_offered() {
-        let (mut e, [kick, snare, ..]) = engine();
-        let folders: Vec<u64> = (0..64).map(|i| new_track(&mut e, &format!("F{i}"), "folder")).collect();
-        for pair in folders.windows(2) {
-            e.execute("track.move_to_folder", &json!({"tracks": [pair[1]], "folder": pair[0]})).unwrap();
-        }
-        e.execute("track.move_to_folder", &json!({"tracks": [snare], "folder": folders[62]})).unwrap();
-        e.execute("track.move_to_folder", &json!({"tracks": [kick], "folder": folders[63]})).unwrap();
-        e.execute("track.folder_toggle", &json!({"track": folders[0], "open": false})).unwrap();
-        let r = e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
-        let s = e.session();
-        assert!(s.track_shown(s.track(TrackId(snare)).unwrap()), "63 folders deep is shown");
-        assert_eq!(ids(&json!({"tracks": r["not_shown"]})), [kick], "64 folders deep is reported");
-        let bus = s.bus_by_name("Drums").unwrap().id;
-        assert!(!path_view(s, &PathRef::Bus(bus)).any_hidden, "Show is not offered for a track it cannot show");
     }
 
     /// Show only unhides the tracks using the path and hides every other track.

@@ -22,8 +22,7 @@ struct PathActions {
     /// The bus (`true`) or output (`false`) the Rename… entry renames, by its current name.
     /// Hardware inputs have no name of their own to change.
     rename: Option<(bool, String)>,
-    /// Some track using the path is not shown (hidden, or inside a closed folder) and Show can
-    /// show it.
+    /// Some track using the path is not shown: hidden, or inside a closed folder.
     any_hidden: bool,
     /// Some track not using the path is shown.
     others_visible: bool,
@@ -128,14 +127,8 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         if entry.clicked()
             && let Some(path) = &paths.path
         {
-            match app.run(cmd, json!({"path": path.to_param()})) {
-                Err(e) => app.ui.status = crate::localization::error_text(&e),
-                Ok(v) => {
-                    let deep = v["not_shown"].as_array().map_or(0, Vec::len);
-                    if deep > 0 {
-                        app.ui.status = crate::localized_format!("{} tracks using this path are nested too deeply in folders to show", deep);
-                    }
-                }
+            if let Err(e) = app.run(cmd, json!({"path": path.to_param()})) {
+                app.ui.status = crate::localization::error_text(&e);
             }
             ui.close();
         }
