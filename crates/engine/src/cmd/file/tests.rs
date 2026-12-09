@@ -407,10 +407,9 @@ fn midi_export_keeps_controllers_and_honours_tracks() {
 
 #[test]
 fn import_surround_creates_a_matching_track() {
-    for (channel_count, auto_format, target_format) in [
-        (6, ChannelFormat::Surround51, ChannelFormat::Surround51),
-        (12, ChannelFormat::Atmos714, ChannelFormat::Stereo),
-    ] {
+    for (channel_count, auto_format, target_format) in
+        [(6, ChannelFormat::Surround51, ChannelFormat::Surround51), (12, ChannelFormat::Atmos714, ChannelFormat::Stereo)]
+    {
         let channels = (1..=channel_count).map(|ch| vec![0.05 * ch as f32; 32]).collect();
         let buf = AudioBuffer { sample_rate: 48_000, channels };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
