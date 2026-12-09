@@ -141,11 +141,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"text": text}))
         }),
-        cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav}", always, |e, p| {
-            let export = crate::io::ClipExport::prepare(e, p)?;
-            let written = export.run()?;
-            Ok(json!({"written": written, "dir": export.dir()}))
-        }),
+        cmd!(
+            clip_export "file.export_clips",
+            "Export Clips as Files...",
+            [],
+            Some("Cmd+Shift+K"),
+            "{dir, clips?, format?: wav}",
+            always,
+            crate::io::ClipExport::prepare
+        ),
         cmd!(noundo "file.export_selected_tracks_as_session", "Selected Tracks as New Session...", ["File", "Export"], None, "{path, tracks?, replace?: false}", has_selection, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_selected_tracks_as_session", "`path` required"))?.to_string();
             refuse_replacing(e, "file.export_selected_tracks_as_session", &crate::io::session_file(&path), p)?;

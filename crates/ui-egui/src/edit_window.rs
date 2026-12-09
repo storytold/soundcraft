@@ -113,7 +113,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
     ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, left, regular(11.0), t.text_dim);
     #[cfg(not(target_arch = "wasm32"))]
-    ui.ctx().accesskit_node_builder(ui.id().with("status_message"), |node| {
+    ui.ctx().accesskit_node_builder(ui.scope_id().with("status_message"), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_label(app.ui.status.as_str());
         node.set_live(egui::accesskit::Live::Polite);

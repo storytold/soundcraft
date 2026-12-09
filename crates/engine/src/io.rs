@@ -649,12 +649,14 @@ pub struct ClipExport {
 }
 
 impl ClipExport {
+    pub const COMMAND: &str = "file.export_clips";
+
     /// Resolve the command's selection and destination without rendering or touching files.
     pub fn prepare(e: &Engine, params: &Value) -> Result<Self> {
-        let dir = crate::cmd::str_param(params, "dir").ok_or_else(|| crate::cmd::bad("file.export_clips", "`dir` required"))?;
+        let dir = crate::cmd::str_param(params, "dir").ok_or_else(|| crate::cmd::bad(Self::COMMAND, "`dir` required"))?;
         let ids = crate::cmd::clip_ids_param(e, params);
         if ids.is_empty() {
-            return Err(crate::cmd::bad("file.export_clips", "no clips selected"));
+            return Err(crate::cmd::bad(Self::COMMAND, "no clips selected"));
         }
         Ok(Self { session: e.session_arc(), ids, dir: dir.to_owned() })
     }
@@ -668,9 +670,50 @@ impl ClipExport {
         let s = &self.session;
         for (track, clip) in self.ids.iter().filter_map(|id| s.find_clip(*id)) {
             let channels = s.track(track).map_or(1, |t| t.channels());
-            refuse_longer(s, "file.export_clips", &clip.name, "export", clip.length, render_limit(channels))?;
+            refuse_longer(s, Self::COMMAND, &clip.name, "export", clip.length, render_limit(channels))?;
         }
         write_clips(s, &self.ids, &self.dir)
+    }
+}
+
+/// A registered native export awaiting render and write under the confirming client's file roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingClipExport {
+    pub(crate) export: ClipExport,
+    pub(crate) roots: Option<Arc<crate::file_access::AutomationRoots>>,
+    pub(crate) journal: Option<Value>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingClipExport {
+    pub fn run(self) -> Result<FinishedClipExport> {
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let render = || self.export.run();
+            match self.roots.as_ref() {
+                Some(roots) => crate::file_access::confine(Some(roots), render),
+                None => crate::file_access::unconfined(render),
+            }
+        }))
+        .map_err(|p| EngineError::Internal(ClipExport::COMMAND.into(), crate::panic_message(&*p)))??;
+        Ok(FinishedClipExport { written, dir: self.export.dir, journal: self.journal })
+    }
+}
+
+/// Only a successful render and write can produce a command journal entry.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FinishedClipExport {
+    written: usize,
+    dir: String,
+    journal: Option<Value>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FinishedClipExport {
+    pub fn finish(self, engine: &mut Engine) -> (usize, String) {
+        if let Some(params) = self.journal {
+            engine.journal_append(ClipExport::COMMAND, params);
+        }
+        (self.written, self.dir)
     }
 }
 

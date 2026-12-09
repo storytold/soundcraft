@@ -461,6 +461,38 @@ impl Engine {
     /// document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        self.execute_registered(spec, params, spec.journal, |engine, params| match spec.run {
+            cmd::CommandRun::Immediate(run) => run(engine, params),
+            cmd::CommandRun::ClipExport(prepare) => {
+                let export = prepare(engine, params)?;
+                let written = export.run()?;
+                Ok(json!({"written": written, "dir": export.dir()}))
+            }
+        })
+    }
+
+    /// Dispatch the registered native dialog export, leaving render and write for the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_clip_export(&mut self, params: &Value) -> Result<io::PendingClipExport> {
+        let id = io::ClipExport::COMMAND;
+        let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+        let cmd::CommandRun::ClipExport(prepare) = spec.run else {
+            return Err(EngineError::Internal(id.into(), "expected a clip export command".into()));
+        };
+        self.execute_registered(spec, params, false, |engine, params| {
+            let export = prepare(engine, params)?;
+            Ok(io::PendingClipExport { export, roots: file_access::current(), journal: spec.journal.then(|| journal_params(params)) })
+        })
+    }
+
+    fn execute_registered<T>(
+        &mut self,
+        spec: &CommandSpec,
+        params: &Value,
+        journal_on_success: bool,
+        run: impl FnOnce(&mut Self, &Value) -> Result<T>,
+    ) -> Result<T> {
+        let id = spec.id;
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
         }
@@ -473,13 +505,13 @@ impl Engine {
             }
         }
         if spec.view {
-            return self.execute_view(spec, params);
+            return self.execute_view(spec, params, run);
         }
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)));
         let result = match result {
             Ok(r) => r,
             Err(p) => {
@@ -500,8 +532,8 @@ impl Engine {
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
                 }
-                if spec.journal {
-                    self.journal_append(id, params);
+                if journal_on_success {
+                    self.journal_append(id, journal_params(params));
                 }
                 Ok(v)
             }
@@ -517,9 +549,9 @@ impl Engine {
         }
     }
 
-    fn execute_view(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+    fn execute_view<T>(&mut self, spec: &CommandSpec, params: &Value, run: impl FnOnce(&mut Self, &Value) -> Result<T>) -> Result<T> {
         let zoom = self.doc.edit.zoom;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)))
             .unwrap_or_else(|p| Err(EngineError::Internal(spec.id.to_string(), panic_message(&*p))));
         if result.is_err() && self.doc.edit.zoom != zoom {
             Arc::make_mut(&mut self.doc).edit.zoom = zoom;
@@ -568,11 +600,9 @@ impl Engine {
         self.merge_key = None;
     }
 
-    /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
-    /// buffer to [`MAX_JOURNAL_ENTRIES`] entries (oldest are dropped).
-    fn journal_append(&mut self, id: &str, params: &Value) {
-        let clamped = (id.to_string(), journal_params(params));
-        self.journal.push_back(clamped);
+    /// Append a journaled command with already bounded params, dropping the oldest if full.
+    fn journal_append(&mut self, id: &str, params: Value) {
+        self.journal.push_back((id.to_string(), params));
         if self.journal.len() > MAX_JOURNAL_ENTRIES {
             self.journal.pop_front();
         }
@@ -666,7 +696,7 @@ mod journal_tests {
         // of cloning the whole document on 10,000+ `track.new` calls.
         for i in 0..MAX_JOURNAL_ENTRIES + 500 {
             let n = format!("t{i}");
-            e.journal_append("track.new", &json!({"name": n}));
+            e.journal_append("track.new", json!({"name": n}));
         }
         assert_eq!(e.journal.len(), MAX_JOURNAL_ENTRIES);
         // The oldest entries were dropped, the newest kept: the first remaining is the 501st pushed,

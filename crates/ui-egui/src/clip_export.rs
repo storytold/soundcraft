@@ -2,16 +2,17 @@
 
 use crate::SoundApp;
 use serde_json::Value;
-use soundcraft_engine::{Engine, file_access, io};
+use soundcraft_engine::{Engine, EngineError, io};
 use soundcraft_model::Session;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const LABEL: &str = "Export Clips as Files...";
+const COMMAND: &str = io::ClipExport::COMMAND;
 
 #[derive(Default)]
 pub(crate) struct ClipExportState {
-    running: Option<Receiver<soundcraft_engine::Result<(usize, String)>>>,
+    running: Option<Receiver<soundcraft_engine::Result<io::FinishedClipExport>>>,
     close_after_export: bool,
     quit_approval: Option<Arc<Session>>,
     #[cfg(test)]
@@ -48,15 +49,13 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
     if app.clip_export.busy() {
         return;
     }
-    let export = match io::ClipExport::prepare(&app.engine, params) {
+    let export = match app.engine.prepare_clip_export(params) {
         Ok(export) => export,
         Err(e) => {
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.report_command_error(COMMAND, &e);
             return;
         }
     };
-    // GUI events queued by an automation client retain its file roots on the worker.
-    let roots = file_access::current();
     let (tx, rx) = mpsc::channel();
     let wake = ctx.clone();
     #[cfg(test)]
@@ -68,12 +67,7 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
         {
             return;
         }
-        let run = || export.run().map(|written| (written, export.dir().to_owned()));
-        let result = match roots.as_ref() {
-            Some(roots) => file_access::confine(Some(roots), run),
-            None => file_access::unconfined(run),
-        };
-        let _ = tx.send(result);
+        let _ = tx.send(export.run());
         wake.request_repaint();
     });
     match worker {
@@ -82,21 +76,28 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
             app.ui.status = crate::localization::text(LABEL).into();
             ctx.request_repaint();
         }
-        Err(e) => app.ui.status = format!("{}: {e}", crate::localization::text(LABEL)),
+        Err(e) => {
+            app.report_command_error(COMMAND, &EngineError::Internal(COMMAND.into(), e.to_string()));
+        }
     }
 }
 
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(rx) = &app.clip_export.running else { return };
-    app.ui.status = match rx.try_recv() {
-        Ok(Ok((written, dir))) => crate::localized_format!("Exported {} clip(s) to {}", written, dir),
-        Ok(Err(e)) => crate::localization::error_text(&e.to_string()),
+    match rx.try_recv() {
+        Ok(Ok(finished)) => {
+            let (written, dir) = finished.finish(&mut app.engine);
+            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", written, dir);
+        }
+        Ok(Err(e)) => {
+            app.report_command_error(COMMAND, &e);
+        }
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => {
-            let error = soundcraft_engine::EngineError::Internal("file.export_clips".into(), "worker stopped unexpectedly".into());
-            crate::localization::error_text(&error.to_string())
+            let error = EngineError::Internal(COMMAND.into(), "worker stopped unexpectedly".into());
+            app.report_command_error(COMMAND, &error);
         }
-    };
+    }
     app.clip_export.running = None;
     if app.clip_export.close_after_export {
         // Recheck the approval at the resumed close callback, after any intervening edits.
@@ -127,7 +128,7 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers};
     use serde_json::json;
-    use soundcraft_engine::{Engine, io};
+    use soundcraft_engine::{Engine, file_access, io};
     use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Tool, TrackKind};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -212,6 +213,10 @@ mod tests {
         }
     }
 
+    fn export_journal(app: &SoundApp) -> impl Iterator<Item = &Value> {
+        app.engine.journal.iter().filter(|(id, _)| id == COMMAND).map(|(_, params)| params)
+    }
+
     #[test]
     fn native_dialog_keeps_taking_input_and_exports_its_original_snapshot_once() {
         let (ctx, mut app, selected, other) = test_app();
@@ -220,6 +225,8 @@ mod tests {
         let gui = root.join("gui");
         let control = app.run("file.export_clips", json!({"dir": sync, "clips": [selected.0]})).unwrap();
         assert_eq!(control, json!({"dir": sync, "written": 1}));
+        let synchronous_params = json!({"dir": sync, "clips": [selected.0]});
+        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params]);
         let synchronous_wav = std::fs::read(sync.join("Selected.wav")).unwrap();
 
         let (release, gate) = mpsc::channel();
@@ -228,6 +235,7 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.clip_export.running.is_some());
         assert!(!gui.exists(), "the export wrote before the gate was released");
+        assert_eq!(export_journal(&app).count(), 1);
 
         // A real tool shortcut and document changes land before the worker is released.
         frame(&ctx, &mut app, None);
@@ -249,6 +257,8 @@ mod tests {
         assert!(app.ui.status.starts_with("Exported 1"), "{}", app.ui.status);
         assert_eq!(std::fs::read_dir(&gui).unwrap().count(), 1);
         assert_eq!(std::fs::read(gui.join("Selected.wav")).unwrap(), synchronous_wav);
+        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params, &json!({"dir": gui})]);
+        assert!(!app.engine.can_undo());
         assert_eq!(app.engine.session().edit.selected_clips, vec![other]);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -262,10 +272,29 @@ mod tests {
         settle(&ctx, &mut app);
         assert!(app.ui.status.contains("write authority is absent"), "{}", app.ui.status);
         assert!(!dir.exists(), "the worker wrote outside the client's roots");
+        assert_eq!(export_journal(&app).count(), 0);
 
         submit(&ctx, &mut app, &dir);
         settle(&ctx, &mut app);
         assert!(dir.join("Selected.wav").exists(), "a prior failure held the job slot or the client's roots");
+        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&json!({"dir": dir})]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_dialog_rejects_an_empty_selection_without_starting_export() {
+        let (ctx, mut app, _, _) = test_app();
+        let root = scratch("empty-selection");
+        let dir = root.join("export");
+        let edit = &mut app.engine.session_mut().edit;
+        edit.selected_clips.clear();
+        edit.selected_tracks.clear();
+
+        submit(&ctx, &mut app, &dir);
+        assert!(app.ui.status.contains("no clips selected"), "{}", app.ui.status);
+        assert!(!app.clip_export.busy());
+        assert!(!dir.exists());
+        assert_eq!(export_journal(&app).count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

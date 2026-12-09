@@ -1,7 +1,7 @@
 //! Third-party plugin state in the session (`mix.insert_state`): the UI reads each live plugin's
 //! state right before saving and stores it on its insert (base64), from where the mixer restores
 //! it into new instances.
-use super::{CommandSpec, bad, has_tracks, track_param};
+use super::{CommandRun, CommandSpec, bad, has_tracks, track_param};
 use crate::{Engine, Result};
 
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         shortcut: None,
         params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state: base64 | null} → {bytes}. Not undoable and not journaled (states can be large).",
         enabled: has_tracks,
-        run: insert_state,
+        run: CommandRun::Immediate(insert_state),
         journal: false,
         undoable: false,
         view: false,
