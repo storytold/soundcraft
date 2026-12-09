@@ -1,5 +1,9 @@
-use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
+use soundcraft_model::{Clip, ClipId, FileFormat, Source, SourceId, TrackId};
 use soundcraft_ui_egui::{Services, SoundApp, edit_window, widgets};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
@@ -51,4 +55,185 @@ fn the_clip_gain_icon_drags_with_the_pointer_in_one_undo_step() {
 
     app.engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(gain(&app), 0.0);
+}
+
+const GAIN_LABEL: &str = "Clip Gain (dB)";
+const ADJUST: &str = "Adjust Clip Gain...";
+
+fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2]) {
+    let mut engine = soundcraft_engine::Engine::default();
+    let track = TrackId(engine.execute("track.new", &json!({"name": "Gain witness"})).unwrap()["tracks"][0].as_u64().unwrap());
+    let session = engine.session_mut();
+    let source = SourceId(7);
+    session.sources.push(Source {
+        id: source,
+        name: "synthetic".into(),
+        path: "synthetic.wav".into(),
+        channels: 1,
+        frames: 160_000,
+        sample_rate: 48_000,
+        format: FileFormat::Wav,
+        time_reference: 0,
+        unsaved: false,
+    });
+    let ids = [session.new_clip_id(), session.new_clip_id()];
+    let playlist = session.track_mut(track).and_then(|t| t.playlist_mut()).unwrap();
+    playlist.clips.extend([Clip::audio(ids[0], "Narrow", source, 48_000, 0, 18_800), Clip::audio(ids[1], "Wide", source, 112_000, 0, 20_000)]);
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400.0})).unwrap();
+    engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let app = SoundApp::new(engine, None, Services::default());
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(5);
+    let (tl, lane) = timeline_lane(h.state());
+    let session = h.state().engine.session();
+    assert!(edit_window::clip_gain_icon(session, tl, lane, clip(&h, ids[0])).is_none());
+    assert!(edit_window::clip_gain_icon(session, tl, lane, clip(&h, ids[1])).is_some());
+    (h, ids)
+}
+
+fn clip<'a>(h: &'a Harness<'_, SoundApp>, id: ClipId) -> &'a Clip {
+    h.state().engine.session().find_clip(id).unwrap().1
+}
+
+fn timeline_lane(app: &SoundApp) -> (Rect, Rect) {
+    let [x0, y0, x1, y1] = app.edit_layout.timeline;
+    let (_, row) = app.edit_layout.rows[0];
+    let track = &app.engine.session().tracks[0];
+    (Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), Rect::from_min_size(pos2(x0, row[1]), vec2(x1 - x0, track.height.points())))
+}
+
+fn key(h: &mut Harness<'_, SoundApp>, key: Key) {
+    h.key_press(key);
+    h.run_steps(3);
+}
+
+fn gain_value(h: &Harness<'_, SoundApp>) -> f64 {
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).accesskit_node().numeric_value().unwrap()
+}
+
+fn open_with_search(h: &mut Harness<'_, SoundApp>) {
+    h.state_mut().run("window.search", json!({})).unwrap();
+    h.run_steps(3);
+    h.event(Event::Text(ADJUST.into()));
+    h.run_steps(2);
+    key(h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("clip_gain"));
+}
+
+#[test]
+fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step() {
+    let (mut h, [narrow, wide]) = narrow_and_wide();
+    let path = "Clip > Clip Gain > Adjust Clip Gain...";
+    let aliases = soundcraft_ui_egui::menus::ui_aliases();
+    let command = soundcraft_ui_egui::menus::command_for_path(path, &aliases);
+    assert!(!soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0, wide.0]})).unwrap();
+    assert!(!soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    assert!(soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    open_with_search(&mut h);
+    assert!(h.get_by_role_and_label(Role::Slider, GAIN_LABEL).is_focused());
+    assert_eq!(gain_value(&h), 0.0);
+    key(&mut h, Key::ArrowRight);
+    key(&mut h, Key::ArrowRight);
+    let db = gain_value(&h);
+    assert!(db > 0.0);
+    assert_eq!(clip(&h, narrow).gain_db, 0.0, "gain stays pending until Apply");
+    for _ in 0..6 {
+        if h.get_by_role_and_label(Role::Button, "Apply").is_focused() {
+            break;
+        }
+        key(&mut h, Key::Tab);
+    }
+    assert!(h.get_by_role_and_label(Role::Button, "Apply").is_focused(), "Tab reaches Apply");
+    key(&mut h, Key::Enter);
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, db as f32);
+    assert_eq!(clip(&h, wide).gain_db, 0.0);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(clip(&h, narrow).gain_db, 0.0);
+
+    open_with_search(&mut h);
+    key(&mut h, Key::ArrowLeft);
+    assert!(gain_value(&h) < 0.0);
+    key(&mut h, Key::Escape);
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, 0.0, "Escape drops the pending value");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(soundcraft_ui_egui::framework::session_view_id(true)));
+}
+
+#[test]
+fn the_narrow_clip_context_menu_adjusts_its_clip_even_with_a_wide_neighbor_selected() {
+    let (mut h, [narrow, wide]) = narrow_and_wide();
+    h.state_mut().run("edit.select", json!({"clips": [wide.0]})).unwrap();
+    let (tl, lane) = timeline_lane(h.state());
+    let x = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).start + 9_400);
+    let at = pos2(x, lane.center().y);
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(5);
+    assert!(h.query_by_label("Render Clip Gain").is_some());
+    h.get_by_label(ADJUST).click();
+    h.run_steps(5);
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-6.0);
+    h.run_steps(2);
+    let db = gain_value(&h);
+    assert!(db < 0.0, "the slider accepts an accessibility SetValue action");
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(3);
+    assert_eq!(clip(&h, narrow).gain_db, db as f32);
+    assert_eq!(clip(&h, wide).gain_db, 0.0);
+    assert_eq!(h.state().engine.session().edit.selected_clips, [wide]);
+    assert_eq!((clip(&h, narrow).start, clip(&h, narrow).length), (48_000, 18_800));
+}
+
+fn drag(h: &mut Harness<'_, SoundApp>, at: Pos2, to: Pos2) {
+    h.hover_at(at);
+    h.step();
+    h.event(button(at, true));
+    h.step();
+    h.hover_at(to);
+    h.step();
+    h.event(button(to, false));
+    h.run_steps(2);
+}
+
+#[test]
+fn narrow_clip_trim_fade_and_grab_keep_their_timeline_hit_targets() {
+    let (mut h, [narrow, wide]) = narrow_and_wide();
+    let (tl, lane) = timeline_lane(h.state());
+    let start = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).start);
+    let end = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).end());
+    let cases = [
+        ("trim", pos2(end - 2.0, lane.center().y), vec2(-12.0, 0.0)),
+        ("smart", pos2(start + 5.0, lane.top() + 3.0), vec2(12.0, 0.0)),
+        ("grabber", pos2((start + end) * 0.5, lane.center().y), vec2(12.0, 0.0)),
+    ];
+    for (tool, at, delta) in cases {
+        h.state_mut().run("edit.tool", json!({"tool": tool})).unwrap();
+        drag(&mut h, at, at + delta);
+        let target = clip(&h, narrow);
+        match tool {
+            "trim" => assert!(target.length < 18_800),
+            "smart" => assert!(target.fade_in.len > 0),
+            "grabber" => assert!(target.start > 48_000),
+            _ => unreachable!(),
+        }
+        assert_eq!(target.gain_db, 0.0);
+        assert_eq!(clip(&h, wide).start, 112_000);
+        assert!(h.state().dialogs.open_name().is_none());
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+    }
 }

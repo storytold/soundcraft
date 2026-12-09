@@ -7,7 +7,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ pub enum Dialog {
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
+    ClipGain { id: ClipId, initial_db: f32, db: f64 },
     RenameMarker { id: soundcraft_model::MarkerId, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
@@ -97,6 +98,7 @@ impl Dialogs {
             Dialog::Bounce { .. } => "bounce",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
+            Dialog::ClipGain { .. } => "clip_gain",
             Dialog::RenameMarker { .. } => "rename_marker",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
@@ -137,6 +139,7 @@ impl Dialogs {
             Some(
                 Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
+                    | Dialog::ClipGain { .. }
                     | Dialog::RenameMarker { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
@@ -155,6 +158,12 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
+        if let Some(clip) = audio_clip(session, id) {
+            self.set(Dialog::ClipGain { id, initial_db: clip.gain_db, db: f64::from(clip.gain_db) });
+        }
     }
 
     pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str) {
@@ -489,6 +498,57 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
+    session.find_clip(id).map(|(_, clip)| clip).filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+}
+
+/// Resolve the menu's one target using the same selection rule as the gain command.
+pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
+    let clips = soundcraft_engine::cmd::clip_ids_param(engine, &json!({}));
+    let [id] = clips.as_slice() else { return None };
+    audio_clip(engine.session(), *id).map(|clip| clip.id)
+}
+
+/// Keep the pending value local until Apply, so any number of adjustments make one Undo entry.
+fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, initial_db: f32, db: &mut f64, first_frame: bool) -> bool {
+    let session_view = crate::framework::session_view_id(app.ui.mix_separate || app.ui.window == crate::MainWindow::Edit);
+    let Some(clip) = audio_clip(app.engine.session(), id) else {
+        crate::framework::focus_session_view(ctx, session_view);
+        return false;
+    };
+    let cancel_key = crate::framework::escape_pressed(ctx);
+    let (cancel, apply) = egui::Modal::new(egui::Id::unique("clip_gain_dialog"))
+        .show(ctx, |ui| {
+            ui.heading(crate::localization::text("Clip Gain"));
+            ui.label(&clip.name);
+            let slider = crate::widgets::FineSlider::new(db, -144.0..=36.0)
+                .text(crate::localization::text("Clip Gain (dB)"))
+                .suffix(" dB")
+                .default_value(0.0)
+                .show(ui);
+            if first_frame {
+                slider.request_focus();
+            }
+            let changed = *db as f32 != initial_db && *db as f32 != clip.gain_db;
+            ui.horizontal(|ui| {
+                (
+                    ui.button(crate::localization::text("Cancel")).clicked(),
+                    ui.add_enabled(changed, egui::Button::new(crate::localization::text("Apply"))).clicked(),
+                )
+            })
+            .inner
+        })
+        .inner;
+    if cancel_key || cancel || apply {
+        if apply && !cancel_key && !cancel {
+            let _ = app.run("clip.gain", json!({"clips": [id.0], "db": *db}));
+        }
+        crate::framework::focus_session_view(ctx, session_view);
+        return false;
+    }
+    true
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audiosuite_window(app, ctx);
@@ -508,6 +568,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if first_frame {
         ctx.memory_mut(|m| m.stop_text_input());
     }
+    if let Dialog::ClipGain { id, initial_db, db } = &mut d {
+        if show_clip_gain(app, ctx, *id, *initial_db, db, first_frame) {
+            app.dialogs.open = Some(d);
+        }
+        return;
+    }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
     let mut bounce_params: Option<Value> = None;
@@ -523,6 +589,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameMarker { .. } => "Rename Marker",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
@@ -626,6 +693,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
+                Dialog::ClipGain { .. } => {} // Modal handled above.
                 Dialog::RenameMarker { id, name } => {
                     name_field(ui, name);
                     if buttons(ui, "OK", enter) {
