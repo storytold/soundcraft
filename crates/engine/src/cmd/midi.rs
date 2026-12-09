@@ -100,7 +100,7 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
 }
 
-fn indices(p: &Value) -> Vec<usize> {
+pub(super) fn indices(p: &Value) -> Vec<usize> {
     p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
 }
 
@@ -138,17 +138,22 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
     seq.sort();
-    // Where the moved notes ended up after sorting, so the editor can keep them selected.
+    Ok(json!({"moved": idx.len(), "indices": positions_after_sort(seq, &moved)}))
+}
+
+/// Where `edited` notes ended up after `seq` was sorted, ascending, so the editor can keep them
+/// selected. Each index is claimed once, so equal notes map to distinct positions.
+pub(super) fn positions_after_sort(seq: &Sequence, edited: &[Note]) -> Vec<usize> {
     let mut taken = vec![false; seq.notes.len()];
-    let mut indices = Vec::with_capacity(moved.len());
-    for m in &moved {
+    let mut indices = Vec::with_capacity(edited.len());
+    for m in edited {
         if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
             taken[j] = true;
             indices.push(j);
         }
     }
     indices.sort_unstable();
-    Ok(json!({"moved": idx.len(), "indices": indices}))
+    indices
 }
 
 #[cfg(test)]

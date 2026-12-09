@@ -19,6 +19,8 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// Why the Humanize popup's last Apply failed, shown in the popup until it reopens.
+    pub humanize_error: Option<String>,
 }
 
 impl MidiEditorState {
@@ -135,6 +137,9 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 #[derive(Clone, Copy)]
 struct Roll<'a> {
     sequence: &'a soundcraft_midi::Sequence,
+    /// The Humanize popup's live preview: what its Apply would make of `sequence`'s notes, in the
+    /// same order. Drawn in their place, over outlines of where they are now; never edited.
+    preview: Option<&'a [soundcraft_midi::Note]>,
     roll: Rect,
     keys: Rect,
     vel: Rect,
@@ -222,7 +227,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.text_dim,
     );
     let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
+    let preview = midi_toolbar(app, ui, header, cid, grid_ticks);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -244,7 +249,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let preview = preview.filter(|p| p.len() == sequence.notes.len());
+    let g = Roll { sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Notes.
@@ -295,10 +301,11 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
+/// The header toolbar: whole-clip MIDI operations, and Humanize for the selected notes (or the
+/// whole clip). Returns Humanize's live preview while its popup is open.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> Option<Vec<soundcraft_midi::Note>> {
     // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+    let bar = Rect::from_min_max(pos2(header.max.x - 410.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.spacing_mut().item_spacing.x = 4.0;
     let mut op: Option<(&str, serde_json::Value)> = None;
@@ -314,10 +321,92 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
+    let humanize = tb
+        .small_button(crate::localization::text("Humanize…"))
+        .on_hover_text(crate::localization::text("Randomize velocity, timing and duration a little"));
+    let preview = humanize_popup(app, &humanize, cid);
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
+    preview
+}
+
+/// The Humanize popup under its toolbar button: the shared form, New Variation, and Apply on the
+/// selected notes (or every note in the clip). While it is open it returns a live preview of what
+/// Apply would do, computed by the command's own code without touching the session. Opening it
+/// puts the focus on its first slider; Apply, or Escape (which discards the preview), closes it and
+/// gives the focus back to the button.
+fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<soundcraft_midi::Note>> {
+    use crate::dialogs::ops_windows::{apply_humanize, humanize_controls, humanize_params};
+    let ctx = button.ctx.clone();
+    let popup = egui::Popup::default_response_id(button);
+    let was_open = egui::Popup::is_id_open(&ctx, popup);
+    let opening = button.clicked() && !was_open;
+    if opening {
+        app.midi.humanize_error = None;
+    }
+    let preview = egui::Popup::from_toggle_button_response(button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .accessible_name(crate::localization::text("Humanize"))
+        .show(|ui| {
+            ui.set_min_width(280.0);
+            let selected = app.midi.selected.len();
+            let heading = if selected == 0 {
+                crate::localization::text("Humanize all notes in the clip").to_string()
+            } else {
+                crate::localized_format!("Humanize {n} selected notes", n = selected)
+            };
+            ui.label(egui::RichText::new(heading).strong());
+            let first = humanize_controls(ui, &mut app.ops);
+            if opening {
+                first.request_focus();
+            }
+            let mut target = json!({"clip": cid.0});
+            if selected > 0 {
+                target["indices"] = json!(app.midi.selected);
+            }
+            let ready = humanize_params(&app.ops, None).is_some();
+            let (variation, apply) = ui
+                .horizontal(|ui| {
+                    let apply = ui
+                        .add_enabled(ready, egui::Button::new(crate::localization::text("Apply")))
+                        .on_disabled_hover_text(crate::localization::text("Set velocity, timing or duration above 0."));
+                    let variation = ui
+                        .add_enabled(ready, egui::Button::new(crate::localization::text("New Variation")))
+                        .on_hover_text(crate::localization::text("Try another random pattern with the same amounts"));
+                    (variation, apply)
+                })
+                .inner;
+            if variation.clicked() {
+                app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
+            }
+            if apply.clicked() {
+                match apply_humanize(app, Some(target.clone())) {
+                    Ok(v) => {
+                        // The engine re-sorts the notes: keep the humanized ones selected where they went.
+                        if selected > 0 {
+                            app.midi.selected = serde_json::from_value(v["indices"].clone()).unwrap_or_default();
+                        }
+                        app.ui.status = crate::localized_format!("Humanized {n} notes.", n = v["notes"]);
+                        egui::Popup::close_id(ui.ctx(), popup);
+                        button.request_focus();
+                        return None;
+                    }
+                    Err(e) => app.midi.humanize_error = Some(e),
+                }
+            }
+            if let Some(e) = &app.midi.humanize_error {
+                ui.label(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
+            }
+            let p = humanize_params(&app.ops, Some(target))?;
+            soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
+        })
+        .and_then(|r| r.inner);
+    if was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        button.request_focus();
+    }
+    preview.filter(|_| egui::Popup::is_id_open(&ctx, popup))
 }
 
 /// Background rows, piano keys and the grid.
@@ -382,10 +471,19 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
-    let Roll { sequence, grid_ticks, .. } = *g;
+    let Roll { sequence, preview, grid_ticks, .. } = *g;
+    // A Humanize preview: outlines where the notes it moves or resizes are now.
+    if let Some(preview) = preview {
+        let ghost = Stroke::new(1.0, Tokens::current().text_dim);
+        for (n, p) in sequence.notes.iter().zip(preview) {
+            if (n.start, n.length) != (p.start, p.length) {
+                painter.rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)).shrink2(vec2(0.0, 1.0)), 2.0, ghost, StrokeKind::Inside);
+            }
+        }
+    }
     // Notes.
     let drag = app.midi.drag.clone();
-    for (i, n) in sequence.notes.iter().enumerate() {
+    for (i, n) in preview.unwrap_or(&sequence.notes).iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         if let Some(d) = &drag
             && (d.index == i || (d.trim.is_none() && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
@@ -598,15 +696,25 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
 
 /// The velocity lane under the roll.
 fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, base: Color32, label_x: f32) {
-    let Roll { sequence, vel, .. } = *g;
+    let Roll { sequence, preview, vel, .. } = *g;
     let t = Tokens::current();
     // Velocity lane.
     ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
-    for (i, n) in sequence.notes.iter().enumerate() {
+    let height = |v: u8| (vel.height() - 4.0) * f32::from(v) / 127.0;
+    // A Humanize preview: a ring where each velocity it changes is now.
+    if let Some(preview) = preview {
+        for (n, p) in sequence.notes.iter().zip(preview) {
+            if n.velocity != p.velocity {
+                let at = pos2(g.x_of(p.start) + 1.0, vel.max.y - 2.0 - height(n.velocity));
+                ui.painter().circle_stroke(at, 2.5, Stroke::new(1.0, t.text_dim));
+            }
+        }
+    }
+    for (i, n) in preview.unwrap_or(&sequence.notes).iter().enumerate() {
         let x = g.x_of(n.start);
-        let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
+        let h = height(n.velocity);
         let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);

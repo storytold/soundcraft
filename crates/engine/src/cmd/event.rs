@@ -3,8 +3,8 @@ use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_select
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, MarkerKind};
+use soundcraft_midi::ops::{DurationOp, HumanizeOptions, QuantizeOptions, VelocityOp};
+use soundcraft_model::{ClipContent, ClipId, MarkerKind};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -55,6 +55,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{set?|add?|scale?|legato?: gap, clips?}",
             has_selection,
             duration
+        ),
+        cmd!(
+            "event.humanize",
+            "Humanize",
+            [],
+            None,
+            "{velocity?: ±steps, timing?: ±ticks, duration?: ±% of each note's length, seed?: 0, clip?, indices?: [n], clips?} (no amount given: ±10 each; one given: those left out stay off)",
+            has_selection,
+            humanize
         ),
         cmd!("event.remove_duplicate_notes", "Remove Duplicate Notes", ["Event"], None, "{clips?}", has_selection, |e, p| {
             let ids = clip_ids_param(e, p);
@@ -284,6 +293,102 @@ fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
         DurationOp::Legato { gap: i64_or(p, "legato", 0).max(0) }
     };
     midi_op(e, p, move |n| soundcraft_midi::ops::change_duration(n, op))
+}
+
+/// `event.humanize`'s amounts, seed and note indices, read from its parameters.
+struct HumanizeParams {
+    opts: HumanizeOptions,
+    seed: u64,
+    indices: Option<Vec<usize>>,
+}
+
+fn humanize_params(p: &Value) -> Result<HumanizeParams> {
+    let given = ["velocity", "timing", "duration"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let amount = |key: &str| if given { f64_or(p, key, 0.0) } else { 10.0 };
+    let opts = HumanizeOptions {
+        velocity: amount("velocity").clamp(0.0, 127.0).round() as u8,
+        timing: amount("timing").clamp(0.0, TICKS_PER_QUARTER as f64).round() as i64,
+        duration: (amount("duration") / 100.0).clamp(0.0, 1.0) as f32,
+    };
+    if opts.velocity == 0 && opts.timing == 0 && opts.duration <= 0.0 {
+        return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
+    }
+    let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    Ok(HumanizeParams { opts, seed, indices: p.get("indices").map(|_| super::midi::indices(p)) })
+}
+
+const HUMANIZE: &str = "event.humanize";
+
+/// Humanizes `clip`'s `notes` as `event.humanize` does (the `indices` notes, or all of them),
+/// without re-sorting; returns the indices it changed. The seed mixes the requested `seed`, the
+/// clip and the notes, so the same state and parameters give the same result, applying again
+/// gives a new one, and copies of a clip differ.
+fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams) -> Vec<usize> {
+    let targets: Vec<usize> = match &hp.indices {
+        Some(idx) => idx.iter().copied().filter(|&i| i < notes.len()).collect(),
+        None => (0..notes.len()).collect(),
+    };
+    if !targets.is_empty() {
+        let key = humanize_seed(hp.seed, clip, targets.iter().filter_map(|&i| notes.get(i)));
+        soundcraft_midi::ops::humanize(notes, Some(&targets), &hp.opts, key);
+    }
+    targets
+}
+
+/// What `event.humanize` with `p` would make of `clip`'s notes, without changing anything: its
+/// notes in their current order (not re-sorted, so indices still match), for a live preview.
+pub fn humanize_preview(s: &soundcraft_model::Session, clip: ClipId, p: &Value) -> Result<Vec<soundcraft_midi::Note>> {
+    let hp = humanize_params(p)?;
+    match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => {
+            let mut notes = sequence.notes.clone();
+            humanize_notes(&mut notes, clip, &hp);
+            Ok(notes)
+        }
+        _ => Err(bad(HUMANIZE, "not a MIDI clip")),
+    }
+}
+
+/// Randomises velocities, start times and lengths: of the `indices` notes of one `clip`, or of every
+/// note in the target clips.
+fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
+    let hp = humanize_params(p)?;
+    let ids = match (&hp.indices, p.get("clip").and_then(Value::as_u64)) {
+        (Some(_), Some(clip)) if p.get("clips").is_none() => vec![ClipId(clip)],
+        (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
+        (None, _) => clip_ids_param(e, p),
+    };
+    let s = e.session_mut();
+    let (mut changed, mut indices) = (0, Vec::new());
+    for id in ids {
+        let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        let targets = humanize_notes(&mut sequence.notes, id, &hp);
+        let edited: Vec<_> = targets.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
+        sequence.sort();
+        changed += edited.len();
+        if hp.indices.is_some() {
+            indices = super::midi::positions_after_sort(sequence, &edited);
+        }
+    }
+    if changed == 0 {
+        return Err(bad(HUMANIZE, "no MIDI notes to humanize: select a MIDI clip or notes"));
+    }
+    Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
+}
+
+/// The random seed for one clip's humanize: `seed`, the clip and its notes mixed together
+/// (splitmix64, spelled out so it never changes with the toolchain).
+fn humanize_seed<'a>(seed: u64, clip: ClipId, notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> u64 {
+    fn mix(h: u64, x: u64) -> u64 {
+        let mut z = (h ^ x).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    notes.fold(mix(seed, clip.0), |h, n| {
+        let packed = u64::from(n.pitch) | u64::from(n.velocity) << 8 | u64::from(n.channel) << 16;
+        mix(mix(mix(h, n.start as u64), n.length as u64), packed)
+    })
 }
 
 fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -608,6 +713,84 @@ mod tests {
         assert_eq!(kind_of(&e, &plain), Some(soundcraft_model::MarkerKind::Marker));
         assert_eq!(kind_of(&e, &verse), Some(soundcraft_model::MarkerKind::Marker));
         assert_eq!(kind_of(&e, &pre), Some(soundcraft_model::MarkerKind::None));
+    }
+
+    /// An instrument track with one selected MIDI clip holding eight notes; returns the clip id.
+    fn humanize_rig(e: &mut crate::Engine) -> u64 {
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        for i in 0..8 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60 + i, "start_ticks": i * 480, "length_ticks": 240})).unwrap();
+        }
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        clip
+    }
+
+    fn notes_of(e: &mut crate::Engine, clip: u64) -> Vec<serde_json::Value> {
+        e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone()
+    }
+
+    /// With `indices`, only those notes change, and the reply says where they are after the re-sort.
+    #[test]
+    fn humanize_changes_only_the_picked_notes() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let before = notes_of(&mut e, clip);
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": [2, 5], "velocity": 40, "timing": 200, "duration": 50})).unwrap();
+        let after = notes_of(&mut e, clip);
+        let picked: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        assert_eq!(picked.len(), 2, "{r}");
+        let pitches = |v: &[serde_json::Value], at: &[usize]| at.iter().map(|&i| v[i]["pitch"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(pitches(&after, &picked), pitches(&before, &[2, 5]), "the reply points at the humanized notes");
+        let untouched = |v: &[serde_json::Value]| v.iter().filter(|n| ![62, 65].contains(&n["pitch"].as_u64().unwrap())).cloned().collect::<Vec<_>>();
+        assert_eq!(untouched(&after), untouched(&before));
+        assert_ne!(after, before);
+    }
+
+    /// The same state and seed give the same result; another seed or a second pass gives another.
+    #[test]
+    fn humanize_is_repeatable_but_varies_when_applied_again() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let params = json!({"velocity": 30, "duration": 40, "seed": 5});
+        e.execute("event.humanize", &params).unwrap();
+        let first = notes_of(&mut e, clip);
+        e.execute("event.humanize", &params).unwrap();
+        let again = notes_of(&mut e, clip);
+        assert_ne!(again, first, "a second pass gives a new variation");
+        assert!(e.undo());
+        assert!(e.undo());
+        e.execute("event.humanize", &params).unwrap();
+        assert_eq!(notes_of(&mut e, clip), first, "same state, same seed");
+        assert!(e.undo());
+        e.execute("event.humanize", &json!({"velocity": 30, "duration": 40, "seed": 6})).unwrap();
+        assert_ne!(notes_of(&mut e, clip), first, "another seed");
+    }
+
+    /// The preview is what Apply then does, and it changes nothing itself.
+    #[test]
+    fn humanize_preview_shows_what_apply_will_do() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let params = json!({"clip": clip, "indices": [1, 4, 6], "velocity": 25, "timing": 120, "duration": 40, "seed": 9});
+        let before = e.session().clone();
+        let mut preview = super::humanize_preview(e.session(), soundcraft_model::ClipId(clip), &params).unwrap();
+        assert!(*e.session() == before, "the preview changed the session");
+        e.execute("event.humanize", &params).unwrap();
+        preview.sort_by_key(|n| (n.start, n.pitch, n.channel, n.length, n.velocity));
+        let applied: Vec<soundcraft_midi::Note> = serde_json::from_value(json!(notes_of(&mut e, clip))).unwrap();
+        assert_eq!(preview, applied);
+    }
+
+    /// Asking for no change is refused rather than reported as done.
+    #[test]
+    fn humanize_with_nothing_to_change_is_an_error() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let before = e.session().clone();
+        assert!(e.execute("event.humanize", &json!({"velocity": 0, "timing": 0, "duration": 0})).is_err());
+        assert!(e.execute("event.humanize", &json!({"clip": clip, "indices": [], "velocity": 10})).is_err());
+        assert!(*e.session() == before);
     }
 
     /// Constant replaces the tempo over [start, end) only; the tempo at the old end tick carries on after it.

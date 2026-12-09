@@ -187,3 +187,79 @@ fn split_by_pitch() {
     assert_eq!(inside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 48]);
     assert_eq!(outside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![36, 72]);
 }
+
+/// A run of notes on a few pitches with gaps between repeats, velocities spread out.
+fn phrase() -> Vec<Note> {
+    (0..32).map(|i| Note { velocity: 20 + (i as u8 * 3), ..n(60 + (i % 4) as u8, i64::from(i) * 240, 120) }).collect()
+}
+
+#[test]
+fn humanize_stays_within_its_amounts() {
+    let base = phrase();
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 10, timing: 20, duration: 0.25 }, 7);
+    assert_ne!(v, base, "nothing changed");
+    for (a, b) in base.iter().zip(&v) {
+        assert!(a.velocity.abs_diff(b.velocity) <= 10, "{a:?} -> {b:?}");
+        assert!(a.start.abs_diff(b.start) <= 20 && b.start >= 0, "{a:?} -> {b:?}");
+        assert!((b.length as f64 - a.length as f64).abs() <= 0.25 * a.length as f64 + 1.0 && b.length >= 1, "{a:?} -> {b:?}");
+        assert_eq!((a.pitch, a.channel), (b.pitch, b.channel));
+    }
+}
+
+#[test]
+fn humanize_leaves_what_it_was_not_asked_to_change() {
+    let base = phrase();
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 30, ..Default::default() }, 1);
+    assert_ne!(v, base);
+    assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.length == b.length), "velocity only");
+
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { duration: 0.5, ..Default::default() }, 1);
+    assert_ne!(v, base);
+    assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.velocity == b.velocity), "duration only");
+
+    let mut v = base.clone();
+    humanize(&mut v, Some(&[3, 5, 999]), &HumanizeOptions { velocity: 30, timing: 60, duration: 0.5 }, 1);
+    for (i, (a, b)) in base.iter().zip(&v).enumerate() {
+        if i != 3 && i != 5 {
+            assert_eq!(a, b, "note {i} was not a target");
+        }
+    }
+    assert!(v[3] != base[3] || v[5] != base[5]);
+}
+
+#[test]
+fn humanize_never_makes_repeated_notes_of_one_pitch_overlap() {
+    // A hi-hat line: back-to-back and nearly back-to-back notes on one key, then a looser one on
+    // another channel, with amounts larger than the gaps.
+    let mut base: Vec<Note> = (0..64).map(|i| n(42, i * 120, if i % 2 == 0 { 120 } else { 100 })).collect();
+    base.extend((0..16).map(|i| Note { channel: 9, ..n(42, i * 480, 200) }));
+    for seed in 0..20 {
+        let mut v = base.clone();
+        humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: 90, duration: 0.5 }, seed);
+        for ch in [0, 9] {
+            let mut line: Vec<&Note> = v.iter().filter(|x| x.channel == ch).collect();
+            line.sort_by_key(|x| x.start);
+            for w in line.windows(2) {
+                assert!(w[0].end() <= w[1].start, "seed {seed}: {:?} runs into {:?}", w[0], w[1]);
+            }
+        }
+        assert_ne!(v, base, "seed {seed}: nothing moved");
+    }
+}
+
+#[test]
+fn humanize_extreme_notes_stay_in_bounds() {
+    let base = vec![n(60, 0, i64::MAX), n(61, i64::MAX - 1, i64::MAX), n(62, -50, 10), n(63, i64::MIN, 1)];
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 127, timing: i64::MAX, duration: 1.0 }, 3);
+    for (a, b) in base.iter().zip(&v) {
+        assert!(b.length >= 1 && (1..=127).contains(&b.velocity), "{b:?}");
+        assert!(b.start >= a.start.min(0), "{a:?} moved below where it may go: {b:?}");
+    }
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: -5, duration: f32::NAN }, 3);
+    assert_eq!(v, base, "negative timing and a NaN duration change nothing");
+}

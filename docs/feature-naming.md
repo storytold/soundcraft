@@ -54,6 +54,14 @@ Time Shift here is the incumbent's offline pitch-and-time process, which our `ti
 
 Other offline items already have descriptive names. Multiple legacy entries mapping to the same processor appear once per menu category. Every historical catalog path remains invokable. The catalog remains an observed interoperability/parity record; it is not used verbatim for rendered labels. Changing `lofi`'s display name does not change its id, parameters or audio implementation.
 
+## Name checks
+
+New feature names, checked under rule 4 of the Craft naming standard (`standards/naming.md`).
+
+| Date | Feature | Considered | Findings | Decision |
+| --- | --- | --- | --- | --- |
+| 2026-12-09 | Random variation of MIDI note velocity, timing and duration (`event.humanize`) | Humanize; Randomize Notes | Several DAWs and buyer's guides use "humanize" for this feature (Logic Pro's MIDI Transform preset; Sound On Sound and Sweetwater describe it generically). A live US word-mark registration for HUMANIZE exists (Reg. 6569540, classes 35, 41 and 42); third-party trademark aggregators don't show its goods, and the USPTO TSDR and WIPO searches were not run. *Randomize Notes* was tried and dropped: it reads as randomizing pitches too. | **Humanize**, kept by the operator although the check is unclear; a Craft owner is asked to confirm it on the pull request (rule 5). |
+
 ## Product-name decision
 
 Deferred by the owner. The SoundCraft product name remains unchanged; this work only changes feature labels.
