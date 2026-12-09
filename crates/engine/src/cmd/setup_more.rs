@@ -333,7 +333,8 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         "rename_bus" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            if s.bus_by_name(&to).is_some() {
+            // The bus itself may take its own name in another case.
+            if s.busses.iter().any(|b| b.name.eq_ignore_ascii_case(&to) && !b.name.eq_ignore_ascii_case(&name)) {
                 return Err(bad(id, format!("a bus named `{to}` exists")));
             }
             let b = s.busses.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;

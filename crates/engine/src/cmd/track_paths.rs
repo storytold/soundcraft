@@ -151,21 +151,43 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": tracks}))
 }
 
-/// Shows the tracks using the path; with `only`, also hides every other track.
+/// Every folder holding one of `tracks`, at any level. The walk stops after 64 levels, as
+/// `Session::track_shown` does, so a cyclic chain in a hostile file cannot loop.
+fn folders_holding(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
+    let mut folders = Vec::new();
+    for t in tracks {
+        let mut folder = s.track(*t).and_then(|t| t.folder);
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| s.track(id)) else { break };
+            if !folders.contains(&parent.id) {
+                folders.push(parent.id);
+            }
+            folder = parent.folder;
+        }
+    }
+    folders
+}
+
+/// Shows the tracks using the path, opening the folders that hold them; with `only`, also hides
+/// every other track except those folders. When every track already looks so, the document is
+/// left alone, so a repeated call adds no undo step and keeps the redo history.
 fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let id = if only { "track.show_only_using_path" } else { "track.show_using_path" };
     let (_, tracks) = users(e, p, id)?;
-    let mut hidden = Vec::new();
-    for t in &mut e.session_mut().tracks {
-        let shown = tracks.contains(&t.id);
-        if shown {
-            t.hidden = false;
-        } else if only {
-            t.hidden = true;
-            hidden.push(t.id);
+    let s = e.session();
+    let folders = folders_holding(s, &tracks);
+    let target = |t: &soundcraft_model::Track| {
+        let hidden = if tracks.contains(&t.id) || (only && folders.contains(&t.id)) { false } else { only || t.hidden };
+        (hidden, t.folder_open || folders.contains(&t.id))
+    };
+    let hidden: Vec<TrackId> = s.tracks.iter().filter(|t| only && target(t).0).map(|t| t.id).collect();
+    let opened: Vec<TrackId> = s.tracks.iter().filter(|t| !t.folder_open && folders.contains(&t.id)).map(|t| t.id).collect();
+    if s.tracks.iter().any(|t| target(t) != (t.hidden, t.folder_open)) {
+        for t in &mut e.session_mut().tracks {
+            (t.hidden, t.folder_open) = target(t);
         }
     }
-    Ok(json!({"tracks": tracks, "hidden": hidden}))
+    Ok(json!({"tracks": tracks, "hidden": hidden, "opened": opened}))
 }
 
 #[cfg(test)]
@@ -247,6 +269,51 @@ mod tests {
         assert_eq!(hidden(&e), [kick, vox]);
     }
 
+    /// Show again, with nothing left to show, changes nothing: the earlier Show stays one undo step.
+    #[test]
+    fn a_show_that_changes_nothing_adds_no_undo_step() {
+        let (mut e, [kick, ..]) = engine();
+        e.execute("track.hide", &json!({"tracks": [kick], "hidden": true})).unwrap();
+        e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
+        e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
+        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
+        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
+        assert!(e.undo());
+        assert!(e.undo());
+        assert_eq!(hidden(&e), [kick], "two undos reach the state before the first Show");
+    }
+
+    /// A track using the path inside a closed folder, itself in a closed folder, is shown by
+    /// opening both folders; Show only keeps the folders shown and hides the rest.
+    #[test]
+    fn show_opens_the_closed_folders_holding_the_tracks_using_the_path() {
+        let (mut e, [kick, snare, verb, vox, pad]) = engine();
+        let outer = new_track(&mut e, "Outer", "folder");
+        let inner = new_track(&mut e, "Inner", "folder");
+        let other = new_track(&mut e, "Other", "folder");
+        e.execute("track.move_to_folder", &json!({"tracks": [kick], "folder": inner})).unwrap();
+        e.execute("track.move_to_folder", &json!({"tracks": [inner], "folder": outer})).unwrap();
+        e.execute("track.move_to_folder", &json!({"tracks": [pad], "folder": other})).unwrap();
+        for f in [outer, inner, other] {
+            e.execute("track.folder_toggle", &json!({"track": f, "open": false})).unwrap();
+        }
+        let shown = |e: &Engine| -> Vec<u64> { e.session().tracks.iter().filter(|t| e.session().track_shown(t)).map(|t| t.id.0).collect() };
+        assert!(!shown(&e).contains(&kick));
+        e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
+        for t in [kick, snare, verb] {
+            assert!(shown(&e).contains(&t), "{t} shown after Show");
+        }
+        assert!(!e.session().track(TrackId(other)).unwrap().folder_open, "a folder holding no user stays closed");
+        assert!(e.undo());
+        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
+        let mut now = shown(&e);
+        now.sort_unstable();
+        let mut want = vec![kick, snare, verb, outer, inner];
+        want.sort_unstable();
+        assert_eq!(now, want, "Show only shows the users and the folders holding them");
+        assert!(hidden(&e).contains(&vox) && hidden(&e).contains(&other));
+    }
+
     /// Show only unhides the tracks using the path and hides every other track.
     #[test]
     fn show_only_shows_exactly_the_tracks_using_the_path_and_undo_restores_them() {
@@ -315,6 +382,16 @@ mod tests {
         assert_eq!(e.session().outputs, before);
         e.execute("setup.io", &json!({"action": "rename_output", "name": "Headphones", "new_name": "HEADPHONES"})).unwrap();
         assert!(e.session().outputs.iter().any(|o| o.name == "HEADPHONES"));
+    }
+
+    /// A bus can change only the case of its own name, but not take another bus's name.
+    #[test]
+    fn a_bus_can_be_renamed_to_its_own_name_in_another_case() {
+        let (mut e, [kick, ..]) = engine();
+        e.execute("track.output", &json!({"tracks": [kick], "output": "Keys"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "rename_bus", "name": "Keys", "new_name": "drums"})).is_err());
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": "Drums", "new_name": "DRUMS"})).unwrap();
+        assert!(e.session().busses.iter().any(|b| b.name == "DRUMS"), "{:?}", e.session().busses);
     }
 
     /// A MIDI or instrument track's stored input is not an audio input path; its output still is.

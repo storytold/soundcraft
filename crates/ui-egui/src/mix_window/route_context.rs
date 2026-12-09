@@ -6,7 +6,8 @@ use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
 use soundcraft_engine::cmd::{PathRef, tracks_using_path};
 
 /// How the menu was opened: at the pointer by a secondary click, or under the selector by the
-/// keyboard, which gives focus back to the selector when the menu closes.
+/// keyboard, which gives focus back to the selector when the menu closes. Escape gives it back
+/// however the menu was opened.
 #[derive(Clone, Copy)]
 struct Opened {
     at: Option<Pos2>,
@@ -21,9 +22,9 @@ struct PathActions {
     /// The bus (`true`) or output (`false`) the Rename… entry renames, by its current name.
     /// Hardware inputs have no name of their own to change.
     rename: Option<(bool, String)>,
-    /// Some track using the path is hidden.
+    /// Some track using the path is not shown: hidden, or inside a closed folder.
     any_hidden: bool,
-    /// Some track not using the path is visible.
+    /// Some track not using the path is shown.
     others_visible: bool,
     /// The number of tracks using the path.
     users: usize,
@@ -46,8 +47,8 @@ impl PathActions {
             PathRef::Input(_) => None,
         };
         let users = tracks_using_path(s, &path);
-        let any_hidden = users.iter().any(|u| s.track(*u).is_some_and(|t| t.hidden));
-        let others_visible = s.tracks.iter().any(|t| !t.hidden && !users.contains(&t.id));
+        let any_hidden = users.iter().any(|u| s.track(*u).is_some_and(|t| !s.track_shown(t)));
+        let others_visible = s.tracks.iter().any(|t| s.track_shown(t) && !users.contains(&t.id));
         Self { path: Some(path), rename, any_hidden, others_visible, users: users.len() }
     }
 }
@@ -62,6 +63,7 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
     let was_open = Popup::is_id_open(&ctx, menu_id);
     let key =
         resp.has_focus() && !was_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10));
+    let mut escaped = false;
     let set = if resp.secondary_clicked() {
         let at = ctx.pointer_interact_pos().or(Some(resp.rect.left_bottom()));
         ctx.data_mut(|d| d.insert_temp(state_id, Opened { at, keyboard: false, focus_first: false }));
@@ -70,6 +72,7 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
         ctx.data_mut(|d| d.insert_temp(state_id, Opened { at: None, keyboard: true, focus_first: true }));
         Some(SetOpenCommand::Bool(true))
     } else if was_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        escaped = true;
         Some(SetOpenCommand::Bool(false))
     } else {
         None
@@ -88,7 +91,7 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
     } else if let Some(o) = opened {
         ctx.data_mut(|d| d.remove::<Opened>(state_id));
         // A dialog the menu opened (Rename…) takes the focus instead.
-        if o.keyboard && app.dialogs.open.is_none() {
+        if (o.keyboard || escaped) && app.dialogs.open.is_none() {
             resp.request_focus();
         }
     }
@@ -226,6 +229,41 @@ mod tests {
         h.run_steps(3);
         assert!(h.query_by_role_and_label(Role::Button, "Rename…").is_none(), "Escape closes the menu");
         assert!(h.get_by_role_and_label(Role::ComboBox, "Output for Vox").is_focused(), "focus returns to the selector");
+    }
+
+    /// A menu opened by a secondary click and left with Escape from one of its entries gives
+    /// focus back to the selector, as one opened from the keyboard does.
+    #[test]
+    fn escape_returns_focus_to_the_selector_after_a_pointer_opened_menu() {
+        let (mut h, _) = harness(MainWindow::Mix);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Kick").click_secondary();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Select tracks using this path").focus();
+        h.run_steps(2);
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Rename…").is_none(), "Escape closes the menu");
+        assert!(h.get_by_role_and_label(Role::ComboBox, "Output for Kick").is_focused(), "focus returns to the selector");
+    }
+
+    /// A track using the path inside a closed folder is not shown, though not hidden: Show is
+    /// enabled, and it brings the track into the Mix window.
+    #[test]
+    fn show_reaches_a_track_using_the_path_inside_a_closed_folder() {
+        let (mut h, [kick, ..]) = harness(MainWindow::Mix);
+        let app = h.state_mut();
+        let folder = app.run("track.new", json!({"name": "Kit", "kind": "folder"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("track.move_to_folder", json!({"tracks": [kick.0], "folder": folder})).unwrap();
+        app.run("track.folder_toggle", json!({"track": folder, "open": false})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::ComboBox, "Output for Kick").is_none(), "the closed folder hides Kick");
+        h.get_by_role_and_label(Role::ComboBox, "Output for Snare").click_secondary();
+        h.run_steps(2);
+        let show = h.get_by_role_and_label(Role::Button, "Show tracks using this path");
+        assert!(!show.accesskit_node().is_disabled(), "Show is enabled");
+        show.click();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::ComboBox, "Output for Kick").is_some(), "Show brings Kick back");
     }
 
     /// A hardware input has no name of its own to change: Rename is disabled there, while the
