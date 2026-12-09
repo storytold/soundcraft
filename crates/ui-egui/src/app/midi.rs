@@ -167,7 +167,7 @@ impl SoundApp {
         let now = self.position();
         let (range, pass) = self.live_midi_span(now);
         // Where the record clip starts before a loop pass goes round (see below).
-        let from = if matches!(pass, MidiPass::Linear) { self.midi_record_start() } else { self.record_start };
+        let from = self.midi_record_start();
         let feed = self.midi_inputs.as_ref().map(|m| m.feed());
         let s = self.engine.session();
         let live = &mut self.midi_preview;
@@ -219,8 +219,8 @@ impl SoundApp {
         live.wrapped = live.tracks.iter().any(|t| t.take.went_round());
         // A loop pass covers the whole loop once it went round; until then the clip runs from
         // where the pass started recording (a punch-in while a loop plays starts inside the
-        // loop; one in a line starts where its take does, an output latency before the press)
-        // to the playhead.
+        // loop) to the playhead. A punch-in while playing starts an output latency before the
+        // press: what was played just after it is stamped there, and the take keeps it.
         live.shown = if live.wrapped {
             range
         } else {
@@ -243,9 +243,10 @@ impl SoundApp {
         midi_take_span(looped, punch, start, if looped.is_some() { now } else { far }, looped.map(|_| now))
     }
 
-    /// Where the MIDI of a pass that runs in a line without a punch range starts: the record
-    /// start, less the output latency the player was hearing behind it when the pass was punched
-    /// in while playing (what was played from the press on is heard from that much before it).
+    /// Where the MIDI of a pass starts: the record start, less the output latency the player was
+    /// hearing behind it when the pass was punched in while playing (what was played from the
+    /// press on is heard from that much before it). A pass in a line without a punch range takes
+    /// its MIDI from here; the record clip drawn while any pass records starts here too.
     pub(crate) fn midi_record_start(&self) -> Samples {
         self.record_start.saturating_sub(self.record_heard_lag).max(0)
     }
@@ -511,6 +512,28 @@ mod tests {
         app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
         app.update_midi_preview();
         assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
+    }
+
+    #[test]
+    fn a_punch_in_while_a_loop_plays_shows_what_its_take_recovers_from_before_the_press() {
+        let (mut app, all, _) = midi_recording_app();
+        // The loop 0..96 000 plays; Record at 72 000, with the player 2 400 samples behind: a
+        // key played and released just after the press is stamped before it, and the take keeps it.
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        app.play_from_selection();
+        app.handle_transport(1.5);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.record_heard_lag = 2_400;
+        app.handle_transport(0.25);
+        app.midi_take.extend([key(70_000, 0, 0x90, 60), key(71_000, 0, 0x80, 60)]);
+        app.update_midi_preview();
+        let now = app.position();
+        assert_eq!(app.midi_preview.shown, Range::new(69_600, now), "the clip shows the recovered note");
+        assert_eq!(app.midi_preview.start, 0, "the notes are placed from the start of the loop");
+        assert_eq!(notes(&preview(&app, all)).len(), 1);
     }
 
     #[test]
