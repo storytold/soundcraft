@@ -36,12 +36,19 @@ impl Role {
 pub struct FocusRequests {
     /// The window to bring to the front and move focus into.
     pub into: Option<Slot>,
-    /// The reusable window now shows `.0` instead of `.1`: draw it where `.1` stood.
+    /// The reusable window now shows `.0`: draw it where `.1`'s window stood. Swaps queued before
+    /// a frame draws keep the first window's place.
     pub replaced: Option<(Slot, Slot)>,
-    /// The widget focus goes back to: the slot a window just closed was opened from.
+    /// The slot widget focus goes back to, when that slot is next drawn: the one a window just
+    /// closed was opened from. The slot asks for focus itself, in whichever window it is drawn.
     pub back: Option<egui::Id>,
     /// The slot widget each open window was opened from, for `back`.
     pub openers: Vec<(Slot, egui::Id)>,
+    /// The slot whose menu was open last, so a window opened from that menu returns focus there.
+    pub menu_slot: Option<(Slot, egui::Id)>,
+    /// A change to another window than the one with focus, spoken from the window that has it:
+    /// (the window showing it, the words).
+    pub announce: Option<(Slot, String)>,
 }
 
 /// The egui id of a slot's plugin window. It stays with the slot, whatever the window's role.
@@ -52,24 +59,39 @@ pub fn window_id(at: Slot) -> egui::Id {
 impl SoundApp {
     /// The role of `at`'s plugin window, if it is open.
     pub fn plugin_window_role(&self, at: Slot) -> Option<Role> {
-        self.ui.plugin_windows.contains(&at).then(|| if self.reusable_plugin_window() == Some(at) { Role::Reusable } else { Role::Kept })
+        self.ui.plugin_windows.contains(&at).then(|| if self.ui.reusable_plugin_window == Some(at) { Role::Reusable } else { Role::Kept })
     }
 
     /// The reusable window's slot, if that window is open.
-    fn reusable_plugin_window(&self) -> Option<Slot> {
+    pub(crate) fn reusable_plugin_window(&self) -> Option<Slot> {
         self.ui.reusable_plugin_window.filter(|r| self.ui.plugin_windows.contains(r))
     }
 
     /// Shows `at`'s plugin window and moves focus into it. A window already open for `at` comes to
     /// the front as it is, except that `keep` turns the reusable window into a kept one. Otherwise
     /// `keep` opens a kept window, and without it the reusable window shows `at`, replacing the
-    /// plugin it showed (returned), or opens if there is none.
+    /// plugin it showed (returned), or opens if there is none. A plugin's own editor goes with its
+    /// slot's window: it closes when the slot leaves the window and comes forward with it.
     pub fn show_plugin_window(&mut self, at: Slot, keep: bool) -> (Role, Option<Slot>) {
         let reusable = self.reusable_plugin_window();
-        self.ui.plugin_window_focus.into = Some(at);
+        let focus = &mut self.ui.plugin_window_focus;
+        focus.into = Some(at);
+        focus.back = None;
+        if let Some((slot, id)) = focus.menu_slot.take()
+            && slot == at
+            && !focus.openers.iter().any(|(s, _)| *s == at)
+        {
+            focus.openers.push((at, id));
+        }
         if self.ui.plugin_windows.contains(&at) {
             if keep && reusable == Some(at) {
                 self.ui.reusable_plugin_window = None;
+            }
+            if let Some(p) = &self.player
+                && p.editor_open(at.0, at.1)
+            {
+                // Opening an open editor raises it.
+                let _ = p.open_editor(at.0, at.1);
             }
             return (self.plugin_window_role(at).unwrap_or(Role::Kept), None);
         }
@@ -81,8 +103,14 @@ impl SoundApp {
         match reusable.and_then(|old| self.ui.plugin_windows.iter().position(|w| *w == old).map(|i| (i, old))) {
             Some((i, old)) => {
                 self.ui.plugin_windows[i] = at;
-                self.forget_opener(old);
-                self.ui.plugin_window_focus.replaced = Some((at, old));
+                self.slot_left_window(old);
+                let focus = &mut self.ui.plugin_window_focus;
+                // `old` may not have been drawn yet: then the place is still its predecessor's.
+                let place = match focus.replaced {
+                    Some((pending, first)) if pending == old => first,
+                    _ => old,
+                };
+                focus.replaced = Some((at, place));
                 (Role::Reusable, Some(old))
             }
             None => {
@@ -105,13 +133,13 @@ impl SoundApp {
             if focus.into == Some(at) {
                 focus.into = None;
             }
+            self.slot_left_window(at);
         }
-        self.forget_opener(at);
         open
     }
 
     /// Makes `at`'s open window kept, or the reusable one (the reusable window before it becomes
-    /// kept). `None` when no window is open for `at`.
+    /// kept, which is announced from `at`'s window). `None` when no window is open for `at`.
     pub fn set_plugin_window_kept(&mut self, at: Slot, kept: bool) -> Option<Role> {
         self.plugin_window_role(at)?;
         if kept {
@@ -119,22 +147,39 @@ impl SoundApp {
                 self.ui.reusable_plugin_window = None;
             }
         } else {
+            if let Some(old) = self.reusable_plugin_window().filter(|old| *old != at) {
+                let words = crate::localized_format!("{place} is now a kept window", place = self.slot_place(old));
+                self.ui.plugin_window_focus.announce = Some((at, words));
+            }
             self.ui.reusable_plugin_window = Some(at);
         }
         self.plugin_window_role(at)
     }
 
-    /// Drops windows whose slots are gone and a reusable mark on a closed window.
-    pub(crate) fn tidy_plugin_windows(&mut self) {
-        if self.reusable_plugin_window().is_none() {
-            self.ui.reusable_plugin_window = None;
-        }
-        let open = self.ui.plugin_windows.clone();
-        self.ui.plugin_window_focus.openers.retain(|(s, _)| open.contains(s));
+    /// "Vox · Insert A": the track and slot a window shows, as its title starts.
+    pub(crate) fn slot_place(&self, at: Slot) -> String {
+        let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
+        let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
+            crate::localization::text("Instrument").to_string()
+        } else {
+            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
+        };
+        format!("{track} · {slot}")
     }
 
-    fn forget_opener(&mut self, at: Slot) {
-        self.ui.plugin_window_focus.openers.retain(|(s, _)| *s != at);
+    /// `at` no longer has a window: forget where it was opened from, and close the plugin's own
+    /// editor, which belongs to that window.
+    fn slot_left_window(&mut self, at: Slot) {
+        let focus = &mut self.ui.plugin_window_focus;
+        focus.openers.retain(|(s, _)| *s != at);
+        if focus.announce.as_ref().is_some_and(|(s, _)| *s == at) {
+            focus.announce = None;
+        }
+        if let Some(p) = &self.player
+            && p.editor_open(at.0, at.1)
+        {
+            p.close_editor(at.0, at.1);
+        }
     }
 }
 
@@ -147,16 +192,19 @@ pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui:
     let r = if !keep && app.plugin_window_role(at) == Some(Role::Reusable) {
         app.run("window.plugin_close", p)
     } else {
-        let r = app.run("window.plugin", p);
-        if r.is_ok() {
-            let focus = &mut app.ui.plugin_window_focus;
-            focus.openers.retain(|(s, _)| *s != at);
-            focus.openers.push((at, opener));
-        }
-        r
+        app.ui.plugin_window_focus.menu_slot = Some((at, opener));
+        app.run("window.plugin", p)
     };
     if let Err(e) = r {
         app.ui.status = crate::localization::error_text(&e);
+    }
+}
+
+/// Every frame a used slot is drawn: takes focus back when its window just closed.
+pub(crate) fn slot_drawn(app: &mut SoundApp, resp: &egui::Response) {
+    if app.ui.plugin_window_focus.back == Some(resp.id) {
+        app.ui.plugin_window_focus.back = None;
+        resp.request_focus();
     }
 }
 
@@ -168,13 +216,18 @@ pub(crate) fn slot_value(slot: usize) -> Value {
 /// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
-        "window.plugin" => {
-            "{track: id|name, slot: 0..|\"a\"..|\"instrument\", keep?: bool} — show the slot's plugin window: in the reusable window              (replacing what it showed, given as `replaced`), or with keep:true in a kept one; an open window comes to the front.              Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}]}"
+        "window.plugin" => concat!(
+            "{track: id|name, slot: 0..|\"a\"..|\"instrument\", keep?: bool} — show the slot's plugin window: in the reusable ",
+            "window (replacing what it showed, given as `replaced`), or with keep:true in a kept one; an open window comes to ",
+            "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}]}"
+        ),
+        "window.plugin_close" => {
+            "{track: id|name, slot} — close the slot's plugin window. Needs the open window. Reply: {track, slot, closed: bool, windows}"
         }
-        "window.plugin_close" => "{track: id|name, slot} — close the slot's plugin window. Reply: {track, slot, closed: bool, windows}",
-        "window.plugin_keep" => {
-            "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window becomes kept).              Reply: {track, slot, window, windows}"
-        }
+        "window.plugin_keep" => concat!(
+            "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
+            "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
+        ),
         _ => return None,
     })
 }

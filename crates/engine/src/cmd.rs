@@ -178,6 +178,13 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
 }
 
+/// Whether `id` is one of the desktop window's own commands (`window.*`, such as
+/// `window.plugin`), which the open app runs and this registry doesn't have. A caller without the
+/// window (the CLI, headless MCP) says so instead of calling it an unknown command.
+pub fn needs_window(id: &str) -> bool {
+    id.starts_with("window.") && find_command(id).is_none()
+}
+
 // ---- enablement --------------------------------------------------------------------------
 
 pub fn always(_: &Engine) -> std::result::Result<(), String> {

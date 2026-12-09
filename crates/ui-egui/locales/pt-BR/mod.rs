@@ -1032,6 +1032,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "reusable window" => "janela reutilizável",
         "kept window" => "janela mantida",
+        "{place} is now a kept window" => "{place} agora é uma janela mantida",
         "Group for {}" => "Grupo da faixa {}",
         "{} folder" => "{} (pasta)",
         "{} folder: {}" => "{} (pasta): {}",

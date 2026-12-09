@@ -6,20 +6,23 @@ use std::io::Write as _;
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, slot_value, window_id};
-    if let Some(back) = app.ui.plugin_window_focus.back.take() {
-        ctx.memory_mut(|m| m.request_focus(back));
+    if app.ui.plugin_windows.is_empty() {
+        return;
     }
     let wins = app.ui.plugin_windows.clone();
+    let reusable = app.reusable_plugin_window();
     let mut gone = Vec::new();
     let mut closed = Vec::new();
     for (tid, slot) in wins {
         let at = (tid, slot);
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
-        let Some((tname, ins)) = app.engine.session().track(tid).and_then(|t| {
-            let ins = if instrument { t.instrument.clone() } else { t.mixer.inserts.get(slot).cloned().flatten() };
-            ins.map(|i| (t.name.clone(), i))
-        }) else {
+        let Some(ins) = app
+            .engine
+            .session()
+            .track(tid)
+            .and_then(|t| if instrument { t.instrument.clone() } else { t.mixer.inserts.get(slot).cloned().flatten() })
+        else {
             gone.push(at);
             continue;
         };
@@ -27,16 +30,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             gone.push(at);
             continue;
         };
-        let place = if instrument {
-            crate::localization::text("Instrument").to_string()
-        } else {
-            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(slot as u8)))
-        };
-        let role = app.plugin_window_role(at).unwrap_or(Role::Kept);
+        let place = app.slot_place(at);
+        let role = if reusable == Some(at) { Role::Reusable } else { Role::Kept };
         let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
-        let mut window = egui::Window::new(format!("{tname} · {place} · {} · {role_name}", info.name))
+        let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
             .id(window_id(at))
             .open(&mut open)
             .default_width(340.0)
@@ -60,13 +59,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     .checkbox(&mut kept, crate::localization::text("Keep this window"))
                     .on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
                 // Every plugin window has this toggle: its name also says which window it is.
-                let name = format!("{}, {tname} · {place}", crate::localization::text("Keep this window"));
+                let name = format!("{}, {place}", crate::localization::text("Keep this window"));
                 toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
                 if toggle.changed() {
                     let _ = app.run("window.plugin_keep", json!({"track": tid.0, "slot": slot_value(slot), "kept": kept}));
                 }
                 if focus_into {
                     toggle.request_focus();
+                }
+                // A role another window took from this toggle, said where focus is.
+                if let Some((_, words)) = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, _)| *s == at) {
+                    let said = ui.label(egui::RichText::new(words).color(Tokens::current().text_dim));
+                    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {
@@ -201,14 +205,17 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             closed.push(at);
         }
     }
-    app.ui.plugin_windows.retain(|w| !gone.contains(w));
+    if !gone.is_empty() {
+        app.ui.plugin_windows.retain(|w| !gone.contains(w));
+        let open = &app.ui.plugin_windows;
+        app.ui.plugin_window_focus.openers.retain(|(s, _)| open.contains(s));
+        if reusable.is_some_and(|r| !open.contains(&r)) {
+            app.ui.reusable_plugin_window = None;
+        }
+    }
     for at in closed {
         app.close_plugin_window(at);
     }
-    if app.ui.plugin_window_focus.into.is_some_and(|w| !app.ui.plugin_windows.contains(&w)) {
-        app.ui.plugin_window_focus.into = None;
-    }
-    app.tidy_plugin_windows();
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {

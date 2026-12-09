@@ -495,6 +495,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "A kept window stays open; the reusable one shows the next insert you click" => "保留的窗口会一直打开；可重复使用的窗口显示你点击的下一个插入",
         "reusable window" => "可重复使用的窗口",
         "kept window" => "保留的窗口",
+        "{place} is now a kept window" => "{place} 现在是保留的窗口",
         "Insertion Follows Playback" => "插入点跟随播放",
         "Inserts A-E" => "插入 A-E",
         "Inserts F-J" => "插入 F-J",

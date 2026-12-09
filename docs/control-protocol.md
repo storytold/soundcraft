@@ -117,7 +117,10 @@ is already open brings that window to the front. `slot` is the insert number fro
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
-slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`.
+slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
+the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
+the open SoundCraft window. A plugin's own editor belongs to its slot's window: it closes when the
+slot leaves the window and comes forward with it.
 
 ## Panel docking
 
