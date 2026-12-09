@@ -15,29 +15,38 @@ fn status_bar_exposes_session_metadata_separately_from_the_live_message() {
     let mut app = SoundApp::new(engine, None, crate::Services::default());
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
-    crate::fonts::install(&ctx, true);
+    crate::framework::install_headless(&ctx);
+    crate::fonts::install(&ctx, false);
+    app.fonts_ready = true;
+    app.fonts_installed = true;
 
-    let mut render = |message: &str| {
+    let mut render = |window, message: &str| {
+        app.ui.window = window;
         app.ui.status = message.into();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::Panel::bottom("edit_status").exact_size(22.0).show(ui, |ui| super::status_bar(&mut app, ui));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
         });
         output.textures_delta.clear();
         let update = output.platform_output.accesskit_update.unwrap();
-        let (metadata_id, metadata) =
-            update.nodes.iter().find(|(_, node)| node.label() == Some("Test session · 96000 Hz · 16-bit · 2 tracks")).unwrap();
+        let metadata = update.nodes.iter().find(|(_, node)| node.label() == Some("Test session · 96000 Hz · 16-bit · 2 tracks"));
         let (status_id, status) = update.nodes.iter().find(|(_, node)| node.label() == Some(message)).unwrap();
-        assert_eq!(metadata.role(), Role::Label);
-        assert_eq!(metadata.live(), None);
         assert_eq!(status.role(), Role::Label);
         assert_eq!(status.live(), Some(egui::accesskit::Live::Polite));
-        assert_ne!(metadata_id, status_id);
-        assert!(update.nodes.iter().any(|(_, node)| node.children().contains(metadata_id) && node.children().contains(status_id)));
-        (*metadata_id, *status_id)
+        assert_eq!(metadata.is_some(), window == crate::MainWindow::Edit);
+        let metadata_id = metadata.map(|(id, metadata)| {
+            assert_eq!(metadata.role(), Role::Label);
+            assert!(metadata.live().is_none());
+            assert_ne!(id, status_id);
+            *id
+        });
+        (metadata_id, *status_id)
     };
 
-    let initial_ids = render("Exporting clips");
-    assert_eq!(render("Export complete"), initial_ids);
+    let edit_ids = render(crate::MainWindow::Edit, "Exporting clips");
+    assert_eq!(render(crate::MainWindow::Edit, "Export complete"), edit_ids);
+    assert_eq!(render(crate::MainWindow::Mix, "A Mix status"), (None, edit_ids.1));
 }
 
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.

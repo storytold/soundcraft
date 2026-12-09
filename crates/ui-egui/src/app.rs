@@ -405,6 +405,8 @@ impl SoundApp {
         score_editor::show(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_accessible_status(ui);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
@@ -461,5 +463,18 @@ impl SoundApp {
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+    }
+
+    /// Publish status from the root UI so Edit and Mix share one live announcement.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publish_accessible_status(&self, ui: &egui::Ui) {
+        let id = ui.scope_id().with("status_message");
+        let ctx = ui.ctx();
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Label);
+            node.set_label(self.ui.status.as_str());
+            node.set_live(egui::accesskit::Live::Polite);
+        });
     }
 }

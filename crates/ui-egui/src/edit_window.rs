@@ -122,13 +122,6 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
             node.set_role(egui::accesskit::Role::Label);
             node.set_label(crate::localized_format!("{} · {} Hz · {} · {}", s.name, sample_rate, depth, tracks));
         });
-        let status_id = ui.scope_id().with("status_message");
-        ctx.register_accesskit_parent(status_id, ui.unique_id());
-        ctx.accesskit_node_builder(status_id, |node| {
-            node.set_role(egui::accesskit::Role::Label);
-            node.set_label(app.ui.status.as_str());
-            node.set_live(egui::accesskit::Live::Polite);
-        });
     }
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     ui.painter().text(

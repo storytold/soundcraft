@@ -120,8 +120,7 @@ pub(crate) fn show(app: &SoundApp, ctx: &egui::Context) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    let label = ui.label(crate::localization::text(LABEL));
-                    label.ctx.accesskit_node_builder(label.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    ui.label(crate::localization::text(LABEL));
                 });
             });
         },
@@ -193,17 +192,18 @@ mod tests {
             app.close_path(ui.ctx());
             crate::shortcuts::handle(app, ui.ctx());
             crate::dialogs::show(app, ui.ctx());
+            app.publish_accessible_status(ui);
         });
         out.textures_delta.clear();
         out
     }
 
-    fn submit(ctx: &egui::Context, app: &mut SoundApp, dir: &Path) {
+    fn submit(ctx: &egui::Context, app: &mut SoundApp, dir: &Path) -> egui::FullOutput {
         assert!(app.dialogs.open_for_command(&app.engine, "file.export_clips"));
         let Some(crate::dialogs::Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("expected the folder dialog") };
         *path = dir.to_str().unwrap().into();
         frame(ctx, app, None);
-        frame(ctx, app, Some(Key::Enter));
+        frame_with_close(ctx, app, Some(Key::Enter), false)
     }
 
     fn settle(ctx: &egui::Context, app: &mut SoundApp) -> egui::FullOutput {
@@ -222,9 +222,19 @@ mod tests {
         app.engine.journal.iter().filter(|(id, _)| id == COMMAND).map(|(_, params)| params)
     }
 
+    fn polite_status_id(output: &egui::FullOutput, message: &str) -> egui::accesskit::NodeId {
+        let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let mut matching = nodes.iter().filter(|(_, node)| node.label() == Some(message) && node.live() == Some(egui::accesskit::Live::Polite));
+        let (id, node) = matching.next().expect("one polite status announcement");
+        assert_eq!(node.role(), egui::accesskit::Role::Label);
+        assert!(matching.next().is_none(), "the export status has a duplicate live region");
+        *id
+    }
+
     #[test]
     fn native_dialog_keeps_taking_input_and_exports_its_original_snapshot_once() {
         let (ctx, mut app, selected, other) = test_app();
+        ctx.enable_accesskit();
         let root = scratch("snapshot");
         let sync = root.join("sync");
         let gui = root.join("gui");
@@ -236,11 +246,20 @@ mod tests {
 
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);
-        submit(&ctx, &mut app, &gui);
+        let start = submit(&ctx, &mut app, &gui);
         assert!(app.dialogs.open.is_none());
         assert!(app.clip_export.running.is_some());
         assert!(!gui.exists(), "the export wrote before the gate was released");
         assert_eq!(export_journal(&app).count(), 1);
+        let live_id = polite_status_id(&start, LABEL);
+        // The overlay has an initial sizing pass after the confirmation.
+        frame(&ctx, &mut app, None);
+        let progress = frame_with_close(&ctx, &mut app, None, false);
+        assert_eq!(polite_status_id(&progress, LABEL), live_id);
+        let nodes = &progress.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        assert!(nodes.iter().any(|(id, node)| {
+            *id != live_id && node.role() == egui::accesskit::Role::Label && node.label() == Some(LABEL) && node.live().is_none()
+        }));
 
         // A real tool shortcut and document changes land before the worker is released.
         frame(&ctx, &mut app, None);
@@ -258,8 +277,11 @@ mod tests {
         assert!(app.dialogs.open.is_none());
 
         release.send(()).unwrap();
-        settle(&ctx, &mut app);
+        let completed = settle(&ctx, &mut app);
         assert!(app.ui.status.starts_with("Exported 1"), "{}", app.ui.status);
+        assert_eq!(polite_status_id(&completed, &app.ui.status), live_id);
+        let nodes = &completed.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        assert!(nodes.iter().all(|(_, node)| node.label() != Some(LABEL)));
         assert_eq!(std::fs::read_dir(&gui).unwrap().count(), 1);
         assert_eq!(std::fs::read(gui.join("Selected.wav")).unwrap(), synchronous_wav);
         assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params, &json!({"dir": gui})]);
