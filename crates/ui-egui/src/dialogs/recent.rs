@@ -44,7 +44,7 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
 }
 
 /// "name — folder" for a session path.
-fn label(path: &str) -> String {
+pub(crate) fn label(path: &str) -> String {
     let p = Path::new(path);
     let name = p.file_stem().and_then(OsStr::to_str).unwrap_or(path);
     match p.parent().and_then(Path::file_name).and_then(OsStr::to_str) {
@@ -73,7 +73,7 @@ impl SoundApp {
     }
 
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`] seconds.
-    fn recent_exists(&mut self, now: f64) -> Vec<bool> {
+    pub(crate) fn recent_exists(&mut self, now: f64) -> Vec<bool> {
         let stale = self.recent_checked.as_ref().is_none_or(|(at, list, _)| now - at > EXISTS_TTL || *list != self.ui.recent_sessions);
         if stale {
             let exists = self.ui.recent_sessions.iter().map(|p| Path::new(p).is_file()).collect();

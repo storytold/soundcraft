@@ -174,6 +174,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No parameters." => "Nenhum parâmetro.",
         "No Recent Sessions" => "Nenhuma sessão recente",
+        "This session is empty" => "Esta sessão está vazia",
+        "Add a track, bring in audio or record to begin." => "Adicione uma faixa, importe áudio ou grave para começar.",
+        "New Track…" => "Nova faixa…",
+        "Import Audio…" => "Importar áudio…",
+        "Record on a New Track" => "Gravar numa nova faixa",
+        "Open {name}" => "Abrir {name}",
         "Non-destructive, applied at playback to the selected MIDI tracks." => {
             "Não destrutivo; aplicado durante a reprodução às faixas MIDI selecionadas."
         }

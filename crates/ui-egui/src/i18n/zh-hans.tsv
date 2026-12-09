@@ -1430,3 +1430,9 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	This session is empty	此会话为空
+	Add a track, bring in audio or record to begin.	添加轨道、导入音频或录音即可开始。
+	New Track…	新建轨道…
+	Import Audio…	导入音频…
+	Record on a New Track	在新轨道上录音
+	Open {name}	打开 {name}
