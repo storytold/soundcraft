@@ -329,3 +329,25 @@ fn a_move_that_comes_with_the_press_still_sets_the_length() {
     // 3 points at 400 samples a point.
     assert_eq!(roll(&h), (2 * SEC - 1_200, 2 * SEC));
 }
+
+/// With a meter change inside the pre-roll, two lengths can show the same Bars|Beats text: at
+/// 120 bpm, 4/4 changing to 3/4 at 2 s and the selection start at 3.5 s, both 2 s and 1.5 s are
+/// one bar, and the text reads back as 1.5 s. A field left as it showed keeps its 2 s, whether it
+/// is left by Tab or by Enter.
+#[test]
+fn an_untouched_bars_and_beats_field_keeps_a_length_that_shares_its_text() {
+    for leave in [Key::Tab, Key::Enter] {
+        let mut h = harness("bars_beats");
+        h.state_mut().run("event.meter", json!({"numerator": 3, "denominator": 4, "at": 2 * SEC})).unwrap();
+        h.state_mut().run("edit.select", json!({"start": 3 * SEC + SEC / 2, "end": 6 * SEC})).unwrap();
+        h.state_mut().run("options.pre_roll", json!({"length": 2 * SEC})).unwrap();
+        h.run_steps(2);
+        assert_eq!(field_text(&h, "Pre-roll"), "1| 0| 000");
+        h.get_by_role_and_label(Role::TextInput, "Pre-roll").click();
+        h.run_steps(2);
+        h.key_press(leave);
+        h.run_steps(3);
+        assert_eq!(roll(&h).0, 2 * SEC, "{leave:?} without an edit keeps 2 s");
+        assert_eq!(field_text(&h, "Pre-roll"), "1| 0| 000");
+    }
+}
