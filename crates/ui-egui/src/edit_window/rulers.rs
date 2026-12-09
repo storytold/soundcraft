@@ -491,7 +491,6 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
     let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
     let font = bold(11.0);
-    let last_band = stops.iter().rposition(|stop| stop.band.is_some());
     let in_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
     // Painted in layers whatever order the markers are stored in: bands, then stored selections,
     // then pins, then names, so a selection always shows over a band and every name over both.
@@ -528,10 +527,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                     held = Some(i);
                 }
             }
-            // The last band's name may run on over the empty ruler after it.
-            if Some(i) != last_band {
-                limit = limit.min(x1);
-            }
+            // Every band's name is cut off at the band's end, the last one's at the session end.
+            limit = limit.min(x1);
         }
         for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
             let x1 = x_of(s, tl, m.end);

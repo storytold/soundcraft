@@ -2784,10 +2784,14 @@ fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
     let mut h = harness(3);
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+    let next = sample_at(h.state().engine.session(), tl, tl.min.x + 700.0);
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Intro", at, 1, [220, 120, 20]);
     point_marker(s, "Hook", at, 1, [120, 20, 220]);
     let ids: Vec<_> = s.markers.iter().map(|m| m.id).collect();
+    // A following marker gives the band room for its name: past the session end it would be the
+    // last band, a few pixels wide.
+    point_marker(s, "Next", next, 1, [40, 40, 200]);
     h.run_steps(2);
     let row = marker_ruler(&h);
     assert!(!rects_in(&h, rgb([220, 120, 20]), row).is_empty() && !rects_in(&h, rgb([120, 20, 220]), row).is_empty(), "both colours show");
@@ -2858,6 +2862,38 @@ fn a_marker_at_the_session_end_keeps_its_band_at_any_zoom() {
         widths.push(band[0].1.width());
     }
     assert_eq!(widths[0], widths[1], "zooming does not change it");
+}
+
+#[test]
+fn the_last_band_name_is_cut_off_at_the_session_end() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().engine.session_mut().markers.clear();
+    let tl = timeline(&h);
+    let end = h.state().engine.session().content_end();
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.state_mut().engine.session_mut().edit.zoom.scroll = (end - (300.0 * spp) as Samples).max(0);
+    let last = end - (40.0 * spp) as Samples;
+    point_marker(h.state_mut().engine.session_mut(), "A long last marker name that runs on", last, 1, [200, 40, 40]);
+    h.run_steps(2);
+    let end_x = x_of(h.state().engine.session(), tl, end);
+    assert!(end_x < tl.max.x - 100.0, "the session end is in view, with empty ruler after it");
+    let shown = texts(&h, "A long last marker name that runs on");
+    assert!(
+        !shown.is_empty() && shown.iter().all(|(_, _, clip, _)| clip.max.x <= end_x + 0.5),
+        "the name stops at the session end at {end_x}: {shown:?}"
+    );
+    let row = marker_ruler(&h);
+    let red: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if r.fill == rgb([200, 40, 40]) && row.contains(r.rect.center()) => Some(r.rect.intersect(c.clip_rect)),
+            _ => None,
+        })
+        .filter(|shown| shown.is_positive())
+        .collect();
+    assert!(red.iter().all(|r| r.max.x <= end_x + 0.5), "so do its band and chip, as shown: {red:?}");
 }
 
 #[test]
