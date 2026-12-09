@@ -63,16 +63,24 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
     t.kind != TrackKind::Video && s.track_shown(t)
 }
 
-/// The height of one row of folder bands over the strips.
-const BAND_H: f32 = 18.0;
-/// The least height of a strip's body, folder bands aside, before its controls are measured.
+/// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
-/// The most band rows drawn: folders nested deeper still close and open from the Edit window.
-const MAX_BAND_ROWS: usize = 8;
+/// The most folder levels framed: frames of folders nested deeper are left out, as the Edit window still shows
+/// those folders.
+const MAX_FRAME_LEVELS: usize = 8;
+/// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
+/// line runs: the lines stay in the 4 pt margin round a strip's controls, never across them.
+const FRAME_INSET: f32 = 0.75;
+const FRAME_STEP: f32 = 1.25;
+/// Nesting deeper than this draws its frames on the innermost line rather than over the controls.
+const FRAME_MAX_STEPS: usize = 2;
+const FRAME_STROKE: f32 = 1.25;
+/// The colour bar across the top of a folder's own strip.
+const FOLDER_BAR_H: f32 = 3.0;
 
-/// The folders whose bands run over a strip, outermost first: the folders the track sits in, then the track itself
-/// when it is a folder, so a folder's band starts on its own strip.
-fn band_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
+/// The folders a track sits in, outermost first: the folder at index `n` is nested `n` folders deep. Read from
+/// membership (`Track::folder`), not from a track kind, so every kind of folder is framed.
+fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     let mut chain = Vec::new();
     let mut current = s.track(id).and_then(|t| t.folder);
     // The cap guards against a cyclic folder chain in a hostile session file, as `track_shown` does.
@@ -82,44 +90,40 @@ fn band_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
         current = folder.folder;
     }
     chain.reverse();
-    if s.track(id).is_some_and(Track::is_folder) {
-        chain.push(id);
-    }
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with folder bands over them, scroll one
-/// requested strip into view and open New Tracks when the space past the last strip is double-clicked.
+/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each open folder's
+/// members, scroll one requested strip into view and open New Tracks when the space past the last strip is
+/// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let s = app.engine.session();
     let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
-    let bands: Vec<Vec<TrackId>> = ids.iter().map(|id| band_folders(s, *id)).collect();
-    let rows = bands.iter().map(Vec::len).max().unwrap_or(0).min(MAX_BAND_ROWS);
+    let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
+    let levels = chains.iter().map(Vec::len).max().unwrap_or(0).min(MAX_FRAME_LEVELS);
     // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
     // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
-    // Strips fill the window's height, but never less than their controls need: folder bands make them
-    // taller, so a window too short for them scrolls down to the bottom row rather than cutting it off.
-    // How tall a strip's body must be depends on the sections the Mix shows, so it is measured as the strips
-    // are drawn and used from the next frame on.
+    // Strips fill the window's height, but never less than their controls need, so a window too short for them
+    // scrolls down to the bottom row rather than cutting it off. How tall a strip's body must be depends on the
+    // sections the Mix shows, so it is measured as the strips are drawn and used from the next frame on.
     let body_id = ui.scope_id().with("mix_strip_body");
     let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
-    let tall = ui.available_height() < body + rows as f32 * BAND_H;
+    let tall = ui.available_height() < body;
     egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let drawn: Vec<(Rect, f32)> =
-                ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
+            let drawn: Vec<(Rect, f32)> = ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), fill, body)).collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
             let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
             if (needed - body).abs() > 0.5 {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
                 ui.ctx().request_repaint();
             }
-            for level in 0..rows {
-                for run in band_runs(&ids, &bands, &columns, level) {
-                    folder_band(app, ui, &run, level);
+            for level in 0..levels {
+                for frame in folder_frames(&ids, &chains, &columns, level) {
+                    folder_frame(app, ui, &frame);
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
@@ -130,25 +134,24 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
-/// One folder's band at one row: from the first strip it covers to the last.
-struct BandRun {
+/// One frame round a run of neighbouring strips inside one folder: its members, the folder's own strip left out.
+struct FolderFrame {
     folder: TrackId,
-    first: Rect,
-    last: Rect,
-    /// The first strip the band covers: tells apart two bands of one folder at one level, when a track outside the
-    /// folder sits between its members.
-    first_id: TrackId,
-    /// The member strips the band covers, the folder's own strip left out.
+    /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
+    level: usize,
+    /// The frame's outline, inset from the strips it encloses.
+    rect: Rect,
+    /// The member strips it encloses, in order. The first tells apart two frames of one folder, when a track outside
+    /// the folder sits between its members.
     members: Vec<TrackId>,
-    /// The folder's own strip, when the band covers it (not when the folder track is hidden, nor on a band split off
-    /// from it). Usually the first, but a moved track can leave it after its members.
-    folder_column: Option<Rect>,
 }
 
-/// The bands of row `level`: each run of neighbouring strips under the same folder at that depth.
-fn band_runs(ids: &[TrackId], bands: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<BandRun> {
-    let at = |i: usize| bands.get(i).and_then(|b| b.get(level)).copied();
-    let mut runs = Vec::new();
+/// The frames of folders nested `level` deep: each run of neighbouring strips inside the same such folder. A closed
+/// folder's members have no strips, so it gets no frame.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<FolderFrame> {
+    let at = |i: usize| chains.get(i).and_then(|b| b.get(level)).copied();
+    let inset = FRAME_INSET + FRAME_STEP * level.min(FRAME_MAX_STEPS) as f32;
+    let mut frames = Vec::new();
     let mut i = 0;
     while i < ids.len() {
         let Some(folder) = at(i) else {
@@ -159,65 +162,28 @@ fn band_runs(ids: &[TrackId], bands: &[Vec<TrackId>], columns: &[Rect], level: u
         while at(i) == Some(folder) {
             i += 1;
         }
-        let strips = ids.get(start..i).unwrap_or_default();
-        let (Some(first), Some(last), Some(first_id)) = (columns.get(start), columns.get(i - 1), strips.first()) else { continue };
-        let folder_column = strips.iter().position(|id| *id == folder).and_then(|k| columns.get(start + k)).copied();
-        runs.push(BandRun {
-            folder,
-            first: *first,
-            last: *last,
-            first_id: *first_id,
-            members: strips.iter().copied().filter(|id| *id != folder).collect(),
-            folder_column,
-        });
+        let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
+        let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink(inset);
+        frames.push(FolderFrame { folder, level, rect, members: ids.get(start..i).unwrap_or_default().to_vec() });
     }
-    runs
+    frames
 }
 
-/// A folder's band over its strip and its members': a stripe in the folder's colour and its name, so the colour is
-/// not the only sign of who belongs. Over the folder's own strip it opens and closes the folder.
-fn folder_band(app: &mut SoundApp, ui: &mut Ui, run: &BandRun, level: usize) {
-    let t = Tokens::current();
-    let session = app.engine.session_arc();
-    let Some(folder) = session.track(run.folder) else { return };
-    let y = run.first.min.y + level as f32 * BAND_H;
-    let band = Rect::from_min_max(pos2(run.first.min.x + 2.0, y + 1.0), pos2(run.last.max.x - 2.0, y + BAND_H - 1.0));
-    inset(ui.painter(), band, t.strip_section);
-    let stripe = Rect::from_min_size(band.min, vec2(band.width(), 4.0));
-    ui.painter().rect_filled(stripe, 1.0, rgb(folder.color));
-    let row = Rect::from_min_max(pos2(band.min.x, stripe.max.y), band.max);
-    if !run.members.is_empty() {
-        let names: Vec<&str> = run.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
-        let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
-        let resp = ui.interact(band, ui.scope_id().with(("folder_band", run.folder.0, level, run.first_id.0)), Sense::hover());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
-    }
-    let mut text_x = row.min.x + 4.0;
-    let mut text_end = row.max.x;
-    if let Some(column) = run.folder_column {
-        let open = folder.folder_open;
-        let tr = Rect::from_min_max(pos2(row.min.x.max(column.min.x + 2.0), row.min.y), pos2(column.max.x - 2.0, row.max.y));
-        if tr.min.x > row.min.x {
-            // The folder's strip comes after members: the name stays at the band's start, clear of the toggle.
-            text_end = tr.min.x - 2.0;
-        }
-        let resp = ui.interact(tr, ui.scope_id().with(("folder_toggle", run.folder.0)), Sense::click());
-        let name = crate::localized_format!("{} folder", folder.name);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
-        if resp.has_focus() {
-            ui.painter().rect_stroke(tr.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-        }
-        disclosure(ui.painter(), pos2(tr.min.x + 7.0, tr.center().y), open, t.section_label);
-        if tr.min.x <= row.min.x {
-            text_x = tr.min.x + 13.0;
-        }
-        let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
-        if resp.on_hover_text(tip).clicked() {
-            let _ = app.run("track.folder_toggle", json!({"track": run.folder.0, "open": !open}));
-        }
-    }
-    let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(row.min.x + 1.0, row.min.y), pos2(text_end - 1.0, row.max.y)));
-    p.text(pos2(text_x, row.center().y), Align2::LEFT_CENTER, &folder.name, bold(10.0), t.section_label);
+/// A folder's frame in its colour, round its members' strips and inside their 4 pt margin. It is decoration; its node
+/// names the folder and the members it holds, so colour isn't the only sign of who belongs.
+fn folder_frame(app: &SoundApp, ui: &mut Ui, frame: &FolderFrame) {
+    let session = app.engine.session();
+    let Some(folder) = session.track(frame.folder) else { return };
+    let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
+    ui.painter().rect_stroke(frame.rect, CornerRadius::same(3), stroke, StrokeKind::Middle);
+    let names: Vec<&str> = frame.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
+    let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
+    // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
+    // control's pointer area.
+    let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
+    let first = frame.members.first().map_or(0, |m| m.0);
+    let resp = ui.interact(edge, ui.scope_id().with(("folder_frame", frame.folder.0, frame.level, first)), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
 }
 
 /// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
@@ -228,6 +194,27 @@ fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
         vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
     };
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio of two colours.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
+fn ink_on(fill: Color32) -> Color32 {
+    if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
 /// Format of the destination a track's output feeds (the main mix, a bus, or stereo).
@@ -318,18 +305,18 @@ impl StripCtx<'_> {
     }
 }
 
-/// Returns the strip's whole column, `band_h` of folder-band rows at its top included, and the body height its
-/// controls need: the sections above the fader, the fader's least height and the footer. The column is `fill`
-/// tall (the window's height) when that leaves room for a `body` tall body, as the strips needed last frame.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> (Rect, f32) {
+/// Returns the strip's column and the height its controls need: the sections above the fader, the fader's least
+/// height and the footer. The column is `fill` tall (the window's height) when that leaves room for a `body` tall
+/// strip, as the strips needed last frame.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, fill: f32, body: f32) -> (Rect, f32) {
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = fill.max(body + band_h);
+    let h = fill.max(body);
     let (column, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let r = Rect::from_min_max(pos2(column.min.x, column.min.y + band_h), column.max);
+    let r = column;
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
@@ -340,6 +327,11 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     let bg = if selected { t.strip_selected } else { t.strip_bg };
     vgradient(ui.painter(), column, shade(bg, 0.06), bg);
     ui.painter().vline(r.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
+    if track.is_folder() {
+        // A folder's strip carries its colour more strongly than its members': a bar across its top, and its
+        // comments and name filled with it.
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(w, FOLDER_BAR_H)), 0.0, rgb(track.color));
+    }
     let mut y = r.min.y + 4.0;
     let inner_w = w - 8.0;
     let x0 = r.min.x + 4.0;
@@ -510,7 +502,17 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 44.0));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-        let hint = if narrow { "" } else { crate::localization::text("comments") };
+        let mut hint = egui::RichText::new(if narrow { "" } else { crate::localization::text("comments") });
+        if track.is_folder() {
+            // A folder's comments box is filled with its colour, its text in whichever of black or white reads.
+            let fill = rgb(track.color);
+            let ink = ink_on(fill);
+            let v = child.visuals_mut();
+            v.extreme_bg_color = fill;
+            v.text_edit_bg_color = Some(fill);
+            v.override_text_color = Some(ink);
+            hint = hint.color(ink);
+        }
         let field = crate::widgets::named_text_field(
             child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
             &crate::localized_format!("Comments for {}", track.name),
@@ -789,7 +791,13 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, x0, inner_w, r, w, selected, .. } = *cx;
     let t = Tokens::current();
     // Volume readout and name.
-    let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
+    let mut vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
+    if track.is_folder() {
+        // The folder button sits beside the readout, which gives it room.
+        let br = Rect::from_min_size(pos2(vr.max.x - FOLDER_BUTTON_W, vr.min.y), vec2(FOLDER_BUTTON_W, vr.height()));
+        vr.max.x = br.min.x - 2.0;
+        folder_button(app, ui, track, br);
+    }
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
         ui,
@@ -818,14 +826,16 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
-    ui.painter().rect(
-        nr,
-        CornerRadius::same(2),
-        if selected { t.name_field_sel } else { t.name_field },
-        Stroke::new(1.0, Color32::BLACK),
-        StrokeKind::Inside,
-    );
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
+    // A folder's name plate is filled with its colour; selection still shows as on any strip.
+    let (plate, ink) = if selected {
+        (t.name_field_sel, t.text_dark)
+    } else if track.is_folder() {
+        (rgb(track.color), ink_on(rgb(track.color)))
+    } else {
+        (t.name_field, t.text_dark)
+    };
+    ui.painter().rect(nr, CornerRadius::same(2), plate, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), ink);
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     if nresp.clicked() {
         crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
@@ -840,11 +850,47 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     ui.painter().line_segment([pos2(r.max.x, r.min.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
 }
 
+/// The width of the folder button beside a folder strip's volume readout.
+const FOLDER_BUTTON_W: f32 = 15.0;
+
+/// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
+/// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect) {
+    let t = Tokens::current();
+    let open = track.folder_open;
+    let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
+    let name = if open { crate::localized_format!("{} folder, open", track.name) } else { crate::localized_format!("{} folder, closed", track.name) };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
+    crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
+    disclosure(ui.painter(), br.center(), open, t.text);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+    if resp.on_hover_text(tip).clicked() {
+        let _ = app.run("track.folder_toggle", json!({"track": track.id.0}));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
     use soundcraft_model::TrackKind;
+
+    /// A folder's comments and name sit on its colour: whatever the colour, the text reaches 4.5:1.
+    #[test]
+    fn text_on_any_folder_colour_reaches_four_and_a_half_to_one() {
+        for r in (0..=255u8).step_by(15) {
+            for g in (0..=255u8).step_by(15) {
+                for b in (0..=255u8).step_by(15) {
+                    let fill = egui::Color32::from_rgb(r, g, b);
+                    let ratio = super::contrast(fill, super::ink_on(fill));
+                    assert!(ratio >= 4.5, "text on {fill:?} has contrast {ratio:.2}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn master_strip_has_no_input_selector() {
