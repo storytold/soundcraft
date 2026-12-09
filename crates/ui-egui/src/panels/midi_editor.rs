@@ -268,9 +268,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
+    let revision = app.engine.revision;
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
-    note_keys(app, ui, &g, cid);
-    note_actions::keys(app, ui, &g, cid);
+    // A gesture committed this frame re-sorts the notes and remaps the selection; the keys would
+    // read the new indices against this frame's copy of the notes, so a key pressed in that same
+    // frame is left out rather than applied to the wrong notes.
+    if app.engine.revision == revision {
+        note_keys(app, ui, &g, cid);
+        note_actions::keys(app, ui, &g, cid);
+    }
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
@@ -543,9 +549,10 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
-/// A held drag names its note by index, which an edit from the keyboard would make stale.
+/// A held drag names its note by index, which an edit from the keyboard would make stale. The
+/// roll starts drags with any button, so any held button counts.
 fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
-    app.midi.drag.is_some() && ui.input(|i| i.pointer.primary_down())
+    app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
 /// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
