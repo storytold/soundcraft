@@ -42,20 +42,22 @@ fn wheel(h: &mut Harness<SoundApp>, at: Pos2, delta: Vec2) {
 }
 
 #[test]
-fn a_short_mix_reveals_its_lower_controls_by_wheel_thumb_and_tab() {
+fn a_short_mix_reveals_its_lower_controls_by_wheel_and_thumb() {
     let size = vec2(1000.0, 600.0);
     let mut h = mix(size, 1);
     let top = "Insert A for Channel 1";
     let fader = "Channel 1 level";
-    let mute = "Mute for Channel 1";
     let initial = h.get_by_label(top).rect().center();
     let before = h.state().engine.session().clone();
-    assert!(h.get_by_label(fader).rect().top() > size.y);
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect();
+    assert!(bar.height() > bar.width());
+    assert!(h.get_by_label(fader).rect().top() > bar.bottom());
 
     wheel(&mut h, initial, vec2(0.0, -900.0));
-    assert!(h.get_by_label(fader).rect().bottom() < size.y);
-    assert_eq!(h.get_by_label(top).rect().center().x, initial.x);
     let bar = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect();
+    let fader_rect = h.get_by_label(fader).rect();
+    assert!(bar.y_range().contains(fader_rect.top()) && bar.y_range().contains(fader_rect.bottom()));
+    assert_eq!(h.get_by_label(top).rect().center().x, initial.x);
     let thumb = pos2(bar.center().x, bar.bottom() - 8.0);
     let toward_top = pos2(thumb.x, bar.top() + 8.0);
     h.hover_at(thumb);
@@ -68,8 +70,35 @@ fn a_short_mix_reveals_its_lower_controls_by_wheel_thumb_and_tab() {
     h.run_steps(16);
     assert!((h.get_by_label(top).rect().center().y - initial.y).abs() < 2.0);
 
-    h.get_by_label("Comments for Channel 1").click();
+    let after = h.state().engine.session();
+    assert_eq!(after.edit.selected_tracks, before.edit.selected_tracks);
+    assert_eq!(after.edit.zoom.scroll, before.edit.zoom.scroll);
+    assert_eq!(after.tracks[0].mixer.output, before.tracks[0].mixer.output);
+    assert_eq!(after.tracks[0].mixer.volume_db, before.tracks[0].mixer.volume_db);
+}
+
+#[test]
+fn tab_reveals_a_clipped_mix_control_without_changing_horizontal_scroll() {
+    let size = vec2(1000.0, 600.0);
+    let mut h = mix(size, 14);
+    let anchor = "Insert A for Channel 8";
+    let comments = "Comments for Channel 8";
+    let mute = "Mute for Channel 8";
+    let first = h.get_by_label("Insert A for Channel 1").rect().center();
+    let unscrolled_x = h.get_by_label(anchor).rect().center().x;
+
+    // Start with both axes able to scroll, and a nonzero horizontal offset.
+    wheel(&mut h, first, vec2(-350.0, 0.0));
+    let scrolled = h.get_by_label(anchor).rect();
+    assert!(scrolled.center().x < unscrolled_x - 20.0 && scrolled.left() > 0.0 && scrolled.right() < size.x);
+    h.get_by_label(comments).focus();
     h.run_steps(2);
+    assert!(h.get_by_label(comments).accesskit_node().is_focused());
+
+    let bar = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect();
+    let before_tab_x = h.get_by_label(anchor).rect().center().x;
+    assert!((before_tab_x - scrolled.center().x).abs() < 2.0);
+    assert!(h.get_by_label(mute).rect().bottom() > bar.bottom(), "the Mute button must start clipped");
     for _ in 0..20 {
         h.key_press(Key::Tab);
         h.run_steps(4);
@@ -78,15 +107,11 @@ fn a_short_mix_reveals_its_lower_controls_by_wheel_thumb_and_tab() {
         }
     }
     h.run_steps(20);
+    let visible = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().y_range();
     let button = h.get_by_label(mute);
     assert!(button.accesskit_node().is_focused());
-    assert!(button.rect().bottom() <= size.y);
-
-    let after = h.state().engine.session();
-    assert_eq!(after.edit.selected_tracks, before.edit.selected_tracks);
-    assert_eq!(after.edit.zoom.scroll, before.edit.zoom.scroll);
-    assert_eq!(after.tracks[0].mixer.output, before.tracks[0].mixer.output);
-    assert_eq!(after.tracks[0].mixer.volume_db, before.tracks[0].mixer.volume_db);
+    assert!(visible.contains(button.rect().top()) && visible.contains(button.rect().bottom()), "focused Mute button is still clipped");
+    assert!((h.get_by_label(anchor).rect().center().x - before_tab_x).abs() < 2.0, "Tab changed the horizontal scroll position");
 }
 
 #[test]
