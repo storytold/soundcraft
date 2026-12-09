@@ -247,9 +247,7 @@ fn the_typed_bounce_and_save_tools_are_confined() {
 
 fn named_bounce(srv: &mut Server<Headless>, path: &Path, mut args: Value) -> Value {
     args["path"] = json!(s(path));
-    let r = srv
-        .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bounce_mix", "arguments": args}}))
-        .unwrap();
+    let r = srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bounce_mix", "arguments": args}})).unwrap();
     r["result"].clone()
 }
 
@@ -274,10 +272,7 @@ fn named_bounce_mix_renders_a_bus_or_stereo_fold_with_optional_dither() {
         craft_audio::decode(&std::fs::read(path).unwrap(), Some("wav")).unwrap().1
     };
     let bus = bounce("bus.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false}));
-    let stereo = bounce(
-        "fold.wav",
-        json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false, "fold_down": "stereo"}),
-    );
+    let stereo = bounce("fold.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false, "fold_down": "stereo"}));
     assert_eq!((bus.channels.len(), stereo.channels.len()), (6, 2));
     for output in [&bus, &stereo] {
         assert_eq!(output.frames(), 480);
