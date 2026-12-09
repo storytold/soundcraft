@@ -147,7 +147,6 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
             }
         },
         first,
-        pos,
     );
     if streamed {
         return;

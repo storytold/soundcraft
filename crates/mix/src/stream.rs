@@ -81,10 +81,13 @@ pub struct StreamedAudio {
     /// written in ([`StreamedAudio::hint`]).
     hints: [AtomicU64; HINTS],
     hint_rounds: [AtomicU64; HINTS],
-    /// Count of render rounds seen, and the block position of the latest one.
+    /// Count of render rounds seen, and the mixer block ([`next_render_round`]) of the latest one.
     round: AtomicU64,
-    round_pos: AtomicU64,
+    round_block: AtomicU64,
+    /// Slots taken this round by clips that play, from the first slot up, and by clips about to
+    /// start, from the last slot down.
     next_hint: AtomicUsize,
+    next_upcoming: AtomicUsize,
     cues: [AtomicU64; CUES],
     next_cue: AtomicUsize,
     /// Held by a test to keep the worker off this stream; the worker holds it while it prefetches.
@@ -196,18 +199,30 @@ impl StreamedAudio {
         Some(b)
     }
 
-    /// Asks the worker to read ahead from `frame` for a clip rendered in the block at `pos`. The
-    /// first hint for a new `pos` starts a new round, so every clip of one block keeps its own
-    /// slot (up to [`HINTS`]) instead of overwriting the others. Only the audio thread writes.
-    fn hint(&self, pos: i64, frame: u64) {
-        let pos = pos as u64;
+    /// Asks the worker to read ahead from `frame` for a clip of the mixer block being rendered
+    /// ([`next_render_round`]). The first hint of a new block starts a new round, so every clip of
+    /// one block keeps its own slot (up to [`HINTS`]) instead of overwriting the others. A clip
+    /// that plays (`playing`) takes a slot from the first one up, before any clip about to start,
+    /// which only takes a slot from the last one down while one is free: a playing clip is never
+    /// left without read-ahead by clips that have not started. Only the audio thread writes.
+    fn hint(&self, frame: u64, playing: bool) {
+        let block = render_round();
         let mut round = self.round.load(Ordering::Relaxed);
-        if self.round_pos.swap(pos, Ordering::Relaxed) != pos || round == 0 {
+        if self.round_block.swap(block, Ordering::Relaxed) != block || round == 0 {
             round += 1;
             self.next_hint.store(0, Ordering::Relaxed);
+            self.next_upcoming.store(0, Ordering::Relaxed);
             self.round.store(round, Ordering::Relaxed);
         }
-        let slot = self.next_hint.fetch_add(1, Ordering::Relaxed);
+        let slot = if playing {
+            self.next_hint.fetch_add(1, Ordering::Relaxed)
+        } else {
+            let from_end = self.next_upcoming.fetch_add(1, Ordering::Relaxed);
+            match HINTS.checked_sub(from_end + 1) {
+                Some(slot) if slot >= self.next_hint.load(Ordering::Relaxed) => slot,
+                _ => return,
+            }
+        };
         if let (Some(h), Some(r)) = (self.hints.get(slot), self.hint_rounds.get(slot)) {
             h.store(frame, Ordering::Relaxed);
             r.store(round, Ordering::Relaxed);
@@ -219,9 +234,11 @@ impl StreamedAudio {
     fn playing(&self) -> impl Iterator<Item = u64> + '_ {
         let round = self.round.load(Ordering::Relaxed);
         let next = self.next_hint.load(Ordering::Relaxed);
+        let upcoming = self.next_upcoming.load(Ordering::Relaxed);
         self.hints.iter().zip(&self.hint_rounds).enumerate().filter_map(move |(i, (h, r))| {
             let r = r.load(Ordering::Relaxed);
-            let live = round > 0 && (r == round || (r + 1 == round && i >= next));
+            let untouched = i >= next && HINTS - 1 - i >= upcoming;
+            let live = round > 0 && (r == round || (r + 1 == round && untouched));
             Some(h.load(Ordering::Relaxed)).filter(|&f| live && f != IDLE)
         })
     }
@@ -610,8 +627,9 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         hints: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         hint_rounds: std::array::from_fn(|_| AtomicU64::new(0)),
         round: AtomicU64::new(0),
-        round_pos: AtomicU64::new(IDLE),
+        round_block: AtomicU64::new(IDLE),
         next_hint: AtomicUsize::new(0),
+        next_upcoming: AtomicUsize::new(0),
         cues: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_cue: AtomicUsize::new(0),
         #[cfg(test)]
@@ -640,9 +658,24 @@ pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Mixer blocks rendered on this thread: a block that renders the same position again (a
+    /// short loop) still starts a new hint round.
+    static RENDER_ROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Starts the hint round of a new mixer block ([`StreamedAudio::hint`]).
+pub(crate) fn next_render_round() {
+    RENDER_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
+}
+
+fn render_round() -> u64 {
+    RENDER_ROUND.with(std::cell::Cell::get)
+}
+
 /// Lets the worker read the first blocks of `clip` before it starts playing: called on the
-/// audio thread for a clip that starts within a block after the one at `pos`.
-pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip, pos: i64) {
+/// audio thread for a clip that starts within a block after the one being rendered.
+pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
     let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
     let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
     if !crate::on_audio_thread() {
@@ -650,13 +683,13 @@ pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_mod
     }
     let Ok(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
-        st.hint(pos, u64::try_from(offset).unwrap_or(0));
+        st.hint(u64::try_from(offset).unwrap_or(0), false);
     }
 }
 
-/// Plays `audio` from its stream when it has one; `pos` is the block being rendered, which
-/// groups the read-ahead hints of its clips ([`StreamedAudio::hint`]).
-pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64, pos: i64) -> bool {
+/// Plays `audio` from its stream when it has one, and asks for read-ahead from `first` in the
+/// hint round of the mixer block being rendered ([`StreamedAudio::hint`]).
+pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64) -> bool {
     if !is_stub(audio) {
         return false;
     }
@@ -678,7 +711,7 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
         return false;
     };
     if live {
-        st.hint(pos, u64::try_from(first).unwrap_or(0));
+        st.hint(u64::try_from(first).unwrap_or(0), true);
     }
     let mut r = st.reader(live);
     each(&mut |ch, x| r.at(ch, x));
@@ -1077,23 +1110,86 @@ mod tests {
             .collect()
     }
 
+    /// Renders `s` at `pos`, one mixer block at a time on a stand-in audio thread, until `done`.
+    /// A hint is skipped while another test's dropped source has the registry locked, so a block
+    /// is rendered again (a new hint round) until every hint got through.
+    fn render_until(s: Session, pos: i64, done: impl Fn() -> bool + Send + Sync + 'static) {
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            let mut out = vec![vec![0.0; 512]; 2];
+            for _ in 0..300 {
+                eng.render(&s, pos, 512, &mut out);
+                if done() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn shared_source(dir: &Scratch, blocks: usize) -> (Session, Arc<StreamedAudio>) {
+        let stub = open_streamed(&write_long(&dir.0, blocks), 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let mut s = Session::default();
+        s.pool.insert(SourceId(7), stub);
+        (s, st)
+    }
+
+    fn block_offset(block: u64) -> i64 {
+        (block * STREAM_BLOCK as u64) as i64
+    }
+
     /// Clips of one source playing in the same block each keep their read-ahead: one clip's
-    /// hint does not push another's out.
+    /// hint does not push another's out. The clips are further apart than one clip's read-ahead,
+    /// so each block wanted comes from its own clip's hint.
     #[test]
     fn every_clip_playing_a_shared_source_is_read_ahead() {
         let dir = Scratch::new("hints");
-        let stub = open_streamed(&write_long(&dir.0, 2 * HINTS + 1), 48_000, 0).unwrap().unwrap();
-        let st = streamed(&stub).unwrap();
-        let mut s = Session::default();
-        s.pool.insert(SourceId(7), Arc::clone(&stub));
-        let at: Vec<u64> = (0..6).map(|k| 2 * k).collect();
-        let tracks = one_clip_tracks(&mut s, &at.iter().map(|&b| (0, (b * STREAM_BLOCK as u64) as i64)).collect::<Vec<_>>());
-        on_audio_thread(move || tracks.iter().for_each(|&t| drop(render_clips(&s, t, Range::new(0, 512)))));
+        let at: Vec<u64> = (0..6).map(|k| 1 + 6 * k).collect();
+        let (mut s, st) = shared_source(&dir, 40);
+        one_clip_tracks(&mut s, &at.iter().map(|&b| (0, block_offset(b))).collect::<Vec<_>>());
+        let (hinted, blocks) = (Arc::clone(&st), at.clone());
+        render_until(s, 0, move || blocks.iter().all(|b| hinted.wanted().contains(&(b + 1))));
         let want = st.wanted();
         for b in at {
             assert!(want.contains(&(b + 1)), "the clip playing block {b} has its next block wanted: {want:?}");
         }
         assert!(want.len() <= STREAM_CACHE_BLOCKS);
+    }
+
+    /// A short loop renders the same position on every pass. Each pass is still a new round, so
+    /// a clip moved into the loop between passes gets its read-ahead.
+    #[test]
+    fn a_block_at_the_same_position_again_starts_a_new_hint_round() {
+        let dir = Scratch::new("same-pos");
+        let at: Vec<u64> = (0..HINTS as u64).map(|k| 4 * k).collect();
+        let (mut s, st) = shared_source(&dir, 40);
+        one_clip_tracks(&mut s, &at.iter().map(|&b| (0, block_offset(b))).collect::<Vec<_>>());
+        let (hinted, blocks) = (Arc::clone(&st), at.clone());
+        render_until(s.clone(), 0, move || blocks.iter().all(|b| hinted.wanted().contains(b)));
+        assert!(at.iter().all(|b| st.wanted().contains(b)), "{:?}", st.wanted());
+        let moved = 36;
+        let first = s.tracks[0].id;
+        if let Some(pl) = s.track_mut(first).and_then(|t| t.playlist_mut()) {
+            pl.clips[0].content = soundcraft_model::ClipContent::Audio { source: SourceId(7), offset: block_offset(moved) };
+        }
+        let hinted = Arc::clone(&st);
+        render_until(s, 0, move || hinted.wanted().contains(&moved));
+        assert!(st.wanted().contains(&moved), "the moved clip is read ahead: {:?}", st.wanted());
+    }
+
+    /// Clips about to start never take the read-ahead of a clip that plays, even when there are
+    /// more of them than hint slots and they come first in the mix.
+    #[test]
+    fn a_playing_clip_is_read_ahead_before_clips_about_to_start() {
+        let dir = Scratch::new("playing-first");
+        let (mut s, st) = shared_source(&dir, 40);
+        let upcoming: Vec<(i64, i64)> = (0..HINTS as u64).map(|k| (600, block_offset(2 * k))).collect();
+        one_clip_tracks(&mut s, &upcoming);
+        let playing = 30;
+        one_clip_tracks(&mut s, &[(0, block_offset(playing))]);
+        let hinted = Arc::clone(&st);
+        render_until(s, 0, move || hinted.wanted().contains(&playing));
+        assert!(st.wanted().contains(&playing), "{:?}", st.wanted());
     }
 
     /// A clip that starts in the next block gets its first block read before it plays, not on its

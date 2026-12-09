@@ -287,7 +287,7 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         }
         if !clip.range().overlaps(&block) {
             if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
-                crate::stream::hint_upcoming(s, clip, pos);
+                crate::stream::hint_upcoming(s, clip);
             }
             continue;
         }
