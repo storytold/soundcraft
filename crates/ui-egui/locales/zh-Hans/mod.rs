@@ -434,6 +434,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Grid mode ({fkey}; again for Relative); Shift-click: Snap to Grid in the other modes" => "网格模式（{fkey}；再次按下切换到相对网格）；Shift 单击：在其他模式中吸附到网格",
         "Group" => "编组",
         "Group for {}" => "{} 的编组",
+        "{} folder" => "{} 文件夹",
+        "{} folder: {}" => "{} 文件夹：{}",
         "Group..." => "编组...",
         "HEAT" => "HEAT",
         "Half-Speed Playback" => "半速播放",

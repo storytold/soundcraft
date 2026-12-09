@@ -1019,6 +1019,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Instrument for {}" => "Instrumento de {}",
         "Insert {} for {}" => "Insert {} para {}",
         "Group for {}" => "Grupo da faixa {}",
+        "{} folder" => "{} (pasta)",
+        "{} folder: {}" => "{} (pasta): {}",
         "In 1-{}" => "Entradas 1-{}",
         "Send {} for {}" => "Envio {} de {}",
         "Send {} · {}" => "Envio {} · {}",
