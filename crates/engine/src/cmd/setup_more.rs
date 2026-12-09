@@ -333,12 +333,16 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         "rename_bus" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            // The bus itself may take its own name in another case.
-            if s.busses.iter().any(|b| b.name.eq_ignore_ascii_case(&to) && !b.name.eq_ignore_ascii_case(&name)) {
+            // An exact name first: a loaded session can hold buses that differ only in case.
+            let bus = s.busses.iter().find(|b| b.name == name).or_else(|| s.bus_by_name(&name));
+            let bid = bus.map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
+            // The bus itself may take its own name in another case; any other bus is a clash.
+            if s.busses.iter().any(|b| b.id != bid && b.name.eq_ignore_ascii_case(&to)) {
                 return Err(bad(id, format!("a bus named `{to}` exists")));
             }
-            let b = s.busses.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
-            b.name = to;
+            if let Some(b) = s.busses.iter_mut().find(|b| b.id == bid) {
+                b.name = to;
+            }
         }
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;

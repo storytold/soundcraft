@@ -10,17 +10,17 @@ use std::collections::{HashMap, HashSet};
 /// Returns the track path command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "track.path_users", "Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, |e, p| {
+        cmd!(query "track.path_users", "Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, |e, p| {
             let (_, tracks) = users(e, p, "track.path_users")?;
             Ok(json!({"tracks": tracks}))
         }),
-        cmd!(noundo "track.select_using_path", "Select Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, select),
+        cmd!(noundo "track.select_using_path", "Select Tracks Using Path", [], None, "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input", has_tracks, select),
         cmd!(
             "track.show_using_path",
             "Show Tracks Using Path",
             [],
             None,
-            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
             has_tracks,
             |e, p| show(e, p, false)
         ),
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Only Tracks Using Path",
             [],
             None,
-            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
             has_tracks,
             |e, p| show(e, p, true)
         ),
@@ -103,7 +103,8 @@ impl PathRef {
 }
 
 /// Every track using `path`, in session order: a bus on either side, a hardware input on the
-/// input side, an output path on the output side. The main output and the first output path,
+/// input side, an output path on the output side. A send counts as the output side, so a track
+/// sending to a bus uses it. The main output and the first output path,
 /// by name, are one path. Names match without regard to case, as the engine looks them up.
 pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
     let first = s.outputs.first().map(|o| o.name.as_str());
@@ -125,8 +126,10 @@ pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
         (PathRef::Input(name), Route::Hardware(h)) => name.eq_ignore_ascii_case(h),
         _ => false,
     };
-    // A MIDI or instrument track's input is a MIDI device and channel, not an audio path.
-    s.tracks.iter().filter(|t| (!t.kind.is_midi() && uses_input(&t.mixer.input)) || uses_output(&t.mixer.output)).map(|t| t.id).collect()
+    // A send feeds its target as an output does. A MIDI or instrument track's input is a MIDI
+    // device and channel, not an audio path.
+    let sends = |t: &Track| t.mixer.sends.iter().flatten().any(|send| uses_output(&send.target));
+    s.tracks.iter().filter(|t| (!t.kind.is_midi() && uses_input(&t.mixer.input)) || uses_output(&t.mixer.output) || sends(t)).map(|t| t.id).collect()
 }
 
 /// The `path` parameter, with the tracks using it; an error when no track does.
@@ -429,6 +432,35 @@ mod tests {
         assert!(e.execute("setup.io", &json!({"action": "rename_bus", "name": "Keys", "new_name": "drums"})).is_err());
         e.execute("setup.io", &json!({"action": "rename_bus", "name": "Drums", "new_name": "DRUMS"})).unwrap();
         assert!(e.session().busses.iter().any(|b| b.name == "DRUMS"), "{:?}", e.session().busses);
+    }
+
+    /// A loaded session can hold buses whose names differ only in case. Renaming one of them to
+    /// a case variant of the other is a clash, and the exact name picks which bus is renamed.
+    #[test]
+    fn renaming_one_of_two_buses_differing_in_case_to_the_others_name_is_refused() {
+        let mut e = Engine::default();
+        let fmt = soundcraft_model::ChannelFormat::Stereo;
+        let upper = e.session_mut().add_bus("Verb", fmt);
+        // `add_bus` refuses a case variant, as a loaded file need not: set the name directly.
+        let lower = e.session_mut().add_bus("Other", fmt);
+        if let Some(b) = e.session_mut().busses.iter_mut().find(|b| b.id == lower) {
+            b.name = "verb".into();
+        }
+        assert!(e.execute("setup.io", &json!({"action": "rename_bus", "name": "Verb", "new_name": "VERB"})).is_err());
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": "verb", "new_name": "Room"})).unwrap();
+        let name = |id| e.session().bus(id).unwrap().name.clone();
+        assert_eq!((name(upper), name(lower)), ("Verb".to_string(), "Room".to_string()));
+    }
+
+    /// A track sending to a bus uses it, as one routing its output there does.
+    #[test]
+    fn a_track_sending_to_a_bus_uses_it() {
+        let (mut e, [kick, snare, verb, vox, pad]) = engine();
+        e.execute("mix.send", &json!({"track": vox, "bus": "Drums"})).unwrap();
+        let bus = e.session().bus_by_name("Drums").unwrap().id.0;
+        assert_eq!(users(&mut e, json!({"kind": "bus", "id": bus})), [kick, snare, verb, vox]);
+        e.execute("track.show_only_using_path", &json!({"path": {"kind": "bus", "id": bus}})).unwrap();
+        assert_eq!(hidden(&e), [pad], "Show only keeps the sending track");
     }
 
     /// A MIDI or instrument track's stored input is not an audio input path; its output still is.
