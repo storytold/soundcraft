@@ -1,7 +1,7 @@
 use super::drag::drag_plan;
 use super::input::midi_clip_span;
 use super::layout::x_of;
-use super::rulers::marker_colour;
+use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane};
 use super::scroll::{FollowFrame, follow_update};
 use super::{Color32, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, ops, pos2, rgb};
 
@@ -134,24 +134,32 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
 }
 
-/// Each ruler marker leaves a small notch in its colour in the gap between every two track rows,
-/// so where it falls shows on every track without the full-height marker lines.
+/// Each point marker on a shown marker ruler leaves a small notch in its colour in the gap
+/// between every two track rows, so where it falls shows on every track without the full-height
+/// marker lines. Rows are the shown tracks only: hidden ones and those in closed folders have none.
 fn marker_notches(painter: &egui::Painter, s: &Session, tl: Rect, rows: &[(u64, [f32; 4])]) {
     const HALF_W: f32 = 4.0;
     const HALF_H: f32 = 3.0;
-    let gaps: Vec<f32> = rows.windows(2).map(|w| (w[0].1[3] + w[1].1[1]) / 2.0).filter(|y| (tl.min.y..=tl.max.y).contains(y)).collect();
+    // Each gap with how far a notch may reach into the rows beside it: never past a quarter of
+    // the shorter one, so a notch stays a notch on the smallest tracks.
+    let gaps: Vec<(f32, f32)> = rows
+        .windows(2)
+        .map(|w| ((w[0].1[3] + w[1].1[1]) / 2.0, HALF_H.min((w[0].1[3] - w[0].1[1]).min(w[1].1[3] - w[1].1[1]) / 4.0)))
+        .filter(|(y, _)| (tl.min.y..=tl.max.y).contains(y))
+        .collect();
     if gaps.is_empty() {
         return;
     }
-    for m in s.markers.iter().filter(|m| m.track.is_none()) {
+    let lanes: Vec<u8> = s.edit.rulers.iter().filter_map(|id| marker_lane(id)).collect();
+    for m in s.markers.iter().filter(|m| lanes.iter().any(|&lane| is_ruler_point_marker(m, lane))) {
         let x = x_of(s, tl, m.start);
         if x < tl.min.x - HALF_W || x > tl.max.x + HALF_W {
             continue;
         }
         let col = marker_colour(m);
-        for &y in &gaps {
+        for &(y, half_h) in &gaps {
             painter.add(Shape::convex_polygon(
-                vec![pos2(x, y - HALF_H), pos2(x + HALF_W, y), pos2(x, y + HALF_H), pos2(x - HALF_W, y)],
+                vec![pos2(x, y - half_h), pos2(x + HALF_W, y), pos2(x, y + half_h), pos2(x - HALF_W, y)],
                 col,
                 Stroke::NONE,
             ));
