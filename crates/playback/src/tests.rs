@@ -982,6 +982,70 @@ fn a_long_sysex_across_the_loop_is_where_it_was_heard_in_its_round_and_not_befor
     assert_eq!((note, sysex, wraps), (Some(5120 - 424 - 480), note, 1));
 }
 
+/// A loop pass over 1024-frame callbacks with 480 frames of output latency, played from `from`
+/// over the loop 1024..5120 (four callbacks): a SysEx dump begins 100 frames after the callback
+/// that renders from 1024, and its last byte is read `callbacks` callbacks later. Where the dump
+/// is in the take.
+fn a_sysex_begun_as_the_callback_at_1024_ran(from: Samples, callbacks: usize) -> Option<Samples> {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..=(1024 - from) / 1024 {
+        st.fill(&mut out, 2);
+    }
+    let began = 10_000;
+    feed.set_clock(began);
+    feed.receive(0, &[0xF0, 0x7E, 0x7F]);
+    for n in 1..callbacks {
+        feed.set_clock(began + micros(924 + 1024 * (n as i64 - 1)));
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x09, 0x01, 0xF7]);
+    feed.set_clock(began + micros(924 + 1024 * (callbacks as i64 - 1)));
+    st.fill(&mut out, 2);
+    let (mut rec, mut bytes) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut bytes);
+    rec.iter().find(|e| e.status == midi::RecordedMidi::SYSEX).map(|e| e.at)
+}
+
+#[test]
+fn a_sysex_begun_before_the_first_position_was_heard_is_there_also_when_it_ends_a_round_later() {
+    // Played from the loop start: the dump began when the player had heard nothing yet (at
+    // 2048 - 924 - 480), so it goes where the transport started, whether its last byte comes
+    // in the same round or after the loop went round.
+    assert_eq!([a_sysex_begun_as_the_callback_at_1024_ran(1024, 1), a_sysex_begun_as_the_callback_at_1024_ran(1024, 5)], [Some(1024); 2]);
+    // Played from before the loop: the player heard that position in the pre-roll, and the
+    // dump stays there either way.
+    assert_eq!([a_sysex_begun_as_the_callback_at_1024_ran(0, 1), a_sysex_begun_as_the_callback_at_1024_ran(0, 5)], [Some(2048 - 924 - 480); 2]);
+}
+
+#[test]
+fn a_sysex_is_not_moved_to_a_note_played_after_it_began_on_another_port() {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    feed.begin_pass();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    (0..3).for_each(|_| st.fill(&mut out, 2));
+    // The dump begins, a note comes from another port, and the dump ends: all before the next
+    // callback, which renders from 51 072. The note is in the queue ahead of the dump.
+    let began = 10_000;
+    feed.set_clock(began);
+    feed.receive(0, &[0xF0, 0x7E, 0x7F]);
+    feed.set_clock(began + micros(300));
+    feed.receive(1, &[0x90, 60, 100]);
+    feed.set_clock(began + micros(500));
+    feed.receive(0, &[0x09, 0x01, 0xF7]);
+    feed.set_clock(began + micros(600));
+    st.fill(&mut out, 2);
+    let (mut rec, mut bytes) = (Vec::new(), midi::RecordedSysex::default());
+    feed.take_recorded_sysex(&mut rec, &mut bytes);
+    let at = |status: u8| rec.iter().find(|e| e.status == status).map(|e| e.at);
+    assert_eq!((at(midi::RecordedMidi::SYSEX), at(0x90)), (Some(51_072 - 600 - 480), Some(51_072 - 300 - 480)), "{rec:?}");
+}
+
 #[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own

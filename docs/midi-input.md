@@ -126,7 +126,8 @@ shows how many messages were dropped.
 A SysEx message that cannot be recorded whole is left out of the take, and the status line says
 so: one that is broken (cut off by another message from the device; clock and other real-time
 messages inside it are fine), one begun again before it ended, one still unfinished when the
-pass stops or its device is disconnected, and one that would take the pass past 16 MiB of SysEx (counting messages still
+pass stops or its device is disconnected, one that arrives while the queue to the audio engine is
+full, and one that would take the pass past 16 MiB of SysEx (counting messages still
 coming in) or past 65,536 SysEx messages.
 Notes are not affected.
 
