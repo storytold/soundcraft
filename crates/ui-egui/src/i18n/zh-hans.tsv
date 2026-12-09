@@ -1430,3 +1430,11 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
+	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+	From {start} to {end}.	从 {start} 到 {end}。
+	{name} clip preview	{name} 片段预览
+	{} folder	{} 文件夹
+	{} folder: {}	{} 文件夹：{}
