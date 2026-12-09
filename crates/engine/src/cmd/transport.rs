@@ -36,14 +36,23 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
-    let position = cur(e);
-    let at = if params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats {
+    let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
+    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) {
+        session.edit.playhead
+    } else {
+        cur(e)
+    };
+    let at = if bars {
         adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
     } else {
         let distance = session.sample_rate.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
         if forward { position + distance } else { (position - distance).max(0) }
     };
-    locate(e, at)
+    let result = locate(e, at)?;
+    // A stopped locate can move the playhead while retaining a containing selection.
+    // Only continue that step until a new edit or transport action chooses an origin.
+    e.stopped_bar_step_revision = (bars && !e.transport.playing && !e.session().edit.selection.is_empty()).then_some(e.revision);
+    Ok(result)
 }
 
 fn adjacent_bar(session: &soundcraft_model::Session, position: i64, forward: bool) -> i64 {
@@ -97,15 +106,68 @@ fn locate(e: &mut Engine, at: i64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soundcraft_time::Range;
 
     fn assert_step(e: &mut Engine, from: i64, command: &str, params: Value, to: i64) {
-        use soundcraft_time::Range;
-
         e.execute("transport.locate", &json!({"at": from})).unwrap();
+        assert_step_with_selection(e, command, params, to, Range::point(to));
+    }
+
+    fn assert_step_with_selection(e: &mut Engine, command: &str, params: Value, to: i64, selection: Range) {
         e.transport_requests.clear();
-        assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command} from {from}");
-        assert_eq!(e.session().edit.selection, Range::point(to));
+        assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command}");
+        assert_eq!(e.session().edit.playhead, to);
+        assert_eq!(e.session().edit.selection, selection);
         assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Locate(at)] if *at == to));
+    }
+
+    fn quarter_bar_selection() -> Engine {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 1, 4).unwrap();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        e.execute("transport.locate", &json!({"at": 24_000})).unwrap();
+        e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
+        e.transport.position = 30_000;
+        e
+    }
+
+    #[test]
+    fn stopped_bar_steps_continue_from_the_last_locate_inside_the_selection() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("transport.status", &json!({})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
+
+        let mut e = quarter_bar_selection();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        assert_step_with_selection(&mut e, "transport.rewind", json!({}), 0, selection);
+    }
+
+    #[test]
+    fn a_new_edit_or_play_request_resets_the_stopped_bar_step_origin() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("transport.play", &json!({})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+    }
+
+    #[test]
+    fn playing_bar_steps_and_seconds_steps_use_their_existing_origins() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({"seconds": 0.25}), 12_000, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
+
+        let mut e = quarter_bar_selection();
+        e.transport.playing = true;
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
     }
 
     #[test]
