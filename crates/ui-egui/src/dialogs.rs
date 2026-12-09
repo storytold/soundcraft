@@ -37,6 +37,8 @@ pub enum Dialog {
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
     RenameMarker { id: soundcraft_model::MarkerId, name: String },
+    // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
+    RenamePath { bus: bool, old: String, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
@@ -98,6 +100,7 @@ impl Dialogs {
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::RenameMarker { .. } => "rename_marker",
+            Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
@@ -138,6 +141,7 @@ impl Dialogs {
                 Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::RenameMarker { .. }
+                    | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::AutoRename { .. }
@@ -155,6 +159,11 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    /// Rename… on an Input or Output selector: renames the bus (`bus`) or output path called `old`.
+    pub fn open_rename_path(&mut self, bus: bool, old: &str) {
+        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string() });
     }
 
     pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str) {
@@ -524,6 +533,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::RenameMarker { .. } => "Rename Marker",
+        Dialog::RenamePath { bus: true, .. } => "Rename Bus",
+        Dialog::RenamePath { bus: false, .. } => "Rename Output",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
@@ -632,6 +643,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name})));
                     }
                 }
+                Dialog::RenamePath { bus, old, name } => action = rename_path_action(ui, *bus, old, name, enter),
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
@@ -946,6 +958,16 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 }
 
 /// A name field that takes the focus with its text selected, so typing replaces the old name.
+/// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
+/// disabled while the name is empty or unchanged, since the engine would refuse either.
+fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
+    name_field(ui, name);
+    let new_name = name.trim();
+    let ready = !new_name.is_empty() && new_name != old;
+    let action_name = if bus { "rename_bus" } else { "rename_output" };
+    buttons_enabled(ui, "OK", enter, ready).then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
+}
+
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
