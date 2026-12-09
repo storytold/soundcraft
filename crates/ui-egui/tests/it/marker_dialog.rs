@@ -373,3 +373,90 @@ fn an_edited_location_survives_save_and_reopen() {
     assert_eq!(before.iter().find(|m| m.name == "Plain").map(|m| m.color), Some(None));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_programmatic_add_opens_no_dialog() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("markers.add", json!({"name": "Direct"})).unwrap();
+    assert_eq!(app.dialogs.open_name(), None);
+    assert!(app.engine.session().markers.iter().any(|m| m.name == "Direct"));
+}
+
+#[test]
+fn renaming_a_ranged_marker_keeps_its_range() {
+    let mut engine = engine();
+    let r = engine.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
+    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, id));
+    let mut h = harness(app);
+    h.event(Event::Text("Longer".into()));
+    h.run_steps(1);
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Longer");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 5000), "a rename does not reshape the location");
+}
+
+#[test]
+fn ok_on_an_unchanged_location_leaves_no_undo_step() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    let id = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, id));
+    let mut h = harness(app);
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(markers(&h).is_empty(), "the one undo step is the fixture's Verse");
+}
+
+#[test]
+fn toggling_type_keeps_an_existing_selections_range() {
+    let mut engine = engine();
+    let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 10_000, "end": 30_000})).unwrap();
+    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    engine.session_mut().edit.selection = Range::new(50_000, 80_000);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, id));
+    let mut h = harness(app);
+    click(&mut h, Role::RadioButton, "Marker");
+    click(&mut h, Role::RadioButton, "Selection");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Sel");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 10_000, 30_000), "its own range, not the timeline's");
+}
+
+/// Replaces the text of the field labelled `label` with `text`, as typed.
+fn retype(h: &mut Harness<'_, SoundApp>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+#[test]
+fn typed_start_and_end_are_checked_and_used_exactly() {
+    let mut engine = engine();
+    engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    click(&mut h, Role::RadioButton, "Selection");
+
+    retype(&mut h, "Start", "soon");
+    assert!(h.query_by_label("The start is not a position.").is_some());
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(markers(&h).len(), 1, "OK adds nothing while Start is not a position");
+
+    retype(&mut h, "Start", "50000");
+    retype(&mut h, "End", "20000");
+    assert!(h.query_by_label("The end is before the start.").is_some());
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(markers(&h).len(), 1, "OK adds nothing while End is before Start");
+
+    retype(&mut h, "End", "70000");
+    click(&mut h, Role::Button, "OK");
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 50_000, 70_000));
+}

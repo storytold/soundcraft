@@ -337,12 +337,13 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let n = s.markers.len() + 1;
     let name = str_param(p, "name").map_or_else(|| format!("Marker {n}"), str::to_string);
+    // The model numbers a new location one past the highest, which saturates at u32::MAX; the
+    // engine picks a free number itself so the new one never repeats another's.
+    let number = number.unwrap_or_else(|| crate::free_marker_number(s));
     let id = s.add_marker(&name, kind, a.max(0), b.max(a).max(0));
     if let Some(m) = s.markers.iter_mut().find(|m| m.id == id) {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
-        if let Some(n) = number {
-            m.number = n;
-        }
+        m.number = number;
         if let Some(c) = str_param(p, "comments") {
             m.comments = c.to_string();
         }
@@ -383,6 +384,7 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let color = color_param(p, cmd)?;
     let kind = kind_param(p, cmd)?;
     let Some(mut m) = e.session().markers.get(i).cloned() else { return Err(bad(cmd, "gone")) };
+    let was_point = m.end == m.start;
     let number = number_param(e, p, "renumber", cmd, Some(m.id))?;
     if let Some(c) = color {
         m.color = c;
@@ -414,12 +416,11 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(r) = p.get("ruler") {
         m.ruler = r.as_u64().filter(|r| (1..=5).contains(r)).ok_or_else(|| bad(cmd, "`ruler` must be 1..=5"))? as u8;
     }
-    // Only an edit of the position or kind reshapes the location, so a rename keeps it as it was.
-    let placed = at.is_some() || start.is_some() || end.is_some() || kind.is_some();
-    if placed && m.kind != MarkerKind::Selection {
-        // A marker or a view-only location is a point.
+    // Naming a marker or view-only kind makes the location a point, and a point stays one when it
+    // moves; a ranged location of those kinds (made programmatically) keeps its length on `at` and its end on a rename.
+    if m.kind != MarkerKind::Selection && (kind.is_some() || (was_point && (start.is_some() || end.is_some()))) {
         m.end = m.start;
-    } else if placed && end.is_none() {
+    } else if start.is_some() && end.is_none() {
         // A start moved past the old end, with no new end, takes the end along.
         m.end = m.end.max(m.start);
     }
@@ -785,5 +786,36 @@ mod tests {
         e.execute("markers.edit", &json!({"id": a["id"], "renumber": 9})).unwrap();
         assert_eq!(marker(&e, &a).number, 9);
         assert_ne!(marker(&e, &b).number, 9);
+    }
+
+    /// A ranged marker made programmatically keeps its range on a rename, and keeps its length when
+    /// moved with `at`; naming its kind makes it a point.
+    #[test]
+    fn markers_edit_keeps_a_ranged_markers_range_until_its_kind_is_named() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
+        assert_eq!(marker(&e, &r).kind, soundcraft_model::MarkerKind::Marker);
+        e.execute("markers.edit", &json!({"id": r["id"], "rename": "Longer", "comments": "x", "renumber": 3, "ruler": 2})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!((m.start, m.end), (1000, 5000), "a rename keeps the range");
+        e.execute("markers.edit", &json!({"id": r["id"], "at": 2000})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!(m.end - m.start, 4000, "a move keeps the length");
+        e.execute("markers.edit", &json!({"id": r["id"], "kind": "marker"})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!(m.end, m.start);
+    }
+
+    /// With a location numbered `u32::MAX`, `markers.add` without a number still gives a number no
+    /// other location has (the model's own counter saturates there).
+    #[test]
+    fn markers_add_after_the_highest_number_gives_a_free_one() {
+        let mut e = crate::Engine::default();
+        let top = e.execute("markers.add", &json!({"name": "Top", "at": 1000, "number": u32::MAX})).unwrap();
+        let next = e.execute("markers.add", &json!({"name": "Next", "at": 2000})).unwrap();
+        let again = e.execute("markers.add", &json!({"name": "Again", "at": 3000})).unwrap();
+        let numbers = [marker(&e, &top).number, marker(&e, &next).number, marker(&e, &again).number];
+        assert_eq!(numbers[0], u32::MAX);
+        assert!(numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[0] != numbers[2], "{numbers:?}");
     }
 }

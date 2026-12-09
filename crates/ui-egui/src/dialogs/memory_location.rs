@@ -47,6 +47,21 @@ pub struct Location {
     filled: [(String, Samples); 2],
     /// Whether the Name field has taken the focus it starts with.
     focused: bool,
+    /// An existing location's values when the dialog opened, so OK sends only what was changed.
+    was: Option<Was>,
+}
+
+/// An existing location's values when its dialog opened.
+#[derive(Debug, Clone)]
+struct Was {
+    name: String,
+    number: u32,
+    kind: MarkerKind,
+    start: Samples,
+    end: Samples,
+    color: Option<[u8; 3]>,
+    comments: String,
+    ruler: u8,
 }
 
 impl Location {
@@ -69,6 +84,7 @@ impl Location {
             selection: Some((s.edit.selection.start, s.edit.selection.end)).filter(|(a, b)| b > a && *a >= 0),
             original_color: None,
             focused: false,
+            was: None,
         }
     }
 
@@ -82,9 +98,13 @@ impl Location {
         self
     }
 
-    /// Takes the timeline selection's range when Type becomes Selection, if neither position was typed in.
+    /// Takes the timeline selection's range when Type becomes Selection, if neither position was typed in
+    /// and the location was not already a selection, whose own range stays.
     fn take_selection(&mut self, s: &Session) {
         let untouched = self.start == self.filled[0].0 && self.end == self.filled[1].0;
+        if self.was.as_ref().is_some_and(|w| w.kind == MarkerKind::Selection) {
+            return;
+        }
         if let Some((a, b)) = self.selection
             && untouched
         {
@@ -105,7 +125,7 @@ impl Location {
             None if e.transport.playing => (e.transport.position, e.transport.position),
             None => (sel.start, sel.start),
         };
-        let number = free_number(s);
+        let number = soundcraft_engine::free_marker_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
         d.ruler = ruler.clamp(1, 5);
         d.with_rulers(s)
@@ -119,6 +139,16 @@ impl Location {
         d.original_color = m.color;
         d.comments = m.comments.clone();
         d.ruler = m.ruler.clamp(1, 5);
+        d.was = Some(Was {
+            name: d.name.clone(),
+            number: m.number,
+            kind: m.kind,
+            start: m.start,
+            end: m.end,
+            color: m.color,
+            comments: m.comments.clone(),
+            ruler: d.ruler,
+        });
         Some(d.with_rulers(s))
     }
 
@@ -148,41 +178,51 @@ impl Location {
     }
 
     /// The command OK runs: `markers.add` with every field for a new location, so it is one undo
-    /// step, or `markers.edit` for an existing one.
+    /// step, or `markers.edit` with only the fields changed for an existing one, so a rename keeps a
+    /// range the dialog does not show. An edit that changed nothing is `markers.edit` with only `id`.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
         if self.problem(s).is_some() {
             return None;
         }
         let start = self.position(s, 0)?;
+        let end = if self.kind == MarkerKind::Selection { self.position(s, 1)? } else { start };
         let kind = match self.kind {
             MarkerKind::Marker => "marker",
             MarkerKind::Selection => "selection",
             MarkerKind::None => "none",
         };
-        let mut p = json!({"kind": kind, "start": start, "comments": self.comments, "color": self.color, "ruler": self.ruler});
-        p["end"] = json!(if self.kind == MarkerKind::Selection { self.position(s, 1)? } else { start });
-        Some(match self.id {
-            None => {
-                p["name"] = json!(self.name);
-                p["number"] = json!(self.number);
-                ("markers.add".into(), p)
-            }
-            Some(id) => {
-                p["id"] = json!(id.0);
-                p["rename"] = json!(self.name);
-                p["renumber"] = json!(self.number);
-                ("markers.edit".into(), p)
-            }
-        })
+        let Some((id, was)) = self.id.zip(self.was.as_ref()) else {
+            let p = json!({"name": self.name, "number": self.number, "kind": kind, "start": start, "end": end,
+                "comments": self.comments, "color": self.color, "ruler": self.ruler});
+            return Some(("markers.add".into(), p));
+        };
+        let mut p = json!({"id": id.0});
+        if self.name != was.name {
+            p["rename"] = json!(self.name);
+        }
+        if self.number != was.number {
+            p["renumber"] = json!(self.number);
+        }
+        if self.comments != was.comments {
+            p["comments"] = json!(self.comments);
+        }
+        if self.color != was.color {
+            p["color"] = json!(self.color);
+        }
+        if self.ruler != was.ruler {
+            p["ruler"] = json!(self.ruler);
+        }
+        if self.kind != was.kind {
+            p["kind"] = json!(kind);
+        }
+        if self.kind != was.kind || start != was.start {
+            p["start"] = json!(start);
+        }
+        if self.kind == MarkerKind::Selection && (self.kind != was.kind || end != was.end) {
+            p["end"] = json!(end);
+        }
+        Some(("markers.edit".into(), p))
     }
-}
-
-/// The number a new location starts with: one past the highest, or the lowest free one when that is taken.
-fn free_number(s: &Session) -> u32 {
-    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
-    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
-    // A session cannot hold u32::MAX locations, so a free number exists.
-    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
 }
 
 /// Draws the dialog's fields and its Cancel/OK row; the command to run once OK (or Enter) is pressed.
@@ -265,7 +305,16 @@ pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(
     if let Some(p) = problem {
         ui.label(egui::RichText::new(crate::localization::text(p)).small().color(Tokens::current().text_dim));
     }
-    if super::buttons_enabled(ui, "OK", enter, problem.is_none()) { d.command(s) } else { None }
+    if !super::buttons_enabled(ui, "OK", enter, problem.is_none()) {
+        return None;
+    }
+    let command = d.command(s);
+    // OK on an edit that changed nothing closes the dialog like Cancel, so it leaves no empty undo step.
+    if command.as_ref().is_some_and(|(_, p)| p.as_object().is_some_and(|o| o.len() == 1)) {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(Id::unique("dlg_cancel"), true));
+        return None;
+    }
+    command
 }
 
 /// "No color" and one swatch per colour; the chosen one is outlined and ticked, so the choice does not rest on colour.
