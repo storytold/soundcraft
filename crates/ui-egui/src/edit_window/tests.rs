@@ -2567,3 +2567,59 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
+
+/// #2200: with Track Lane on, a track gets a marker lane under its main playlist; a double-click
+/// there adds a marker on that track, which draws in the lane and not on the marker ruler, is
+/// described by the lane's graphic, and recalls on a click.
+#[test]
+fn track_lane_adds_and_shows_track_markers() {
+    use egui_kittest::kittest::NodeT;
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 2})).unwrap();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.main_counter = TimeFormat::Samples;
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let ids = row_ids(&h);
+    let name = h.state().engine.session().track(ids[0]).unwrap().name.clone();
+    let label = format!("{name} markers");
+    let off_h = row(&h, 0).height();
+    assert!(h.query_by_role_and_label(Role::Image, &label).is_none(), "no lane while Track Lane is off");
+
+    h.state_mut().run("view.marker_track_lane", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    assert!(row(&h, 0).height() > off_h, "the row grows by its marker lane");
+    let main_h = h.state().engine.session().track(ids[0]).unwrap().height.points();
+    let lane_y = row(&h, 0).min.y + main_h + track_markers::MARKER_LANE_H / 2.0;
+    let lane = h.get_by_role_and_label(Role::Image, &label);
+    assert_eq!(lane.accesskit_node().description().as_deref(), Some("No markers on this track."));
+
+    let at = pos2(tl.min.x + 200.0, lane_y);
+    click(&mut h, at);
+    click(&mut h, at);
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let added: Vec<_> = s.markers.iter().filter(|m| m.track == Some(ids[0])).collect();
+    assert_eq!(added.len(), 1, "a double-click in the lane adds one marker on that track");
+    let m = added[0].clone();
+    assert!((x_of(&s, tl, m.start) - at.x).abs() < 1.0, "at the clicked time");
+
+    let drawn: Vec<f32> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == m.name => Some(t.pos.y),
+            _ => None,
+        })
+        .collect();
+    assert!(!drawn.is_empty() && drawn.iter().all(|y| *y >= row(&h, 0).min.y + main_h), "drawn in the lane only, not on the ruler: {drawn:?}");
+    let at_text = s.format_position(m.start, TimeFormat::Samples);
+    let lane = h.get_by_role_and_label(Role::Image, &label);
+    assert_eq!(lane.accesskit_node().description().as_deref(), Some(format!("{} at {at_text}.", m.name).as_str()));
+
+    h.state_mut().engine.session_mut().edit.selection = Range::point(0);
+    h.run_steps(30);
+    click(&mut h, pos2(x_of(&s, tl, m.start) + 2.0, lane_y));
+    assert_eq!(h.state().engine.session().edit.selection.start, m.start, "a click recalls the marker");
+}

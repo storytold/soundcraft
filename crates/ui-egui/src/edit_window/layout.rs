@@ -120,7 +120,8 @@ pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
 
 pub const LANE_H: f32 = 46.0;
 
-pub fn track_height(t: &Track) -> f32 {
+/// A track row's full height: its main lane, its marker lane when shown, and its alternate playlists.
+pub fn track_height(s: &Session, t: &Track) -> f32 {
     let alt = if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 };
-    t.height.points() + alt
+    t.height.points() + super::track_markers::marker_lane_height(s, t) + alt
 }

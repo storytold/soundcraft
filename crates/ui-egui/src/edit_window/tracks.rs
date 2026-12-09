@@ -3,6 +3,7 @@ use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, dr
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
+use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2, regular,
     rgb, vec2,
@@ -285,8 +286,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_strip_silence(&painter, &s, tl, lane, ranges);
     }
     lane_interaction(app, ui, track, lane, tl);
+    let marker_h = marker_lane_height(&s, track);
+    if marker_h > 0.0 {
+        let y = row.min.y + main_h;
+        marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
+    }
     if track.view == "playlists" {
-        playlist_lanes(app, ui, track, row, main_h, tl);
+        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
     }
 }
 

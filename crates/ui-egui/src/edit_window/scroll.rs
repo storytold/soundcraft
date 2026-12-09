@@ -11,9 +11,9 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
         found |= t.id == id;
         if !found {
-            top += track_height(t) + 1.0;
+            top += track_height(s, t) + 1.0;
         }
-        total += track_height(t) + 1.0;
+        total += track_height(s, t) + 1.0;
     }
     if found {
         let l = &mut app.edit_layout;

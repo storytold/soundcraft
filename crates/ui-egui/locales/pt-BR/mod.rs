@@ -1,6 +1,9 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "No markers on this track." => "Nenhum marcador nesta faixa.",
+        "{name} at {at}." => "{name} em {at}.",
+        "{name} markers" => "Marcadores de {name}",
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",

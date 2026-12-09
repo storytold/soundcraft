@@ -1,5 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
-use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param};
+use super::{
+    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -89,12 +91,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
             always,
             add_marker
         ),
         cmd!("markers.delete", "Delete Memory Location", [], None, "{number | id}", always, delete_marker),
-        cmd!("markers.edit", "Edit Memory Location", [], None, "{number | id, name?, comments?, at?, color?: [r,g,b] | null}", always, edit_marker),
+        cmd!(
+            "markers.edit",
+            "Edit Memory Location",
+            [],
+            None,
+            "{number | id, name?, comments?, at?, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
+            always,
+            edit_marker
+        ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
         cmd!(noundo "markers.next", "Go to Next Marker", [], None, "{}", always, |e, _| step_marker(e, 1)),
         cmd!(noundo "markers.previous", "Go to Previous Marker", [], None, "{}", always, |e, _| step_marker(e, -1)),
@@ -334,15 +344,27 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
             (point, point)
         }
     };
+    let track = marker_track(e, "markers.add", p)?.flatten();
     let s = e.session_mut();
     let n = s.markers.len() + 1;
     let name = str_param(p, "name").map_or_else(|| format!("Marker {n}"), str::to_string);
     let id = s.add_marker(&name, kind, a.max(0), b.max(a).max(0));
     if let Some(m) = s.markers.iter_mut().find(|m| m.id == id) {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
+        m.track = track;
     }
     let number = s.marker(id).map_or(0, |m| m.number);
     Ok(json!({"id": id, "number": number}))
+}
+
+/// The `track` a marker belongs to: absent → `None`; `null` → `Some(None)` (a ruler marker);
+/// a track id or name → `Some(Some(id))`. An unknown track is refused.
+fn marker_track(e: &Engine, cmd: &str, p: &Value) -> Result<Option<Option<soundcraft_model::TrackId>>> {
+    match p.get("track") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(_) => Ok(Some(track_param(e, cmd, p, "track")?)),
+    }
 }
 
 fn marker_index(e: &Engine, p: &Value, cmd: &str) -> Result<usize> {
@@ -380,10 +402,14 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad("markers.edit", "`color` must be [r,g,b] or null")),
     };
+    let track = marker_track(e, "markers.edit", p)?;
     let s = e.session_mut();
     let Some(m) = s.markers.get_mut(i) else { return Err(bad("markers.edit", "gone")) };
     if let Some(c) = color {
         m.color = c;
+    }
+    if let Some(t) = track {
+        m.track = t;
     }
     // `name` is the documented new name; when it was the selector it already matches, so this is a no-op.
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
@@ -627,5 +653,39 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it
+    /// back to a ruler, and an unknown track is refused without changing anything.
+    #[test]
+    fn markers_belong_to_a_track_and_go_with_it() {
+        let mut e = demo_engine();
+        let ids: Vec<_> = e.session().tracks.iter().map(|t| t.id).take(2).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let track_of = |e: &crate::Engine, id: u64| e.session().markers.iter().find(|m| m.id.0 == id).map(|m| m.track);
+        let on_a = e.execute("markers.add", &json!({"name": "Hit", "at": 1000, "track": a.0})).unwrap()["id"].as_u64().unwrap();
+        let ruler = e.execute("markers.add", &json!({"name": "Song", "at": 2000})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(a)));
+        assert_eq!(track_of(&e, ruler), Some(None), "no `track` is a ruler marker");
+
+        e.execute("markers.edit", &json!({"id": on_a, "track": b.0})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(b)));
+        e.execute("markers.edit", &json!({"id": on_a, "name": "Renamed"})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(b)), "an edit without `track` keeps it");
+        e.execute("markers.edit", &json!({"id": on_a, "track": null})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(None), "null moves it back to a ruler");
+
+        let before = e.session().markers.len();
+        assert!(e.execute("markers.add", &json!({"at": 5, "track": 999_999})).is_err());
+        assert!(e.execute("markers.edit", &json!({"id": on_a, "track": 999_999})).is_err());
+        assert_eq!(e.session().markers.len(), before);
+        assert_eq!(track_of(&e, on_a), Some(None));
+
+        e.execute("markers.edit", &json!({"id": on_a, "track": a.0})).unwrap();
+        e.execute("track.delete", &json!({"tracks": [a.0]})).unwrap();
+        assert_eq!(track_of(&e, on_a), None, "the track's marker is deleted with it");
+        assert!(track_of(&e, ruler).is_some(), "ruler markers stay");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(a)), "undo brings it back on its track");
     }
 }

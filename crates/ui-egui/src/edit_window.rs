@@ -23,6 +23,7 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod track_markers;
 mod tracks;
 mod universe;
 
@@ -169,7 +170,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     app.edit_layout.rows.clear();
     let mut content_h = 0.0;
     for t in app.engine.session().tracks.iter().filter(|x| in_edit_window(app.engine.session(), x)) {
-        let h = track_height(t);
+        let h = track_height(app.engine.session(), t);
         app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
         y += h + 1.0;
         content_h += h + 1.0;
