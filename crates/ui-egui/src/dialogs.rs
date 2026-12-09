@@ -1005,6 +1005,10 @@ pub(crate) fn typed_length(s: &Session, text: &str, format: soundcraft_time::Tim
     if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| *p < 0) {
         return None;
     }
+    // Zero is zero samples, also from a point between two ticks, which the tick round trip would move.
+    if parts.iter().all(|p| *p == 0) {
+        return Some(0);
+    }
     let at = s.tempo.samples_to_ticks(anchor, s.sample_rate);
     let part = |i: usize, unit: i64| parts.get(i).copied().unwrap_or(0).checked_mul(unit);
     let ticks_in =
@@ -1566,6 +1570,23 @@ mod tests {
         assert_eq!(typed_length(s, &text, bars, early, true), Some(s.sample_rate.samples(4.0)));
         let min_secs = soundcraft_time::TimeFormat::MinSecs;
         assert_eq!(typed_length(s, "-0:01.000", min_secs, end, true), None, "a length is never negative");
+    }
+
+    /// A zero Bars|Beats length is zero samples, also from a point between two ticks.
+    #[test]
+    fn typed_length_reads_zero_bars_as_zero_samples() {
+        let e = soundcraft_engine::demo::demo_engine();
+        let mut s = e.session().clone();
+        let sr = s.sample_rate;
+        s.tempo = soundcraft_time::TempoMap::new(120.0, 4, 4).unwrap();
+        // 12 samples past a beat, half a tick at 120 bpm and 48 kHz.
+        let anchor = sr.samples(4.0) + 12;
+        assert_ne!(s.tempo.tick_to_samples(s.tempo.samples_to_ticks(anchor, sr), sr), anchor);
+        let bars = soundcraft_time::TimeFormat::BarsBeats;
+        for text in ["0", "0| 0| 000"] {
+            assert_eq!(typed_length(&s, text, bars, anchor, true), Some(0), "{text} back");
+            assert_eq!(typed_length(&s, text, bars, anchor, false), Some(0), "{text} forward");
+        }
     }
 
     /// A pre-roll in Bars|Beats is counted in the meter at its start, as the Transport window

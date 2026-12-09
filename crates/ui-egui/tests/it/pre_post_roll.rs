@@ -311,3 +311,21 @@ fn both_flags_stay_draggable_when_they_meet() {
     drag(&mut h, Pos2::new(pole + 4.0, post.center().y), Pos2::new(pole + 60.0, post.center().y), Modifiers::NONE);
     assert_eq!(roll(&h), (24_000, 24_000 - 1), "the post-roll counts from the selection end, one sample on");
 }
+
+#[test]
+fn a_move_that_comes_with_the_press_still_sets_the_length() {
+    let mut h = harness("min_secs");
+    let from = h.get_by_label("Pre-roll flag").rect().center();
+    let to = from + vec2(3.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    // The press and the first move arrive in the same frame, and the release comes where it ended:
+    // the move counts.
+    h.input_mut().events.extend([button(from, true), Event::PointerMoved(to)]);
+    h.run_steps(1);
+    h.event(button(to, false));
+    h.run_steps(2);
+    // 3 points at 400 samples a point.
+    assert_eq!(roll(&h), (2 * SEC - 1_200, 2 * SEC));
+}
