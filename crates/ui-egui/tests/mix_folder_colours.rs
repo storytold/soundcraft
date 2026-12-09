@@ -263,3 +263,39 @@ fn a_focused_name_plate_shows_a_focus_ring() {
         }
     }
 }
+
+/// The caret in a folder's comments box is drawn in the box's text colour, so it shows on any folder colour, in both
+/// themes: the theme's own caret colour can vanish against a fill near it.
+#[test]
+fn the_caret_in_a_folders_comments_reads_on_its_colour() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
+    for theme in ["dark", "light"] {
+        h.state_mut().run("ui.theme", json!({"mode": theme})).unwrap();
+        h.run_steps(3);
+        for (folder, colour) in [("Drums", DRUMS), ("Rhythm", RHYTHM)] {
+            let fill = Color32::from_rgb(colour[0], colour[1], colour[2]);
+            let what = format!("{theme} {folder}");
+            let label = format!("Comments for {folder}");
+            let field = h.get_by_role_and_label(Role::MultilineTextInput, &label);
+            let rect = field.rect();
+            field.focus();
+            h.input_mut().focused = true;
+            // The caret blinks: step until a frame shows it.
+            let caret = (0..40)
+                .find_map(|_| {
+                    h.step();
+                    shapes(&h).into_iter().find_map(|s| match s {
+                        Shape::LineSegment { points: [a, b], stroke } if (a.x - b.x).abs() < 0.01 && rect.contains(a) && rect.contains(b) => {
+                            Some(stroke.color)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| panic!("{what}: no caret painted in the comments box"));
+            let ratio = contrast(caret, fill);
+            assert!(ratio >= 3.0, "{what}: the caret {caret:?} has {ratio:.2}:1 on the folder's colour");
+        }
+    }
+}

@@ -523,13 +523,15 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
         let mut hint = egui::RichText::new(if narrow { "" } else { crate::localization::text("comments") });
         if track.is_folder() {
-            // A folder's comments box is filled with its colour, its text in whichever of black or white reads.
+            // A folder's comments box is filled with its colour, its text and caret in whichever of black or white reads.
             let fill = rgb(track.color);
             let ink = ink_on(fill);
             let v = child.visuals_mut();
             v.extreme_bg_color = fill;
             v.text_edit_bg_color = Some(fill);
             v.override_text_color = Some(ink);
+            // The caret too, or it can vanish against the fill.
+            v.text_cursor.stroke.color = ink;
             hint = hint.color(ink);
         }
         let field = crate::widgets::named_text_field(
