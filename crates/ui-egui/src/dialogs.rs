@@ -36,7 +36,7 @@ pub enum Dialog {
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
-    ClipGain { id: ClipId, initial_db: f32, db: f64 },
+    ClipGain { id: ClipId, pending_db: Option<f64> },
     RenameMarker { id: soundcraft_model::MarkerId, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
@@ -161,8 +161,8 @@ impl Dialogs {
     }
 
     pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
-        if let Some(clip) = audio_clip(session, id) {
-            self.set(Dialog::ClipGain { id, initial_db: clip.gain_db, db: f64::from(clip.gain_db) });
+        if audio_clip(session, id).is_some() {
+            self.set(Dialog::ClipGain { id, pending_db: None });
         }
     }
 
@@ -510,18 +510,20 @@ pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
 }
 
 /// Keep the pending value local until Apply, so any number of adjustments make one Undo entry.
-fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, initial_db: f32, db: &mut f64, first_frame: bool) -> bool {
+fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, pending_db: &mut Option<f64>, first_frame: bool) -> bool {
     let session_view = crate::framework::session_view_id(app.ui.mix_separate || app.ui.window == crate::MainWindow::Edit);
     let Some(clip) = audio_clip(app.engine.session(), id) else {
         crate::framework::focus_session_view(ctx, session_view);
         return false;
     };
+    // Until the slider is edited, it follows changes made through the control channel.
+    let mut db = pending_db.unwrap_or(f64::from(clip.gain_db));
     let cancel_key = crate::framework::escape_pressed(ctx);
     let (cancel, apply) = egui::Modal::new(egui::Id::unique("clip_gain_dialog"))
         .show(ctx, |ui| {
             ui.heading(crate::localization::text("Clip Gain"));
             ui.label(&clip.name);
-            let slider = crate::widgets::FineSlider::new(db, -144.0..=36.0)
+            let slider = crate::widgets::FineSlider::new(&mut db, -144.0..=36.0)
                 .text(crate::localization::text("Clip Gain (dB)"))
                 .suffix(" dB")
                 .default_value(0.0)
@@ -529,11 +531,14 @@ fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, initial_d
             if first_frame {
                 slider.request_focus();
             }
-            let changed = *db as f32 != initial_db && *db as f32 != clip.gain_db;
+            if slider.changed() {
+                *pending_db = Some(db);
+            }
+            let can_apply = pending_db.is_some() && db as f32 != clip.gain_db;
             ui.horizontal(|ui| {
                 (
                     ui.button(crate::localization::text("Cancel")).clicked(),
-                    ui.add_enabled(changed, egui::Button::new(crate::localization::text("Apply"))).clicked(),
+                    ui.add_enabled(can_apply, egui::Button::new(crate::localization::text("Apply"))).clicked(),
                 )
             })
             .inner
@@ -541,7 +546,7 @@ fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, initial_d
         .inner;
     if cancel_key || cancel || apply {
         if apply && !cancel_key && !cancel {
-            let _ = app.run("clip.gain", json!({"clips": [id.0], "db": *db}));
+            let _ = app.run("clip.gain", json!({"clips": [id.0], "db": db}));
         }
         crate::framework::focus_session_view(ctx, session_view);
         return false;
@@ -568,8 +573,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if first_frame {
         ctx.memory_mut(|m| m.stop_text_input());
     }
-    if let Dialog::ClipGain { id, initial_db, db } = &mut d {
-        if show_clip_gain(app, ctx, *id, *initial_db, db, first_frame) {
+    if let Dialog::ClipGain { id, pending_db } = &mut d {
+        if show_clip_gain(app, ctx, *id, pending_db, first_frame) {
             app.dialogs.open = Some(d);
         }
         return;

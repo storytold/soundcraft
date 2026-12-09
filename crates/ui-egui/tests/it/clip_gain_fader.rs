@@ -3,8 +3,9 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_model::{Clip, ClipId, FileFormat, Source, SourceId, TrackId};
-use soundcraft_ui_egui::{Services, SoundApp, edit_window, widgets};
+use soundcraft_model::{Clip, ClipContent, ClipId, FileFormat, Source, SourceId, TrackId};
+use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, edit_window, widgets};
+use std::sync::mpsc::{Sender, channel};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -60,7 +61,7 @@ fn the_clip_gain_icon_drags_with_the_pointer_in_one_undo_step() {
 const GAIN_LABEL: &str = "Clip Gain (dB)";
 const ADJUST: &str = "Adjust Clip Gain...";
 
-fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2]) {
+fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<ControlRequest>) {
     let mut engine = soundcraft_engine::Engine::default();
     let track = TrackId(engine.execute("track.new", &json!({"name": "Gain witness"})).unwrap()["tracks"][0].as_u64().unwrap());
     let session = engine.session_mut();
@@ -78,12 +79,13 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2]) {
     });
     let ids = [session.new_clip_id(), session.new_clip_id()];
     let playlist = session.track_mut(track).and_then(|t| t.playlist_mut()).unwrap();
-    playlist.clips.extend([Clip::audio(ids[0], "Narrow", source, 48_000, 0, 18_800), Clip::audio(ids[1], "Wide", source, 112_000, 0, 20_000)]);
+    playlist.clips.extend([Clip::audio(ids[0], "Narrow", source, 0, 48_000, 18_800), Clip::audio(ids[1], "Wide", source, 0, 112_000, 20_000)]);
     engine.execute("view.zoom_set", &json!({"samples_per_px": 400.0})).unwrap();
     engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
-    let app = SoundApp::new(engine, None, Services::default());
+    let (tx, rx) = channel();
+    let app = SoundApp::new(engine, None, Services::default()).with_control(rx);
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -95,9 +97,15 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2]) {
     h.run_steps(5);
     let (tl, lane) = timeline_lane(h.state());
     let session = h.state().engine.session();
-    assert!(edit_window::clip_gain_icon(session, tl, lane, clip(&h, ids[0])).is_none());
-    assert!(edit_window::clip_gain_icon(session, tl, lane, clip(&h, ids[1])).is_some());
-    (h, ids)
+    let [narrow, wide] = ids.map(|id| clip(&h, id));
+    assert_eq!((narrow.start, wide.start), (48_000, 112_000));
+    assert!(narrow.end() < wide.start);
+    for clip in [narrow, wide] {
+        assert_eq!(clip.content, ClipContent::Audio { source, offset: 0 });
+    }
+    assert!(edit_window::clip_gain_icon(session, tl, lane, narrow).is_none());
+    assert!(edit_window::clip_gain_icon(session, tl, lane, wide).is_some());
+    (h, ids, tx)
 }
 
 fn clip<'a>(h: &'a Harness<'_, SoundApp>, id: ClipId) -> &'a Clip {
@@ -131,7 +139,7 @@ fn open_with_search(h: &mut Harness<'_, SoundApp>) {
 
 #[test]
 fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step() {
-    let (mut h, [narrow, wide]) = narrow_and_wide();
+    let (mut h, [narrow, wide], _control) = narrow_and_wide();
     let path = "Clip > Clip Gain > Adjust Clip Gain...";
     let aliases = soundcraft_ui_egui::menus::ui_aliases();
     let command = soundcraft_ui_egui::menus::command_for_path(path, &aliases);
@@ -173,7 +181,7 @@ fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step
 
 #[test]
 fn the_narrow_clip_context_menu_adjusts_its_clip_even_with_a_wide_neighbor_selected() {
-    let (mut h, [narrow, wide]) = narrow_and_wide();
+    let (mut h, [narrow, wide], _control) = narrow_and_wide();
     h.state_mut().run("edit.select", json!({"clips": [wide.0]})).unwrap();
     let (tl, lane) = timeline_lane(h.state());
     let x = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).start + 9_400);
@@ -199,6 +207,77 @@ fn the_narrow_clip_context_menu_adjusts_its_clip_even_with_a_wide_neighbor_selec
     assert_eq!((clip(&h, narrow).start, clip(&h, narrow).length), (48_000, 18_800));
 }
 
+fn set_gain_through_control(h: &mut Harness<'_, SoundApp>, tx: &Sender<ControlRequest>, id: ClipId, db: f64) {
+    let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "clip.gain", "params": {"clips": [id.0], "db": db}}));
+    tx.send(request).unwrap();
+    h.run_steps(3);
+    let response = reply.try_recv().unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+}
+
+#[test]
+fn the_clip_gain_dialog_follows_live_gain_until_edited_and_can_restore_its_opening_value() {
+    let (mut h, [narrow, wide], control) = narrow_and_wide();
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    open_with_search(&mut h);
+    let opening_db = gain_value(&h);
+
+    set_gain_through_control(&mut h, &control, narrow, -6.0);
+    assert_eq!(gain_value(&h), -6.0);
+    assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-3.0);
+    h.run_steps(2);
+    assert!(!h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-6.0);
+    h.run_steps(2);
+    let history = h.state().engine.undo_history();
+    let apply = h.get_by_role_and_label(Role::Button, "Apply");
+    assert!(apply.accesskit_node().is_disabled(), "a pending value equal to the live gain is a no-op");
+    apply.click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.undo_history(), history);
+    assert_eq!(h.state().dialogs.open_name(), Some("clip_gain"));
+
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(opening_db);
+    h.run_steps(2);
+    let apply = h.get_by_role_and_label(Role::Button, "Apply");
+    assert!(!apply.accesskit_node().is_disabled());
+    assert_eq!(clip(&h, narrow).gain_db, -6.0, "the explicit reset stays pending until Apply");
+    apply.click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, opening_db as f32);
+    assert_eq!(clip(&h, wide).gain_db, 0.0);
+    assert_eq!(h.state().engine.undo_history().len(), history.len() + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(clip(&h, narrow).gain_db, -6.0);
+    assert_eq!(h.state().engine.undo_history(), history);
+}
+
+#[test]
+fn cancelling_an_untouched_clip_gain_dialog_preserves_an_external_edit() {
+    let (mut h, [narrow, wide], control) = narrow_and_wide();
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    open_with_search(&mut h);
+
+    set_gain_through_control(&mut h, &control, narrow, -12.0);
+    let history = h.state().engine.undo_history();
+    assert_eq!(gain_value(&h), -12.0);
+    let apply = h.get_by_role_and_label(Role::Button, "Apply");
+    assert!(apply.accesskit_node().is_disabled(), "an untouched dialog cannot overwrite live gain");
+    apply.click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("clip_gain"));
+    key(&mut h, Key::Escape);
+
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, -12.0);
+    assert_eq!(clip(&h, wide).gain_db, 0.0);
+    assert_eq!(h.state().engine.undo_history(), history);
+}
+
 fn drag(h: &mut Harness<'_, SoundApp>, at: Pos2, to: Pos2) {
     h.hover_at(at);
     h.step();
@@ -212,7 +291,7 @@ fn drag(h: &mut Harness<'_, SoundApp>, at: Pos2, to: Pos2) {
 
 #[test]
 fn narrow_clip_trim_fade_and_grab_keep_their_timeline_hit_targets() {
-    let (mut h, [narrow, wide]) = narrow_and_wide();
+    let (mut h, [narrow, wide], _control) = narrow_and_wide();
     let (tl, lane) = timeline_lane(h.state());
     let start = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).start);
     let end = edit_window::x_of(h.state().engine.session(), tl, clip(&h, narrow).end());
