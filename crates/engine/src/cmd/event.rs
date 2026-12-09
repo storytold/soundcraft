@@ -299,7 +299,8 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
 ///   to hold them.
 ///
 /// A clip never grows over the next clip on its track. `past_end` counts the notes this moves from
-/// before the clip's end to at or after it, where they don't play.
+/// before the clip's end to at or after it, where they don't play. Clips that don't change are left
+/// alone, so a run that changes nothing leaves no undo step.
 fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Result<Value> {
     if p.get("indices").is_some() {
         let id = clip_id(p, cmd)?;
@@ -309,8 +310,7 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
             let anchor = notes.iter().map(|n| n.start).min().unwrap_or(0);
             starts.replace(scale_notes(notes, anchor, num, den));
         })?;
-        let s = e.session_mut();
-        let latest = match s.find_clip(id).map(|(_, c)| &c.content) {
+        let latest = match e.session().find_clip(id).map(|(_, c)| &c.content) {
             Some(ClipContent::Midi { sequence }) => {
                 let at = r["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64);
                 at.filter_map(|i| sequence.notes.get(i as usize)).map(soundcraft_midi::Note::end).max()
@@ -319,9 +319,9 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
         };
         // `fit_clip` compares in samples, so the end moves only for a note-off past it.
         if let Some(end) = latest {
-            fit_clip(s, id, end, false);
+            fit_clip(e, id, end, false);
         }
-        r["past_end"] = json!(silenced(s, id, ended, &starts.into_inner()));
+        r["past_end"] = json!(silenced(e.session(), id, ended, &starts.into_inner()));
         return Ok(r);
     }
     let ids: Vec<ClipId> = clip_ids_param(e, p)
@@ -331,23 +331,21 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
     if ids.is_empty() {
         return Ok(json!({"notes": 0, "past_end": 0}));
     }
-    let s = e.session_mut();
     let (mut notes, mut past) = (0, 0);
     for id in ids {
-        let (was, ended) = (clip_ticks(s, id), clip_end(s, id));
-        let mut starts = Vec::new();
-        if let Some(c) = s.find_clip_mut(id)
-            && let ClipContent::Midi { sequence } = &mut c.content
-        {
+        let (was, ended) = (clip_ticks(e.session(), id), clip_end(e.session(), id));
+        let starts = super::midi::edit_seq(e, id, |sequence| {
             let tick = |t: i64| soundcraft_midi::ops::scale_tick(t, 0, num, den).clamp(-MAX_POSITION, MAX_POSITION);
-            starts = scale_notes(&mut sequence.notes, 0, num, den);
+            let starts = scale_notes(&mut sequence.notes, 0, num, den);
             sequence.ctrls.iter_mut().for_each(|c| c.tick = tick(c.tick));
             sequence.sysex.iter_mut().for_each(|x| x.tick = tick(x.tick));
             sequence.sort();
             notes += sequence.notes.len();
-        }
-        fit_clip(s, id, soundcraft_midi::ops::scale_tick(was, 0, num, den), true);
-        past += silenced(s, id, ended, &starts);
+            starts
+        })
+        .unwrap_or_default();
+        fit_clip(e, id, soundcraft_midi::ops::scale_tick(was, 0, num, den), true);
+        past += silenced(e.session(), id, ended, &starts);
     }
     Ok(json!({"notes": notes, "past_end": past}))
 }
@@ -393,7 +391,9 @@ fn silenced(s: &Session, id: ClipId, ended: Samples, starts: &[(i64, i64)]) -> u
 
 /// Moves the clip's end to `ticks` after its start. It moves earlier only if `shrink`, and later
 /// only up to the next clip on its track: a clip that already reaches past that keeps its end.
-fn fit_clip(s: &mut Session, id: ClipId, ticks: i64, shrink: bool) {
+/// The session is taken for writing only if the end moves.
+fn fit_clip(e: &mut Engine, id: ClipId, ticks: i64, shrink: bool) {
+    let s = e.session();
     let Some((t, c)) = s.find_clip(id) else { return };
     let (start, old_end) = (c.start, c.end());
     let base = s.tempo.samples_to_ticks(start, s.sample_rate);
@@ -405,7 +405,7 @@ fn fit_clip(s: &mut Session, id: ClipId, ticks: i64, shrink: bool) {
         return;
     }
     if end != old_end
-        && let Some(c) = s.find_clip_mut(id)
+        && let Some(c) = e.session_mut().find_clip_mut(id)
     {
         c.trim_end_to(end);
     }
@@ -1006,5 +1006,30 @@ mod tests {
         let (mut e, id) = delayed(&[(60, 3000, 120)], 480);
         let r = e.execute("event.halve_length", &json!({"clips": [id.0]})).unwrap();
         assert_eq!(r["past_end"], 1, "the delay plays the note past the halved clip's end: {r}");
+    }
+
+    #[test]
+    fn double_or_halve_length_that_changes_nothing_leaves_no_undo_step_and_keeps_redo() {
+        // A one-tick note on the clip's start, then an empty clip with another right after it.
+        let (mut e, id) = one_bar_clip(&[(60, 0, 1)]);
+        let track = e.session().tracks[0].id;
+        let end = clip(&e, id).end();
+        let empty = e.execute("midi.new_clip", &json!({"track": track.0, "start": end})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": empty["end"]})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": id.0, "pitch": 64, "start_ticks": 480})).unwrap();
+        assert!(e.undo(), "Redo now holds the second note");
+        let history = e.undo_history();
+        // Halving the one-tick note from its own start, scaling no notes, and doubling the empty
+        // clip that has no room to grow change nothing.
+        for (cmd, p) in [
+            ("event.halve_length", json!({"clip": id.0, "indices": [0]})),
+            ("event.double_length", json!({"clip": id.0, "indices": []})),
+            ("event.halve_length", json!({"clip": id.0, "indices": []})),
+            ("event.double_length", json!({"clips": [empty["clip"]]})),
+        ] {
+            e.execute(cmd, &p).unwrap();
+            assert_eq!(e.undo_history(), history, "{cmd} {p} added an undo step");
+            assert!(e.can_redo(), "{cmd} {p} dropped Redo");
+        }
     }
 }
