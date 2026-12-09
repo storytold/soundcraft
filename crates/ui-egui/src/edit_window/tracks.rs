@@ -253,6 +253,8 @@ fn describe_folder_preview(
             } else {
                 let summary = if members.iter().all(|member| member.ranges.is_empty()) {
                     crate::localization::text("Collapsed folder. No clips on the active playlists.")
+                } else if members.iter().any(|member| !visible_folder_spans(&member.ranges, view).is_empty()) {
+                    crate::localization::text("Collapsed folder. Clips in view are on hidden preview rows.")
                 } else {
                     crate::localization::text("Collapsed folder. No clips in view.")
                 };

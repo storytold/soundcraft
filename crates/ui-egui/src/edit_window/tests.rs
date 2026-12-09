@@ -2112,6 +2112,17 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     let point = blocks(&h, parent)[1].1.center();
     click(&mut h, point);
     assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
+
+    // The narrow view intersects only the fourth member, whose row does not fit.
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    let original_zoom = (zoom.scroll, zoom.samples_per_px);
+    (zoom.scroll, zoom.samples_per_px) = (60_000, 8.0);
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(&h, "Parent", "Collapsed folder. Clips in view are on hidden preview rows. Direct: None\nNested audio: None\nOther direct: None");
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    (zoom.scroll, zoom.samples_per_px) = original_zoom;
+
     toggle(&mut h, parent);
     assert!(blocks(&h, parent).is_empty());
     assert_blocks(&h, nested, &nested_preview);
