@@ -235,4 +235,20 @@ fn a_long_comment_scrolls_inside_its_box() {
     h.run_steps(3);
     let saved = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.comments.clone()).unwrap();
     assert_eq!(saved, format!("{text}last"), "the long comment stays editable at its end");
+
+    // With the cursor at the end, the box scrolls so the last line shows whole, inside the box.
+    h.run_steps(4);
+    let Footer { plate, band, .. } = footer(&h, "Keys");
+    let last = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == saved => t.galley.rows.last().map(|row| (row.rect().translate(t.pos.to_vec2()), s.clip_rect)),
+            _ => None,
+        })
+        .expect("the edited comment is painted");
+    let (row, clip) = last;
+    assert!(clip.contains_rect(row), "the last line {row:?} is cut off by {clip:?}");
+    assert!(row.min.y >= plate.max.y && row.max.y <= band.min.y, "the last line {row:?} shows outside {plate:?}..{band:?}");
 }

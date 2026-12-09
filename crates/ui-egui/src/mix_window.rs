@@ -531,6 +531,8 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         let field = egui::ScrollArea::vertical()
             .id_salt(("mix-comments", id.0))
             .max_height(sec.height())
+            // The scroll area's default least height (64 pt) is taller than the box, and would hide its last line.
+            .min_scrolled_height(sec.height())
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 crate::widgets::named_text_field(
