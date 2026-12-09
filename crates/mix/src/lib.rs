@@ -360,11 +360,6 @@ impl MixEngine {
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
             }
-            // The buffer clip effects render into, made with the strip's so a clip's first block
-            // does not make it.
-            if t.kind == TrackKind::Audio && (strip.clipbuf.len() != ch || strip.clipbuf.first().map_or(0, Vec::len) < mb) {
-                strip.clipbuf = vec![vec![0.0; mb]; ch];
-            }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);
@@ -450,9 +445,10 @@ impl MixEngine {
         }
     }
 
-    /// Whether the engine holds clip effects for `clip` of `track`.
-    pub fn has_clip_effects(&self, track: TrackId, clip: u64) -> bool {
-        self.strips.get(&track).is_some_and(|st| st.clip_fx.contains_key(&clip))
+    /// The sample rate the engine's clip effects for `clip` of `track` were made for, if it holds
+    /// any.
+    pub fn clip_effects_rate(&self, track: TrackId, clip: u64) -> Option<f32> {
+        self.strips.get(&track).and_then(|st| st.clip_fx.get(&clip)).map(|fx| fx.sr)
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.

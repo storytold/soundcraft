@@ -548,7 +548,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
-        TrackKind::Audio if t.mixer.record_arm && !live.input.is_empty() && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
+        // Inside the punch an armed track plays its input, or nothing (no input, or no device to
+        // give it): never the take it replaces.
+        TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 monitor_input_span(t, strip, live, from, to);

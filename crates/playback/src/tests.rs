@@ -852,16 +852,16 @@ fn clip_effects_arrive_with_their_session_and_go_back_with_it() {
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * 1024];
     st.fill(&mut out, 2);
-    assert!(!st.mix.has_clip_effects(t, id.0));
+    assert!(!st.mix.clip_effects_rate(t, id.0).is_some());
     let comp = format!("clip_fx.{}.comp.lookahead", id.0);
     s.edit.values.insert(comp.clone(), 5.0);
     send(&mut side, &s);
     st.fill(&mut out, 2);
-    assert!(st.mix.has_clip_effects(t, id.0), "in place long before the clip plays");
+    assert!(st.mix.clip_effects_rate(t, id.0).is_some(), "in place long before the clip plays");
     s.edit.values.clear();
     send(&mut side, &s);
     st.fill(&mut out, 2);
-    assert!(!st.mix.has_clip_effects(t, id.0));
+    assert!(!st.mix.clip_effects_rate(t, id.0).is_some());
     assert_eq!(back(&side), 1, "the compressor goes back to the UI thread");
     // A deleted track's effects go back too.
     s.edit.values.insert(comp, 5.0);
@@ -881,7 +881,7 @@ fn clip_effects_arrive_with_their_session_and_go_back_with_it() {
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
     send(&mut side, &s);
     st.fill(&mut out, 2);
-    assert!(st.mix.has_clip_effects(t, id.0), "the new engine has the compressor before the clip plays");
+    assert_eq!(st.mix.clip_effects_rate(t, id.0), Some(44_100.0), "the new engine has the compressor, made for its rate, before the clip plays");
     assert_eq!(back(&side), 1, "the old engine's compressor goes back to the UI thread");
     assert_eq!(grx.try_iter().flatten().count(), 0, "and not through the plugin garbage");
 }

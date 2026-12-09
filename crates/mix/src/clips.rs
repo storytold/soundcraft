@@ -7,7 +7,7 @@ pub(crate) struct ClipFx {
     eq: Option<Box<dyn Plugin>>,
     comp: Option<Box<dyn Plugin>>,
     gain_db: f32,
-    sr: f32,
+    pub(crate) sr: f32,
     ch: usize,
 }
 
@@ -229,6 +229,10 @@ pub(crate) struct TrackClipEffects {
     pub(crate) map: HashMap<u64, ClipFx>,
     /// The clips that keep effects, sorted.
     keep: Vec<u64>,
+    /// The buffer the track's clips render into before their effects, for a strip that lacks
+    /// one the right size; built here so the callback does not. Once adopted: whichever buffer
+    /// the strip did not keep.
+    clipbuf: Vec<Vec<f32>>,
     /// Put in place.
     done: bool,
 }
@@ -259,8 +263,8 @@ impl ClipEffectsShadow {
     /// nothing new gives nothing. A new sample rate means a new engine: everything is built again.
     ///
     /// A new rate also makes room for the replaced engine's clip effects
-    /// ([`crate::MixEngine::give_clip_effects`]).
-    pub fn prepare(&mut self, s: &Session) -> ClipEffects {
+    /// ([`crate::MixEngine::give_clip_effects`]). `max_block` is the engine's.
+    pub fn prepare(&mut self, s: &Session, max_block: usize) -> ClipEffects {
         let sr = s.sample_rate.as_f64() as f32;
         // Each clip the engine has gives up at most its two modules.
         let mut room = 0;
@@ -293,6 +297,7 @@ impl ClipEffectsShadow {
             e.2 += 1;
         }
         let mut out = ClipEffects::default();
+        let mb = max_block.clamp(16, 16_384);
         for (track, (mut keep, changed, had)) in per_track {
             if !changed {
                 continue;
@@ -312,7 +317,9 @@ impl ClipEffectsShadow {
                 }
             }
             room += 2 * (had + map.len());
-            out.tracks.push(TrackClipEffects { track, map, keep, done: false });
+            let ch = keep.first().and_then(|&c| want.get(&(track, c))).map_or(0, |w| w.2);
+            let clipbuf = vec![vec![0.0; mb]; ch];
+            out.tracks.push(TrackClipEffects { track, map, keep, clipbuf, done: false });
         }
         out.spent = Vec::with_capacity(room);
         self.have = want;
@@ -339,6 +346,10 @@ pub(crate) fn adopt(strips: &mut HashMap<TrackId, Strip>, fx: &mut ClipEffects, 
             }
             continue;
         };
+        let fits = |b: &[Vec<f32>]| b.len() == tf.clipbuf.len() && b.first().map_or(0, Vec::len) >= tf.clipbuf.first().map_or(0, Vec::len);
+        if !tf.clipbuf.is_empty() && !fits(&strip.clipbuf) {
+            std::mem::swap(&mut strip.clipbuf, &mut tf.clipbuf);
+        }
         // The strip takes the new map; the old one comes back here, its effects moved across.
         std::mem::swap(&mut strip.clip_fx, &mut tf.map);
         for (clip, mut old) in tf.map.drain() {

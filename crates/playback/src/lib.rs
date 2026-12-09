@@ -654,7 +654,7 @@ impl Player {
 /// went.
 fn session_cmds(side: &mut Side, s: Arc<Session>) -> Vec<Cmd> {
     let instances = side.prepare(&s);
-    let fx = side.clip_fx.prepare(&s);
+    let fx = side.clip_fx.prepare(&s, BLOCK);
     let gone = side.gone_tracks(&s);
     let mut cmds = vec![Cmd::Session(s, instances, fx)];
     if !gone.is_empty() {

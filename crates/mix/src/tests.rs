@@ -1305,6 +1305,47 @@ fn a_punch_on_a_track_with_no_input_is_silent() {
     }
 }
 
+/// With no input buffer at all (no input device), an armed track is still silent inside the punch:
+/// the take it replaces is never heard there.
+#[test]
+fn a_punch_with_no_input_device_is_silent() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.recording = true;
+    let punch = Range::new(700, 1300);
+    eng.punch = Some(punch);
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..4i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+        for (i, x) in out[0].iter().enumerate() {
+            let at = b * 512 + i as i64;
+            if punch.contains(at) {
+                assert!(x.abs() < 1e-6, "sample {at} in the punch: {x}");
+            } else {
+                assert!(x.abs() > 0.1, "sample {at} outside the punch plays the clip: {x}");
+            }
+        }
+    }
+}
+
+/// A track without clip effects gets no clip-effect buffer when its strip is made (that happens
+/// on the audio thread); one with effects gets the buffer built with them.
+#[test]
+fn only_a_track_with_clip_effects_has_an_effect_buffer() {
+    let (s, t, _) = session_with_clip_effects();
+    let mut plain = s.clone();
+    plain.edit.values.clear();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.ensure_synced(&plain);
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&plain, 2048, 512, &mut out);
+    assert_eq!(eng.strips.get(&t).map(|st| st.clipbuf.capacity()), Some(0));
+    eng.adopt_clip_effects(&s, &mut ClipEffectsShadow::default().prepare(&s, 512));
+    assert!(eng.strips.get(&t).is_some_and(|st| st.clipbuf.first().is_some_and(|c| c.len() >= 512)));
+}
+
 /// Clip effects built off the audio thread are put in place with their session, so the block
 /// that first plays the clip (inside a punch, where it is not heard, or not) makes nothing, and
 /// taking them fits in the room built with them. A session with nothing new builds nothing. A
@@ -1315,7 +1356,7 @@ fn clip_effects_built_elsewhere_are_taken_and_given_back() {
     let (mut s, t, cid) = session_with_clip_effects();
     let mut shadow = ClipEffectsShadow::default();
     let mut eng = MixEngine::new(48_000.0, 512);
-    let mut fx = shadow.prepare(&s);
+    let mut fx = shadow.prepare(&s, 512);
     let (room, built) = (fx.spent.capacity(), fx.tracks.first().map(|t| t.map.capacity()));
     eng.adopt_clip_effects(&s, &mut fx);
     let strip = |eng: &MixEngine| {
@@ -1328,14 +1369,15 @@ fn clip_effects_built_elsewhere_are_taken_and_given_back() {
     assert_eq!(fx.spent.capacity(), room);
     let buf = |eng: &MixEngine| eng.strips.get(&t).map(|st| st.clipbuf_ptrs()).unwrap_or_default();
     let before = buf(&eng);
+    assert!(!before.is_empty(), "the buffer came with the effects");
     let mut out = vec![vec![0.0; 512]; 2];
     eng.render(&s, 2048, 512, &mut out);
     assert!(out[0].iter().any(|x| x.abs() > 0.05), "the clip plays");
     assert_eq!(buf(&eng), before, "into the buffer made with the strip");
-    assert!(shadow.prepare(&s).is_empty(), "the same session again builds nothing");
+    assert!(shadow.prepare(&s, 512).is_empty(), "the same session again builds nothing");
     // An EQ added later joins the compressor the clip has, which carries on as it was.
     s.edit.values.insert(format!("clip_fx.{}.eq.gain1", cid.0), 3.0);
-    let mut fx = shadow.prepare(&s);
+    let mut fx = shadow.prepare(&s, 512);
     let room = fx.spent.capacity();
     eng.adopt_clip_effects(&s, &mut fx);
     let after = strip(&eng).and_then(|x| x.0);
@@ -1345,10 +1387,10 @@ fn clip_effects_built_elsewhere_are_taken_and_given_back() {
     assert_eq!(fx.spent.capacity(), room);
     // The clip goes: both its modules go back.
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
-    let mut fx = shadow.prepare(&s);
+    let mut fx = shadow.prepare(&s, 512);
     let room = fx.spent.capacity();
     eng.adopt_clip_effects(&s, &mut fx);
-    assert!(!eng.has_clip_effects(t, cid.0));
+    assert!(!eng.clip_effects_rate(t, cid.0).is_some());
     assert_eq!(fx.spent_modules(), 2, "the EQ and the compressor go back, not dropped here");
     assert_eq!(fx.spent.capacity(), room);
     assert!(eng.take_retired().is_empty());
@@ -1363,25 +1405,25 @@ fn clip_effects_of_a_deleted_track_or_a_replaced_engine_go_back() {
     s.edit.values.insert(format!("clip_fx.{}.eq.gain1", s.track(t).unwrap().clips()[0].id.0), 3.0);
     let mut shadow = ClipEffectsShadow::default();
     let mut eng = MixEngine::new(48_000.0, 512);
-    eng.adopt_clip_effects(&s, &mut shadow.prepare(&s));
+    eng.adopt_clip_effects(&s, &mut shadow.prepare(&s, 512));
     let mut other = MixEngine::new(48_000.0, 512);
-    other.adopt_clip_effects(&s, &mut ClipEffectsShadow::default().prepare(&s));
+    other.adopt_clip_effects(&s, &mut ClipEffectsShadow::default().prepare(&s, 512));
     assert_eq!(other.drain_plugins().len(), 2, "the EQ and the compressor leave with the engine");
     let mut other_shadow = ClipEffectsShadow::default();
     let mut replaced = MixEngine::new(48_000.0, 512);
-    replaced.adopt_clip_effects(&s, &mut other_shadow.prepare(&s));
+    replaced.adopt_clip_effects(&s, &mut other_shadow.prepare(&s, 512));
     // The new rate comes with an edit that removes the effects: only the room made for the
     // replaced engine's can hold them.
     let mut s44 = s.clone();
     s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
     s44.edit.values.clear();
-    let mut fx = other_shadow.prepare(&s44);
+    let mut fx = other_shadow.prepare(&s44, 512);
     let room = fx.spent.capacity();
     replaced.give_clip_effects(&mut fx);
     assert_eq!(fx.spent_modules(), 2, "the replaced engine's EQ and compressor go back");
     assert_eq!(fx.spent.capacity(), room, "into the room built for them");
     s.tracks.retain(|x| x.id != t);
-    let mut fx = shadow.prepare(&s);
+    let mut fx = shadow.prepare(&s, 512);
     eng.adopt_clip_effects(&s, &mut fx);
     assert_eq!(fx.spent_modules(), 2, "given back with the session that deleted the track");
     eng.ensure_synced(&s);
