@@ -135,7 +135,9 @@ pub(crate) fn show(app: &SoundApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Live, NodeId, Role};
     use egui::{Event, Key, Modifiers};
+    use egui_kittest::kittest::{AccessKitNode, State};
     use serde_json::json;
     use soundcraft_engine::{Engine, file_access, io};
     use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Tool, TrackKind};
@@ -227,13 +229,37 @@ mod tests {
         app.engine.journal.iter().filter(|(id, _)| id == COMMAND).map(|(_, params)| params)
     }
 
-    fn polite_status_id(output: &egui::FullOutput, message: &str) -> egui::accesskit::NodeId {
-        let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
-        let mut matching = nodes.iter().filter(|(_, node)| node.label() == Some(message) && node.live() == Some(egui::accesskit::Live::Polite));
-        let (id, node) = matching.next().expect("one polite status announcement");
-        assert_eq!(node.role(), egui::accesskit::Role::Label);
+    fn accessible_nodes(tree: &State) -> Vec<AccessKitNode<'_>> {
+        let mut nodes = vec![tree.root()];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).copied() {
+            nodes.extend(node.children());
+            next += 1;
+        }
+        nodes
+    }
+
+    fn polite_status_id(tree: &State, message: &str) -> NodeId {
+        let mut matching = accessible_nodes(tree).into_iter().filter(|node| {
+            let data = node.data();
+            node.live() == Live::Polite && (data.label() == Some(message) || data.value() == Some(message))
+        });
+        let node = matching.next().expect("one polite status announcement");
+        assert_eq!(node.role(), Role::Label);
+        assert_eq!(node.data().live(), Some(Live::Polite));
         assert!(matching.next().is_none(), "the export status has a duplicate live region");
-        *id
+        node.locate().0
+    }
+
+    fn progress_label_id(tree: &State) -> NodeId {
+        // egui's stock Label exposes its text as the value; the custom live status uses a label.
+        let mut matching = accessible_nodes(tree).into_iter().filter(|node| node.role() == Role::Label && node.data().value() == Some(LABEL));
+        let node = matching.next().expect("one reachable export progress label");
+        assert!(!node.is_hidden());
+        assert!(node.data().live().is_none());
+        assert_eq!(node.live(), Live::Off);
+        assert!(matching.next().is_none(), "duplicate export progress labels");
+        node.locate().0
     }
 
     #[test]
@@ -256,18 +282,21 @@ mod tests {
         assert!(app.clip_export.running.is_some());
         assert!(!gui.exists(), "the export wrote before the gate was released");
         assert_eq!(export_journal(&app).count(), 1);
-        let live_id = polite_status_id(&start, LABEL);
+        let mut tree = State::new(start.platform_output.accesskit_update.unwrap());
+        let live_id = polite_status_id(&tree, LABEL);
         // The overlay has an initial sizing pass after the confirmation.
         frame(&ctx, &mut app, None);
         let progress = frame_with_close(&ctx, &mut app, None, false);
-        assert_eq!(polite_status_id(&progress, LABEL), live_id);
-        let nodes = &progress.platform_output.accesskit_update.as_ref().unwrap().nodes;
-        assert!(nodes.iter().any(|(id, node)| {
-            *id != live_id && node.role() == egui::accesskit::Role::Label && node.label() == Some(LABEL) && node.live().is_none()
-        }));
+        tree.update(progress.platform_output.accesskit_update.unwrap());
+        assert_eq!(polite_status_id(&tree, LABEL), live_id);
+        let progress_id = progress_label_id(&tree);
+        assert_ne!(progress_id, live_id);
 
         // A real tool shortcut and document changes land before the worker is released.
-        frame(&ctx, &mut app, None);
+        let held = frame_with_close(&ctx, &mut app, None, false);
+        tree.update(held.platform_output.accesskit_update.unwrap());
+        assert_eq!(progress_label_id(&tree), progress_id);
+        assert_eq!(polite_status_id(&tree, LABEL), live_id);
         frame(&ctx, &mut app, Some(Key::F8));
         assert_eq!(app.engine.session().edit.tool, Tool::Grabber);
         let doc = app.engine.session_mut();
@@ -284,9 +313,13 @@ mod tests {
         release.send(()).unwrap();
         let completed = settle(&ctx, &mut app);
         assert!(app.ui.status.starts_with("Exported 1"), "{}", app.ui.status);
-        assert_eq!(polite_status_id(&completed, &app.ui.status), live_id);
-        let nodes = &completed.platform_output.accesskit_update.as_ref().unwrap().nodes;
-        assert!(nodes.iter().all(|(_, node)| node.label() != Some(LABEL)));
+        tree.update(completed.platform_output.accesskit_update.unwrap());
+        assert_eq!(polite_status_id(&tree, &app.ui.status), live_id);
+        assert!(
+            accessible_nodes(&tree)
+                .iter()
+                .all(|node| node.locate().0 != progress_id && node.data().label() != Some(LABEL) && node.data().value() != Some(LABEL))
+        );
         assert_eq!(std::fs::read_dir(&gui).unwrap().count(), 1);
         assert_eq!(std::fs::read(gui.join("Selected.wav")).unwrap(), synchronous_wav);
         assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params, &json!({"dir": gui})]);
