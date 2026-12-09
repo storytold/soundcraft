@@ -14,7 +14,7 @@ const COMMAND: &str = io::ClipExport::COMMAND;
 pub(crate) struct ClipExportState {
     running: Option<Receiver<soundcraft_engine::Result<io::FinishedClipExport>>>,
     close_after_export: bool,
-    quit_approval: Option<Arc<Session>>,
+    quit_approval: Option<(u64, Arc<Session>)>,
     #[cfg(test)]
     worker_gate: Option<Receiver<()>>,
 }
@@ -33,15 +33,20 @@ impl ClipExportState {
         true
     }
 
-    /// Bind the approval when Quit is accepted, before any native close callback can arrive.
-    pub(crate) fn defer_approved_quit(&mut self, engine: &Engine) -> bool {
-        self.quit_approval = Some(engine.session_arc());
-        self.defer_close()
+    /// Bind the approval to the open document when Quit is accepted.
+    pub(crate) fn defer_approved_quit(&mut self, engine: &Engine, doc_epoch: u64) -> bool {
+        let deferred = self.defer_close();
+        // A fresh Quit can refresh approval if the export finished but its close is still pending.
+        self.quit_approval = self.close_after_export.then(|| (doc_epoch, engine.session_arc()));
+        deferred
     }
 
-    pub(crate) fn take_deferred_approval(&mut self, engine: &Engine) -> Option<bool> {
+    pub(crate) fn take_deferred_approval(&mut self, engine: &Engine, doc_epoch: u64) -> Option<bool> {
         let approved = self.quit_approval.take();
-        std::mem::take(&mut self.close_after_export).then(|| approved.is_some_and(|snapshot| engine.matches_document(&snapshot)))
+        std::mem::take(&mut self.close_after_export).then(|| {
+            // The normal close path must finish any take before checking for unsaved changes.
+            !engine.transport.recording && approved.is_some_and(|(epoch, snapshot)| epoch == doc_epoch && engine.matches_document(&snapshot))
+        })
     }
 }
 
@@ -375,5 +380,98 @@ mod tests {
         assert!(app.quit_requested);
         assert!(app.dialogs.open.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deferred_quit_prompts_for_an_edited_replacement_with_identical_contents() {
+        let (ctx, mut app, selected, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-replaced");
+        let dir = root.join("export");
+        let replacement = app.engine.session().clone();
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
+        app.run(&then.0, then.1).unwrap();
+        let approved = app.engine.session_arc();
+        let approved_epoch = app.doc_epoch;
+
+        app.engine.replace_session(replacement);
+        app.document_replaced();
+        assert!(!app.engine.is_dirty());
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
+        assert!(app.engine.is_dirty());
+        assert_ne!(app.doc_epoch, approved_epoch);
+        assert!(app.engine.matches_document(&approved), "contents alone would accept the old approval");
+
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, true);
+        let out = frame_with_close(&ctx, &mut app, None, true);
+        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deferred_quit_finishes_a_new_take_before_checking_for_unsaved_changes() {
+        let (ctx, mut app, selected, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-recording");
+        let dir = root.join("export");
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        let approved = app.engine.session_arc();
+
+        // Supply a synthetic take like the recorder would, without opening a device.
+        let take = root.join("synthetic-take.wav");
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480]] };
+        std::fs::write(&take, craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let (track, _) = app.engine.session().find_clip(selected).unwrap();
+        let start = 4_800;
+        app.record_start = start;
+        app.take_plan =
+            Some(io::Recording { start, pass: None, punch: None, rate: 48_000, takes: vec![io::Take { track, path: take, channels: 1 }] });
+        app.engine.transport.position = start + 480;
+        app.engine.transport.recording = true;
+        assert!(!app.engine.is_dirty());
+
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, true);
+        assert!(app.engine.transport.recording);
+        assert!(app.engine.matches_document(&approved));
+        let out = frame_with_close(&ctx, &mut app, None, true);
+        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+        assert!(!app.engine.transport.recording);
+        assert!(app.engine.is_dirty());
+        assert!(app.engine.session().track(track).unwrap().clips().iter().any(|clip| clip.start == start && clip.length == 480));
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_quit_approval_supersedes_a_deferred_close_after_export() {
+        let (_, mut app, selected, _) = test_app();
+        let (_worker, pending) = mpsc::channel();
+        app.clip_export.running = Some(pending);
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        assert!(!app.quit_requested);
+        app.clip_export.running = None;
+
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Edited after Quit"})).unwrap();
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
+        app.run(&then.0, then.1).unwrap();
+        assert!(app.quit_requested);
+        assert_eq!(app.clip_export.take_deferred_approval(&app.engine, app.doc_epoch), Some(true));
     }
 }

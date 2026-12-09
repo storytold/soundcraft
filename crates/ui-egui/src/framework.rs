@@ -91,7 +91,7 @@ impl SoundApp {
     pub(crate) fn request_quit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine);
+            self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine, self.doc_epoch);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -128,7 +128,7 @@ impl SoundApp {
                     self.quit_requested = false;
                     return CloseDecision::Hold;
                 }
-                if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine) {
+                if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine, self.doc_epoch) {
                     self.quit_requested = approved;
                 }
             }
