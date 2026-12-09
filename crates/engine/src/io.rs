@@ -29,6 +29,7 @@ pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
@@ -671,11 +672,7 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let reads = soundcraft_mix::read_failures(s);
-        let audio = soundcraft_mix::render_clips(s, t, c.range());
-        if soundcraft_mix::read_failures(s) > reads {
-            return Err(EngineError::Io(format!("{}: a streamed source could not be read", c.name)));
-        }
+        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);

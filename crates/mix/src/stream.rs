@@ -447,6 +447,14 @@ pub fn read_failures_in(s: &soundcraft_model::Session, range: Option<soundcraft_
     sources_in(s, range).into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
 }
 
+/// Errors on the sources read by a single track's offline render.
+pub fn track_read_failures(s: &soundcraft_model::Session, track: soundcraft_model::TrackId, range: soundcraft_time::Range) -> u64 {
+    let Some(track) = s.track(track) else { return 0 };
+    let sources: std::collections::BTreeSet<_> =
+        track.clips().iter().filter(|clip| !clip.muted && clip.range().overlaps(&range)).filter_map(soundcraft_model::Clip::source).collect();
+    sources.into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
+}
+
 /// The read failures of each streamed source in `s` so far, for [`read_failures_since`].
 pub fn read_failures_by_source(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
     sources_in(s, None).into_iter().filter_map(|id| Some((id, streamed(s.pool.get(id)?)?.read_failures()))).collect()

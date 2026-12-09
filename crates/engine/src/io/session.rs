@@ -468,6 +468,31 @@ mod save_tests {
         assert!(bounce.step(|| true).is_err(), "a retry finished the bounce");
         assert!(!out.exists(), "a truncated file was written");
     }
+
+    #[test]
+    fn offline_edits_leave_the_session_intact_on_a_stream_read_failure() {
+        let dir = Scratch::new("stream-offline-edits");
+        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = reopen(&path);
+        let track = &e.session().tracks[0];
+        let track_id = track.id.0;
+        let clip_id = track.clips()[0].id.0;
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let before = e.session_arc();
+
+        for (command, params) in [
+            ("clip.gain_render", json!({"clips": [clip_id]})),
+            ("audiosuite.process", json!({"process": "duplicate", "clips": [clip_id]})),
+            ("track.commit", json!({"tracks": [track_id]})),
+        ] {
+            let err = e.execute(command, &params).unwrap_err();
+            assert!(err.to_string().contains("could not be read"), "{command}: {err}");
+            assert_eq!(e.session(), &*before, "{command} changed the session on failure");
+        }
+    }
+
     #[test]
     fn save_as_moves_a_streamed_take_to_the_saved_copy() {
         let dir = Scratch::new("stream-save-as");
