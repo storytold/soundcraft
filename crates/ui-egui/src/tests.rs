@@ -1745,3 +1745,83 @@ fn plugin_window_edits_link_to_the_group_without_echoing_back() {
     app.store_editor_changes(vec![(snare, 1, "gain".into(), -2.0)], Vec::new());
     assert_eq!(gain(&app, kick), -2.0);
 }
+
+/// Kick and Snare with a Gain plugin in insert B, grouped to link its controls, on a test clock.
+fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    (app, kick, snare)
+}
+
+fn linked_gain(app: &SoundApp, t: TrackId) -> f32 {
+    app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]
+}
+
+/// An editor report about insert B's gain on `t`.
+fn gain_report(app: &mut SoundApp, t: TrackId, value: f32) {
+    app.store_editor_changes(vec![(t, 1, "gain".into(), value)], Vec::new());
+}
+
+/// Snare's editor reports the older of two linked values after the newer one was linked: that is
+/// a late echo, and must not undo the newer edit.
+#[test]
+fn a_late_echo_of_an_older_link_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// A plugin that rounds what it is given may echo the rounded value more than once.
+#[test]
+fn repeated_rounded_echoes_change_nothing() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    let revision = app.engine.revision;
+    for _ in 0..3 {
+        gain_report(&mut app, snare, -6.000_01);
+    }
+    assert_eq!(app.engine.revision, revision, "echoes are not edits");
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// After an exact echo and an undo, moving Snare back to the value the link gave it is a real edit.
+#[test]
+fn an_edit_back_to_an_echoed_value_after_undo_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (0.0, 0.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0), "the edit on Snare links to Kick");
+}
+
+/// With nothing pending, a small genuine move is an edit, however close to the held value.
+#[test]
+fn a_small_edit_with_nothing_pending_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, snare, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, kick, -6.000_01);
+    assert_eq!(linked_gain(&app, snare), -6.000_01);
+}
+
+/// A pending echo expires: long after the link, the same value from Snare's editor is an edit.
+#[test]
+fn a_pending_echo_expires() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, snare, -6.000_01);
+    assert_eq!(linked_gain(&app, kick), -6.000_01, "a report long after the link is the user's edit");
+}

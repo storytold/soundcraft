@@ -579,10 +579,8 @@ pub struct SoundApp {
     last_write_at: Samples,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
-    /// Values a linked plugin-control edit gave other group members, by (track, slot, param). When
-    /// a member's editor reports that same value back, it is the echo of the link, not a new edit,
-    /// so it must not link again.
-    linked_echoes: std::collections::HashMap<(TrackId, usize, String), f32>,
+    /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
+    linked_echoes: app::LinkEchoes,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
