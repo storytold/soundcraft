@@ -114,6 +114,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "End" => "Fim",
         "Extract" => "Extrair",
         "File" => "Arquivo",
+        "File path" => "Caminho do arquivo",
+        "Folder path" => "Caminho da pasta",
         "Format" => "Formato",
         "Grab bag" => "Diversos",
         "Grid" => "Grade",
@@ -152,6 +154,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "new" => "novo",
         "New Bus" => "Novo bus",
         "new bus..." => "novo bus...",
+        "new mono bus" => "novo bus mono",
+        "new stereo bus" => "novo bus estéreo",
         "New Configuration…" => "Nova configuração…",
         "New Group…" => "Novo grupo…",
         "New..." => "Novo...",
@@ -218,6 +222,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Renderizações e processos do AudioSuite são concluídos antes de retornar."
         }
         "Reopen the audio devices with these settings" => "Reabrir os dispositivos de áudio com estas configurações",
+        "Report a problem" => "Relatar um problema",
         "Reset" => "Redefinir",
         "Reverse the order" => "Inverter a ordem",
         "Revert" => "Reverter",
@@ -288,6 +293,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Transpose" => "Transpor",
         "Unknown label" => "Rótulo desconhecido",
         "Update check is not supported in the web browser." => "A verificação de atualizações não é compatível com o navegador.",
+        "Updated by ArtCraft Launcher." => "Atualizado pelo ArtCraft Launcher.",
         "Use" => "Usar",
         "User presets need the desktop app." => "As predefinições do usuário exigem o aplicativo para desktop.",
         "Uses the edit selection." => "Usa a seleção de edição.",
@@ -321,6 +327,24 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => {
+            "O dispositivo aceita {}–{} amostras; ele funciona com o buffer padrão."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => {
+            "O dispositivo não aceitou {} amostras; ele funciona com o buffer padrão."
+        }
+        "The device runs only at {} samples." => "O dispositivo funciona apenas com {} amostras.",
+        "The device runs at {} samples, not {}." => "O dispositivo funciona com {} amostras, não {}.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "O dispositivo aceita {}–{} amostras; ele funciona com o buffer padrão, {} amostras."
+        }
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "O dispositivo não aceitou {} amostras; ele funciona com o buffer padrão, {} amostras."
+        }
         "Bus name: {name}" => "Nome do bus: {name}",
         "Model" => "Modelo",
         "Version" => "Versão",
@@ -760,9 +784,20 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Start to Insertion" => "Do início até o ponto de inserção",
         "Step Input..." => "Entrada passo a passo...",
         "Stretch..." => "Alongar...",
+        "Room Tone" => "Som ambiente",
+        "Set Room Tone" => "Definir som ambiente",
+        "Fill Gaps with Room Tone" => "Preencher lacunas com som ambiente",
+        "Clear Room Tone" => "Limpar som ambiente",
         "Strip Silence" => "Remover silêncio",
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
+        "AI Agents" => "Agentes de IA",
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
+        }
+        "Browse… isn't available on this page yet: type the folder's path." => {
+            "Procurar… ainda não está disponível nesta página: digite o caminho da pasta."
+        }
         "System Usage" => "Uso do sistema",
         "TCE Edit to Timeline Selection" => "Edição TCE para seleção da linha do tempo",
         "Tab to Transient" => "Tabulação até o transiente",
@@ -1761,6 +1796,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
+        "French" => "Francês",
+        "Spanish" => "Espanhol",
+        "Simplified Chinese" => "Chinês simplificado",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",
@@ -2046,8 +2084,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} canais",
         "{b}-bit" => "{b} bits",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}s",
@@ -2063,6 +2101,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         " {n} of the files are used by {users}" => " {n} dos arquivos são usados por {users}",
         " The file stays on disk." => " O arquivo permanece no disco.",
         " The files stay on disk." => " Os arquivos permanecem no disco.",
+        "Unloop" => "Desativar loop",
+        "Flatten" => "Consolidar",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "Remover exclui as iterações do loop e mantém o clipe de origem. Consolidar mantém cada iteração do loop como um clipe próprio."
+        }
         _ => return error_translation(source),
     })
 }
@@ -2091,6 +2134,7 @@ error_templates! {
     "internal error in `{c}`: {why}" => "erro interno em `{c}`: {why}",
     "stop recording first" => "pare a gravação primeiro",
     "journal entry cap" => "limite de entradas do diário atingido",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "O arquivo MIDI excede um dos limites: {events} eventos, {tracks} pistas ou {bytes} bytes de dados SysEx",
     "MIDI file: more than {n} meter changes" => "arquivo MIDI: mais de {n} mudanças de compasso",
     "MIDI file: more than {n} tempo changes" => "arquivo MIDI: mais de {n} mudanças de andamento",
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",

@@ -39,6 +39,7 @@ impl SoundApp {
             player,
             recorder: None,
             record_start: 0,
+            record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
             midi_inputs: None,
@@ -82,6 +83,7 @@ impl SoundApp {
             synthetic_batch: None,
             synthetic_pointer_active: false,
             cancel_synthetic_pointer: false,
+            injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
             input_before_scroll: None,
@@ -96,6 +98,9 @@ impl SoundApp {
             sample_reads: Vec::new(),
             synthetic_grace: 0,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input_roots: None,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -112,6 +117,9 @@ impl SoundApp {
             system_fonts: true,
             theme_applied: None,
             docking_context: None,
+            docks: crate::docking::LiveDocks::default(),
+            framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            framework_host: crate::framework::host(),
             sim: None,
             record_hint: None,
             quit_requested: false,
@@ -126,6 +134,7 @@ impl SoundApp {
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
+            last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
@@ -141,6 +150,32 @@ impl SoundApp {
         self
     }
 
+    /// Lets agents into this window while the ArtCraft Launcher's switch names SoundCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the AI Agents page of Preferences.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
+    }
+
+    /// The agents link, for `ui.agent_settings`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn agents_mut(&mut self) -> Option<&mut crate::agents::Agents> {
+        self.agents.as_mut()
+    }
+
+    /// Agent input has all been applied: what runs next is the person's again.
+    pub(crate) fn release_agent_input(&mut self) {
+        if self.agent_input_roots.is_some() && !crate::control::gesture_pending(self) {
+            self.agent_input_roots = None;
+        }
+    }
+
     /// Per-frame logic: control channel, transport, document sync.
     ///
     /// eframe calls this once per layout pass and also on logic-only ticks while hidden. Consumed
@@ -152,6 +187,12 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
+        // (the list is newest first) and have the host save the corrected list.
+        if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
+            self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
+            self.recent_changed = true;
+        }
         // Fonts set now take effect next frame, so draw only from the frame after.
         if !self.fonts_ready {
             if self.fonts_installed {
@@ -183,7 +224,7 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
-        crate::control::expire_gestures(self);
+        crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
@@ -251,8 +292,15 @@ impl SoundApp {
         (elapsed as f32).clamp(0.0, 0.25)
     }
 
-    /// Lay out the whole window.
+    /// Lay out the whole window. While an agent's queued input is applied, the commands it runs
+    /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let roots = self.agent_input_roots.clone();
+        soundcraft_engine::file_access::confine(roots.as_ref(), || self.ui_pass(ui));
+        self.release_agent_input();
+    }
+
+    fn ui_pass(&mut self, ui: &mut egui::Ui) {
         let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
         // egui just processed the scripted key events. A scripted release while the host still
@@ -316,7 +364,7 @@ impl SoundApp {
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
-        self.wants_keyboard = ctx.egui_wants_keyboard_input();
+        self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         // The integration creates this Ui before logic resolves the current frame's palette.
         ui.set_style(ctx.global_style());
         if !self.fonts_ready {
@@ -357,8 +405,11 @@ impl SoundApp {
         dialogs::show(self, &ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
+        self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
+        crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget
         // side effects, even when it then asks for another layout pass. `received_synthetic` was
         // captured before menus and widgets, so a widget that consumed the event from InputState
@@ -403,7 +454,7 @@ impl SoundApp {
         if self.meters_live() {
             let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.meters.values().any(|m| m.level[0] > 0.0001) {
+        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();

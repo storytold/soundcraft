@@ -1,7 +1,5 @@
 //! Small custom widgets in the studio style.
 
-use craft_ui::buttons::{ButtonVisuals, IconButton, IconButtonStyle};
-
 use crate::icons;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
@@ -89,6 +87,110 @@ pub fn key(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
 fn key_light(p: &Painter, face: Rect) {
     vgradient(p, face, Color32::from_white_alpha(26), Color32::from_black_alpha(31));
     p.hline(face.min.x + 1.0..=face.max.x - 1.0, face.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(30)));
+}
+
+/// The background, border and icon colour of an icon button in one interaction state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ButtonVisuals {
+    fill: Color32,
+    stroke: Stroke,
+    icon: Color32,
+}
+
+/// The look of an icon button in each state. Selection takes precedence over press and hover.
+#[derive(Clone, Copy, Debug)]
+struct IconButtonStyle {
+    normal: ButtonVisuals,
+    hovered: ButtonVisuals,
+    /// `None` keeps the hover or normal look while pressed.
+    pressed: Option<ButtonVisuals>,
+    selected: ButtonVisuals,
+    corner_radius: CornerRadius,
+    /// An inset outline while the button has keyboard focus.
+    focus_stroke: Stroke,
+}
+
+impl IconButtonStyle {
+    fn visuals(&self, selected: bool, hovered: bool, pressed: bool) -> ButtonVisuals {
+        if selected {
+            self.selected
+        } else if let Some(visuals) = self.pressed.filter(|_| pressed) {
+            visuals
+        } else if hovered {
+            self.hovered
+        } else {
+            self.normal
+        }
+    }
+}
+
+/// An icon-only button painted in SoundCraft's own colours. The label is its accessible name; the caller paints the
+/// icon, attaches a tooltip and dispatches from the response. Selection is the caller's.
+struct IconButton<'a> {
+    label: &'a str,
+    size: Vec2,
+    selected: bool,
+    style: &'a IconButtonStyle,
+    single_shape_frame: bool,
+}
+
+impl<'a> IconButton<'a> {
+    fn new(label: &'a str, size: Vec2, style: &'a IconButtonStyle) -> Self {
+        Self { label, size, selected: false, style, single_shape_frame: false }
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// Paints fill and border as one rectangle, keeping the edge tessellation of a `Painter::rect`.
+    fn single_shape_frame(mut self) -> Self {
+        self.single_shape_frame = true;
+        self
+    }
+
+    /// Paints the button and returns its response. `paint_icon` gets the button's rect and the icon tint. A
+    /// non-finite, non-positive or oversized (over 4096 points) size gives an inert zero-size response.
+    fn show(self, ui: &mut Ui, paint_icon: impl FnOnce(&Ui, Rect, Color32)) -> Response {
+        let valid = self.size.is_finite() && self.size.x > 0.0 && self.size.y > 0.0 && self.size.x <= 4096.0 && self.size.y <= 4096.0;
+        let (rect, response) =
+            ui.allocate_exact_size(if valid { self.size } else { Vec2::ZERO }, if valid { Sense::click() } else { Sense::hover() });
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, valid && ui.is_enabled(), self.selected, self.label));
+        if !valid {
+            return response;
+        }
+        let visuals = self.style.visuals(self.selected, response.hovered(), response.is_pointer_button_down_on());
+        let stroke = bounded_stroke(visuals.stroke, rect);
+        if self.single_shape_frame {
+            ui.painter().rect(rect, self.style.corner_radius, visuals.fill, stroke, StrokeKind::Inside);
+        } else {
+            if visuals.fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, self.style.corner_radius, visuals.fill);
+            }
+            if !stroke.is_empty() {
+                ui.painter().rect_stroke(rect, self.style.corner_radius, stroke, StrokeKind::Inside);
+            }
+        }
+        paint_icon(ui, rect, visuals.icon);
+        if response.has_focus() && rect.width() > 4.0 && rect.height() > 4.0 {
+            let focus_rect = rect.shrink(2.0);
+            let stroke = bounded_stroke(self.style.focus_stroke, focus_rect);
+            if !stroke.is_empty() {
+                ui.painter().rect_stroke(focus_rect, self.style.corner_radius, stroke, StrokeKind::Inside);
+            }
+        }
+        response
+    }
+}
+
+/// `stroke` no wider than half of `rect`'s smaller side; none when its width is not positive.
+fn bounded_stroke(stroke: Stroke, rect: Rect) -> Stroke {
+    if stroke.width.is_finite() && stroke.width > 0.0 {
+        Stroke::new(stroke.width.min(rect.width().min(rect.height()) * 0.5), stroke.color)
+    } else {
+        Stroke::NONE
+    }
 }
 
 /// Local colors for shared icon-button interaction; transport-specific states stay in the toolbar.
@@ -231,14 +333,16 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
     resp.on_hover_text(tooltip)
 }
 
-/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets.
+/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
+/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
 pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), tip));
     if resp.dragged() {
         let d = resp.drag_delta();
-        *value = (*value + (d.x - d.y) * 0.01).clamp(-1.0, 1.0);
+        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        *value = (*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0);
     }
     if resp.double_clicked() {
         *value = 0.0;
@@ -449,10 +553,11 @@ struct FineDrag {
 }
 
 /// A horizontal slider that moves a tenth as far for the same drag while Ctrl (Command on a Mac)
-/// is held, as a [`fader`] does, on the rail and on the value box. Pressing or releasing the key
-/// during a drag on the rail or the value box leaves the value where it is, and the drag goes on
-/// from there. The value box shows the decimal places that a tenth of a point's step needs, and a
-/// drag on the rail that the key has touched rounds the value to them.
+/// is held, as a [`fader`] does, on the rail and on the value box. A press on the rail with the
+/// key held, and pressing or releasing the key during a drag on the rail or the value box, leave
+/// the value where it is, and the drag goes on from there. The value box shows the decimal places
+/// that a tenth of a point's step needs, and a drag on the rail that the key has touched rounds
+/// the value to them.
 pub fn fine_slider(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, text: &str) -> Response {
     FineSlider::new(value, range).text(text).show(ui)
 }
@@ -467,11 +572,18 @@ pub struct FineSlider<'a> {
     logarithmic: bool,
     integer: bool,
     default: Option<f64>,
+    suffix: &'a str,
 }
 
 impl<'a> FineSlider<'a> {
     pub fn new(value: &'a mut f64, range: std::ops::RangeInclusive<f64>) -> Self {
-        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None }
+        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None, suffix: "" }
+    }
+
+    /// Text after the number in the value box, as `egui::Slider::suffix`.
+    pub fn suffix(mut self, suffix: &'a str) -> Self {
+        self.suffix = suffix;
+        self
     }
 
     /// The value that an Alt-click (Option-click on a Mac) on the slider or its value box sets,
@@ -516,7 +628,7 @@ impl<'a> FineSlider<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default } = self;
+        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix } = self;
         let id = ui.scope_id().with(("fine_slider", id_salt.unwrap_or(text)));
         let before = *value;
         let (fine, x) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.pointer.interact_pos().map(|p| p.x)));
@@ -545,12 +657,16 @@ impl<'a> FineSlider<'a> {
         if let (Some(d), Some(x)) = (&mut drag, x) {
             if d.fine != fine || reset {
                 *d = FineDrag { x, value: *value, fine, relative: true, pass };
+            } else if d.relative && x == d.x {
+                // Until the pointer moves, the value stays at the anchor as it was, unrounded.
+                *value = d.value;
             } else if d.relative {
                 let moved = at(along(d.value) + f64::from(x - d.x) / travel * scale);
                 let moved = if show_value || integer { egui::emath::round_to_decimals(moved, decimals) } else { moved };
                 *value = moved.clamp(lo, hi);
             }
         }
+        let start = *value;
         let hold = reset || drag.is_some_and(|d| d.relative);
         let speed = per_point(*value) * scale;
         let mut slider = egui::Slider::from_get_set(range, |v| {
@@ -564,6 +680,7 @@ impl<'a> FineSlider<'a> {
         .show_value(show_value)
         .logarithmic(log)
         .min_decimals(decimals)
+        .suffix(suffix)
         .text(text);
         if integer {
             slider = slider.integer();
@@ -590,6 +707,11 @@ impl<'a> FineSlider<'a> {
         }
         let rail = Rect::from_min_size(resp.rect.min, vec2(ui.spacing().slider_width, resp.rect.height()));
         let on_rail = resp.dragged() && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| rail.contains(p));
+        // On the pass that starts a drag, egui has already set the value under the pointer. A drag
+        // that starts with the key held keeps the value from before the press instead.
+        if on_rail && drag.is_none() && fine {
+            *value = start;
+        }
         let next = match (on_rail, drag, x) {
             (true, Some(d), _) => Some(FineDrag { pass, ..d }),
             (true, None, Some(x)) => Some(FineDrag { x, value: *value, fine, relative: fine, pass }),
@@ -715,8 +837,9 @@ pub fn surround_panner(ui: &mut Ui, size: f32, speakers: &[PannerSpeaker], puck:
     edit
 }
 
-/// A bank of thin vertical peak meters, one per channel, labelled underneath (rotated text).
-pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], labels: &[String], clip: bool) {
+/// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
+/// index), labelled underneath (rotated text).
+pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[String], clip: bool) {
     let n = levels.len().max(1);
     let label_h = 16.0;
     let mr = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - label_h));
@@ -725,7 +848,7 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], labels: &[String], clip: bo
     for (i, lv) in levels.iter().enumerate() {
         let x = mr.min.x + i as f32 * (w + gap);
         let br = Rect::from_min_size(pos2(x, mr.min.y), vec2(w, mr.height()));
-        meter(ui, br, *lv, *lv, clip);
+        meter(ui, br, *lv, holds.get(i).copied().unwrap_or(*lv), clip);
         if let Some(l) = labels.get(i) {
             let galley = ui.painter().layout_no_wrap(l.clone(), regular(7.0), Tokens::current().text_dim);
             let gw = galley.size().x;
