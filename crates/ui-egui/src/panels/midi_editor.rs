@@ -275,7 +275,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // frame is left out rather than applied to the wrong notes.
     if app.engine.revision == revision {
         note_keys(app, ui, &g, cid);
-        note_actions::keys(app, ui, &g, cid);
+        // The same holds between the two handlers: an arrow key that moved notes leaves an action
+        // key of this frame (duplicate, cut) out, rather than working from the notes before the move.
+        if app.engine.revision == revision {
+            note_actions::keys(app, ui, &g, cid);
+        }
     }
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
