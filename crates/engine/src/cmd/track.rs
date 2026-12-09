@@ -487,12 +487,18 @@ fn free_group_letter(s: &Session) -> Option<char> {
 /// `MAX_NAME_CHARS`, so the name is never cut back into one that is taken.
 pub fn duplicate_group_name(s: &Session, source: &str) -> String {
     let max = soundcraft_model::MAX_NAME_CHARS;
+    // The command trims a name it is given, so the suggestion is trimmed too, and checked as it will be stored.
+    let source = match source.trim() {
+        "" => "Group",
+        trimmed => trimmed,
+    };
     let taken = |n: &str| s.groups.iter().any(|x| x.name == n);
     let mut first = None;
     for i in 1..=s.groups.len() + 1 {
         let suffix = if i == 1 { " copy".to_string() } else { format!(" copy {i}") };
         let mut base = source.to_string();
         soundcraft_model::truncate_chars(&mut base, max.saturating_sub(suffix.chars().count()));
+        base.truncate(base.trim_end().len());
         let name = format!("{base}{suffix}");
         if !taken(&name) {
             return name;
@@ -550,25 +556,41 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Show a track where the Edit and Mix windows can reach it: un-hide it, and un-hide and open
-/// every folder it sits in.
+/// every folder it sits in. A track already shown is left alone, so the call adds no undo step.
+/// Refused when the track sits deeper than the model shows a track (`Session::track_shown`).
 fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.reveal";
     let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
-    let s = e.session_mut();
+    // The track and the folders above it, nearest first; 65 covers the deepest a shown track can sit, and stops a cycle.
+    let mut chain = Vec::new();
     let mut next = Some(t);
-    let mut first = true;
-    // Folders nest at most 64 deep (`Session::track_shown`), which also stops a cycle.
-    for _ in 0..=64 {
-        let Some(id) = next else { break };
-        let Some(tr) = s.track_mut(id) else { break };
-        tr.hidden = false;
-        if !first {
-            tr.folder_open = true;
+    while let Some(id) = next {
+        if chain.len() > 65 || chain.contains(&id) {
+            break;
         }
-        first = false;
-        next = tr.folder;
+        let Some(track) = e.session().track(id) else { break };
+        chain.push(id);
+        next = track.folder;
     }
-    Ok(json!({"track": t}))
+    let s = e.session();
+    let changes = chain.iter().enumerate().any(|(i, id)| s.track(*id).is_some_and(|tr| tr.hidden || (i > 0 && !tr.folder_open)));
+    if !changes {
+        return Ok(json!({"track": t, "changed": false}));
+    }
+    let s = e.session_mut();
+    for (i, id) in chain.iter().enumerate() {
+        if let Some(tr) = s.track_mut(*id) {
+            tr.hidden = false;
+            if i > 0 {
+                tr.folder_open = true;
+            }
+        }
+    }
+    if !s.track(t).is_some_and(|tr| s.track_shown(tr)) {
+        // `execute` puts the session back when a command fails.
+        return Err(bad(CMD, "the track is in folders nested too deeply to show"));
+    }
+    Ok(json!({"track": t, "changed": true}))
 }
 
 /// The group's tracks, in session order.
@@ -582,6 +604,9 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
 fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = group_tracks(e, "track.group_hide", p)?;
     let hidden = bool_or(p, "hidden", true);
+    if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.hidden == hidden)) {
+        return Ok(json!({"tracks": tracks, "hidden": hidden, "changed": false}));
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -593,6 +618,9 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = group_tracks(e, "track.group_show_only", p)?;
+    if e.session().tracks.iter().all(|t| t.hidden != tracks.contains(&t.id)) {
+        return Ok(json!({"tracks": tracks, "changed": false}));
+    }
     for t in &mut e.session_mut().tracks {
         t.hidden = !tracks.contains(&t.id);
     }
@@ -601,6 +629,9 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let mut shown = Vec::new();
+    if !e.session().tracks.iter().any(|t| t.hidden) {
+        return Ok(json!({"tracks": shown}));
+    }
     for t in &mut e.session_mut().tracks {
         if t.hidden {
             t.hidden = false;
@@ -1413,6 +1444,64 @@ mod tests {
         e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
         assert!(shown(&e), "the track and its folder are shown, and the folder is open");
         assert!(e.execute("track.reveal", &json!({"track": "Nope"})).is_err());
+    }
+
+    #[test]
+    fn the_suggested_copy_name_is_accepted_as_it_will_be_stored() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": " Lead"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Lead copy"})).unwrap();
+        let suggested = duplicate_group_name(e.session(), " Lead");
+        let r = e.execute("track.group_duplicate", &json!({"group": g, "name": suggested}));
+        assert!(r.is_ok(), "the dialog's OK with the suggested name {suggested:?} makes the copy: {r:?}");
+        let names: Vec<&str> = e.session().groups.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn showing_what_is_already_shown_adds_no_undo_step() {
+        let mut e = crate::demo::demo_engine();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.rename", &json!({"track": "Bass", "name": "Bass 2"})).unwrap();
+        e.mark_clean();
+        // Kick is shown, and so are all the group's tracks: neither call finds anything to change.
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        e.execute("track.group_hide", &json!({"group": g, "hidden": false})).unwrap();
+        assert_eq!(e.undo_label(), Some("Rename Track"), "the first Undo still undoes the rename");
+        assert!(!e.is_dirty(), "and the session stays clean");
+        // A repeated Show Only or Hide changes nothing, so one Undo takes back the call that did.
+        let hidden = |e: &Engine| e.session().tracks.iter().filter(|t| t.hidden).count();
+        for (cmd, after_undo) in [("track.group_show_only", 0), ("track.group_hide", 0)] {
+            e.execute(cmd, &json!({"group": g})).unwrap();
+            e.execute(cmd, &json!({"group": g})).unwrap();
+            e.undo();
+            assert_eq!(hidden(&e), after_undo, "{cmd}: one Undo shows every track again");
+        }
+    }
+
+    #[test]
+    fn reveal_opens_every_folder_up_the_chain_and_refuses_one_nested_too_deep() {
+        let mut e = crate::demo::demo_engine();
+        // Kick in F1 in F2 in F3, every folder closed and hidden.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F1"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["F1"], "name": "F2"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["F2"], "name": "F3"})).unwrap();
+        for f in ["F1", "F2", "F3"] {
+            e.execute("track.folder_toggle", &json!({"track": f, "open": false})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Kick", "F1", "F2", "F3"], "hidden": true})).unwrap();
+        e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert!(e.session().track_shown(e.session().track_by_name("Kick").unwrap()), "every folder above it opened");
+        // Snare in 64 folders: past what the model shows, so revealing it is refused and changes nothing.
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Snare"], "hidden": true})).unwrap();
+        let before = e.undo_label().map(str::to_string);
+        assert!(e.execute("track.reveal", &json!({"track": "Snare"})).is_err());
+        assert!(e.session().track_by_name("Snare").unwrap().hidden, "a refused reveal changes nothing");
+        assert_eq!(e.undo_label().map(str::to_string), before);
     }
 
     #[test]
