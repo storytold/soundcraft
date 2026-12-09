@@ -59,17 +59,23 @@ fn at(h: &Harness<SoundApp>, slot: &str) -> Pos2 {
     h.get_by_label(slot).rect().center()
 }
 
-/// Queue a primary press at `pos` with `mods` held; the caller runs the frame.
-fn press(h: &Harness<SoundApp>, pos: Pos2, mods: Modifiers) {
-    h.event(Event::ModifiersChanged(mods));
-    h.event(Event::PointerMoved(pos));
-    h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: mods });
+/// Add `e` to the next frame's input. Unlike `Harness::event`, which runs a frame per event,
+/// everything added here arrives in one pass, as a fast pointer's events do.
+fn queue(h: &mut Harness<SoundApp>, e: Event) {
+    h.input_mut().events.push(e);
 }
 
-/// Queue a primary release at `pos` with `mods` held; the caller runs the frame.
-fn release(h: &Harness<SoundApp>, pos: Pos2, mods: Modifiers) {
-    h.event(Event::PointerMoved(pos));
-    h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: mods });
+/// Add a primary press at `pos` with `mods` held to the next frame; the caller runs it.
+fn press(h: &mut Harness<SoundApp>, pos: Pos2, mods: Modifiers) {
+    queue(h, Event::ModifiersChanged(mods));
+    queue(h, Event::PointerMoved(pos));
+    queue(h, Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: mods });
+}
+
+/// Add a primary release at `pos` with `mods` held to the next frame; the caller runs it.
+fn release(h: &mut Harness<SoundApp>, pos: Pos2, mods: Modifiers) {
+    queue(h, Event::PointerMoved(pos));
+    queue(h, Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: mods });
 }
 
 /// Press on `from` with `mods` held, move to `to` in one movement (no positions in between),
@@ -78,10 +84,10 @@ fn drag(h: &mut Harness<SoundApp>, from: &str, to: &str, mods: Modifiers) {
     let (a, b) = (at(h, from), at(h, to));
     press(h, a, mods);
     h.run_steps(1);
-    h.event(Event::PointerMoved(b));
+    queue(h, Event::PointerMoved(b));
     h.run_steps(1);
     release(h, b, mods);
-    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    queue(h, Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(1);
 }
 
@@ -107,12 +113,12 @@ fn a_fast_drag_sets_every_slot_it_crosses_alike_as_it_reaches_them_in_one_undo_s
     let before = states(&h, 0);
     let steps = undo_steps(&h);
     let (a, d) = (at(&h, "Insert A for One"), at(&h, "Insert D for One"));
-    press(&h, a, CMD);
+    press(&mut h, a, CMD);
     h.run_steps(1);
-    h.event(Event::PointerMoved(d));
+    queue(&mut h, Event::PointerMoved(d));
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..4], [Some(true); 4], "B to D took A's new state as the pointer reached them, before the release");
-    release(&h, d, CMD);
+    release(&mut h, d, CMD);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
     assert_eq!(undo_steps(&h), steps + 1);
@@ -124,10 +130,10 @@ fn a_fast_drag_sets_every_slot_it_crosses_alike_as_it_reaches_them_in_one_undo_s
 fn the_gesture_starts_on_the_pressed_slot_when_the_pointer_moves_on_in_the_same_pass() {
     let mut h = harness(&[0, 1, 2, 3], &[], &[3]);
     let (a, d) = (at(&h, "Insert A for One"), at(&h, "Insert D for One"));
-    press(&h, a, CMD);
-    h.event(Event::PointerMoved(d));
+    press(&mut h, a, CMD);
+    queue(&mut h, Event::PointerMoved(d));
     h.run_steps(1);
-    release(&h, d, CMD);
+    release(&mut h, d, CMD);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..4], [Some(true); 4], "A, active, was pressed: the run takes its new state, bypassed");
 }
@@ -136,10 +142,10 @@ fn the_gesture_starts_on_the_pressed_slot_when_the_pointer_moves_on_in_the_same_
 fn going_back_within_one_pass_bypasses_only_the_slots_reached() {
     let mut h = harness(&[0, 1, 2, 3], &[], &[]);
     let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
-    press(&h, a, CMD_SHIFT);
+    press(&mut h, a, CMD_SHIFT);
     h.run_steps(1);
-    h.event(Event::PointerMoved(c));
-    release(&h, a, CMD_SHIFT);
+    queue(&mut h, Event::PointerMoved(c));
+    release(&mut h, a, CMD_SHIFT);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..4], [Some(true), Some(true), Some(true), Some(false)], "a flip-drag to C and back, not a click on A");
 }
@@ -148,10 +154,10 @@ fn going_back_within_one_pass_bypasses_only_the_slots_reached() {
 fn keys_let_go_of_in_the_press_pass_still_pick_the_gesture() {
     let mut h = harness(&[0, 1], &[], &[]);
     let a = at(&h, "Insert A for One");
-    press(&h, a, CMD_SHIFT);
-    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    press(&mut h, a, CMD_SHIFT);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(1);
-    release(&h, a, Modifiers::NONE);
+    release(&mut h, a, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(states(&h, 0)[..2], [Some(true), Some(true)], "the press event carried Cmd+Shift: A and the slots below");
     assert!(h.state().ui.plugin_windows.is_empty());
@@ -161,9 +167,9 @@ fn keys_let_go_of_in_the_press_pass_still_pick_the_gesture() {
 fn a_move_and_release_in_one_frame_still_reaches_the_slots_passed() {
     let mut h = harness(&[0, 1, 2], &[], &[]);
     let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
-    press(&h, a, CMD);
+    press(&mut h, a, CMD);
     h.run_steps(1);
-    release(&h, c, CMD);
+    release(&mut h, c, CMD);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..3], [Some(true); 3]);
 }
@@ -183,13 +189,13 @@ fn a_flip_drag_swaps_two_neighbours_and_again_swaps_them_back() {
 fn going_back_over_passed_slots_does_not_flip_them_again() {
     let mut h = harness(&[0, 1, 2], &[], &[0]);
     let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
-    press(&h, a, CMD_SHIFT);
+    press(&mut h, a, CMD_SHIFT);
     h.run_steps(1);
-    h.event(Event::PointerMoved(c));
+    queue(&mut h, Event::PointerMoved(c));
     h.run_steps(1);
-    h.event(Event::PointerMoved(a));
+    queue(&mut h, Event::PointerMoved(a));
     h.run_steps(1);
-    release(&h, a, CMD_SHIFT);
+    release(&mut h, a, CMD_SHIFT);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[..3], [Some(false), Some(true), Some(true)], "each slot flipped once, on the way down");
 }
@@ -205,11 +211,11 @@ fn a_flip_drag_onto_empty_slots_still_flips_the_pressed_one() {
 fn letting_go_of_the_keys_before_the_button_keeps_the_gesture_from_the_press() {
     let mut h = harness(&[0, 1], &[], &[]);
     let a = at(&h, "Insert A for One");
-    press(&h, a, CMD_SHIFT);
+    press(&mut h, a, CMD_SHIFT);
     h.run_steps(1);
-    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(1);
-    release(&h, a, Modifiers::NONE);
+    release(&mut h, a, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(states(&h, 0)[..2], [Some(true), Some(true)], "the click still reached A and the slots below");
     assert!(h.state().ui.plugin_windows.is_empty(), "the release didn't also open the plugin");
@@ -219,11 +225,11 @@ fn letting_go_of_the_keys_before_the_button_keeps_the_gesture_from_the_press() {
 fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
     let mut h = harness(&[0, 1, 2], &[], &[]);
     let (a, c) = (at(&h, "Insert A for One"), at(&h, "Insert C for One"));
-    press(&h, a, CMD);
-    release(&h, a, CMD);
-    press(&h, c, Modifiers::NONE);
+    press(&mut h, a, CMD);
+    release(&mut h, a, CMD);
+    press(&mut h, c, Modifiers::NONE);
     h.run_steps(1);
-    release(&h, c, Modifiers::NONE);
+    release(&mut h, c, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(states(&h, 0)[..3], [Some(true), Some(false), Some(false)], "the plain press on C was not part of the bypass click on A");
     let one = h.state().engine.session().tracks[0].id;
@@ -236,11 +242,11 @@ fn two_flip_drags_in_a_row_are_two_undo_steps() {
     let original = states(&h, 0);
     let [a, b, c] = ["A", "B", "C"].map(|l| at(&h, &format!("Insert {l} for One")));
     for (from, to) in [(a, b), (b, c)] {
-        press(&h, from, CMD_SHIFT);
+        press(&mut h, from, CMD_SHIFT);
         h.run_steps(1);
-        h.event(Event::PointerMoved(to));
+        queue(&mut h, Event::PointerMoved(to));
         h.run_steps(1);
-        release(&h, to, CMD_SHIFT);
+        release(&mut h, to, CMD_SHIFT);
         h.run_steps(1);
     }
     assert_eq!(states(&h, 0)[..3], [Some(false), Some(false), Some(true)]);
@@ -283,21 +289,25 @@ fn enter_on_a_focused_slot_bypasses_and_the_slot_reports_it() {
 }
 
 #[test]
-fn a_bypass_is_announced_and_in_the_interface_language() {
+fn a_bypass_away_from_the_focus_is_announced() {
     let mut h = harness(&[0, 1], &[], &[]);
     h.get_by_label("Insert A for One").focus();
     h.run_steps(2);
     h.key_press_modifiers(CMD_SHIFT, Key::Enter);
     h.run_steps(2);
     let said =
-        |h: &Harness<SoundApp>, text: &str| h.query_all_by_role(Role::Status).any(|n| n.accesskit_node().label().is_some_and(|l| l.contains(text)));
-    assert!(said(&h, "Insert bypass: 2 bypassed, 0 active"), "B changed away from the focus, so the result is announced");
+        h.query_all_by_role(Role::Status).any(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Insert bypass: 2 bypassed, 0 active")));
+    assert!(said, "B changed away from the focus, so the result is announced");
+}
 
+#[test]
+fn a_mouse_bypass_reports_in_the_interface_language() {
+    let mut h = harness(&[0, 1], &[], &[]);
     h.state_mut().run("ui.language", json!({"language": "zh-Hans"})).unwrap();
     h.run_steps(2);
     let a = at(&h, "插入 A（One）");
-    press(&h, a, CMD);
-    release(&h, a, CMD);
+    press(&mut h, a, CMD);
+    release(&mut h, a, CMD);
     h.run_steps(2);
-    assert_eq!(h.state().ui.status, "插入旁通：0 个已旁通，1 个已启用", "a mouse bypass reports in the chosen language");
+    assert_eq!(h.state().ui.status, "插入旁通：1 个已旁通，0 个已启用", "a mouse bypass reports in the chosen language");
 }
