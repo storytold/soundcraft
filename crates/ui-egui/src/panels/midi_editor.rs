@@ -543,9 +543,10 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
-/// A held drag names its note by index, which an edit from the keyboard would make stale.
+/// A held drag names its note by index, which an edit from the keyboard would make stale. The
+/// roll starts drags with any button, so any held button counts.
 fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
-    app.midi.drag.is_some() && ui.input(|i| i.pointer.primary_down())
+    app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
 /// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
