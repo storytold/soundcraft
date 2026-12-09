@@ -1,6 +1,8 @@
 /// Returns the French translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "No markers in view." => "Aucun marqueur visible.",
+        "{name} starts at {start}." => "{name} commence à {start}.",
         "Expanded folder. Clips are shown on their tracks." => "Dossier développé. Les clips sont affichés sur leurs pistes.",
         "Collapsed folder. No clips on the active playlists." => "Dossier replié. Aucun clip dans les listes de lecture actives.",
         "Collapsed folder. No clips in view." => "Dossier replié. Aucun clip visible.",

@@ -8,6 +8,8 @@
 #[rustfmt::skip]
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "No markers in view." => "当前视图中没有标记。",
+        "{name} starts at {start}." => "{name} 开始于 {start}。",
         "Expanded folder. Clips are shown on their tracks." => "文件夹已展开。片段显示在各自的轨道上。",
         "Collapsed folder. No clips on the active playlists." => "文件夹已折叠。当前播放列表中没有片段。",
         "Collapsed folder. No clips in view." => "文件夹已折叠。当前视图中没有片段。",

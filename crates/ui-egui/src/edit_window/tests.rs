@@ -2567,3 +2567,127 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
+
+fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
+    let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
+    let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
+    m.ruler = ruler;
+    m.color = Some(color);
+}
+
+#[test]
+fn marker_bands_reach_the_next_marker_on_their_own_lane_only() {
+    let mut s = Session::default();
+    point_marker(&mut s, "Verse", 1_000, 1, [200, 40, 40]);
+    point_marker(&mut s, "Other lane", 3_000, 2, [40, 200, 40]);
+    s.add_marker("Stored", soundcraft_model::MarkerKind::Selection, 2_000, 2_500);
+    point_marker(&mut s, "Chorus", 5_000, 1, [40, 40, 200]);
+    point_marker(&mut s, "Coda", 12_000, 1, [90, 90, 90]);
+    let bands = rulers::marker_bands(&s.markers, 1, 10_000, 20_000);
+    let band = |name: &str| bands.iter().find(|(m, _)| m.name == name).map(|(_, r)| *r);
+    let (verse, chorus, coda) = (band("Verse").unwrap(), band("Chorus").unwrap(), band("Coda").unwrap());
+    assert_eq!(verse.end, chorus.start, "a band reaches the next marker on its lane, past other lanes and stored selections");
+    assert_eq!(chorus.end, coda.start);
+    assert!(coda.end > coda.start, "a marker past the session's end still draws a band");
+    assert!(band("Other lane").is_none() && band("Stored").is_none(), "only point markers on the lane draw bands");
+    let lane2 = rulers::marker_bands(&s.markers, 2, 10_000, 20_000);
+    assert_eq!(lane2.len(), 1);
+    assert!(lane2[0].1.end > chorus.start, "a band on another lane is not cut by lane 1's markers");
+}
+
+#[test]
+fn marker_names_keep_their_contrast_on_any_band_colour() {
+    for r in (0..=255).step_by(15) {
+        for g in (0..=255).step_by(15) {
+            for b in (0..=255).step_by(15) {
+                let fill = Color32::from_rgb(r as u8, g as u8, b as u8);
+                assert!(contrast(rulers::ink_on(fill), fill) >= 4.5, "{fill:?}");
+            }
+        }
+    }
+    let fill = rulers::DEFAULT_MARKER_COLOUR;
+    assert!(contrast(rulers::ink_on(fill), fill) >= 4.5);
+}
+
+/// Three tracks with Verse and Chorus on marker ruler 1, a marker on lane 2 between them and one
+/// on lane 1 out of view to the right.
+fn marker_harness() -> (Harness<'static, SoundApp>, [Samples; 3]) {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), tl, x);
+    let (verse, lane2, chorus, beyond) = (at(&h, tl.min.x + 150.0), at(&h, tl.min.x + 250.0), at(&h, tl.min.x + 450.0), at(&h, tl.max.x + 400.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    point_marker(s, "Bridge", lane2, 2, [40, 200, 40]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    point_marker(s, "Beyond", beyond, 1, [90, 90, 90]);
+    h.run_steps(2);
+    (h, [verse, chorus, beyond])
+}
+
+fn marker_ruler(h: &Harness<SoundApp>) -> Rect {
+    use egui_kittest::kittest::NodeT;
+    let b = h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn marker_ruler_draws_each_marker_as_a_band_to_the_next() {
+    let (h, [verse, chorus, _]) = marker_harness();
+    let (s, tl, row) = (h.state().engine.session(), timeline(&h), marker_ruler(&h));
+    let verse_band: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if r.fill == rgb([200, 40, 40]) && row.contains(r.rect.center()) => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verse_band.len(), 1, "one band for Verse");
+    let (x0, x1) = (x_of(s, tl, verse), x_of(s, tl, chorus));
+    assert!((verse_band[0].min.x - x0).abs() <= 1.0, "the band starts at its marker");
+    assert!((verse_band[0].max.x - x1).abs() <= 1.0, "the band ends at the next marker on its lane, not at the other lane's");
+}
+
+#[test]
+fn marker_ruler_describes_the_markers_in_view() {
+    use egui_kittest::kittest::NodeT;
+    let (h, _) = marker_harness();
+    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let description = node.accesskit_node().description().unwrap_or_default().to_owned();
+    let (verse, chorus) = (description.find("Verse starts at"), description.find("Chorus starts at"));
+    assert!(verse.is_some() && chorus.is_some() && verse < chorus, "{description}");
+    assert!(!description.contains("Beyond"), "a marker out of view is not listed: {description}");
+    assert!(!description.contains("Bridge"), "a marker on another lane is not listed: {description}");
+}
+
+#[test]
+fn clicking_a_marker_on_its_band_still_recalls_it() {
+    let (mut h, [_, chorus, _]) = marker_harness();
+    let (tl, row) = (timeline(&h), marker_ruler(&h));
+    let x = x_of(h.state().engine.session(), tl, chorus);
+    click(&mut h, pos2(x, row.center().y));
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(chorus));
+}
+
+#[test]
+fn each_ruler_marker_leaves_a_notch_between_track_rows() {
+    let (h, [verse, ..]) = marker_harness();
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let x = x_of(s, tl, verse);
+    let rows = &h.state().edit_layout.rows;
+    let notched: Vec<usize> = (1..rows.len())
+        .filter(|&i| {
+            let gap = (rows[i - 1].1[3] + rows[i].1[1]) / 2.0;
+            h.output().shapes.iter().any(|c| match &c.shape {
+                Shape::Path(p) if p.fill == rgb([200, 40, 40]) => {
+                    let r = Rect::from_points(&p.points);
+                    r.contains(pos2(x, gap)) && r.height() < rows[i].1[3] - rows[i].1[1]
+                }
+                _ => false,
+            })
+        })
+        .collect();
+    assert_eq!(notched, (1..rows.len()).collect::<Vec<_>>(), "a notch in every gap between rows");
+}
