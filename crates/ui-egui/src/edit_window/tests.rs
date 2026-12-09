@@ -3073,6 +3073,96 @@ fn close_pins_split_where_a_press_switches_between_them() {
     }
 }
 
+fn description(h: &Harness<SoundApp>) -> String {
+    use egui_kittest::kittest::NodeT;
+    h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
+}
+
+/// Scroll the Edit window right by `px` at the current zoom.
+fn scroll_by(h: &mut Harness<SoundApp>, px: f32) {
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    zoom.scroll += (px * zoom.samples_per_px as f32) as Samples;
+    h.run_steps(2);
+}
+
+#[test]
+fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    scroll_by(&mut h, 130.0);
+    let shown = texts(&h, "Verse");
+    assert!(shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x), "the band's name is still painted: {shown:?}");
+    assert!(texts(&h, "Take").is_empty(), "a name from a stop scrolled away is not drawn over it");
+}
+
+#[test]
+fn a_selection_on_a_band_of_its_own_colour_shows_both_ends() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(200.0), at(400.0));
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("Verse", soundcraft_model::MarkerKind::Marker, verse, verse);
+    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.add_marker("Chorus", soundcraft_model::MarkerKind::Marker, chorus, chorus);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in [from, to] {
+        let x = x_of(s, tl, end);
+        let ticks: Vec<Color32> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && row.contains(points[0]) => Some(stroke.color),
+                _ => None,
+            })
+            .collect();
+        assert!(ticks.iter().any(|&ink| contrast(ink, rulers::DEFAULT_MARKER_COLOUR) >= 4.5), "a contrasting tick at {x}: {ticks:?}");
+    }
+}
+
+#[test]
+fn a_pin_clipped_away_by_a_close_neighbour_is_not_described() {
+    let mut h = harness(3);
+    scroll_by(&mut h, 2_000.0);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, x);
+    let (a, b) = (at(tl.min.x - 4.0), at(tl.min.x + 2.0));
+    let s = h.state_mut().engine.session_mut();
+    let hidden = s.add_marker("Hidden", soundcraft_model::MarkerKind::None, a, a);
+    s.markers.iter_mut().find(|m| m.id == hidden).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let description = description(&h);
+    assert!(description.contains("B starts at"), "{description}");
+    assert!(!description.contains("Hidden"), "its pin is clipped away at the midpoint, so nothing of it shows: {description}");
+}
+
+#[test]
+fn only_the_part_of_a_stop_in_view_is_described() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (stop, next, end) = (at(50.0), at(90.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Point", stop, 1, [200, 40, 40]);
+    s.add_marker("Look", soundcraft_model::MarkerKind::None, stop, stop);
+    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, stop, end);
+    point_marker(s, "Next", next, 1, [40, 40, 200]);
+    scroll_by(&mut h, 200.0);
+    let description = description(&h);
+    assert!(description.contains("Take starts at"), "the selection reaches into view: {description}");
+    assert!(!description.contains("Point") && !description.contains("Look"), "the stop's other locations are out of view: {description}");
+}
+
 #[test]
 fn only_point_markers_on_shown_rulers_leave_notches() {
     let (mut h, _) = marker_harness();

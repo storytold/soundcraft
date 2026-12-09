@@ -164,6 +164,13 @@ pub(super) fn is_ruler_point_marker(m: &MemoryLocation, lane: u8) -> bool {
     m.kind == MarkerKind::Marker && on_lane(m, lane)
 }
 
+/// `top`, a premultiplied colour that may be translucent, laid over the opaque `ground`.
+fn over(ground: Color32, top: Color32) -> Color32 {
+    let keep = 1.0 - f32::from(top.a()) / 255.0;
+    let mix = |g: u8, t: u8| (f32::from(t) + f32::from(g) * keep).round().min(255.0) as u8;
+    Color32::from_rgb(mix(ground.r(), top.r()), mix(ground.g(), top.g()), mix(ground.b(), top.b()))
+}
+
 /// Black or white, whichever reads better on `fill`: one of them always has at least 4.5:1.
 pub(super) fn ink_on(fill: Color32) -> Color32 {
     let lin = |v: u8| {
@@ -442,32 +449,43 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
+    let ground = if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler };
+    painter.rect_filled(row, 0.0, ground);
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
+    // Each band with the colour of its top stripe, to find what lies under a stored selection.
+    let bands: Vec<(Range, Color32)> =
+        stops.iter().filter_map(|stop| Some((stop.band?, marker_colour(stop.markers.iter().find(|m| m.kind == MarkerKind::Marker)?)))).collect();
+    let under = |at: Samples| {
+        let i = bands.partition_point(|(band, _)| band.start <= at);
+        i.checked_sub(1).map(|i| bands[i]).filter(|(band, _)| at < band.end || at == band.start).map_or(ground, |(_, colour)| colour)
+    };
     let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
     let font = bold(11.0);
     let last_band = stops.iter().rposition(|stop| stop.band.is_some());
     let in_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
     // Painted in layers whatever order the markers are stored in: bands, then stored selections,
     // then pins, then names, so a selection always shows over a band and every name over both.
-    // `seen` marks the stops that painted something in view, for the description.
-    let mut seen = vec![false; stops.len()];
-    let mut selections: Vec<(Rect, Color32)> = Vec::new();
+    // `seen` marks each location that painted something in view, for the description: a band
+    // its point markers, a selection itself, and a pin or a name every location of its stop.
+    let mut seen: Vec<Vec<bool>> = stops.iter().map(|stop| vec![false; stop.markers.len()]).collect();
+    // A stored selection's range, its fill, and the ink of the ticks at its two ends.
+    let mut selections: Vec<(Rect, Color32, [Color32; 2])> = Vec::new();
     let mut names: Vec<RulerName> = Vec::new();
     for (i, stop) in stops.iter().enumerate() {
         let x = xs[i];
         if x - 5.0 > row.max.x {
             break;
         }
-        // A name stops at the next stop's pin, so it never hides one.
-        let mut limit = xs.get(i + 1).map_or(row.max.x, |next| next - 5.0);
+        let mut limit = row.max.x;
         let mut name_x = x + 8.0;
         if let Some(band) = stop.band {
             let x1 = if band.end > band.start { x_of(s, tl, band.end) } else { x + MIN_BAND_W };
             if in_row(x, x1) {
-                seen[i] = true;
+                for (k, m) in stop.markers.iter().enumerate() {
+                    seen[i][k] |= m.kind == MarkerKind::Marker;
+                }
                 // Only point markers stripe the band; every member stripes the pin.
                 let points: Vec<&MemoryLocation> = stop.markers.iter().copied().filter(|m| m.kind == MarkerKind::Marker).collect();
                 for (k, m) in points.iter().enumerate() {
@@ -482,21 +500,28 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 limit = limit.min(x1);
             }
         }
-        for m in stop.markers.iter().filter(|m| m.kind == MarkerKind::Selection) {
+        for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
             let x1 = x_of(s, tl, m.end);
             if in_row(x, x1) {
-                seen[i] = true;
-                selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), marker_colour(m).gamma_multiply(0.5)));
+                seen[i][k] = true;
+                let fill = marker_colour(m).gamma_multiply(0.5);
+                // The ends get ticks in ink for what shows there, so the range reads even on a
+                // band of its own colour.
+                let ends = [m.start, m.end].map(|at| ink_on(over(under(at), fill)));
+                selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), fill, ends));
             }
         }
-        if in_row(x - 5.0, x + 5.0) {
-            seen[i] = true;
-        }
+        // A name stops at the first pin it would reach, so it never hides one; pins left of
+        // where it starts are behind it already.
+        let next = i + 1 + xs[i + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+        limit = limit.min(xs.get(next).map_or(row.max.x, |nx| nx - 5.0));
         let text = stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ");
         names.push(RulerName { stop: i, x: name_x, limit, text, chip: marker_colour(stop.markers[0]) });
     }
-    for (rect, fill) in selections {
+    for (rect, fill, [start_ink, end_ink]) in selections {
         painter.rect_filled(rect, 2.0, fill);
+        painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.5, start_ink));
+        painter.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.5, end_ink));
     }
     for (i, stop) in stops.iter().enumerate().take(names.len()) {
         let x = xs[i];
@@ -506,6 +531,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         if !in_row(left, right) || right <= left {
             continue;
         }
+        seen[i].fill(true);
         let pinned = painter.with_clip_rect(Rect::from_min_max(pos2(left, row.min.y), pos2(right, row.max.y)).intersect(row));
         let n = stop.markers.len();
         if n == 1 {
@@ -522,7 +548,10 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         }
     }
     // Every name sits on a chip of the colour its ink was chosen for, so it keeps its contrast
-    // whatever is under it.
+    // whatever is under it. Names go left to right, and one that would start under a name
+    // already drawn (a stop scrolled off to the left, under a band's name kept in view) is left
+    // out rather than drawn over it.
+    let mut drawn_to = f32::NEG_INFINITY;
     for name in names {
         let clip = Rect::from_min_max(pos2(name.x - 1.0, row.min.y), pos2(name.limit, row.max.y)).intersect(row);
         if !clip.is_positive() {
@@ -532,14 +561,16 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let clipped = painter.with_clip_rect(clip);
         let galley = clipped.layout_no_wrap(name.text, font.clone(), ink);
         let at = Align2::LEFT_CENTER.anchor_size(pos2(name.x, row.center().y), galley.size());
-        if !at.intersect(clip).is_positive() {
+        if !at.intersect(clip).is_positive() || at.min.x - 1.0 < drawn_to {
             continue;
         }
-        seen[name.stop] = true;
+        drawn_to = (at.max.x + 1.0).min(clip.max.x);
+        seen[name.stop].fill(true);
         clipped.rect_filled(at.expand(1.0), 2.0, name.chip);
         clipped.galley(at.min, galley, ink);
     }
-    let shown: Vec<&MemoryLocation> = stops.iter().zip(&seen).filter(|(_, seen)| **seen).flat_map(|(stop, _)| stop.markers.iter().copied()).collect();
+    let shown: Vec<&MemoryLocation> =
+        stops.iter().zip(&seen).flat_map(|(stop, seen)| stop.markers.iter().zip(seen).filter(|(_, seen)| **seen).map(|(m, _)| *m)).collect();
     describe_marker_ruler(ui, s, crate::localization::text(ruler_label(id)), &shown, row);
     // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
     let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
