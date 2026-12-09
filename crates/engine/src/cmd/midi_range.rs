@@ -140,9 +140,10 @@ fn range_delete(e: &mut Engine, p: &Value) -> Result<Value> {
     let hold = if resume >= length && start < length { length - 1 } else { resume };
     seq.ctrls.sort_by_key(|c| c.tick);
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick < start).copied().collect();
-    // Moved back onto the last tick, an event that was past the clip's end would start to play.
+    // An event past the clip's end never played, so it must not land inside the clip: neither on
+    // the last tick nor, after a shift, at the range's start.
     let inside: Vec<CtrlEvent> =
-        seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold == resume || c.tick < length)).copied().collect();
+        seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold >= length || c.tick < length)).copied().collect();
     ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
     ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
@@ -301,5 +302,17 @@ mod tests {
         seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length + 100, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
         e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length - 100, "end_ticks": length + 200})).unwrap();
         assert!(seq(&mut e, clip).ctrls.iter().all(|c| c.tick >= length));
+    }
+
+    #[test]
+    fn a_shifted_delete_does_not_move_a_controller_past_the_clips_end_into_it() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length - 200, channel: 0, kind: CtrlKind::Cc(7), value: 90 });
+        seq(&mut e, clip).ctrls.push(CtrlEvent { tick: length + 100, channel: 0, kind: CtrlKind::Cc(7), value: 10 });
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length - 100, "end_ticks": length + 200, "shift": true})).unwrap();
+        // Nothing past the clip's end ever played, so the value in force inside the clip stays 90.
+        let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick < length).map(|c| c.value).collect();
+        assert_eq!(played, [90]);
     }
 }
