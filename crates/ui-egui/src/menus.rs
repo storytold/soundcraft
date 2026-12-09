@@ -265,6 +265,15 @@ pub fn tree() -> Vec<MenuNode> {
         let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
         edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
+    // Not in the incumbent catalog: they act like Transpose, on the notes selected in the MIDI
+    // Editor or on the selected clips, so they follow it.
+    if let Some(ops) =
+        roots.iter_mut().find(|n| n.path == "Event").and_then(|event| event.children.iter_mut().find(|n| n.path == "Event > MIDI Operations"))
+    {
+        let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches"), leaf("Double Length"), leaf("Halve Length")]);
+    }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
@@ -615,6 +624,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        return;
+    }
+    if matches!(id, "event.reverse_notes" | "event.invert_pitches" | "event.double_length" | "event.halve_length") {
+        crate::midi_editor::run_note_op(app, id, json!({}));
         return;
     }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.

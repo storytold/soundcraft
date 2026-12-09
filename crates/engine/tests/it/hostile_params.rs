@@ -58,6 +58,7 @@ const KEYS: &[&str] = &[
     "pitch",
     "velocity",
     "flag",
+    "indices",
 ];
 
 fn hostile_value() -> impl Strategy<Value = Value> {

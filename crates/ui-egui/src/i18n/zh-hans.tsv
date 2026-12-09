@@ -164,6 +164,7 @@
 	Display on All Channels	在所有通道上显示
 	Dither (TPDF)	抖动（TPDF）
 	Double Edit	双倍编辑
+	Double Length	长度加倍
 	Dropped Video Frame Indicator	视频丢帧指示
 	Duplicate	复制
 	Duplicate Dolby Atmos Plugin Automation to Pan Automation	将 Dolby Atmos 插件自动化复制到声像自动化
@@ -224,6 +225,7 @@
 	Group...	编组...
 	HEAT	HEAT
 	Halve Edit	减半编辑
+	Halve Length	长度减半
 	Hardware...	硬件...
 	Harmonic	谐波
 	Heal Separation	修复分离
@@ -242,6 +244,7 @@
 	Inserts F-J	插入 F-J
 	Instruments	乐器
 	Invert	反相
+	Invert Pitches	音高翻转
 	Key Signature	调号
 	Key Signature Staff	调号谱表
 	Keyboard Shortcuts...	键盘快捷键...
@@ -281,6 +284,8 @@
 	Machine Track Arming Profiles...	机器轨道待录配置文件...
 	Main Counter	主计数器
 	Make Inactive	设为非活动
+	Make the selected notes (or the whole clip) take half as long	使所选音符（或整个片段）的时长减半
+	Make the selected notes (or the whole clip) take twice as long	使所选音符（或整个片段）的时长加倍
 	Marker Controls	标记控制
 	Marker Displays	标记显示
 	Marker Target Follows First Selected Track	标记目标跟随首个所选轨道
@@ -360,6 +365,7 @@
 	Pitch Shift	移调
 	Pitch Shift Legacy	旧版移调
 	Play Edit	播放编辑选区
+	Play the selected notes (or the whole clip) backwards	倒序播放所选音符（或整个片段）
 	Play Timeline	播放时间线
 	Playback Engine...	播放引擎...
 	Plugin Automation	插件自动化
@@ -403,6 +409,7 @@
 	Retrospective Record	追溯录音
 	Reverb	混响
 	Reverse	反转
+	Reverse Notes	音符倒序
 	Revert Session to Saved...	将会话恢复到已保存状态...
 	Ruler Lane Color	标尺道颜色
 	Ruler Lines	标尺线
@@ -530,6 +537,7 @@
 	Trim and Downmix	修剪并缩混
 	Trim to All Enabled	微调到全部已启用项
 	Trim to Current	微调到当前项
+	Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap	上下翻转所选音符（或整个片段）：最高音与最低音对调
 	UI Customization	界面自定义
 	Undo History	撤销历史
 	Ungroup	取消编组
@@ -1348,6 +1356,8 @@ automation	trim	微调
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
 	1 track	1 条轨道
+	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
+	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}

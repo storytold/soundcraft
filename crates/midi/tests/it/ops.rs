@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use soundcraft_midi::ops::*;
 use soundcraft_midi::*;
 
@@ -104,6 +105,125 @@ fn transpose_clamps() {
     assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![0, 0, 27]);
     transpose(&mut notes, i32::MAX);
     assert!(notes.iter().all(|n| n.pitch == 127));
+}
+
+/// Pitches in the order the notes start.
+fn pitches_by_start(notes: &[Note]) -> Vec<u8> {
+    let mut by_start = notes.to_vec();
+    by_start.sort_by_key(|n| n.start);
+    by_start.iter().map(|n| n.pitch).collect()
+}
+
+/// The earliest start and the latest end.
+fn span(notes: &[Note]) -> (i64, i64) {
+    (notes.iter().map(|n| n.start).min().unwrap(), notes.iter().map(Note::end).max().unwrap())
+}
+
+#[test]
+fn reverse_plays_the_notes_backwards_within_their_span() {
+    // A gap before the first note and between the last two, and three different lengths.
+    let before = vec![n(60, 480, 240), n(62, 720, 480), n(64, 1440, 120)];
+    let mut after = before.clone();
+    reverse(&mut after);
+    let mut backwards = pitches_by_start(&before);
+    backwards.reverse();
+    assert_eq!(pitches_by_start(&after), backwards);
+    assert_eq!(span(&after), span(&before), "the notes stay where they were");
+    for b in &before {
+        let a = after.iter().find(|a| a.pitch == b.pitch).unwrap();
+        assert_eq!(a.length, b.length, "each note keeps its length");
+    }
+}
+
+#[test]
+fn invert_swaps_the_highest_and_lowest_pitch() {
+    let before = vec![n(60, 0, 1), n(64, 1, 1), n(67, 2, 1), n(64, 3, 1)];
+    let mut after = before.clone();
+    invert(&mut after);
+    let range = |notes: &[Note]| (notes.iter().map(|n| n.pitch).min(), notes.iter().map(|n| n.pitch).max());
+    assert_eq!(range(&after), range(&before), "the notes keep their range");
+    for (i, j) in (0..before.len()).flat_map(|i| (0..before.len()).map(move |j| (i, j))) {
+        assert_eq!(before[i].pitch.cmp(&before[j].pitch), after[j].pitch.cmp(&after[i].pitch), "notes {i} and {j} swap places");
+    }
+}
+
+fn any_realistic_note() -> impl Strategy<Value = Note> {
+    (0u8..=127, -1_000_000i64..1_000_000, 1i64..100_000, 1u8..=127, 0u8..16).prop_map(|(pitch, start, length, velocity, channel)| Note {
+        pitch,
+        velocity,
+        release_velocity: 64,
+        channel,
+        start,
+        length,
+    })
+}
+
+proptest! {
+    #[test]
+    fn reverse_and_invert_undo_themselves(notes in proptest::collection::vec(any_realistic_note(), 0..32)) {
+        let mut reversed = notes.clone();
+        reverse(&mut reversed);
+        reverse(&mut reversed);
+        prop_assert_eq!(&reversed, &notes);
+        let mut inverted = notes.clone();
+        invert(&mut inverted);
+        invert(&mut inverted);
+        prop_assert_eq!(&inverted, &notes);
+    }
+
+    #[test]
+    fn reverse_and_invert_never_panic(raw in proptest::collection::vec((any::<u8>(), any::<i64>(), any::<i64>()), 0..8)) {
+        let mut notes: Vec<Note> = raw.into_iter().map(|(pitch, start, length)| n(pitch, start, length)).collect();
+        reverse(&mut notes);
+        invert(&mut notes);
+    }
+
+    #[test]
+    fn doubling_then_halving_restores_the_notes(notes in proptest::collection::vec(any_realistic_note(), 0..32), anchor in -1_000_000i64..1_000_000) {
+        let mut scaled = notes.clone();
+        scale_time(&mut scaled, anchor, 2, 1);
+        scale_time(&mut scaled, anchor, 1, 2);
+        prop_assert_eq!(&scaled, &notes);
+    }
+
+    #[test]
+    fn halving_makes_no_note_overlap_one_it_did_not(
+        notes in proptest::collection::vec(any_realistic_note().prop_map(|n| Note { length: n.length.max(2), ..n }), 0..32),
+        anchor in -1_000_000i64..1_000_000,
+    ) {
+        let mut halved = notes.clone();
+        scale_time(&mut halved, anchor, 1, 2);
+        for (i, j) in (0..notes.len()).flat_map(|i| (0..notes.len()).map(move |j| (i, j))) {
+            if notes[i].end() <= notes[j].start {
+                prop_assert!(halved[i].end() <= halved[j].start, "{:?} and {:?} became {:?} and {:?}", notes[i], notes[j], halved[i], halved[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn scale_time_never_panics(
+        raw in proptest::collection::vec((any::<i64>(), any::<i64>()), 0..8),
+        anchor in any::<i64>(),
+        num in any::<i64>(),
+        den in any::<i64>(),
+    ) {
+        let mut notes: Vec<Note> = raw.into_iter().map(|(start, length)| n(60, start, length)).collect();
+        scale_time(&mut notes, anchor, num, den);
+        prop_assert!(notes.iter().all(|n| n.length >= 1));
+    }
+}
+
+#[test]
+fn doubling_makes_the_notes_take_twice_as_long_from_the_anchor() {
+    let before = vec![n(60, 480, 240), n(62, 720, 480), n(64, 1440, 120)];
+    let mut after = before.clone();
+    scale_time(&mut after, 480, 2, 1);
+    assert_eq!(after[0].start, 480, "the note at the anchor stays put");
+    let (b, a) = (span(&before), span(&after));
+    assert_eq!(a.1 - a.0, 2 * (b.1 - b.0), "the span doubles");
+    for (b, a) in before.iter().zip(&after) {
+        assert_eq!(a.length, 2 * b.length);
+    }
 }
 
 #[test]

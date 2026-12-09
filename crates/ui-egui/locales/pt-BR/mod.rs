@@ -104,6 +104,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Clique duas vezes para importar áudio/MIDI no ponto de inserção ou abrir uma sessão."
         }
+        "Double Length" => "Dobrar duração",
         "Drag to change the tempo (Shift: fine steps), or click to type it" => {
             "Arraste para alterar o andamento (Shift: ajustes finos) ou clique para digitá-lo"
         }
@@ -125,6 +126,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Format" => "Formato",
         "Grab bag" => "Diversos",
         "Grid" => "Grade",
+        "Halve Length" => "Reduzir duração pela metade",
         "Identify Beat: selection is" => "Identificar batida: a seleção tem",
         "in" => "em",
         "Includes alternate takes and muted clips. Refresh after editing." => {
@@ -134,6 +136,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Input device" => "Dispositivo de entrada",
         "Instrument" => "Instrumento",
         "Interface scale" => "Escala da interface",
+        "Invert Pitches" => "Inverter alturas",
         "Language" => "Idioma",
         "Never" => "Nunca",
         "Only During Playback" => "Apenas durante a reprodução",
@@ -147,6 +150,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
+        "Make the selected notes (or the whole clip) take half as long" => "Faz as notas selecionadas (ou o clipe inteiro) durarem a metade",
+        "Make the selected notes (or the whole clip) take twice as long" => "Faz as notas selecionadas (ou o clipe inteiro) durarem o dobro",
         "MIDI Operations" => "Operações MIDI",
         "MIDI Real-Time Properties" => "Propriedades MIDI em tempo real",
         "Min strip duration ms" => "Duração mínima do trecho (ms)",
@@ -198,6 +203,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Place on New Track" => "Colocar em nova faixa",
         "Place on Selected Track" => "Colocar na faixa selecionada",
         "Play (Space)" => "Reproduzir (Espaço)",
+        "Play the selected notes (or the whole clip) backwards" => "Toca as notas selecionadas (ou o clipe inteiro) de trás para frente",
         "Playlists" => "Playlists",
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
@@ -231,6 +237,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Report a problem" => "Relatar um problema",
         "Reset" => "Redefinir",
         "Reverse the order" => "Inverter a ordem",
+        "Reverse Notes" => "Retrogradar notas",
         "Revert" => "Reverter",
         "Route as an immersive object or to the bed" => "Rotear como objeto imersivo ou para a camada base",
         "Sample rate" => "Taxa de amostragem",
@@ -297,6 +304,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Tracks" => "Faixas",
         "Transport" => "Transporte",
         "Transpose" => "Transpor",
+        "Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap" => {
+            "Vira as notas selecionadas (ou o clipe inteiro) de cabeça para baixo: a nota mais aguda e a mais grave trocam de lugar"
+        }
         "Unknown label" => "Rótulo desconhecido",
         "Update check is not supported in the web browser." => "A verificação de atualizações não é compatível com o navegador.",
         "Updated by ArtCraft Launcher." => "Atualizado pelo ArtCraft Launcher.",
@@ -2087,6 +2097,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
         "1 track" => "1 faixa",
         "{n} tracks" => "{n} faixas",
+        "1 note now starts past the clip's end and won't play" => "1 nota agora começa depois do fim do clipe e não vai tocar",
+        "{count} notes now start past the clip's end and won't play" => "{count} notas agora começam depois do fim do clipe e não vão tocar",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",
         "{seconds:.2} s" => "{seconds:.2} s",
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
