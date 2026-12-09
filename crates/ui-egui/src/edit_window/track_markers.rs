@@ -5,7 +5,7 @@ use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
 use egui::Pos2;
 use soundcraft_model::{MarkerId, MemoryLocation, TrackId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Height of a track's marker lane.
@@ -194,11 +194,15 @@ fn position_line(s: &Session, m: &MemoryLocation) -> String {
     crate::localized_format!("{name} at {at}.", name = m.name, at = at)
 }
 
+/// What the picker captured when it opened: its markers, the sample their band starts at, and
+/// where the menu sits.
+type Picked = (HashSet<MarkerId>, i64, Pos2);
+
 /// Offer the markers that share band `b` in a small menu under the band's start.
 fn open_picker(ui: &Ui, id: egui::Id, b: &Band, lane: Rect) {
-    let ids: Vec<MarkerId> = b.markers.iter().map(|m| m.id).collect();
-    let at = pos2(b.x.max(lane.min.x), lane.max.y);
-    ui.ctx().memory_mut(|m| m.data.insert_temp(id, (ids, at)));
+    let ids: HashSet<MarkerId> = b.markers.iter().map(|m| m.id).collect();
+    let picked: Picked = (ids, b.markers[0].start, pos2(b.x.max(lane.min.x), lane.max.y));
+    ui.ctx().memory_mut(|m| m.data.insert_temp(id, picked));
     egui::Popup::open_id(ui.ctx(), id);
 }
 
@@ -211,17 +215,19 @@ fn picker_button(ui: &mut Ui, action: &str, m: &MemoryLocation) -> bool {
     resp.clicked()
 }
 
-/// The picker for the markers captured when it opened that still share one band on this track;
-/// it closes once none are left.
+/// The picker for the markers captured when it opened. It closes once none are left on this
+/// track, or once those left no longer share one band starting where the band started then, so
+/// the menu never offers a marker that has moved away from where it is anchored.
 fn show_picker(app: &mut SoundApp, ui: &Ui, s: &Session, bands: &[Band], id: egui::Id) {
     if !egui::Popup::is_id_open(ui.ctx(), id) {
         return;
     }
-    let Some((ids, at)) = ui.ctx().memory(|m| m.data.get_temp::<(Vec<MarkerId>, Pos2)>(id)) else { return };
-    let live: Vec<&MemoryLocation> = bands
-        .iter()
-        .find(|b| b.markers.iter().any(|m| ids.contains(&m.id)))
-        .map_or_else(Vec::new, |b| b.markers.iter().copied().filter(|m| ids.contains(&m.id)).collect());
+    let Some((ids, start, at)) = ui.ctx().memory(|m| m.data.get_temp::<Picked>(id)) else { return };
+    let mut holding = bands.iter().filter(|b| b.markers.iter().any(|m| ids.contains(&m.id)));
+    let live: Vec<&MemoryLocation> = match (holding.next(), holding.next()) {
+        (Some(b), None) if b.markers[0].start == start => b.markers.iter().copied().filter(|m| ids.contains(&m.id)).collect(),
+        _ => Vec::new(),
+    };
     if live.is_empty() {
         egui::Popup::close_id(ui.ctx(), id);
         return;

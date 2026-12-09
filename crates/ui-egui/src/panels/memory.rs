@@ -28,7 +28,10 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     ui.label(egui::RichText::new(len).font(mono(11.0)));
     ui.label(crate::localization::text(kind));
     ui.label(track);
-    if crate::widgets::close_button(ui, "Delete marker").clicked() {
+    let delete = crate::widgets::close_button(ui, "Delete marker");
+    let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
+    delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+    if delete.clicked() {
         let _ = app.run("markers.delete", json!({"number": n}));
     }
     ui.end_row();

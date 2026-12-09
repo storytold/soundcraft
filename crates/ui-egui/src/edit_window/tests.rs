@@ -2888,4 +2888,76 @@ fn memory_locations_name_a_track_markers_track() {
     assert!(h.query_all_by_label("Track").count() > headers, "Memory Locations has a Track column");
     assert!(h.query_by_label(&format!("{cue} Cue, {track}")).is_some(), "a track marker's row names its track");
     assert!(h.query_by_label(&format!("{song} Song")).is_some(), "a ruler marker's row names no track");
+    assert!(h.query_by_label(&format!("Delete marker #{cue} Cue")).is_some(), "each Delete button names its marker");
+}
+
+/// Open the menu for the band of markers at `at` on track 0.
+fn open_marker_picker(h: &mut Harness<SoundApp>, at: i64) {
+    let lane = marker_lane_rect(h, 0);
+    let x = x_of(&h.state().engine.session_arc(), timeline(h), at);
+    click(h, pos2(x + 10.0, lane.center().y));
+    h.run_steps(2);
+}
+
+fn marker_number(h: &Harness<SoundApp>, id: u64) -> u32 {
+    h.state().engine.session().markers.iter().find(|m| m.id.0 == id).unwrap().number
+}
+
+/// The menu closes when one of its markers moves away from its band, rather than offering what is
+/// left at a spot that no longer holds them.
+#[test]
+fn the_marker_picker_closes_when_a_marker_moves_away() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "A"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "B"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    open_marker_picker(&mut h, 96_000);
+    let (a, b) = (marker_named(&h, "A").unwrap().number, marker_named(&h, "B").unwrap().number);
+    assert!(h.query_by_label(&format!("Delete #{b} B")).is_some(), "the menu is open");
+    h.state_mut().run("markers.edit", json!({"number": a, "at": 48_000})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(&format!("Delete #{b} B")).is_none(), "it closes once A moves away");
+    assert!(h.query_by_label(&format!("Delete #{a} A")).is_none());
+}
+
+/// More markers at one spot than the menu's height holds: the menu scrolls, and the last one can
+/// be scrolled to and deleted.
+#[test]
+fn the_marker_picker_scrolls_to_its_last_marker() {
+    let mut ids_added = Vec::new();
+    let mut h = track_lane_harness(|e, ids| {
+        for i in 0..30 {
+            ids_added.push(
+                e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": format!("Take {i}")})).unwrap()["id"].as_u64().unwrap(),
+            );
+        }
+    });
+    open_marker_picker(&mut h, 96_000);
+    let last = marker_number(&h, *ids_added.last().unwrap());
+    let label = format!("Delete #{last} Take 29");
+    let first = h.get_by_label(&format!("Delete #{} Take 0", marker_number(&h, ids_added[0]))).rect();
+    assert!(h.get_by_label(&label).rect().min.y - first.min.y > 240.0, "the last row starts past the menu's height");
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).click();
+    h.run_steps(2);
+    assert!(marker_named(&h, "Take 29").is_none() && marker_named(&h, "Take 28").is_some(), "the last one is deleted, and only it");
+}
+
+/// Two markers at one spot with the same name: each Delete in the menu deletes its own.
+#[test]
+fn the_marker_picker_tells_same_named_markers_apart() {
+    let mut added = Vec::new();
+    let mut h = track_lane_harness(|e, ids| {
+        for _ in 0..2 {
+            added.push(e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "Verse"})).unwrap()["id"].as_u64().unwrap());
+        }
+    });
+    open_marker_picker(&mut h, 96_000);
+    let second = marker_number(&h, added[1]);
+    h.get_by_label(&format!("Delete #{second} Verse")).click();
+    h.run_steps(2);
+    let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
+    assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
 }
