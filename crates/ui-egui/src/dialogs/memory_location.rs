@@ -190,7 +190,8 @@ impl Location {
         let reshaped = kind || start != was.start || (selection && end != was.end);
         let moved = s.marker(id).filter(|m| reshaped && (m.kind, m.start, m.end) != (was.kind, was.start, was.end));
         match moved {
-            Some(m) => [self.kind != m.kind, start != m.start, selection && end != m.end],
+            // A type the user chose that shows a point still makes a moved ranged location one.
+            Some(m) => [self.kind != m.kind || (kind && !selection && m.end != m.start), start != m.start, selection && end != m.end],
             None => [kind, kind || start != was.start, selection && (kind || end != was.end)],
         }
     }

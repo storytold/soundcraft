@@ -597,3 +597,21 @@ fn a_start_another_command_already_set_keeps_a_ranged_markers_end() {
     let m = named(&h, "Long");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 2000, 5000), "the end stays");
 }
+
+#[test]
+fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_point() {
+    let mut engine = engine();
+    let r = engine.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    engine.execute("markers.edit", &json!({"id": id, "kind": "selection"})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    let mut h = harness(app);
+    // Another client undoes the change to a selection, so it is the ranged marker it was.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(named(&h, "Long").kind, MarkerKind::Marker);
+    click(&mut h, Role::RadioButton, "Marker");
+    click(&mut h, Role::Button, "OK");
+    let m = named(&h, "Long");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 1000), "the point marker the dialog showed");
+}
