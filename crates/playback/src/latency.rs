@@ -1,14 +1,14 @@
 //! The latency the audio backend reports for each open stream: how long after an output callback
 //! its first frame is heard, and how long before an input callback its first frame was captured.
 //! Both come from cpal's callback timestamps (ASIO: the driver's output and input latencies;
-//! WASAPI: the device position and stream latency; Core Audio: the I/O buffer plus the device
-//! latency and safety offset).
+//! WASAPI: the device position and stream latency, for the input only, see [`report_of`]; Core
+//! Audio: the I/O buffer plus the device latency and safety offset).
 //!
 //! Two figures are kept per stream. Code that times audio by the latency uses the last report as
 //! it came ([`ReportedLatency::get`]). The window and the commands show the typical full-period
 //! report of the last half to one second of audio ([`ReportedLatency::recent`]). WASAPI times each
-//! callback against the clock when cpal reads it, so its report varies from one callback to the
-//! next. A TASCAM Model 12 input in shared mode (48 kHz, 480-frame period) read the full-period
+//! input callback against the clock when cpal reads it, so its report varies from one callback to
+//! the next. A TASCAM Model 12 input in shared mode (48 kHz, 480-frame period) read the full-period
 //! figure (482–498) in runs of a few callbacks, runs of a small residual (0–116) between them,
 //! now and then the full figure plus 48 or 96, and after a late wake about two periods (cpal
 //! drains every pending packet, and the oldest is two periods old). The last report jumps between
@@ -169,8 +169,20 @@ pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration>
     t.playback.checked_duration_since(t.callback)
 }
 
+/// The output report of one callback of a stream of the audio system `host` (cpal's host name), as
+/// it is taken: `None` (not reported) on WASAPI and where the system is not known.
+///
+/// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position, plus
+/// the stream latency. The device position is already the sample playing at the speakers
+/// (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum was not the
+/// same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a TASCAM Model 12,
+/// whose shared-mode period is 480). Taking nothing leaves recorded MIDI where the engine
+/// rendered it, and the window shows the output latency as not reported.
+pub(crate) fn report_of(host: Option<&str>, report: Option<Duration>) -> Option<Duration> {
+    host.filter(|h| *h != "WASAPI").and(report)
+}
+
 /// Input latency of one callback: from when its first frame was captured to the callback.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn input_report(info: &cpal::InputCallbackInfo) -> Option<Duration> {
     let t = info.timestamp();
     t.callback.checked_duration_since(t.capture)
@@ -336,7 +348,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn input_latency_is_from_capture_to_the_callback() {
         // ASIO: capture = callback - the driver's input latency (283 frames at 48 kHz here).
         let info = InputCallbackInfo::new(InputStreamTimestamp { callback: at(2_000_000), capture: at(1_994_104) });

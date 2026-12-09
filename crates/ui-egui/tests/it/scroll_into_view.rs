@@ -122,15 +122,18 @@ fn from_the_mix_the_clicked_strip_goes_left_and_the_edit_window_follows() {
 }
 
 #[test]
-fn a_track_in_a_closed_folder_scrolls_the_mix_but_not_the_edit_window() {
+fn a_track_in_a_closed_folder_scrolls_neither_window() {
     let mut h = harness(20);
     h.state_mut().run("track.move_to_new_folder", json!({"tracks": ["T08"], "name": "F"})).unwrap();
     h.state_mut().run("track.folder_toggle", json!({"track": "F", "open": false})).unwrap();
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
-    let target = plate(&h, "T08").expect("the Mix shows tracks of a closed folder");
-    right_click(&mut h, target);
-    scroll_into_view(&mut h);
+    assert!(plate(&h, "T08").is_none(), "the Mix leaves out tracks of a closed folder, as the Edit window does");
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.run_steps(4);
+    let now = plate(&h, "T01").expect("T01 still on screen").x;
+    assert!((now - first).abs() < 1.0, "the Mix stayed put: T01 at {now}, was at {first}");
 
     h.state_mut().ui.window = MainWindow::Edit;
     h.run_steps(4);

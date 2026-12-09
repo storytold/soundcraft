@@ -567,17 +567,24 @@ impl Player {
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first
-    /// frame is heard. `None` for the silent clock, before the stream reported one, or after the
-    /// stream was lost. The last callback's report, for timing; the window shows
-    /// [`Player::recent_output_latency`].
+    /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]), before
+    /// the stream reported one, or after the stream was lost. The last callback's report, for
+    /// timing; the window shows [`Player::recent_output_latency`].
     pub fn output_latency(&self) -> Option<std::time::Duration> {
         self.shared.output_latency.get()
     }
 
     /// The typical full-period output latency reported over the last half to one second of audio,
-    /// for display: WASAPI's report varies from one callback to the next (see [`latency`]).
+    /// for display: a backend's report can vary from one callback to the next (see [`latency`]).
     pub fn recent_output_latency(&self) -> Option<std::time::Duration> {
         self.shared.output_latency.recent()
+    }
+
+    /// How far behind the audio engine's playhead the player hears, in session frames at
+    /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
+    /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
+    pub fn heard_lag(&self, rate: u32) -> Samples {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

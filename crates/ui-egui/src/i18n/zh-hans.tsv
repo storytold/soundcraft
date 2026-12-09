@@ -610,6 +610,7 @@
 	Delete Group	删除编组
 	Delete Unused...	删除未使用项...
 	Device default	设备默认
+	Device default ({} samples)	设备默认（{} 个采样）
 	Discard	放弃
 	Don't Save	不保存
 	Double-click to import audio/MIDI at the insertion point or open a session.	双击可在插入点导入音频/MIDI，或打开会话。
