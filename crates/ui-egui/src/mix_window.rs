@@ -59,17 +59,22 @@ fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
+    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
-        crate::app::status_live_region(ui, &app.ui);
+        crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
     });
+}
+
+/// The Mix window's own native window, while Mix is in a separate window.
+pub(crate) fn separate_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundcraft.mix")
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.

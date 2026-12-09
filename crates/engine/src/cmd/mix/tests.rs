@@ -619,14 +619,16 @@ fn insert_on_many_tracks_rejects_bad_targets_without_changes() {
 }
 
 #[test]
-fn an_instrument_goes_only_on_instrument_tracks_when_inserting_on_many() {
+fn an_instrument_goes_in_no_insert_when_inserting_on_many() {
+    // Inserts get no MIDI, so a synth there would silence even an instrument track.
     let mut e = many_track_session();
     e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
     let synth = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
     let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 5, "plugin": synth})).unwrap();
-    let inserted: Vec<&str> = r["inserted"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(inserted, ["Synth"]);
-    assert_eq!(plugin_in(&e, "A", 5), None);
+    assert!(r["inserted"].as_array().unwrap().is_empty(), "{r}");
+    let synth_reason = r["skipped"].as_array().unwrap().iter().find(|t| t["name"] == "Synth").map(|t| t["reason"].clone());
+    assert_eq!(synth_reason, Some(json!("an instrument goes in the instrument slot, not an insert")));
+    assert_eq!(plugin_in(&e, "Synth", 5), None);
 }
 
 #[test]

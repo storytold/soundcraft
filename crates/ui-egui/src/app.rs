@@ -390,7 +390,7 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
-        status_live_region(ui, &self.ui);
+        status_live_region(ui, &self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
@@ -466,11 +466,19 @@ impl SoundApp {
 /// The status line's message as a polite live region while it is one a feature asked screen
 /// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
 /// line of its own. Shown again every pass it applies. Each announcement is a new node, which
-/// screen readers announce on arrival, so the same message made twice is heard twice.
-pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState) {
+/// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
+/// its own window, only one window publishes it, the Mix window while it has focus and the main
+/// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
     let announcement = &state.announcement;
     if announcement.is_empty() || state.status != *announcement {
         return;
+    }
+    if state.mix_separate {
+        let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
+        if in_separate_mix != mix_focused {
+            return;
+        }
     }
     let id = ui.unique_id().with(("status_live_region", state.announcements));
     let ctx = ui.ctx();

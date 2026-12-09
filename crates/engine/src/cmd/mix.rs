@@ -5,7 +5,7 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -408,8 +408,9 @@ fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
 fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::PluginInfo) -> Option<&'static str> {
     if !tr.kind.is_audio_path() {
         Some("no inserts on this kind of track")
-    } else if info.is_instrument && tr.kind != TrackKind::Instrument {
-        Some("an instrument needs an instrument track")
+    } else if info.is_instrument {
+        // Inserts get audio only, no MIDI: an instrument there would play nothing over the track.
+        Some("an instrument goes in the instrument slot, not an insert")
     } else {
         None
     }

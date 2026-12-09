@@ -165,6 +165,20 @@ fn a_long_session_name_leaves_the_edit_summary_on_screen() {
     assert!(clip.contains_rect(*rect), "the summary is clipped: {rect:?} in {clip:?}");
 }
 
+/// With Mix in its own window, the summary is published by one window, not once per window.
+#[test]
+fn a_detached_mix_window_announces_the_summary_once() {
+    let plugin = effect();
+    let mut h = harness();
+    h.state_mut().ui.mix_separate = true;
+    h.run_steps(3);
+    pick_on_vox(&mut h, plugin, Modifiers::ALT | Modifiers::SHIFT);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("1 track"), "{status}");
+    let regions = h.query_all_by_role(Role::Status).filter(|n| n.accesskit_node().label().is_some_and(|l| l == status)).count();
+    assert_eq!(regions, 1, "the summary is published by more than one window");
+}
+
 /// The same result twice is heard twice: the second makes a new live region, not an unchanged one.
 #[test]
 fn the_same_summary_twice_is_announced_twice() {

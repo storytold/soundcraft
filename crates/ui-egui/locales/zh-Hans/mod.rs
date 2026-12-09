@@ -1392,7 +1392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "slot in use" => "插槽已占用",
         "no free insert slot" => "没有空闲的插入插槽",
         "no inserts on this kind of track" => "此类轨道没有插入",
-        "an instrument needs an instrument track" => "乐器需要乐器轨道",
+        "an instrument goes in the instrument slot, not an insert" => "乐器应放在乐器槽，而非插入槽",
         "Click to choose a plugin. {many}" => "点击以选择插件。{many}",
         "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => "选择插件时按住 {selected} 可插入到所选轨道，按住 {all} 可插入到所有轨道",
         "{name}: click to open · {cmd}click to bypass · right-click to change. {many}" => "{name}：点击打开 · {cmd}点击旁通 · 右键点击更换。{many}",
