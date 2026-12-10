@@ -519,7 +519,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
     if first_frame {
-        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+        });
     }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
@@ -956,11 +959,21 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
     pressed && !canceled
 }
 
-/// A name field that takes the focus with its text selected, so typing replaces the old name.
+/// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
+fn name_field_focused_id() -> egui::Id {
+    egui::Id::unique("dialog_name_field_focused")
+}
+
+/// A name field that takes the focus with its text selected when its dialog opens, so typing replaces the old name.
+/// It takes the focus only once: Tab can then move it to Cancel or OK, and Enter presses the button it is on.
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    if !out.response.has_focus() {
+    // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that
+    // opened the dialog can still be in its first frame's input.
+    let focused = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id())).unwrap_or(false);
+    if !focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), true));
         out.response.request_focus();
         let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
         out.state.cursor.set_char_range(Some(all));
