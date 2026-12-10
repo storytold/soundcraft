@@ -740,16 +740,15 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
     use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
     let tone: Vec<f32> = (0..9600).map(|i| 0.5 * (i as f32 * 0.07).sin()).collect();
     let effects = soundcraft_dsp::plugins().iter().filter(|i| !i.is_instrument && !soundcraft_dsp::is_generator(i.id));
-    let mut tried = 0;
+    let mut compared = 0;
     for info in effects {
-        tried += 1;
         let mut s = soundcraft_model::Session::default();
         s.edit.click = false;
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone()] })));
         let id = s.new_clip_id();
         let tr = s.track_mut(t).unwrap();
-        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 48_000, 0, 9600));
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 48_000, 9600));
         tr.mixer.inserts[0] = Some(Insert::new(info.id));
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
@@ -779,6 +778,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         if heard < 0.01 {
             continue; // this effect passes nothing of the fixture through
         }
+        compared += 1;
         tx.send(Cmd::Stop).unwrap();
         st.fill(&mut out, 2);
         tx.send(Cmd::Locate(0)).unwrap();
@@ -790,7 +790,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             assert!(left < 1e-4, "{}: block {b} from the start carries {left} of the last pass", info.id);
         }
     }
-    assert!(tried > 5, "the sweep covers the built-in effects");
+    assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
 }
 
 #[test]
