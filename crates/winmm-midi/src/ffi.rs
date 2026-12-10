@@ -6,6 +6,7 @@
 //! from `midiInOpen` until [`close::close`] says it may go, and is never freed otherwise.
 
 use crate::close::{self, Closed, Handle, Limits, NO_ERROR, Stuck};
+use crate::sysex::{self, Back};
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull, addr_of, addr_of_mut};
@@ -22,8 +23,6 @@ use windows_sys::Win32::Media::{MM_MIM_CLOSE, MM_MIM_DATA, MM_MIM_LONGDATA, MM_M
 /// SysEx buffers queued on a connection that takes SysEx, and the size of each.
 const SYSEX_BUFFERS: usize = 4;
 const SYSEX_BUFFER_SIZE: usize = 1024;
-/// The longest SysEx message passed on; a longer one is dropped.
-const SYSEX_MAX: usize = 64 * 1024;
 /// The longest device interface path read (in bytes; real ones are a few hundred).
 const INTERFACE_PATH_MAX: u32 = 4096;
 /// Closing tries 4 rounds and waits up to 25 × 4 ms (100 ms) for buffers in each, and as long
@@ -162,8 +161,6 @@ struct State {
     on_message: Option<Box<dyn FnMut(&[u8]) + Send>>,
     /// The open handle (an address), for queueing a SysEx buffer again.
     handle: usize,
-    /// A SysEx message that spans buffers.
-    sysex: Vec<u8>,
 }
 
 impl Context {
@@ -189,7 +186,7 @@ impl Context {
         Context {
             closed: AtomicBool::new(false),
             close_seen: AtomicBool::new(false),
-            state: Mutex::new(State { on_message: Some(on_message), handle: 0, sysex: Vec::new() }),
+            state: Mutex::new(State { on_message: Some(on_message), handle: 0 }),
             headers,
             data,
             returned: (0..buffers).map(|_| AtomicBool::new(true)).collect(),
@@ -269,7 +266,7 @@ fn mark_returned(ctx: &Context, header: usize) -> Option<usize> {
     Some(index)
 }
 
-/// A SysEx buffer came back with (part of) a message, or with an error.
+/// A SysEx buffer came back with a piece of a message, or with an error (see [`sysex`]).
 fn long_message(ctx: &Context, message: u32, header: usize) {
     let Some(index) = mark_returned(ctx, header) else { return };
     let (Some(h), Some(d)) = (ctx.headers.get(index), ctx.data.get(index)) else { return };
@@ -277,29 +274,16 @@ fn long_message(ctx: &Context, message: u32, header: usize) {
     // and the header is packed, so the field is read unaligned through a raw pointer.
     let recorded = unsafe { ptr::read_unaligned(addr_of!((*h.get()).dwBytesRecorded)) } as usize;
     let mut state = ctx.lock();
-    // A buffer that comes back empty is the driver giving it back (a reset): it is not queued
-    // again (midir notes that queueing it then can bring the machine down).
-    if recorded == 0 {
-        return;
+    // SAFETY: as above; the driver wrote `recorded` bytes (at most the buffer's length) into
+    // this buffer's data, which nothing else writes while it is not queued.
+    let data: &[u8; SYSEX_BUFFER_SIZE] = unsafe { &*d.get() };
+    let back = if message == MM_MIM_LONGDATA { Back::Data } else { Back::Error };
+    let returned = sysex::returned(back, recorded, data);
+    if let Some(piece) = returned.piece {
+        deliver(&mut state, piece);
     }
-    if message == MM_MIM_LONGDATA {
-        // SAFETY: as above; the driver wrote `recorded` bytes (at most the buffer's length) into
-        // this buffer's data, which nothing else writes while it is not queued.
-        let data: &[u8; SYSEX_BUFFER_SIZE] = unsafe { &*d.get() };
-        let part = &data[..recorded.min(SYSEX_BUFFER_SIZE)];
-        if state.sysex.len() + part.len() <= SYSEX_MAX {
-            state.sysex.extend_from_slice(part);
-        } else {
-            state.sysex.clear();
-        }
-        if part.last() == Some(&0xF7) {
-            let whole = std::mem::take(&mut state.sysex);
-            if whole.first() == Some(&0xF0) {
-                deliver(&mut state, &whole);
-            }
-        }
-    } else {
-        state.sysex.clear();
+    if !returned.queue {
+        return;
     }
     let r = ctx.queue(&state, index);
     if r != NO_ERROR {
@@ -323,8 +307,10 @@ unsafe impl Send for Input {}
 
 impl Input {
     /// Open `port` and pass every message it sends to `on_message`, on a thread of the system's.
-    /// With `sysex`, SysEx messages come too (whole, up to 64 KiB); without, no buffers are queued
-    /// on the handle, so closing it does not depend on the driver giving them back.
+    /// With `sysex`, SysEx messages come too, in pieces as the driver gives the buffers back (each
+    /// at most 1 KiB; the first begins with `F0`, the last ends with `F7`; see the `sysex`
+    /// module), and `on_message` joins them. Without, no buffers are queued on the handle, so
+    /// closing it does not depend on the driver giving them back.
     pub fn open(port: &Port, sysex: bool, on_message: Box<dyn FnMut(&[u8]) + Send>) -> Result<Input, String> {
         if port.is_stuck() {
             return Err("its previous connection could not be closed".to_string());
