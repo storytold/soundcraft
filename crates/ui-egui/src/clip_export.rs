@@ -340,20 +340,63 @@ mod tests {
     }
 
     #[test]
+    fn native_export_journal_replays_the_original_filename_before_a_later_rename() {
+        let (ctx, mut app, selected, _) = test_app();
+        let original = app.engine.session().clone();
+        let root = scratch("journal-rename");
+        let dir = root.join("export");
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+
+        let rename = json!({"clip": selected.0, "name": "Renamed"});
+        app.run("clip.rename", rename.clone()).unwrap();
+        assert!(app.clip_export.busy());
+        assert!(!dir.exists());
+        assert_eq!(export_journal(&app).count(), 0, "an uncompleted write has no journal entry");
+        assert_eq!(app.engine.journal.back(), Some(&("clip.rename".to_owned(), rename.clone())));
+
+        release.send(()).unwrap();
+        settle(&ctx, &mut app);
+        let journal: Vec<_> = app.engine.journal.iter().cloned().collect();
+        assert_eq!(journal, [(COMMAND.to_owned(), json!({"dir": dir})), ("clip.rename".to_owned(), rename)]);
+        assert_eq!(app.engine.undo_history().len(), 1, "only Rename creates an undo step");
+        let original_wav = std::fs::read(dir.join("Selected.wav")).unwrap();
+        assert!(!dir.join("Renamed.wav").exists());
+
+        // Replay the actual recorded commands, including the original destination, in a fresh engine.
+        std::fs::rename(&dir, root.join("original")).unwrap();
+        let mut replay = Engine::new(original);
+        for (command, params) in journal {
+            replay.execute(&command, &params).unwrap();
+        }
+        assert_eq!(std::fs::read(dir.join("Selected.wav")).unwrap(), original_wav);
+        assert!(!dir.join("Renamed.wav").exists());
+        assert_eq!(replay.session().find_clip(selected).unwrap().1.name, "Renamed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_dialog_export_keeps_the_confirming_clients_write_roots() {
-        let (ctx, mut app, _, _) = test_app();
+        let (ctx, mut app, selected, _) = test_app();
         let root = scratch("confined");
         let dir = root.join("outside");
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
         file_access::confine(Some(&file_access::AutomationRoots::none()), || submit(&ctx, &mut app, &dir));
+        let rename = json!({"clip": selected.0, "name": "Renamed"});
+        app.run("clip.rename", rename.clone()).unwrap();
+        assert!(app.clip_export.busy());
+        release.send(()).unwrap();
         settle(&ctx, &mut app);
         assert!(app.ui.status.contains("write authority is absent"), "{}", app.ui.status);
         assert!(!dir.exists(), "the worker wrote outside the client's roots");
-        assert_eq!(export_journal(&app).count(), 0);
+        assert_eq!(app.engine.journal.iter().cloned().collect::<Vec<_>>(), [("clip.rename".to_owned(), rename.clone())]);
 
         submit(&ctx, &mut app, &dir);
         settle(&ctx, &mut app);
-        assert!(dir.join("Selected.wav").exists(), "a prior failure held the job slot or the client's roots");
-        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&json!({"dir": dir})]);
+        assert!(dir.join("Renamed.wav").exists(), "a prior failure held the job slot or the client's roots");
+        assert_eq!(app.engine.journal.iter().cloned().collect::<Vec<_>>(), [("clip.rename".to_owned(), rename), (COMMAND.to_owned(), json!({"dir": dir}))]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -810,6 +853,10 @@ mod tests {
 
         release.send(()).unwrap();
         let out = settle(&ctx, &mut app);
+        let exports_and_renames: Vec<_> =
+            app.engine.journal.iter().map(|(id, _)| id.as_str()).filter(|&id| matches!(id, COMMAND | "clip.rename")).collect();
+        assert_eq!(exports_and_renames, ["clip.rename", COMMAND, "clip.rename"]);
+        assert!(dir.join("Unsaved.wav").exists());
         assert_close_command(&out, egui::ViewportCommand::Close, true);
         let out = frame_with_close(&ctx, &mut app, None, true);
         assert_close_command(&out, egui::ViewportCommand::CancelClose, true);

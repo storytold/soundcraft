@@ -681,7 +681,7 @@ impl ClipExport {
 pub struct PendingClipExport {
     pub(crate) export: ClipExport,
     pub(crate) roots: Option<Arc<crate::file_access::AutomationRoots>>,
-    pub(crate) journal: Option<Value>,
+    pub(crate) journal: Option<crate::DeferredJournalEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -704,14 +704,14 @@ impl PendingClipExport {
 pub struct FinishedClipExport {
     written: usize,
     dir: String,
-    journal: Option<Value>,
+    journal: Option<crate::DeferredJournalEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FinishedClipExport {
     pub fn finish(self, engine: &mut Engine) -> (usize, String) {
-        if let Some(params) = self.journal {
-            engine.journal_append(ClipExport::COMMAND, params);
+        if let Some(entry) = self.journal {
+            engine.journal_finish(ClipExport::COMMAND, entry);
         }
         (self.written, self.dir)
     }
