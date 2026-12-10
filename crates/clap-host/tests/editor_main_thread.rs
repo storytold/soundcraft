@@ -94,14 +94,25 @@ fn main() {
     ed.close();
     // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
     // by the device's thread) does not destroy the editor there, clap.gui being main-thread only,
-    // nor the plugin under it (the fixture aborts if it is): with no host window to reach the main
-    // thread through (a floating editor), it warns and leaks both.
+    // nor the plugin under it (the fixture aborts if it is). On macOS the main queue takes the
+    // whole teardown (GUI, then plugin) to the main thread; elsewhere, with no host window to
+    // reach the main thread through (a floating editor), it warns and leaks both.
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     p.prepare(48_000.0, 64, 2);
     let mut ed = p.editor().expect("editor handle");
     ed.open().expect("open on the main thread");
     std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
     let left = "clap: editor still open while its plugin is dropped off the main thread; leaking the plugin rather than destroying it under its GUI";
+    #[cfg(target_os = "macos")]
+    {
+        // The main queue runs when the run loop does; the fixture aborts if the plugin goes
+        // before its GUI.
+        objc_pool(|| {
+            objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
+        });
+        assert!(!WARNINGS.lock().unwrap().iter().any(|w| w == left), "leaked: {:?}", WARNINGS.lock().unwrap());
+    }
+    #[cfg(not(target_os = "macos"))]
     assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
     assert!(!ed.is_open());
     assert!(ed.open().is_err());

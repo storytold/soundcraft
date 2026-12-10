@@ -193,3 +193,8 @@ impl Poster {
         match self {}
     }
 }
+
+/// Reaches the main thread with no host window to go through (never here).
+pub fn main_poster() -> Option<Poster> {
+    None
+}

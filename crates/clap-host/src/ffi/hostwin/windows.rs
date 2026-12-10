@@ -360,6 +360,11 @@ fn pump_timers() {
     }
 }
 
+/// Reaches the main thread with no host window to go through (Windows posts through a host window).
+pub fn main_poster() -> Option<Poster> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -207,7 +207,7 @@ impl HostWindow {
 
     /// Reaches the main thread from any thread.
     pub fn poster(&self) -> Option<Poster> {
-        Some(Poster)
+        main_poster()
     }
 
     pub fn close(self) {
@@ -241,6 +241,12 @@ pub type MainJob = Box<dyn FnOnce() + Send>;
 /// Runs work on the main thread, from any thread: for an instance dropped elsewhere with its
 /// editor open.
 pub struct Poster;
+
+/// Reaches the main thread with no window to go through (the main queue needs none): for a
+/// floating editor.
+pub fn main_poster() -> Option<Poster> {
+    Some(Poster)
+}
 
 impl Poster {
     /// Queues `job` on the main queue, which runs it on the main thread from the run loop.

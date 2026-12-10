@@ -670,8 +670,9 @@ mod tests {
         });
     }
 
-    /// With no host window to reach the main thread through (a floating GUI), the plugin is
-    /// leaked with its GUI rather than destroyed under it.
+    /// With no host window to reach the main thread through (a floating GUI on Windows; macOS
+    /// goes through the main queue instead), the plugin is leaked with its GUI rather than
+    /// destroyed under it.
     #[test]
     fn a_floating_editor_dropped_off_the_main_thread_is_leaked() {
         on_main(|| {

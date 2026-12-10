@@ -74,7 +74,7 @@ pub(super) enum Defer {
     Negotiation(Arc<GuiSizer>),
     /// on the main thread, which owns the GUI (the instance was dropped on another thread);
     MainThread(hostwin::Poster),
-    /// never: the main thread can't be reached (X11, or a floating GUI with no host window), so
+    /// never: the main thread can't be reached (X11, or a floating GUI on Windows), so
     /// the plugin is leaked with its GUI rather than destroyed under it.
     Leak,
 }
@@ -445,7 +445,8 @@ impl GuiLink {
             // and then wait for this one.
             g.visible = false;
             g.alive = false;
-            let poster = g.window.as_ref().and_then(hostwin::HostWindow::poster);
+            // Through the host window, or (macOS) straight to the main queue for a floating GUI.
+            let poster = g.window.as_ref().and_then(hostwin::HostWindow::poster).or_else(hostwin::main_poster);
             return Some(poster.map_or(Defer::Leak, Defer::MainThread));
         }
         if g.created {
