@@ -46,9 +46,9 @@ pub(crate) fn schedule_notes(
     let pos = pos.saturating_sub(offset);
     let end = pos.saturating_add(frames as i64);
     // Three passes over all the clips on one sample, so overlapping clips keep the order too:
-    // note-offs, then controllers and Program Change, then note-ons. An instrument reads a controller when a note starts, so it must come first;
-    // before a note-off it would be applied to the note it is about to release (a pedal
-    // down would sustain it).
+    // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
+    // controller when a note starts, so it must come first; before a note-off it would be applied
+    // to the note it is about to release (a pedal down would sustain it).
     for pass in 0..3 {
         for clip in t.clips() {
             if clip.muted {

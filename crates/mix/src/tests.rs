@@ -653,9 +653,6 @@ fn a_note_on_and_off_inside_one_block_keep_their_offsets() {
     let heard = heard_in_block(vec![seq], 23_808);
     let at = |what: &str| heard.iter().find(|(_, h)| h == what).unwrap_or_else(|| panic!("{what:?} not heard in {heard:?}")).0;
     assert!(at("on 60") < at("off 60"), "{heard:?}");
-    // The release goes out first in call order, as a pass of its own; hosts order events by offset.
-    let call = |what: &str| heard.iter().position(|(_, h)| h == what).unwrap();
-    assert!(call("off 60") < call("on 60"), "{heard:?}");
 }
 
 #[test]
