@@ -82,7 +82,8 @@ fn tab_reveals_a_clipped_mix_control_without_changing_horizontal_scroll() {
     let size = vec2(1000.0, 600.0);
     let mut h = mix(size, 14);
     let anchor = "Insert A for Channel 8";
-    let comments = "Comments for Channel 8";
+    let record = "Record enable for Channel 8";
+    let solo = "Solo for Channel 8";
     let mute = "Mute for Channel 8";
     let first = h.get_by_label("Insert A for Channel 1").rect().center();
     let unscrolled_x = h.get_by_label(anchor).rect().center().x;
@@ -91,21 +92,31 @@ fn tab_reveals_a_clipped_mix_control_without_changing_horizontal_scroll() {
     wheel(&mut h, first, vec2(-350.0, 0.0));
     let scrolled = h.get_by_label(anchor).rect();
     assert!(scrolled.center().x < unscrolled_x - 20.0 && scrolled.left() > 0.0 && scrolled.right() < size.x);
-    h.get_by_label(comments).focus();
+    // Fit Record in the viewport while leaving the following Solo/Mute row clipped.
+    let record_bottom = h.get_by_label(record).rect().bottom();
+    let mute_bottom = h.get_by_label(mute).rect().bottom();
+    let clip_bottom = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().bottom();
+    h.set_size(vec2(size.x, size.y + (record_bottom + mute_bottom) * 0.5 - clip_bottom));
+    h.run_steps(20);
+
+    let visible = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().y_range();
+    let record_button = h.get_by_label(record);
+    assert!(visible.contains(record_button.rect().top()) && visible.contains(record_button.rect().bottom()));
+    record_button.focus();
     h.run_steps(2);
-    assert!(h.get_by_label(comments).accesskit_node().is_focused());
+    assert!(h.get_by_label(record).accesskit_node().is_focused());
 
     let bar = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect();
     let before_tab_x = h.get_by_label(anchor).rect().center().x;
     assert!((before_tab_x - scrolled.center().x).abs() < 2.0);
     assert!(h.get_by_label(mute).rect().bottom() > bar.bottom(), "the Mute button must start clipped");
-    for _ in 0..20 {
-        h.key_press(Key::Tab);
-        h.run_steps(4);
-        if h.get_by_label(mute).accesskit_node().is_focused() {
-            break;
-        }
-    }
+    h.key_press(Key::Tab);
+    h.step();
+    assert!(h.get_by_label(solo).accesskit_node().is_focused(), "Tab from Record must focus Solo");
+    h.key_press(Key::Tab);
+    h.step();
+    assert!(h.get_by_label(mute).accesskit_node().is_focused(), "Tab from Solo must focus Mute");
+
     h.run_steps(20);
     let visible = h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().y_range();
     let button = h.get_by_label(mute);

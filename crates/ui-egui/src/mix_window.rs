@@ -108,7 +108,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
     scroll.show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
-        ui.horizontal_top(|ui| {
+        let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
             let drawn: Vec<(Rect, f32)> =
                 ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
@@ -128,7 +128,24 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 let _ = app.dialogs.open_for_command(&app.engine, "track.new");
             }
         });
+        if tall {
+            reveal_focused_control(ui, strips.response.rect);
+        }
     });
+}
+
+/// Reveal a newly focused Mix control vertically while keeping the horizontal position.
+fn reveal_focused_control(ui: &Ui, strips: Rect) {
+    let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
+    let Some(focus) = ui.ctx().read_response(id) else { return };
+    if focus.layer_id != ui.layer_id() || !strips.contains_rect(focus.rect) || !focus.gained_focus() {
+        return;
+    }
+    let visible = ui.clip_rect();
+    let dy = if focus.rect.top() < visible.top() { visible.top() - focus.rect.top() } else { (visible.bottom() - focus.rect.bottom()).min(0.0) };
+    if dy != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, dy));
+    }
 }
 
 /// One folder's band at one row: from the first strip it covers to the last.
