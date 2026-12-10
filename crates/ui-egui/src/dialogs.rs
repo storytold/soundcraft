@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod audiosuite;
 mod files;
+pub mod memory_location;
 mod strip_silence;
 
 #[cfg(test)]
@@ -36,8 +37,11 @@ pub enum Dialog {
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
-    RenameMarker { id: soundcraft_model::MarkerId, name: String },
+    // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
+    MemoryLocation(Box<memory_location::Location>),
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
+    Unloop { clips: Vec<ClipId> },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -95,8 +99,10 @@ impl Dialogs {
             Dialog::Bounce { .. } => "bounce",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
-            Dialog::RenameMarker { .. } => "rename_marker",
+            Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
+            Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::ClearClips { .. } => "clear_clips",
+            Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -126,6 +132,26 @@ impl Dialogs {
         }
     }
 
+    /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
+    /// session can reuse those ids for other objects.
+    pub(crate) fn session_replaced(&mut self) {
+        if matches!(
+            self.open,
+            Some(
+                Dialog::RenameTrack { .. }
+                    | Dialog::RenameClip { .. }
+                    | Dialog::MemoryLocation(_)
+                    | Dialog::ClearClips { .. }
+                    | Dialog::Unloop { .. }
+                    | Dialog::AutoRename { .. }
+                    | Dialog::Spot(_)
+                    | Dialog::Group { .. }
+            )
+        ) {
+            self.open = None;
+        }
+    }
+
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
     }
@@ -134,8 +160,17 @@ impl Dialogs {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
     }
 
-    pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str) {
-        self.set(Dialog::RenameMarker { id, name: name.to_string() });
+    /// The memory-location dialog for a new location of `kind`, at `at` (or where `markers.add` would put it) on
+    /// marker ruler `ruler`. Nothing is added until OK.
+    pub fn open_new_marker(&mut self, e: &Engine, kind: soundcraft_model::MarkerKind, at: Option<Samples>, ruler: u8) {
+        self.set(Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, kind, at, ruler))));
+    }
+
+    /// The memory-location dialog for the existing location `id`. False when it is gone.
+    pub fn open_edit_marker(&mut self, e: &Engine, id: soundcraft_model::MarkerId) -> bool {
+        let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
+        self.set(Dialog::MemoryLocation(Box::new(d)));
+        true
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -174,6 +209,11 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
+        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
+            return false;
+        }
         self.after_save = None;
         let home = default_dir();
         let name = e.session().name.clone();
@@ -182,6 +222,8 @@ impl Dialogs {
                 let ed = &e.session().edit;
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
+            "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -494,8 +536,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
-        Dialog::RenameMarker { .. } => "Rename Marker",
+        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
+        Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::ClearClips { .. } => "Clear",
+        Dialog::Unloop { .. } => "Unloop",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(_) => "Spot",
@@ -596,11 +640,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
-                Dialog::RenameMarker { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name})));
-                    }
+                Dialog::MemoryLocation(l) => {
+                    action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
                 }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
@@ -608,6 +649,22 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if buttons(ui, "Remove", enter) {
                         action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                     }
+                }
+                Dialog::Unloop { clips } => {
+                    ui.set_max_width(340.0);
+                    ui.label(crate::localization::text(
+                        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
+                    ));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::localization::text("Flatten")).clicked() {
+                            action = Some(unloop_action(clips, false));
+                        }
+                        // A Flatten click in the same frame as Enter wins.
+                        if buttons(ui, "Remove", enter && action.is_none()) {
+                            action = Some(unloop_action(clips, true));
+                        }
+                    });
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
@@ -911,6 +968,11 @@ fn name_field(ui: &mut egui::Ui, name: &mut String) {
     }
 }
 
+/// The command the Unloop dialog runs: Remove (`remove`) or Flatten.
+fn unloop_action(clips: &[ClipId], remove: bool) -> (String, Value) {
+    ("clip.unloop".into(), json!({"clips": clips, "mode": if remove { "remove" } else { "flatten" }}))
+}
+
 /// The command the tempo-change dialog runs on OK.
 fn tempo_change_action(at: Samples, bpm: f64) -> (String, Value) {
     ("event.tempo".into(), json!({"bpm": bpm, "at": at}))
@@ -1036,8 +1098,12 @@ mod tests {
             assert_eq!(track_fields(&app), (1, "Mono", "aux", "samples", "Aux"));
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "audio");
+            // The type list starts with the folder and wraps from it to the last type.
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
+            assert_eq!(track_fields(&app).2, "folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "video");
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
             assert_eq!(track_fields(&app).4, "Audio");
             assert!(app.engine.session().tracks.is_empty());
@@ -1224,6 +1290,64 @@ mod tests {
         assert!(!takes_path("edit.copy"));
         assert!(d.open_for_command(&e, "file.score_setup"));
         assert!(matches!(d.open, Some(Dialog::ScoreSetup { bars_per_system: 4, .. })));
+    }
+
+    #[test]
+    fn clip_unloop_opens_unloop_and_sends_the_chosen_mode() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs::default();
+        e.execute("edit.select_none", &json!({})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"));
+        let track = e.session().track_by_name("Snare").unwrap().id;
+        let clip = e.session().track(track).unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"), "a clip that is not looped opens no dialog");
+        assert!(d.open.is_none());
+        e.execute("clip.loop", &json!({"clip": clip.0, "count": 3})).unwrap();
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(d.open_for_command(&e, "clip.unloop"));
+        assert_eq!(d.open_name(), Some("unloop"));
+        let Some(Dialog::Unloop { clips }) = d.open.take() else { panic!("Unloop… did not open the Unloop dialog") };
+        assert_eq!(clips, vec![clip]);
+        let count = |e: &Engine| e.session().track(track).map_or(0, |t| t.clips().len());
+        let before = count(&e);
+        let (cmd, params) = unloop_action(&clips, false);
+        assert_eq!(params["mode"], "flatten");
+        e.execute(&cmd, &params).unwrap();
+        assert_eq!(count(&e), before, "Flatten keeps every iteration");
+        assert!(e.session().track(track).unwrap().clips().iter().all(|c| c.loop_id.is_none()));
+        e.execute("edit.undo", &json!({})).unwrap();
+        let (cmd, params) = unloop_action(&clips, true);
+        assert_eq!(params["mode"], "remove");
+        e.execute(&cmd, &params).unwrap();
+        assert_eq!(count(&e), before - 2, "Remove keeps only the source clip");
+    }
+
+    #[test]
+    fn unloop_without_a_looped_clip_keeps_the_pending_save_action() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
+        let clip = e.session().track_by_name("Snare").unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+        assert!(!d.open_for_command(&e, "clip.unloop"));
+        assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    #[test]
+    fn replacing_the_session_closes_dialogs_that_hold_its_ids() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");
+        app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none());
+        app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
+        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });
+        app.document_replaced();
+        assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }
 
     #[test]

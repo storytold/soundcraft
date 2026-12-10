@@ -45,6 +45,15 @@ pub fn shutdown_plugin_hosts() {
     soundcraft_vst3_host::shutdown();
 }
 
+/// The number a new memory location gets: one past the highest, or the lowest free one when that
+/// is taken (the highest is `u32::MAX`), so no two locations share a number.
+pub fn free_marker_number(s: &Session) -> u32 {
+    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
+    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
+    // A session cannot hold u32::MAX locations, so a free number exists.
+    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
+}
+
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and
 /// not held by another scheme in `s`. Native builds seed the hash from the system, so each run of
 /// the app gives other ids.
@@ -113,6 +122,9 @@ pub struct TransportStatus {
 pub struct Clipboard {
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
+    /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
+    /// whereas merging materializes only its selected MIDI events, even after a tempo change.
+    pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Copy Special › Clip Gain: per track, (offset from the copied range start, dB) breakpoints.
     pub clip_gain: Vec<Vec<(Samples, f32)>>,
@@ -131,6 +143,19 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// Store one track of range-relative clips and capture the source tempo before a paste.
+    pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
+        for clip in &clips {
+            if matches!(clip.content, soundcraft_model::ClipContent::Midi { .. }) {
+                let start = range_start.saturating_add(clip.start);
+                let end = start.saturating_add(clip.length);
+                let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
+                self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+            }
+        }
+        self.tracks.push(clips);
+    }
+
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
@@ -216,8 +241,17 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine::new(Session::default())
+        let mut s = Session::default();
+        new_session_view(&mut s);
+        Engine::new(s)
     }
+}
+
+/// View settings a new session starts with on top of the session format's defaults: Clip Gain
+/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
+/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+pub fn new_session_view(s: &mut Session) {
+    s.edit.set_flag("view.clip.gain_info", true);
 }
 
 impl Engine {

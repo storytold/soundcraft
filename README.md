@@ -165,7 +165,7 @@ cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8
 ```
 
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
-<kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F10</kbd> tools, <kbd>⌘</kbd><kbd>E</kbd>
+<kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
 new tracks. **Setup › Keyboard Shortcuts** lists them all.
 
@@ -216,7 +216,9 @@ The realtime audio thread never writes a record itself: the logger keeps the fir
 Everything you can click is also a command with an id and JSON parameters, and the same commands
 are reachable from the menus, the keyboard, the command line, a JSON control channel and an
 [MCP](https://modelcontextprotocol.io) server. Programmatic calls never open dialogs, and
-`session.inspect` reports exactly what changed, so an agent can check its own work.
+`session.inspect` returns the session's current state (tracks, clips, mixer, markers) and the
+last undo and redo step labels, so an agent can check its own work by comparing inspections from
+before and after.
 
 ```sh
 # Headless: load the demo, turn the kick down, add an EQ, bounce.
@@ -230,11 +232,14 @@ soundcraft --demo --control 7801 &
 soundcraft-cli app --port 7801 transport.play
 soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 
-# Give Claude a DAW.
-claude mcp add soundcraft -- soundcraft-cli mcp --demo
-
-# Or keep the agent to some folders (reads and writes are separate roots).
-soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
+# MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
+# server; the client starts it as below (use the absolute path if it isn't on PATH).
+cargo install --path apps/soundcraft-cli --locked
+# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
+#   /absolute/path/to/soundcraft-cli mcp
+# Headless, the agent's files kept to two folders (reads and writes are separate roots):
+#   soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
 See [`docs/cli.md`](docs/cli.md) for the command-line tool (subcommands, exit codes, environment
@@ -332,7 +337,7 @@ DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcom
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `soundcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `soundcraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `SoundCraft.app/Contents/MacOS/soundcraft-cli` |
 
 ### Linux
 
@@ -350,6 +355,8 @@ RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 (glibc 2.39+, e.g. Ubuntu 24.04).
 
 ### FreeBSD
+
+Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They are built using the shared FreeBSD 15.1-STABLE release target; older FreeBSD releases are not supported by these binaries.
 
 | Build | File |
 |---|---|

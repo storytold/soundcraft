@@ -27,6 +27,11 @@ pub enum PreferencesPage {
     Midi,
     Collaboration,
     Synchronization,
+    /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
+    /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
+    /// decides; without it the page's *Let AI agents use this window* lets agents in. Not in [`Self::ALL`]: it has
+    /// no page shortcut.
+    Agents,
 }
 
 /// Controls when optional interface animation and decoration are reduced.
@@ -144,6 +149,7 @@ impl PreferencesPage {
             Self::Midi => "MIDI",
             Self::Collaboration => "Collaboration",
             Self::Synchronization => "Synchronization",
+            Self::Agents => "AI Agents",
         }
     }
 
@@ -159,6 +165,8 @@ impl PreferencesPage {
             Self::Midi => MIDI,
             Self::Collaboration => COLLABORATION,
             Self::Synchronization => SYNCHRONIZATION,
+            // Drawn whole by the shared Agents page (`agents_page`).
+            Self::Agents => &[],
         }
     }
 }
@@ -777,7 +785,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     draft.sync_unedited_from_live(app);
     let draft_before_ui = draft;
     let mut search = std::mem::take(&mut app.preferences.search);
+    let agents_shown = agents_page_shown(app);
     let mut page = app.ui.preferences_page;
+    // A saved AI Agents page while the window doesn't list it shows the first page.
+    if page == PreferencesPage::Agents && !agents_shown {
+        page = PreferencesPage::Display;
+    }
     let mut action = None;
     select_page_from_keyboard(ctx, &mut page);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
@@ -822,14 +835,22 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
         ui.add_space(4.0);
-        tabs(ui, &mut page, &search);
+        tabs(ui, &mut page, &search, agents_shown);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
         let body_top = ui.cursor().top();
-        if window_height < PREFERENCES_WINDOW_HEIGHT {
+        if page == PreferencesPage::Agents {
+            // The shared page has no scroller of its own: keep the footer reachable on short screens.
+            egui::ScrollArea::vertical()
+                .id_salt("preferences_agents_body")
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| agents_page(app, ui));
+        } else if window_height < PREFERENCES_WINDOW_HEIGHT {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
@@ -898,12 +919,93 @@ fn preferences_window_height(screen_height: f32) -> f32 {
     (screen_height - PREFERENCES_SCREEN_MARGIN).clamp(PREFERENCES_MIN_HEIGHT, PREFERENCES_WINDOW_HEIGHT)
 }
 
-/// Draws the fixed-order page tabs and highlights pages containing a search match.
-fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str) {
+/// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
+/// `AI-MCP` flag the page names the launcher's switch; without it, it has *Let AI agents use this window* (the
+/// consent), Allow Agent Control and the Control Port.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_shown(app: &SoundApp) -> bool {
+    app.agents().is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_shown(_: &SoundApp) -> bool {
+    false
+}
+
+/// The AI Agents page over the saved agent settings. A change runs `ui.agent_settings`, which saves
+/// it where `soundcraft-cli mcp` reads it, at once: OK and Cancel don't apply to it, and the page
+/// says so.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use craft_automation::agents::AgentSettings;
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const KEY: &str = "agents";
+    let Some(agents) = app.agents() else { return };
+    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
+    let connect_agents = agents.connect_agents();
+    ui.label(
+        RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
+            .color(Tokens::current().text_dim),
+    );
+    ui.add_space(4.0);
+    if !mcp_flag {
+        // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
+        // lets agents into this window, on the Control Port below (0 picks a free one).
+        let mut on = connect_agents;
+        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
+            && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
+        {
+            app.ui.status = e;
+            return;
+        }
+        ui.add_space(4.0);
+    }
+    let mut draft = SettingsDraft::default();
+    if draft.replace(&json!({ KEY: &settings })).is_err() {
+        return;
+    }
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
+    // The shared page says where the link stands only with the flag; without it, a link that can't
+    // serve (a Control Port another program holds, a token file that can't be written) is named
+    // here, in the shared page's words, rather than leaving agents refused without a word.
+    if !mcp_flag
+        && !status.launch_flags
+        && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
+    {
+        let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
+        ui.label(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
+    }
+    if out.browsing.is_some() {
+        // SoundCraft gives the shared page no file service: say so rather than do nothing.
+        app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
+    }
+    if !out.changed {
+        return;
+    }
+    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
+    let params = json!({
+        "allowAgentControl": next.allow_agent_control,
+        "controlPort": next.control_port,
+        "readRoot": next.read_root,
+        "writeRoot": next.write_root,
+        "whenAppClosed": next.when_app_closed,
+    });
+    if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
+        app.ui.status = e;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
+
+/// Draws the fixed-order page tabs and highlights pages containing a search match; the AI Agents
+/// page follows them when `agents` is set.
+fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL {
+            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
                 let hit = page_matches(candidate, search);
                 let text = if !search.is_empty() && hit {
                     RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
