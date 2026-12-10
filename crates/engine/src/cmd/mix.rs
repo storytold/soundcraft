@@ -464,15 +464,17 @@ pub(super) struct ParameterValueResolver<'a> {
 }
 
 impl<'a> ParameterValueResolver<'a> {
+    /// Takes the caller's copy of the plugin's `Insert` (its state blob can be large): the session
+    /// cannot stay borrowed while the live plugins are, so a copy is needed, but only one.
     pub(super) fn new(
         cmd: &'static str,
-        insert: &Insert,
+        insert: Insert,
         sample_rate: f32,
         track: TrackId,
         slot: usize,
         live: Option<&'a mut dyn crate::LivePlugins>,
     ) -> Self {
-        Self { cmd, insert: insert.clone(), sample_rate, instance: None, tried_instance: false, track, slot, live }
+        Self { cmd, insert, sample_rate, instance: None, tried_instance: false, track, slot, live }
     }
 
     /// The live instance in this slot when it is the same plugin. A mismatch (the slot still holds
@@ -891,7 +893,8 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         // Every key resolves before a value is parsed or the slot is written.
         let bound = bind_param_values("mix.insert", info, obj)?;
         let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.insert", &ins, rate, t, slot, live);
+        // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
+        let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, live);
         for (pi, v) in bound {
             let val = resolver.resolve(pi, v)?;
             ins.params.insert(pi.id.to_string(), val);
@@ -928,20 +931,30 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"bypass": ins.bypass}))
 }
 
+/// A finite JSON number as a stored value; `None` for text (or anything else) the resolver reads.
+pub(super) fn finite_number(value: &Value) -> Option<f32> {
+    value.as_f64().filter(|number| number.is_finite()).map(|number| number as f32)
+}
+
 fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_param")?;
     let param = param_id("mix.insert_param", p, "param")?;
     let value = p.get("value").ok_or_else(|| bad("mix.insert_param", "`value` must be a finite number or string"))?;
-    let ins = plugin_ref(e.session(), t, slot, "mix.insert_param")?.clone();
+    let plugin = plugin_ref(e.session(), t, slot, "mix.insert_param")?.plugin.clone();
     let index = plugin_slot_index(slot);
-    let Some(info) = super::clap::plugin_info(&ins.plugin) else {
-        return Err(bad("mix.insert_param", format!("unknown plugin `{}`", ins.plugin)));
+    let Some(info) = super::clap::plugin_info(&plugin) else {
+        return Err(bad("mix.insert_param", format!("unknown plugin `{plugin}`")));
     };
     let pi = lookup_param("mix.insert_param", info, &param)?;
-    let rate = e.session().sample_rate.as_f64() as f32;
-    let v = {
+    // A knob drag sends a number on every tick: store it without copying the insert (and its
+    // state blob). Only text needs the resolver, and with it one copy.
+    let v = if let Some(number) = finite_number(value) {
+        pi.clamp(number)
+    } else {
+        let ins = plugin_ref(e.session(), t, slot, "mix.insert_param")?.clone();
+        let rate = e.session().sample_rate.as_f64() as f32;
         let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.insert_param", &ins, rate, t, index, live);
+        let mut resolver = ParameterValueResolver::new("mix.insert_param", ins, rate, t, index, live);
         resolver.resolve(pi, value)?
     };
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
@@ -964,7 +977,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut values = Vec::with_capacity(bound.len());
     {
         let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.insert_params", &ins, rate, t, index, live);
+        let mut resolver = ParameterValueResolver::new("mix.insert_params", ins, rate, t, index, live);
         for (pi, value) in bound {
             values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }

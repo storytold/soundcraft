@@ -70,7 +70,7 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     let rate = e.session().sample_rate.as_f64() as f32;
     if !bound.is_empty() {
         let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.instrument", &ins, rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
+        let mut resolver = ParameterValueResolver::new("mix.instrument", ins.clone(), rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
         for (pi, v) in bound {
             values.push((pi.id.to_string(), resolver.resolve(pi, v)?));
         }
@@ -89,16 +89,22 @@ fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let param = param_id(id, p, "param")?;
     let value = p.get("value").ok_or_else(|| bad(id, "`value` must be a finite number or string"))?;
     let t = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
-    let ins = e.session().track(t).and_then(|tr| tr.instrument.as_ref()).cloned().ok_or_else(|| bad(id, "the track has no instrument"))?;
-    let plugin_name = ins.plugin.clone();
-    let Some(info) = super::clap::plugin_info(&ins.plugin) else {
+    fn instrument<'e>(e: &'e Engine, t: soundcraft_model::TrackId, id: &str) -> Result<&'e Insert> {
+        e.session().track(t).and_then(|tr| tr.instrument.as_ref()).ok_or_else(|| bad(id, "the track has no instrument"))
+    }
+    let plugin_name = instrument(e, t, id)?.plugin.clone();
+    let Some(info) = super::clap::plugin_info(&plugin_name) else {
         return Err(bad(id, format!("unknown plugin `{plugin_name}`")));
     };
     let pi = lookup_param(id, info, &param)?;
-    let rate = e.session().sample_rate.as_f64() as f32;
-    let v = {
+    // A number (every editor drag tick) is stored without copying the instrument and its state.
+    let v = if let Some(number) = super::mix::finite_number(value) {
+        pi.clamp(number)
+    } else {
+        let ins = instrument(e, t, id)?.clone();
+        let rate = e.session().sample_rate.as_f64() as f32;
         let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new(id, &ins, rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
+        let mut resolver = ParameterValueResolver::new(id, ins, rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
         resolver.resolve(pi, value)?
     };
     let ins = e.session_mut().track_mut(t).and_then(|tr| tr.instrument.as_mut()).ok_or_else(|| bad(id, "the track has no instrument"))?;

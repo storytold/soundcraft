@@ -950,7 +950,7 @@ fn text_the_live_instance_refuses_does_not_load_a_temporary_plugin() {
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut live = RefusingLive::default();
     let insert = Insert::new("clap:not.installed");
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", &insert, 48_000.0, TrackId(0), 0, Some(&mut live));
+    let mut resolver = ParameterValueResolver::new("mix.insert_param", insert, 48_000.0, TrackId(0), 0, Some(&mut live));
     let err = resolver.resolve(gain, &json!("loud")).unwrap_err().to_string();
     assert!(!resolver.tried_instance, "no temporary instance for refused text");
     drop(resolver);
@@ -1042,7 +1042,7 @@ fn plugin_display_text_in_an_error_is_bounded_and_has_no_control_characters() {
 #[test]
 fn text_for_a_built_in_never_loads_a_temporary_instance() {
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", &Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
+    let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
 
     assert_eq!(resolver.resolve(gain, &json!(" -3 ")).unwrap(), -3.0);
     let err = resolver.resolve(gain, &json!("loud")).unwrap_err().to_string();
@@ -1056,7 +1056,7 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
     // that value again, within the display's precision. So text means the displayed units for
     // built-ins as it does for hosted plugins, and error examples are valid input.
     for info in soundcraft_dsp::plugins() {
-        let mut resolver = ParameterValueResolver::new("mix.insert_param", &Insert::new(info.id), 48_000.0, TrackId(0), 0, None);
+        let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new(info.id), 48_000.0, TrackId(0), 0, None);
         for param in info.params {
             for value in [param.min, param.default, param.max] {
                 let shown = param.format(value);
@@ -1067,7 +1067,7 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
         assert!(!resolver.tried_instance, "{}: a built-in reads its own display", info.id);
     }
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", &Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
+    let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
     assert_eq!(resolver.resolve(gain, &json!("-3 dB")).unwrap(), -3.0);
     assert_eq!(resolver.resolve(gain, &json!("-3 db")).unwrap(), -3.0, "units ignore case");
     let err = resolver.resolve(gain, &json!("-3 ms")).unwrap_err().to_string();
