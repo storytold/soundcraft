@@ -135,5 +135,17 @@ fn import_midi_reports_when_it_replaces_the_session_tempo() {
     e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
     let r = e.execute("file.import_midi", &json!({"path": path})).unwrap();
     assert_eq!(r["tempo_map_changed"], json!(false), "{r}");
+
+    // A meter change alone, at the session's own tempo, also counts as a replacement.
+    let meter_only = soundcraft_midi::Smf { tempos: vec![(0, 60.0)], meters: vec![(0, 6, 8)], ..smf };
+    let meter_path = dir.join("six-eight.mid");
+    std::fs::write(&meter_path, soundcraft_midi::write_smf(&meter_only).unwrap()).unwrap();
+    let mut e = Engine::default();
+    e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+    let before = e.session().tempo.clone();
+    let r = e.execute("file.import_midi", &json!({"path": meter_path.to_string_lossy()})).unwrap();
+    assert_eq!(e.session().tempo.tempo_at_tick(0), before.tempo_at_tick(0), "the tempo itself is unchanged");
+    assert_ne!(e.session().tempo, before, "the meter changed");
+    assert_eq!(r["tempo_map_changed"], json!(true), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1427,6 +1427,7 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	The MIDI file's tempo and meter replaced the session's; Undo restores them.	MIDI 文件的速度和拍号已替换会话的设置；“撤销”可将其恢复。
 	AI Agents	AI 代理
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。

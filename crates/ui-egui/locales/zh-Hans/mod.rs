@@ -1126,6 +1126,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "The device did not take {} samples; it runs at its default buffer." => "设备未接受 {} 个采样；它以默认缓冲区运行。",
         "The device runs at {} samples, not {}." => "设备以 {} 个采样运行，而不是 {}。",
         "The device runs only at {} samples." => "设备只能以 {} 个采样运行。",
+        "The MIDI file's tempo and meter replaced the session's; Undo restores them." => "MIDI 文件的速度和拍号已替换会话的设置；“撤销”可将其恢复。",
         "The disk is too slow: this take has lost {lost} ms of input so far." => "磁盘速度过慢：本次录音已丢失 {lost} 毫秒输入。",
         "The file stays on disk." => "文件仍保留在磁盘上。",
         "The files stay on disk." => "文件仍保留在磁盘上。",
