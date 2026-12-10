@@ -966,8 +966,11 @@ impl MidiFeed {
         while let Some((at, e)) = self.recorded.pop() {
             let mut e = unpack(e);
             if e.status == RecordedMidi::SYSEX {
+                // One hold of the store: a message the take keeps moves from what is held to what
+                // was collected without the budget looking free in between.
+                let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
                 // None: from a pass that was let go, not this one's to keep or count.
-                let Some(msg) = self.sysex.lock().unwrap_or_else(PoisonError::into_inner).take(u16::from_le_bytes([e.data1, e.data2])) else {
+                let Some(msg) = st.take(u16::from_le_bytes([e.data1, e.data2])) else {
                     continue;
                 };
                 let Some(kept) = sysex.as_deref_mut() else { continue };
@@ -975,14 +978,12 @@ impl MidiFeed {
                 match (msg, place) {
                     (msg, Some(place)) if kept.bytes.saturating_add(msg.len()) <= MAX_SYSEX_BYTES => {
                         kept.bytes += msg.len();
-                        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
                         st.collected = st.collected.saturating_add(msg.len());
                         drop(st);
                         kept.messages.push(msg);
                         [e.data1, e.data2] = place.to_le_bytes();
                     }
                     _ => {
-                        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
                         st.dropped = st.dropped.saturating_add(1);
                         continue;
                     }
