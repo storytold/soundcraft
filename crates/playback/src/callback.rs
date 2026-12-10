@@ -308,9 +308,11 @@ impl AudioState {
                     self.mix.reset_loudness();
                     // Nothing is rendered while the transport is stopped, so say so here.
                     self.unsent.loudness = self.mix.main_loudness;
+                    self.unsent.loudness_resets_done += 1;
                     self.unsent.fresh = true;
                     if let Ok(mut m) = self.shared.meters.try_lock() {
                         m.loudness = self.unsent.loudness;
+                        m.loudness_resets_done = self.unsent.loudness_resets_done;
                         m.fresh = true;
                     }
                 }
@@ -758,6 +760,7 @@ impl AudioState {
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
             m.loudness = self.unsent.loudness;
+            m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
         }
     }
@@ -847,6 +850,7 @@ impl AudioState {
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
                 m.loudness = self.unsent.loudness;
+                m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
             return;
         }
@@ -1237,7 +1241,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
-    out.loudness = source.loudness;
+    out.loudness = source.shown_loudness();
 }
 
 impl Side {

@@ -291,6 +291,34 @@ fn resetting_the_loudness_shows_at_once_even_while_stopped() {
     assert!(l.momentary_lufs > -40.0 && l.integrated_lufs > -40.0, "{l:?}");
 }
 
+/// A reading taken after a reset was asked for is never the old programme's, also when the audio
+/// callback has not got to the request yet (what `Player::reset_loudness` and `Player::loudness`
+/// do, without a device).
+#[test]
+fn a_loudness_read_right_after_a_reset_is_not_the_old_reading() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    assert!(shared.meters.lock().unwrap().shown_loudness().integrated_lufs > -40.0);
+    // Asked for; the callback has not run since.
+    shared.meters.lock().unwrap().loudness_resets_asked += 1;
+    tx.send(Cmd::ResetLoudness).unwrap();
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0, "the callback's last word is still the old reading");
+    assert_eq!(shared.meters.lock().unwrap().shown_loudness(), Loudness::default());
+    let mut ui = MeterSnapshot::default();
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert_eq!(ui.loudness, Loudness::default(), "nor does the window get it");
+    // The callback answers, and what it measures from then on is shown again.
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let shown = shared.meters.lock().unwrap().shown_loudness();
+    assert!(shown.momentary_lufs > -40.0, "{shown:?}");
+    assert_eq!(shown, shared.meters.lock().unwrap().loudness);
+}
+
 #[test]
 fn the_metronome_is_not_part_of_the_measured_loudness() {
     let measure = |click: bool| {

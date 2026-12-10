@@ -193,6 +193,16 @@ fn loudness_json(l: Option<Loudness>) -> Value {
     })
 }
 
+/// What a screen reader is told for one reading: the visible label, then the value, or that
+/// nothing has been measured (the dash shown says nothing when read aloud).
+fn reading_name(label: &str, db: f32, unit: &str) -> String {
+    let label = crate::localization::text(label);
+    match measured(db) {
+        Some(v) => format!("{label}: {v:.1} {unit}"),
+        None => format!("{label}: {}", crate::localization::text("not measured")),
+    }
+}
+
 /// Start the loudness measurement of the main mix again from nothing.
 fn reset_loudness(app: &mut SoundApp) {
     if let Some(p) = &app.player {
@@ -244,7 +254,9 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.painter().rect_filled(lit, 2.0, t.accent);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
+                        let shown = ui.label(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
+                        // One name for the reading: its label, then the value ("Momentary: -23.0 LUFS").
+                        shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, reading_name(label, db, unit)));
                     });
                     ui.end_row();
                 }
@@ -253,7 +265,8 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
             reset = ui.button(crate::localization::text("Reset")).clicked();
         });
     if reset {
-        reset_loudness(app);
+        // Through the registered command, like any other caller.
+        let _ = app.run("meters.loudness_reset", json!({}));
     }
     app.extra.show_loudness = open;
 }
@@ -343,5 +356,11 @@ mod tests {
             json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "true_peak_db": null})
         );
         assert_eq!(loudness_json(None)["available"], json!(false));
+    }
+
+    #[test]
+    fn a_reading_is_named_by_its_label_and_value() {
+        assert_eq!(reading_name("Integrated", -22.25, "LUFS"), "Integrated: -22.2 LUFS");
+        assert_eq!(reading_name("True peak", soundcraft_dsp::MIN_DB, "dBTP"), "True peak: not measured");
     }
 }

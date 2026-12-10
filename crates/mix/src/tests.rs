@@ -2484,3 +2484,54 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// The live loudness of a main mix in `fmt` with a 1 kHz tone on the one channel `at` picks.
+fn loudness_of_one_channel(fmt: ChannelFormat, at: impl Fn(&Speaker) -> bool) -> Loudness {
+    let ch = fmt.speakers().iter().position(at).unwrap();
+    let mut s = Session::default();
+    s.outputs[0].format = fmt;
+    let t = s.add_track(TrackKind::Audio, fmt, None);
+    let tone: Vec<f32> = (0..48_000).map(|i| 0.25 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
+    let mut channels = vec![vec![0.0f32; 48_000]; fmt.channels()];
+    channels[ch] = tone;
+    s.pool.insert(SourceId(1633), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(1633), 0, 0, 48_000));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.measure_loudness(true);
+    let mut out = vec![vec![0.0f32; 512]; fmt.channels()];
+    let mut pos = 0;
+    while pos < 48_000 {
+        eng.render(&s, pos, 512, &mut out);
+        pos += 512;
+    }
+    eng.main_loudness
+}
+
+/// BS.1770 leaves the LFE out of programme loudness in every format that has one, not only in
+/// 5.1: a tone on the LFE alone measures as no loudness, while its true peak is still read.
+#[test]
+fn the_lfe_is_left_out_of_loudness_in_every_surround_format() {
+    for fmt in [ChannelFormat::Surround51, ChannelFormat::Surround71, ChannelFormat::Atmos712, ChannelFormat::Atmos514] {
+        let lfe = loudness_of_one_channel(fmt, |sp| sp.is_lfe());
+        assert_eq!(lfe.integrated_lufs, soundcraft_dsp::MIN_DB, "{fmt:?}: {lfe:?}");
+        assert_eq!(lfe.momentary_lufs, soundcraft_dsp::MIN_DB, "{fmt:?}: {lfe:?}");
+        assert!(lfe.true_peak_db > -13.0, "{fmt:?}: {lfe:?}");
+        let centre = loudness_of_one_channel(fmt, |sp| *sp == Speaker::C);
+        assert!(centre.integrated_lufs > -20.0, "{fmt:?}: {centre:?}");
+    }
+}
+
+/// The +1.5 dB of BS.1770 goes to speakers at the sides (60 to 120 degrees, ear height): in 7.1
+/// the side surrounds, not the rear ones or a height speaker.
+#[test]
+fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
+    let front = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::L).integrated_lufs;
+    let side = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::Lss).integrated_lufs;
+    let rear = loudness_of_one_channel(ChannelFormat::Surround71, |sp| *sp == Speaker::Lrs).integrated_lufs;
+    let top = loudness_of_one_channel(ChannelFormat::Atmos712, |sp| sp.elevation() >= 30.0).integrated_lufs;
+    assert!((side - front - 1.49).abs() < 0.05, "side {side} front {front}");
+    assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
+    assert!((top - front).abs() < 0.01, "top {top} front {front}");
+    assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
+}

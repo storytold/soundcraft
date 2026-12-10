@@ -77,8 +77,21 @@ pub struct MeterSnapshot {
     /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
     /// not started again by a take, and it stays when playback stops.
     pub loudness: Loudness,
+    /// Loudness resets asked for ([`Player::reset_loudness`]) and those the audio callback has
+    /// answered here. While they differ, `loudness` is still the reading from before the reset
+    /// and is not shown ([`MeterSnapshot::shown_loudness`]).
+    loudness_resets_asked: u64,
+    loudness_resets_done: u64,
     /// Something was written since the UI last took the values.
     fresh: bool,
+}
+
+impl MeterSnapshot {
+    /// The loudness to show: `loudness`, or nothing measured while a reset is on its way to the
+    /// audio callback, so a reading taken right after a reset is never the old programme's.
+    fn shown_loudness(&self) -> Loudness {
+        if self.loudness_resets_asked > self.loudness_resets_done { Loudness::default() } else { self.loudness }
+    }
 }
 
 impl MeterSnapshot {
@@ -597,6 +610,7 @@ impl Player {
     /// nothing: the integrated loudness, the highest momentary loudness and the true peak
     /// otherwise build up across stops and locates.
     pub fn reset_loudness(&self) {
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness_resets_asked += 1;
         let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
@@ -637,9 +651,10 @@ impl Player {
     }
 
     /// The loudness of the main mix as of the latest block played ([`MeterSnapshot::loudness`]),
-    /// without taking the meters.
+    /// without taking the meters. Right after [`Player::reset_loudness`] it is nothing measured,
+    /// also before the audio callback has run again.
     pub fn loudness(&self) -> Loudness {
-        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness
+        self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).shown_loudness()
     }
 
     /// Take the meters accumulated since the last call into reusable UI storage and start a new

@@ -26,11 +26,11 @@ fn the_loudness_window_opens_and_reads_nothing_before_playback() {
             app,
         );
     h.run_steps(4);
+    // Each reading shows a dash; a screen reader gets its label and "not measured" as one name.
     for label in ["Momentary", "Short-term", "Integrated", "Max momentary", "True peak"] {
         h.get_by_label(label);
+        h.get_by_label(&format!("{label}: not measured"));
     }
-    assert_eq!(h.query_all_by_label("– LUFS").count(), 4);
-    h.get_by_label("– dBTP");
     h.get_by_label("Reset").click();
     h.run_steps(2);
     assert_eq!(h.state_mut().run("window.loudness", json!({})).unwrap(), json!({"value": false}));

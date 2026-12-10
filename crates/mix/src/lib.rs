@@ -173,6 +173,18 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
 }
 
+/// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
+/// a speaker at ear height 60 to 120 degrees to the side counts 1.41 (+1.5 dB), any other 1.
+pub fn loudness_weight(sp: Speaker) -> f32 {
+    if sp.is_lfe() {
+        0.0
+    } else if sp.elevation().abs() < 30.0 && (60.0..=120.0).contains(&sp.azimuth().abs()) {
+        1.41
+    } else {
+        1.0
+    }
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -303,8 +315,10 @@ impl MixEngine {
 
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
+    /// The meter has room for every main format, so a later format change allocates nothing.
     pub fn measure_loudness(&mut self, on: bool) {
-        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, self.main.len()));
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.weigh_loudness();
         self.main_loudness = Loudness::default();
     }
 
@@ -314,6 +328,16 @@ impl MixEngine {
             m.reset();
         }
         self.main_loudness = Loudness::default();
+    }
+
+    /// Give each main channel its BS.1770 weight for the main format's speaker there
+    /// ([`loudness_weight`]). Never allocates.
+    fn weigh_loudness(&mut self) {
+        let Some(m) = &mut self.loudness else { return };
+        let speakers = self.main_fmt.speakers();
+        for c in 0..MAX_CHANNELS {
+            m.set_channel_weight(c, speakers.get(c).map_or(1.0, |sp| loudness_weight(*sp)));
+        }
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
@@ -352,17 +376,18 @@ impl MixEngine {
         let mb = self.max_block;
         let main_ch = main_channels(s);
         let fmt = s.main_format();
-        // Another main format is another programme: what was measured no longer applies.
-        if self.main.len() != main_ch {
+        let resized = self.main.len() != main_ch;
+        if resized {
             self.main = vec![vec![0.0; mb]; main_ch];
-            if self.loudness.is_some() {
-                self.measure_loudness(true);
-            }
-        } else if fmt != self.main_fmt {
-            // As many channels in another layout (7.1.2 to 5.1.4): the meter fits, its reading does not.
-            self.reset_loudness();
         }
-        self.main_fmt = fmt;
+        if resized || fmt != self.main_fmt {
+            // Another main format is another programme: what was measured no longer applies, and
+            // the speakers (so the channel weights) may be others at the same channel count
+            // (7.1.2 to 5.1.4).
+            self.main_fmt = fmt;
+            self.reset_loudness();
+            self.weigh_loudness();
+        }
         let mut cx =
             SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
         let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();

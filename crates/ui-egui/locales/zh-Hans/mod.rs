@@ -548,6 +548,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "循环录制的 {} 个版本",
         "Loop..." => "循环...",
         "Loudness" => "响度",
+        "not measured" => "未测量",
         "Low Latency Monitoring" => "低延迟监听",
         "Lower Dock" => "下方停靠区",
         "MEMORY LOCATIONS" => "记忆位置",
