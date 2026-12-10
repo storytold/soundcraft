@@ -11,9 +11,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
     GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const SUPPORTED: bool = true;
@@ -70,6 +70,9 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
     }
 }
 
+/// Posted by [`HostWindow::close_later`]: the window destroys itself on its own thread.
+const WM_CLOSE_LATER: u32 = WM_APP + 1;
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -81,6 +84,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return 0;
+        }
+        WM_CLOSE_LATER => {
+            // SAFETY: `hwnd` is the window this procedure was called for, on its own thread.
+            unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         // Live user resizes: keep the dragged edges at a size the plugin accepts.
@@ -288,6 +296,13 @@ impl HostWindow {
             unsafe { DestroyWindow(h) };
         }
     }
+
+    /// Closes the window from any thread: its own (main) thread destroys it when it next reads
+    /// its messages. For an instance dropped off the main thread with its editor open.
+    pub fn close_later(self) {
+        // SAFETY: posting accepts any handle; it fails harmlessly when the window is gone.
+        unsafe { PostMessageW(self.hwnd, WM_CLOSE_LATER, 0, 0) };
+    }
 }
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
@@ -329,6 +344,31 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, SetTimer};
+
+    /// A window handed off by an instance dropped on another thread is destroyed by its own
+    /// thread once that reads its messages, and releases its sizer.
+    #[test]
+    fn a_window_closed_from_another_thread_is_destroyed_on_its_own() {
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let mut w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            let sizer = Arc::new(GuiSizer::new(200, 100));
+            w.set_sizer(&sizer);
+            let h = w.raw();
+            std::thread::spawn(move || w.close_later()).join().expect("other thread");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_ne!(unsafe { IsWindow(h) }, 0, "destroyed off its thread");
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: reads and dispatches this thread's queued messages into a local.
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                // SAFETY: a message just read for this thread.
+                unsafe { DispatchMessageW(&msg) };
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { IsWindow(h) }, 0, "never destroyed");
+            assert_eq!(Arc::strong_count(&sizer), 1, "the window kept its sizer");
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
 

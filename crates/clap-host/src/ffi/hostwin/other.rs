@@ -24,6 +24,7 @@ impl HostWindow {
     pub fn is_visible(&self) -> bool {
         false
     }
+    pub fn close_later(self) {}
     pub fn close(self) {}
 }
 

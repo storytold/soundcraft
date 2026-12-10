@@ -205,6 +205,15 @@ impl HostWindow {
         self.get().is_some_and(|w| if self.delegate.is_null() { w.isVisible() } else { !self.closed.load(Ordering::Relaxed) })
     }
 
+    /// Closes the window from any thread: the main queue closes it (releasing both retains) on
+    /// the main thread. For an instance dropped off the main thread with its editor open.
+    pub fn close_later(self) {
+        let context = Box::into_raw(Box::new(self)).cast::<c_void>();
+        // SAFETY: the main queue is a static of libSystem; `close_boxed` takes the box back
+        // exactly once, on the main thread.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, close_boxed) };
+    }
+
     pub fn close(self) {
         if let Some(w) = self.get() {
             w.setDelegate(None);
@@ -213,7 +222,12 @@ impl HostWindow {
         }
         if MainThreadMarker::new().is_some() {
             // SAFETY: balances the retain taken in `new`; nothing uses the pointer after this.
-            drop(unsafe { Retained::from_raw(self.window) });
+            if let Some(w) = unsafe { Retained::from_raw(self.window) } {
+                // Released when the autorelease pool drains, as the delegate below: `close` may
+                // run inside one of this window's delegate calls (an instance dropped from a
+                // nested loop in `adjust_size` is torn down when that call returns).
+                let _ = Retained::autorelease_ptr(w);
+            }
             // SAFETY: null, or balances the retain taken in `set_sizer`; the window no longer
             // refers to it (delegate cleared above).
             if let Some(d) = unsafe { Retained::from_raw(self.delegate) } {
@@ -223,6 +237,26 @@ impl HostWindow {
             }
         }
     }
+}
+
+// libdispatch (part of libSystem): the main queue runs its work on the main thread, from the app's
+// run loop.
+#[repr(C)]
+struct DispatchQueue {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    /// The main queue (`dispatch_get_main_queue()` is a macro for its address).
+    static _dispatch_main_q: DispatchQueue;
+    fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
+}
+
+/// Runs on the main queue: closes the window `close_later` boxed.
+unsafe extern "C" fn close_boxed(context: *mut c_void) {
+    // SAFETY: `context` is the `Box<HostWindow>` `close_later` leaked for exactly this call.
+    let window = unsafe { Box::from_raw(context.cast::<HostWindow>()) };
+    window.close();
 }
 
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.

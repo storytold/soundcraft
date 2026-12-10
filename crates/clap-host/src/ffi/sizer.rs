@@ -27,7 +27,13 @@ pub(crate) struct GuiSizer {
     applying: AtomicU32,
     /// The size last given to the plugin (`width << 32 | height`), to skip repeated `set_size`.
     last: AtomicU64,
+    /// Teardown that had to wait for the call under `with_target` to return (the instance was
+    /// dropped from inside it): run right after that call, on the same thread.
+    after: Mutex<Option<Teardown>>,
 }
+
+/// Work left for the end of a resize negotiation (see [`GuiSizer::after_negotiation`]).
+pub(super) type Teardown = Box<dyn FnOnce() + Send>;
 
 /// The plugin and the two `clap.gui` calls a user resize needs (only where user resizes are
 /// negotiated: see [`GuiSizer`]).
@@ -71,6 +77,7 @@ impl GuiSizer {
             resizable: AtomicBool::new(false),
             applying: AtomicU32::new(0),
             last: AtomicU64::new(0),
+            after: Mutex::new(None),
         };
         s.set_last(w, h);
         s
@@ -96,6 +103,13 @@ impl GuiSizer {
         if let Some(t) = self.pending().take() {
             *g = t;
         }
+        drop(g);
+        // The instance was dropped from inside `f`: its teardown runs now that the plugin's call
+        // returned (and with the target lock released, as that teardown takes the target away).
+        let after = self.after.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(t) = after {
+            t();
+        }
         out
     }
 
@@ -116,6 +130,16 @@ impl GuiSizer {
             return;
         }
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
+    }
+
+    /// Runs `teardown` once this thread's call into the plugin under `with_target` has returned;
+    /// at once when no such call is running here.
+    pub(super) fn after_negotiation(&self, teardown: Teardown) {
+        if self.negotiating_here() {
+            *self.after.lock().unwrap_or_else(PoisonError::into_inner) = Some(teardown);
+        } else {
+            teardown();
+        }
     }
 
     /// Whether this thread is inside a call into the plugin negotiating a user resize.
@@ -157,7 +181,14 @@ impl GuiSizer {
             return None;
         }
         let _guard = self.applying();
-        let (w, h) = self.with_target(|t| adjust(t, px(w), px(h)))?;
+        // Once the editor went during `adjust_size` (closed, or its instance dropped), the
+        // answer is stale and the window is left to the teardown: no size is proposed.
+        let (w, h) = self
+            .with_target(|t| {
+                let size = adjust(t, px(w), px(h));
+                (!self.target_replaced()).then_some(size)
+            })
+            .flatten()?;
         Some((f64::from(w), f64::from(h)))
     }
 

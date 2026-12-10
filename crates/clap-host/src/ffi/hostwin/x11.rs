@@ -156,6 +156,14 @@ impl HostWindow {
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
     }
 
+    /// Closing needs the main thread's X connection: from another thread the window is left
+    /// (as before; only Windows and macOS hand it to the main thread).
+    pub fn close_later(self) {
+        if on_main_thread() {
+            self.close();
+        }
+    }
+
     pub fn close(self) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.closed().remove(&self.id);

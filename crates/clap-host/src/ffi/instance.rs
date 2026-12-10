@@ -110,10 +110,54 @@ pub(crate) struct Instance {
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
-    // struct and its state, then the bundle (which keeps the code mapped) go.
-    pub(super) _host: Box<clap_host>,
+    // struct and its state, then the bundle (which keeps the code mapped) go. (`None` once a
+    // teardown that had to wait took them: see `Remains`.)
+    pub(super) _host: Option<Box<clap_host>>,
     pub(super) state: Arc<HostState>,
     pub(super) _bundle: Arc<Bundle>,
+}
+
+/// What an instance dropped during a resize negotiation leaves for its end: the plugin, its GUI
+/// link, and what the plugin may still call (the host struct and state) or run (the bundle).
+struct Remains {
+    plugin: *const clap_plugin,
+    active: bool,
+    processing: bool,
+    gui: Arc<GuiLink>,
+    // Dropped after `finish` destroyed the plugin, in this order (as in `Instance`).
+    _host: Option<Box<clap_host>>,
+    _state: Arc<HostState>,
+    _bundle: Arc<Bundle>,
+}
+
+// SAFETY: a `Remains` is only run by `GuiSizer::after_negotiation`, on the main thread that was
+// inside the negotiation and dropped the instance; nothing else holds the plugin pointer.
+unsafe impl Send for Remains {}
+
+impl Remains {
+    /// The rest of `Instance::drop`: GUI, then processing and activation, then the plugin.
+    fn finish(self) {
+        self.gui.finish_kill();
+        // SAFETY: `plugin` is the live instance taken from the dropped `Instance` (non-null,
+        // destroyed only here, below).
+        let vt = unsafe { *self.plugin };
+        if self.processing
+            && let Some(f) = vt.stop_processing
+        {
+            // SAFETY: valid instance in the processing state.
+            unsafe { f(self.plugin) };
+        }
+        if self.active
+            && let Some(f) = vt.deactivate
+        {
+            // SAFETY: valid, active instance.
+            unsafe { f(self.plugin) };
+        }
+        if let Some(f) = vt.destroy {
+            // SAFETY: valid instance, deactivated above; destroyed exactly once.
+            unsafe { f(self.plugin) };
+        }
+    }
 }
 
 // SAFETY: an `Instance` is used through `&mut self` only, so calls into the plugin are always
@@ -408,7 +452,22 @@ pub(crate) struct ProcessInput<'a> {
 impl Drop for Instance {
     fn drop(&mut self) {
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
-        self.gui.kill();
+        if let Some(sizer) = self.gui.kill() {
+            // Dropped from inside the plugin's `adjust_size` (a nested event loop): the GUI and
+            // the plugin go once that call returns, in the same order.
+            let remains = Remains {
+                plugin: self.plugin,
+                active: self.active,
+                processing: self.processing,
+                gui: self.gui.clone(),
+                _host: self._host.take(),
+                _state: self.state.clone(),
+                _bundle: self._bundle.clone(),
+            };
+            self.created = false;
+            sizer.after_negotiation(Box::new(move || remains.finish()));
+            return;
+        }
         self.deactivate();
         if self.created
             && let Some(f) = self.vt().destroy

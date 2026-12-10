@@ -199,7 +199,7 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             created: true,
-            _host: host,
+            _host: Some(host),
             state,
             _bundle: self.clone(),
         };
