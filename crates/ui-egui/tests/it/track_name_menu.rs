@@ -40,6 +40,8 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     h.run_steps(4);
     assert!(h.query_by_label("Make Inactive").is_none());
     let strip = h.get_by_label_contains("Record enable").rect();
-    right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
+    // The strip's name plate is its node named after the track, under its controls.
+    let plate = h.get_all_by_label("Voice").map(|n| n.rect()).find(|r| r.x_range().contains(strip.center().x) && r.min.y > strip.max.y);
+    right_click(&mut h, plate.expect("the Mix strip's name plate").center());
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
