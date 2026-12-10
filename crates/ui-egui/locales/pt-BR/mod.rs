@@ -1586,6 +1586,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Cannot record: the audio engine has not finished the previous record pass yet (is the audio device running?)" => {
             "Não foi possível gravar: o mecanismo de áudio ainda não concluiu a passagem de gravação anterior (o dispositivo de áudio está funcionando?)"
         }
+        "The session's folder can't hold recordings: takes are recorded to {dir}" => {
+            "A pasta da sessão não pode conter gravações: os takes são gravados em {dir}"
+        }
         "All MIDI" => "Todo MIDI",
         "Channel" => "Canal",
         "MIDI input" => "Entrada MIDI",

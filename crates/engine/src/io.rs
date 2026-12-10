@@ -1118,6 +1118,13 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
+    plan_takes_in(e, dir, input_channels)
+}
+
+/// [`plan_takes`] into `dir`'s `Audio Files` whatever the session's own folder is: a saved
+/// session whose folder can't hold one (a document-portal-opened file exposes only the file,
+/// #1133) records where a never-saved session's takes go.
+pub fn plan_takes_in(e: &Engine, dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let s = e.session();
     let take_no = s.sources.len() + 1;
     s.tracks

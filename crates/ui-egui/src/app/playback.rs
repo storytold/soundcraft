@@ -12,6 +12,15 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// Whether the saved session's folder can hold its `Audio Files`: the folder is made now, as
+/// recording would make it, so a session the document portal handed over — which exposes only
+/// the file — is found out here instead of mid-take (#1133).
+fn take_folder_usable(session_dir: &std::path::Path) -> bool {
+    // A bare file name's folder is the working directory, which "" can't `is_dir` but joins into.
+    let dir = if session_dir.as_os_str().is_empty() { std::path::Path::new(".") } else { session_dir };
+    dir.is_dir() && std::fs::create_dir_all(dir.join("Audio Files")).is_ok()
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -195,19 +204,30 @@ impl SoundApp {
         // run's own that nobody else could have made first.
         let unsaved_dir = match &self.autosave_dir {
             Some(d) => d.join(name),
-            // A saved session records beside its file: `plan_takes` never uses this folder.
+            // A saved session records beside its file: `plan_takes` never uses this folder —
+            // unless that folder can't hold an `Audio Files`, handled below.
             None if self.engine.path.is_some() => std::path::PathBuf::new(),
             None => self.fallback_take_dir()?,
         };
-        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
+        let Some((channels, rate)) = self.recorder.as_ref().map(|r| (r.channels, r.sample_rate)) else {
+            return Err(crate::localization::text("no audio input device").into());
+        };
+        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, channels);
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
+        // Beside the session file while its folder takes an `Audio Files`; a folder that refuses
+        // one — the document portal hands a Flatpak only the file, #1133 — sends the takes to
+        // the unsaved-session folder instead, and the status says where they went.
+        let (dir, rerooted) = self.take_root(&unsaved_dir)?;
+        if rerooted {
+            plan = soundcraft_engine::io::plan_takes_in(&self.engine, &dir, channels);
+        }
         // The takes are unsaved work: on Unix the folder they go into is owner-only, like the
-        // autosaves, before the recorder makes anything in it (other systems get the folder's
-        // inherited access: no ACLs are set, so the temporary folder's own per-user access applies).
-        if self.engine.path.is_none() {
+        // autosaves, before the recorder makes anything in it — also when a saved session's own
+        // folder refused them (other systems get the folder's inherited access: no ACLs are set,
+        // so the temporary folder's own per-user access applies).
+        if self.engine.path.is_none() || rerooted {
             for dir in plan.iter().filter_map(|(_, _, path)| path.parent()) {
                 soundcraft_engine::autosave::create_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
@@ -218,11 +238,32 @@ impl SoundApp {
             .collect();
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
         let files = soundcraft_playback::record::TakeFiles {
-            samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
+            samples: soundcraft_engine::io::take_file_samples(rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
         };
+        let Some(r) = self.recorder.as_mut() else { return Err(crate::localization::text("no audio input device").into()) };
         r.arm(plan, files)?;
+        if rerooted {
+            self.ui.status =
+                crate::localized_format!("The session's folder can't hold recordings: takes are recorded to {dir}", dir = dir.display().to_string());
+            self.engine.message(format!("takes recorded to {}: the session's folder can't hold an Audio Files folder", dir.display()));
+        }
         Ok(takes)
+    }
+
+    /// The folder this record pass's takes go into, and whether it is not beside the saved
+    /// session's file: a session the document portal handed over exposes only the file, so its
+    /// folder can't hold an `Audio Files` and the takes go where a never-saved session's do
+    /// (#1133). `unsaved_dir` is that folder, already chosen by the caller.
+    fn take_root(&mut self, unsaved_dir: &std::path::Path) -> Result<(std::path::PathBuf, bool), String> {
+        match self.engine.path.as_deref().and_then(|p| std::path::Path::new(p).parent()) {
+            Some(session_dir) if take_folder_usable(session_dir) => Ok((session_dir.to_path_buf(), false)),
+            Some(_) => {
+                let dir = if unsaved_dir.as_os_str().is_empty() { self.fallback_take_dir()? } else { unsaved_dir.to_path_buf() };
+                Ok((dir, true))
+            }
+            None => Ok((unsaved_dir.to_path_buf(), false)),
+        }
     }
 
     /// The folder for the takes of a session never saved when there is no autosave folder, made on
@@ -625,6 +666,29 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// #1133: a saved session whose folder can't hold an `Audio Files` — the document portal
+    /// hands a Flatpak only the file — records into the unsaved-session folder and says so,
+    /// instead of the take file failing to be created.
+    #[test]
+    fn takes_leave_a_session_folder_that_cant_hold_audio_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let fallback = dir.join("fallback");
+        // Never saved: the takes go to the unsaved-session folder, not a reroot.
+        assert_eq!(app.take_root(&fallback).unwrap(), (fallback.clone(), false));
+        // Saved beside a writable folder: the takes stay beside the file.
+        app.engine.path = Some(dir.join("Song.scraft").to_string_lossy().into_owned());
+        assert_eq!(app.take_root(&fallback).unwrap(), (dir.clone(), false));
+        assert!(dir.join("Audio Files").is_dir(), "the probe made it, as recording would");
+        // "Audio Files" blocked by a file stands in for the portal's file-only grant.
+        std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
+        std::fs::write(dir.join("Audio Files"), b"").unwrap();
+        assert_eq!(app.take_root(&fallback).unwrap(), (fallback.clone(), true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)
