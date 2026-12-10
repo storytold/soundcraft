@@ -243,6 +243,8 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
+    /// The punch range, if any: a clip wholly inside it is never heard on an armed track.
+    pub(crate) punch: Option<Range>,
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -310,12 +312,16 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
     }
 }
 
-/// Render the audio clips overlapping the block into the strip, through their clip effects.
-fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+/// Render the audio clips overlapping the block into the strip, through their clip effects. A clip
+/// that ends inside `unheard` (a punch) is skipped where nothing more of it can be heard: when it
+/// lies wholly inside, or the block starts inside. Its effects need not run.
+fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block, unheard: Option<Range>) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     for clip in t.clips() {
-        if clip.muted || !clip.is_audio() || !clip.range().overlaps(&block) {
+        let r = clip.range();
+        let hidden = unheard.is_some_and(|u| r.end <= u.end && (r.start >= u.start || pos >= u.start));
+        if clip.muted || !clip.is_audio() || !clip.range().overlaps(&block) || hidden {
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
@@ -543,7 +549,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Inside the punch an armed track plays its input, or nothing (no input, or no device to
         // give it): never the take it replaces.
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
-            render_audio_clips(s, t, strip, blk);
+            // A clip that ends after the punch keeps its effects running, to come back current
+            // at the punch-out; one wholly inside it is never heard.
+            render_audio_clips(s, t, strip, blk, live.punch);
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 monitor_input_span(t, strip, live, from, to);
             }
@@ -551,7 +559,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
-        TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Audio => render_audio_clips(s, t, strip, blk, None),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }

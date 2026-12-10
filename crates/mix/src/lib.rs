@@ -475,6 +475,7 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
+            punch: self.punch,
         }
     }
 
