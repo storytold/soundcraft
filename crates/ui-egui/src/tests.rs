@@ -1948,7 +1948,8 @@ fn overlapping_punch_outs_place_in_recording_order() {
 #[test]
 fn punching_out_of_a_midi_only_take_places_the_clip() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    app.run("transport.play", json!({ "from": 960_000 })).unwrap();
+    // Play far past the demo's clips: the MIDI take lands where no clip is cut or split.
+    app.run("transport.play", json!({ "from": 200_000_000 })).unwrap();
     app.handle_transport(0.25);
     assert!(app.is_playing());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
