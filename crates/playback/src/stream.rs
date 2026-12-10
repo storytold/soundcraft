@@ -77,10 +77,13 @@ where
     let (failed, guard, gone) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault));
     let meter = Arc::clone(out.load);
     let mut window = LoadWindow::default();
+    let host = device.id().ok().map(|id| id.host().name());
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            let t = info.timestamp();
+            guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {

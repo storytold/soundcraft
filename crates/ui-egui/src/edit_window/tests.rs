@@ -581,6 +581,72 @@ fn double_clicking_a_selected_tracks_strip_keeps_the_selection() {
     assert!(h.state().ui.show_color_palette, "a Cmd double click on the strip opens the palette");
 }
 
+/// #2020: a nested track's colour strip shifts right past its folder's band, and it still opens
+/// the Color Palette where it is drawn, past where an unnested strip ends.
+#[test]
+fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
+    let mut h = harness(2);
+    let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+    h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap();
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+    h.run_steps(2);
+    let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+    let (s, head) = (h.state().engine.session(), row(&h, i));
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
+    assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
+    assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
+/// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
+/// clear of the controls beside them: clicks where they are drawn reach them, not Freeze, the
+/// track view selector or (on a track tall enough to show it) the timebase key.
+#[test]
+fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_beside_them() {
+    // 80 shows Freeze; 100 also shows the row with the timebase key.
+    for height in [80, 100] {
+        let mut h = harness(2);
+        let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+        let e = &mut h.state_mut().engine;
+        e.execute("track.height", &json!({"tracks": [child.0], "height": height})).unwrap();
+        let mut inner = child;
+        for _ in 0..3 {
+            let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap();
+            inner = TrackId(folder);
+        }
+        e.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+        h.run_steps(2);
+        let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+        let (s, head) = (h.state().engine.session(), row(&h, i));
+        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+        assert!(head.height() >= 76.0, "the track is too short to show Freeze");
+
+        // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
+        // under Freeze before the controls beside it moved over.
+        let toggle = pos2(strip.min.x + 10.0, head.max.y - 10.0);
+        click(&mut h, toggle);
+        let track = h.state().engine.session().track(child).unwrap();
+        assert!(!track.frozen, "a click on the lane toggle froze the track (height {height})");
+        assert_eq!(track.view, "volume", "a click on the lane toggle did not show automation (height {height})");
+
+        // The strip's right edge, at the height of the view selector, of Freeze and of the timebase key.
+        let rows: &[f32] = if head.height() >= 94.0 { &[47.0, 65.0, 83.0] } else { &[47.0, 65.0] };
+        for &y in rows {
+            h.state_mut().ui.show_color_palette = false;
+            h.run_steps(30);
+            let at = pos2(strip.max.x - 1.5, head.min.y + y);
+            click(&mut h, at);
+            click(&mut h, at);
+            assert!(!h.state().engine.session().track(child).unwrap().frozen, "a double click on the strip at y {y} froze the track");
+            assert!(h.state().ui.show_color_palette, "a double click on the strip at y {y} did not open the palette (height {height})");
+        }
+    }
+}
+
 #[test]
 fn a_quick_drag_from_a_clip_edge_trims_it() {
     let mut h = smart_demo();
@@ -1902,6 +1968,130 @@ fn the_rating_stars_follow_the_rating_switch_whatever_the_name_switch_says() {
 }
 
 #[test]
+fn collapsed_folders_paint_only_visible_active_descendant_spans() {
+    use egui::accesskit::Action;
+    use egui_kittest::kittest::NodeT;
+    use soundcraft_model::{ChannelFormat, Playlist};
+
+    let mut session = Session::default();
+    let channel = ChannelFormat::Mono;
+    let parent = session.add_track(TrackKind::Folder, channel, Some("Parent"));
+    let nested = session.add_track(TrackKind::Folder, channel, Some("Nested"));
+    let empty = session.add_track(TrackKind::Folder, channel, Some("Empty"));
+    let offscreen = session.add_track(TrackKind::Folder, channel, Some("Offscreen"));
+    for folder in [parent, nested, empty] {
+        session.track_mut(folder).unwrap().folder_open = true;
+    }
+    session.track_mut(offscreen).unwrap().folder_open = false;
+    let first = session.add_track(TrackKind::Audio, channel, Some("Direct"));
+    let deep = session.add_track(TrackKind::Audio, channel, Some("Nested audio"));
+    let last = session.add_track(TrackKind::Audio, channel, Some("Other direct"));
+    let beyond = session.add_track(TrackKind::Audio, channel, Some("Beyond view"));
+    let outside = session.add_track(TrackKind::Audio, channel, Some("Outside"));
+    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (beyond, offscreen)] {
+        session.track_mut(child).unwrap().folder = Some(folder);
+    }
+    session.edit.main_counter = TimeFormat::Samples;
+    session.edit.zoom.scroll = 10_000;
+    session.edit.zoom.samples_per_px = 100.0;
+    let mut h = harness_with(soundcraft_engine::Engine::new(session));
+    let tl = timeline(&h);
+    let right = sample_at(h.state().engine.session(), tl, tl.max.x);
+    assert!(right > 85_000);
+
+    let s = h.state_mut().engine.session_mut();
+    for (track, start, len) in [
+        (first, 5_000, 20_000),
+        (deep, 40_000, 8_000),
+        (last, right - 8_000, 16_000),
+        (outside, 65_000, 7_000),
+        (last, right + 30_000, 4_000),
+        (beyond, right + 30_000, 4_000),
+    ] {
+        let clip = test_clip(s.new_clip_id().0, start, len);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    let mut alt = Playlist::new("Alternate");
+    alt.clips.push(test_clip(s.new_clip_id().0, 28_000, 6_000));
+    s.track_mut(deep).unwrap().playlists.push(alt);
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+
+    let folder_row = |h: &Harness<SoundApp>, id: TrackId| rect(h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1);
+    let toggle = |h: &mut Harness<SoundApp>, id| {
+        let point = folder_row(h, id).min + vec2(7.0, 7.0);
+        click(h, point);
+        h.run_steps(2);
+    };
+    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(f32, f32)> {
+        let row = folder_row(h, id);
+        let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
+        let accent = Tokens::current().accent;
+        let mut spans: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(r) if r.fill == accent && lane.contains(r.rect.center()) => Some((r.rect.min.x, r.rect.max.x)),
+                _ => None,
+            })
+            .collect();
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        spans
+    };
+    let x = |h: &Harness<SoundApp>, at| x_of(h.state().engine.session(), tl, at);
+
+    let assert_preview = |h: &Harness<SoundApp>, name: &str, expected: &str| {
+        let label = format!("{name} clip preview");
+        let preview = h.get_by_role_and_label(Role::Image, &label);
+        let node = preview.accesskit_node();
+        assert_eq!(node.description().as_deref(), Some(expected), "{label}");
+        assert!(!node.data().supports_action(Action::Focus), "{label} cannot take focus");
+        assert!(!node.data().supports_action(Action::Click), "{label} cannot be clicked through accessibility");
+        assert_eq!(preview.children().count(), 0, "{label} is one graphic for the lane");
+    };
+    let times = |h: &Harness<SoundApp>, intervals: &[(Samples, Samples)]| {
+        let s = h.state().engine.session();
+        let mut text = String::from("Collapsed folder. Clips play at these times.");
+        for &(start, end) in intervals {
+            let start = s.format_position(start, TimeFormat::Samples);
+            let end = s.format_position(end, TimeFormat::Samples);
+            text.push_str(&format!(" From {start} to {end}."));
+        }
+        text
+    };
+
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(&h, "Parent", "Expanded folder. Clips are shown on their tracks.");
+    toggle(&mut h, nested);
+    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    assert!(!row_ids(&h).contains(&deep));
+    assert_preview(&h, "Nested", &times(&h, &[(40_000, 48_000)]));
+    toggle(&mut h, parent);
+    assert_eq!(blocks(&h, parent), [(tl.min.x, x(&h, 25_000)), (x(&h, 40_000), x(&h, 48_000)), (x(&h, right - 8_000), tl.max.x)]);
+    assert_preview(&h, "Parent", &times(&h, &[(10_000, 25_000), (40_000, 48_000), (right - 8_000, right)]));
+    assert!(h.query_by_role_and_label(Role::Image, "Nested clip preview").is_none());
+    assert!(h.query_by_role_and_label(Role::Image, "Outside clip preview").is_none());
+    assert!(row_ids(&h).contains(&outside));
+    assert!(!row_ids(&h).contains(&nested));
+    toggle(&mut h, empty);
+    assert!(blocks(&h, empty).is_empty());
+    assert_preview(&h, "Empty", "Collapsed folder. No clips on the active playlists.");
+    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view.");
+
+    let point = pos2(x(&h, 44_000), folder_row(&h, parent).center().y);
+    click(&mut h, point);
+    assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
+    toggle(&mut h, parent);
+    assert!(blocks(&h, parent).is_empty());
+    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    toggle(&mut h, nested);
+    assert!(row_ids(&h).contains(&deep));
+    assert_preview(&h, "Nested", "Expanded folder. Clips are shown on their tracks.");
+    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(40_000, 48_000));
+}
+
+#[test]
 fn alternate_playlist_lanes_draw_only_the_clips_on_screen() {
     let mut h = harness(1);
     let tl = timeline(&h);
@@ -1966,7 +2156,7 @@ fn layered_clips_share_a_seam_only_where_they_really_meet() {
     let same = [test_clip(1, 0, 100), test_clip(2, 0, 100), test_clip(3, 300, 100)];
     assert_eq!(clip_cut_in(&same, &same[1]), ALONE);
     assert_eq!(clip_cut_in(&same, &same[2]), ALONE);
-    assert_eq!(clip_cut_in(&[], &test_clip(9, 0, 100)), ALONE);
+    assert_eq!(clip_cut_in::<Clip>(&[], &test_clip(9, 0, 100)), ALONE);
 }
 
 #[test]
@@ -2376,4 +2566,254 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     assert_eq!(long_pos.x, r1.min.x + 17.5);
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
+}
+
+/// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
+/// 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`. A 96_000 long butts B.
+fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let s = engine.session_mut();
+    s.sources.push(soundcraft_model::Source {
+        id: soundcraft_model::SourceId(900),
+        name: "src".into(),
+        path: "src.wav".into(),
+        channels: 1,
+        frames: 480_000,
+        sample_rate: 48_000,
+        format: soundcraft_model::FileFormat::Wav,
+        time_reference: 0,
+        unsaved: false,
+    });
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let src = soundcraft_model::SourceId(900);
+    let pl = s.tracks[0].playlist_mut().unwrap();
+    pl.clips.push(Clip::audio(a, "A", src, 48_000, 48_000, a_len));
+    pl.clips.push(Clip::audio(b, "B", src, 0, 144_000, 96_000));
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400})).unwrap();
+    engine.execute("view.scroll", &json!({"to": 0})).unwrap();
+    (harness_with(engine), a, b)
+}
+
+/// Press at `from` and move to `to` without releasing.
+fn hold_drag(h: &mut Harness<SoundApp>, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.drag_at(from);
+    for k in 1..=6 {
+        h.hover_at(from + (to - from) * (k as f32 / 6.0));
+    }
+    h.step();
+}
+
+fn clip_x(h: &Harness<SoundApp>, at: Samples) -> f32 {
+    x_of(h.state().engine.session(), timeline(h), at)
+}
+
+/// Indices and rects of the clip bodies painted in row 0 that start at `x0`.
+fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
+    let r = row(h, 0);
+    h.output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Rect(b) if (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center()) && b.rect.width() > 4.0 => {
+                Some((i, b.rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_trim_drag_paints_the_clip_it_will_leave_without_changing_the_session() {
+    let (mut h, a, b) = trim_harness("slip", 96_000);
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let xb = clip_x(&h, old_b.start);
+    let seam = |h: &Harness<SoundApp>| {
+        h.output().shapes.iter().any(
+            |c| matches!(&c.shape, Shape::Rect(r) if r.fill == super::clips::CLIP_OUTLINE && (r.rect.min.x - xb).abs() < 0.5 && r.rect.width() <= 1.0),
+        )
+    };
+    assert!(seam(&h), "butted clips share a seam");
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from - vec2(60.0, 0.0));
+    let s = h.state().engine.session_arc();
+    assert_eq!(s.find_clip(a).unwrap().1, &old_a, "the session changes only on release");
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).expect("a trim drag previews its clip");
+    assert!(preview.end() < old_a.end() && preview.start == old_a.start);
+    let body_end = clip_bodies(&h, clip_x(&h, old_a.start)).iter().map(|(_, r)| r.max.x).fold(f32::MIN, f32::max);
+    assert!((body_end - clip_x(&h, preview.end())).abs() < 1.5, "A is painted ending at the dragged edge: {body_end}");
+    // B no longer butts A, so no seam is drawn at its start.
+    assert!(!seam(&h), "the seam follows the previewed edge");
+    h.drop_at(from - vec2(60.0, 0.0));
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &preview, "no jump on release");
+}
+
+#[test]
+fn a_trim_drag_draws_no_gain_line_past_the_previewed_edge() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.edit.set_flag("view.clip.gain_line", true);
+        let c = s.tracks[0].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == a).unwrap();
+        // A breakpoint at 80 000 of 96 000, which the trim below cuts away.
+        c.gain_env = vec![(80_000, -6.0)];
+    }
+    h.step();
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from - vec2(120.0, 0.0));
+    let s = h.state().engine.session_arc();
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.end() < old_a.start + 80_000, "the breakpoint is past the previewed end");
+    let end = clip_x(&h, preview.end());
+    let gain = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    let r = row(&h, 0);
+    let mut drawn = 0;
+    for c in &h.output().shapes {
+        let ours = match &c.shape {
+            Shape::Circle(k) => k.fill == gain && r.contains(k.center),
+            Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(gain) && p.points.iter().any(|q| r.contains(*q)),
+            _ => false,
+        };
+        if ours {
+            drawn += 1;
+            assert!(c.clip_rect.max.x <= end + 1.0, "gain line shape may show past the previewed end at {end}: {:?}", c.clip_rect);
+        }
+    }
+    assert!(drawn > 0, "the gain line is drawn");
+}
+
+#[test]
+fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
+    let (mut h, a, b) = trim_harness("shuffle", 96_000);
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(60.0, 0.0));
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.end() > old_a.end(), "Shuffle lets the end grow");
+    // Each clip's body is the first shape painted at its start; A's own overlays follow it.
+    let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
+    assert!(body(clip_x(&h, old_a.start)) > body(clip_x(&h, old_b.start)), "A is painted after B, over it");
+    let a_body = clip_bodies(&h, clip_x(&h, old_a.start))[0].1;
+    assert!((a_body.max.x - clip_x(&h, preview.end())).abs() < 1.5, "A is painted to its new end");
+    h.drop_at(from + vec2(60.0, 0.0));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).unwrap().1, &preview, "A keeps the previewed edges");
+    assert_eq!(s.find_clip(b).unwrap().1.start, old_b.start + (preview.end() - old_a.end()), "B is pushed along by the extension");
+}
+
+#[test]
+fn outside_shuffle_a_trim_keeps_the_lanes_stacking() {
+    // A overlaps B's start; trimming A's start in Slip leaves B drawn over A, as after release.
+    let (mut h, a, b) = trim_harness("slip", 112_000);
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(20.0, 0.0));
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.start > old_a.start, "the start moved in");
+    let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
+    assert!(body(clip_x(&h, old_b.start)) > body(clip_x(&h, preview.start)), "B stays over A");
+}
+
+#[test]
+fn a_trim_dragged_back_to_where_it_started_changes_nothing() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    // The edge follows the pointer, so grab just inside it and come back to the edge itself.
+    let edge = pos2(clip_x(&h, old_a.end()), row(&h, 0).center().y);
+    let away = edge - vec2(60.0, 0.0);
+    hold_drag(&mut h, edge - vec2(2.0, 0.0), away);
+    for k in 1..=6 {
+        h.hover_at(away + (edge - away) * (k as f32 / 6.0));
+    }
+    h.step();
+    let s = h.state().engine.session_arc();
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert_eq!(preview, old_a, "back at the edge, the preview is the clip as it was");
+    h.drop_at(edge);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a);
+}
+
+#[test]
+fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
+    let (mut h, a, _) = trim_harness("spot", 96_000);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    // Past B, which stops the edge where it is.
+    hold_drag(&mut h, from, from + vec2(80.0, 0.0));
+    let Some(Gesture::TrimEnd { to, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
+    assert!(to > old_a.end());
+    let x = clip_x(&h, to);
+    let marked = h
+        .output()
+        .shapes
+        .iter()
+        .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5));
+    assert!(marked, "the line marks where the Spot dialog will open");
+}
+
+#[test]
+fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
+    let (mut h, a, _) = trim_harness("spot", 96_000);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_a.start) - 40.0, from.y);
+    hold_drag(&mut h, from, to);
+    let line_at = |x: f32| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5))
+    };
+    assert!(line_at(clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
+    assert!(!line_at(to.x), "not at the pointer");
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "Spot mode waits for the dialog");
+    let Some(crate::dialogs::Dialog::Spot(spot)) = &h.state().dialogs.open else { panic!("the Spot dialog opens") };
+    assert_eq!((spot.start, spot.start + spot.len), (old_a.start, old_a.start + 1), "it shows the end the line marked");
+}
+
+#[test]
+fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
+    // A, starting first and overlapping B, has the higher id; its start is trimmed onto B's.
+    let (mut h, a, b) = trim_harness("slip", 112_000);
+    let a2 = h.state_mut().engine.session_mut().new_clip_id();
+    assert!(a2.0 > b.0);
+    h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == a).unwrap().id = a2;
+    h.step();
+    let a_start = h.state().engine.session().find_clip(a2).unwrap().1.start;
+    let from = pos2(clip_x(&h, a_start) + 2.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, 144_000) + 2.0, from.y);
+    hold_drag(&mut h, from, to);
+    // Put B's start where the dragged edge is, so the two share a start.
+    let Some(Gesture::TrimStart { to: edge, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|c| c.id == b).unwrap().start = edge;
+    pl.sort();
+    h.hover_at(to);
+    h.step();
+    // Which of the two bodies starting there is painted last: true for A, the shorter.
+    let a_on_top = |h: &Harness<SoundApp>| {
+        let bodies = clip_bodies(h, clip_x(h, edge));
+        let a_at = bodies.iter().position(|(_, r)| r.width() < 60.0).expect("A is painted at B's start");
+        let b_at = bodies.iter().position(|(_, r)| r.width() > 200.0).expect("B is painted");
+        bodies[a_at].0 > bodies[b_at].0
+    };
+    assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, a_start, "not yet trimmed");
+    let during = a_on_top(&h);
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
+    assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
