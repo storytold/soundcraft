@@ -219,7 +219,7 @@ fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool)
 
 /// The status line while Low Latency Monitoring leaves the monitored inputs on `device` to the
 /// interface (AGENTS.md rule 15): SoundCraft no longer plays them, and an interface without a
-/// monitor mix of its own plays them nowhere (Pro Tools Reference Guide p.785).
+/// monitor mix of its own plays them nowhere.
 pub(super) fn low_latency_monitoring_note(device: &str) -> String {
     crate::localized_format!(
         "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one (ASIO4ALL, for example) plays them nowhere.",
