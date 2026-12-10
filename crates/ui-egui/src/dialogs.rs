@@ -1006,15 +1006,17 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
 
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    dialog_buttons(ui, ok, enter, ready, false)
+    dialog_buttons(ui, ok, enter, ready, false, false)
 }
 
-/// `buttons`, with the keyboard focus moved onto OK when `focus` is set (a dialog's first frame).
+/// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
+/// only a fresh Enter or Space, or the pointer. egui presses a focused button on a repeated key too, so an Enter
+/// still held from the action that opened the question would otherwise answer it.
 fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> bool {
-    dialog_buttons(ui, ok, enter, true, focus)
+    dialog_buttons(ui, ok, enter, true, focus, true)
 }
 
-fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool) -> bool {
+fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool, fresh_keys_only: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
     ui.separator();
@@ -1028,20 +1030,19 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
         if focus {
             r.request_focus();
         }
-        // egui presses a focused button on a repeated Enter or Space too, so a key still held from the action that
-        // opened the dialog would press OK. Only a fresh key press, or the pointer, counts.
-        let held_key_only = ui.input(|i| {
-            let keys = i.events.iter().filter_map(|e| match e {
-                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
-                _ => None,
+        let held_key_only = fresh_keys_only
+            && ui.input(|i| {
+                let keys = i.events.iter().filter_map(|e| match e {
+                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+                    _ => None,
+                });
+                let (mut any, mut fresh) = (false, false);
+                for repeat in keys {
+                    any = true;
+                    fresh |= !repeat;
+                }
+                any && !fresh
             });
-            let (mut any, mut fresh) = (false, false);
-            for repeat in keys {
-                any = true;
-                fresh |= !repeat;
-            }
-            any && !fresh
-        });
         if r.clicked() && !(held_key_only && !r.clicked_by(egui::PointerButton::Primary)) {
             pressed = true;
         }
