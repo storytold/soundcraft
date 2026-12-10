@@ -146,7 +146,14 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else {
         track.name.clone()
     };
-    let name_color = if selected { t.text_dark } else { t.text.lerp_to_gamma(t.text_dim, 0.4) };
+    // A folder's name sits on its lighter tab, so it takes the full text ink to keep its contrast.
+    let name_color = if selected {
+        t.text_dark
+    } else if track.is_folder() {
+        t.text
+    } else {
+        t.text.lerp_to_gamma(t.text_dim, 0.4)
+    };
     let font = bold(12.5);
     let galley = ui.painter().layout_no_wrap(shown_name.clone(), font.clone(), name_color);
     let overflows = galley.size().x > name_r.width() - 3.0;
@@ -158,6 +165,11 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         nresp = nresp.on_hover_ui(|ui| {
             ui.label(&shown_name);
         });
+    }
+    // A folder's name plate says what its tab shape shows, so a screen reader hears it is a folder.
+    if track.is_folder() {
+        let label = crate::localized_format!("{name}, folder track", name = shown_name);
+        nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);

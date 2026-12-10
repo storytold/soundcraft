@@ -6,6 +6,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Collapsed folder. No clips in view." => "Dossier replié. Aucun clip visible.",
         "From {start} to {end}." => "De {start} à {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Dossier replié. Les clips sont lus sur ces intervalles. {times}",
+        "{name}, folder track" => "{name}, piste dossier",
         "{name} clip preview" => "{name}, aperçu des clips",
         " \"{name}\" is used by {users}" => " « {name} » est utilisé par {users}",
         " (alternate playlist)" => " (playlist alternative)",

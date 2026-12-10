@@ -6,6 +6,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Collapsed folder. No clips in view." => "Carpeta contraída. No hay clips en la vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Carpeta contraída. Los clips se reproducen en estos intervalos. {times}",
+        "{name}, folder track" => "{name}, pista de carpeta",
         "{name} clip preview" => "{name}, vista previa de clips",
         "+" => "+",
         "/" => "/",
