@@ -626,6 +626,28 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert!(app.ui.status.contains("Hebrew"), "expected fallback notice in status, got {:?}", app.ui.status);
         assert!(!ctx.global_style().right_to_left);
+
+        // Appearance language picker shows the effective language (English) and a fallback note.
+        app.extra.show_ui_customization = true;
+        ctx.enable_accesskit();
+        let mut a11y_texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                crate::panels::extra_windows::show(&mut app, &ctx);
+            });
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                a11y_texts = update.nodes.into_iter().filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned)).collect();
+            }
+        }
+        assert!(a11y_texts.iter().any(|s| s == "English"), "picker should reflect effective English language: {a11y_texts:?}");
+        assert!(!a11y_texts.iter().any(|s| s == "עברית"), "picker should not show Hebrew while falling back to English");
+        assert!(
+            a11y_texts.iter().any(|s| s.contains("Saved Hebrew preference is unavailable")),
+            "expected fallback note in Appearance window: {a11y_texts:?}"
+        );
     }
 
     #[test]
