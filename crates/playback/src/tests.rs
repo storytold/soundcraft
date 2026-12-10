@@ -305,6 +305,19 @@ fn recovery_waits_for_transport_recording_and_retry_deadline() {
     assert!(recovery_due(true, false, false, false, Some(now), now));
 }
 
+/// A zero sample rate (cpal should never report one) is ignored instead of panicking in the
+/// callback, outside `guarded_block`.
+#[test]
+fn a_zero_sample_rate_does_not_panic_the_cadence() {
+    use asio_recovery::Cadence;
+    let mut now = std::time::Instant::now();
+    let mut watch = Cadence::default();
+    for _ in 0..6 {
+        now += std::time::Duration::from_millis(251);
+        assert!(!watch.observe(now, 256, 0));
+    }
+}
+
 #[test]
 fn cadence_ignores_isolated_gaps_and_slow_devices_with_large_buffers() {
     use asio_recovery::Cadence;

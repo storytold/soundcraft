@@ -10,6 +10,11 @@ pub(crate) struct Cadence {
 
 impl Cadence {
     pub(crate) fn observe(&mut self, now: Instant, frames: usize, rate: u32) -> bool {
+        // cpal should never report a zero rate; this runs in the callback outside
+        // `guarded_block`, so ignore one instead of panicking on an infinite period.
+        if rate == 0 {
+            return false;
+        }
         let period = Duration::from_secs_f64(frames as f64 / f64::from(rate));
         if let Some((last, expected)) = self.previous.replace((now, period)) {
             let threshold = Duration::from_millis(100).max(expected.saturating_mul(8));
