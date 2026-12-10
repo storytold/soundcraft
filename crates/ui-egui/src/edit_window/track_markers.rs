@@ -135,7 +135,9 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         if resp.double_clicked() {
             match hit {
                 Some(b) if !modifiers.shift && b.markers.len() > 1 => open_picker(ui, pick_id, b, lane),
-                Some(b) if !modifiers.shift => app.dialogs.open_rename_marker(b.markers[0].id, &b.markers[0].name),
+                Some(b) if !modifiers.shift => {
+                    let _ = app.dialogs.open_edit_marker(&app.engine, b.markers[0].id);
+                }
                 _ => {
                     let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "track": track.id.0}));
                 }
@@ -247,7 +249,7 @@ fn show_picker(app: &mut SoundApp, ui: &Ui, s: &Session, bands: &[Band], id: egu
                             ui.close();
                         }
                         if picker_button(ui, "Edit", m) {
-                            app.dialogs.open_rename_marker(m.id, &m.name);
+                            let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                             ui.close();
                         }
                         if picker_button(ui, "Delete", m) {

@@ -20,8 +20,8 @@ fn invoke(dir: &Path, args: &[&str]) -> Invoke {
 
 fn invoke_env(dir: &Path, args: &[&str], control_port: Option<&str>) -> Invoke {
     let mut cmd = Command::new(crate::common::soundcraft_cli_binary());
-    // No settings folder: plain `mcp` serves the in-process engine whatever this machine's
-    // ArtCraft Launcher switch says.
+    // No settings folder: plain `mcp` serves the in-process engine whatever this machine's agent
+    // settings and ArtCraft Launcher switch say.
     cmd.env("SOUNDCRAFT_NO_PREFS", "1").env("SOUNDCRAFT_CONFIG_DIR", "").env_remove("SOUNDCRAFT_CONTROL_PORT");
     if let Some(port) = control_port {
         cmd.env("SOUNDCRAFT_CONTROL_PORT", port);
