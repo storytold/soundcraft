@@ -364,7 +364,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     y = instrument_section(app, ui, &cx, y);
     y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
-    y = eq_section(ui, &cx, y);
+    y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
@@ -481,22 +481,16 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
 }
 
 /// The EQ curve.
-fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, sample_rate: f32, mut y: f32) -> f32 {
     let StripCtx { track, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("eq_curve") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 40.0));
-        ui.painter().rect_filled(sec, 2.0, Color32::from_rgb(14, 18, 22));
-        let eq = track.mixer.inserts.iter().flatten().find(|i| i.plugin == "eq_7band" || i.plugin == "eq_1band");
-        if let Some(ins) = eq {
-            let n = 40;
-            let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-            let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-            let resp = if ins.plugin == "eq_7band" {
-                soundcraft_dsp::eq7_response(&params, &freqs, 48_000.0)
-            } else {
-                soundcraft_dsp::eq1_response(&params, &freqs, 48_000.0)
-            };
+        ui.painter().rect_filled(sec, 2.0, t.counter_bg);
+        let n = 40;
+        let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
+        // With no active EQ the box stays empty: a flat line would suggest an EQ that isn't there.
+        if let Some(resp) = eq_curve(track, &freqs, sample_rate) {
             let pts: Vec<egui::Pos2> = resp
                 .iter()
                 .enumerate()
@@ -505,15 +499,29 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
                 })
                 .collect();
             ui.painter().add(egui::Shape::line(pts, Stroke::new(1.5, t.counter_text)));
-        } else {
-            ui.painter().line_segment(
-                [pos2(sec.min.x + 2.0, sec.center().y), pos2(sec.max.x - 2.0, sec.center().y)],
-                Stroke::new(1.0, Color32::from_rgb(60, 70, 80)),
-            );
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// The track's combined EQ response in dB at `freqs`: the responses of its active, unbypassed EQ
+/// inserts summed in insert order, as the signal passes through them. `None` without any.
+fn eq_curve(track: &Track, freqs: &[f32], sample_rate: f32) -> Option<Vec<f32>> {
+    let mut sum: Option<Vec<f32>> = None;
+    for ins in track.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass) {
+        let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let resp = match ins.plugin.as_str() {
+            "eq_7band" => soundcraft_dsp::eq7_response(&params, freqs, sample_rate),
+            "eq_1band" => soundcraft_dsp::eq1_response(&params, freqs, sample_rate),
+            _ => continue,
+        };
+        match &mut sum {
+            Some(total) => total.iter_mut().zip(resp).for_each(|(a, b)| *a += b),
+            None => sum = Some(resp),
+        }
+    }
+    sum
 }
 
 /// The comments field, at the foot of the strip: under the name plate and over the track colour band.
@@ -870,6 +878,52 @@ mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
     use soundcraft_model::TrackKind;
+
+    fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
+        let mut i = soundcraft_model::Insert::new("eq_1band");
+        i.params.insert("freq".into(), 1000.0);
+        i.params.insert("gain".into(), gain_db);
+        i.bypass = bypass;
+        i
+    }
+
+    fn track_with(inserts: Vec<soundcraft_model::Insert>) -> soundcraft_model::Track {
+        let mut t =
+            soundcraft_model::Track::new(soundcraft_model::TrackId(1), "T", TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, [0, 0, 0]);
+        for (k, i) in inserts.into_iter().enumerate() {
+            t.mixer.inserts[k] = Some(i);
+        }
+        t
+    }
+
+    fn peak(curve: &[f32]) -> f32 {
+        curve.iter().copied().fold(f32::MIN, f32::max)
+    }
+
+    /// The curve is every active EQ on the track, not the first one found.
+    #[test]
+    fn eq_curve_sums_every_active_eq_and_skips_bypassed_ones() {
+        let freqs = [100.0, 500.0, 1000.0, 2000.0, 10_000.0];
+        let one = super::eq_curve(&track_with(vec![eq(6.0, false)]), &freqs, 48_000.0).unwrap();
+        let two = super::eq_curve(&track_with(vec![eq(6.0, false), eq(6.0, false)]), &freqs, 48_000.0).unwrap();
+        assert!(peak(&two) > peak(&one) + 1.0, "two boosts draw higher than one: {one:?} vs {two:?}");
+        let with_bypassed = super::eq_curve(&track_with(vec![eq(6.0, false), eq(6.0, true)]), &freqs, 48_000.0).unwrap();
+        assert_eq!(with_bypassed, one, "a bypassed EQ changes nothing");
+        assert!(super::eq_curve(&track_with(vec![eq(6.0, true)]), &freqs, 48_000.0).is_none(), "no active EQ, no curve");
+        assert!(super::eq_curve(&track_with(vec![]), &freqs, 48_000.0).is_none());
+    }
+
+    /// The response is computed at the session's rate: near Nyquist a lower rate bends the curve.
+    #[test]
+    fn eq_curve_follows_the_sample_rate() {
+        let mut hi = eq(6.0, false);
+        hi.params.insert("freq".into(), 15_000.0);
+        let t = track_with(vec![hi]);
+        let freqs = [15_000.0];
+        let at_44 = super::eq_curve(&t, &freqs, 44_100.0).unwrap();
+        let at_96 = super::eq_curve(&t, &freqs, 96_000.0).unwrap();
+        assert_ne!(at_44, at_96);
+    }
 
     #[test]
     fn master_strip_has_no_input_selector() {
