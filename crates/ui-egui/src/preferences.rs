@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
         assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
 
-        harness.get_by_label("Display").click();
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
 
@@ -1399,7 +1399,9 @@ mod tests {
         assert!(harness.query_by_label("UI Theme").is_some());
 
         // Explicitly choosing the already highlighted fallback replaces the hidden request.
-        harness.get_by_label("Display").click();
+        let display = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display");
+        assert_eq!(display.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        display.click();
         harness.run_steps(2);
         harness.get_by_label("Show unavailable settings").click();
         harness.run_steps(2);
