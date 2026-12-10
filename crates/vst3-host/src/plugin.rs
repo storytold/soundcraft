@@ -1,6 +1,9 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
+use crate::ffi::{
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, MIDI_CHANNELS, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
+    ProgramParams, map_index,
+};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,6 +16,48 @@ const MAX_BLOCK: usize = 1 << 16;
 const MAX_CHANNELS: usize = 64;
 /// An `unsynced` slot with no value waiting (a NaN pattern, which `set_param` never stores).
 const SYNCED: u64 = u64::MAX;
+
+/// What Program Change drives on each MIDI channel ([`ProgramParams`]), shared by the processing
+/// side, which reads it, and the main thread, which writes it: at `prepare`, after a state load,
+/// and when the plugin reports that its program parameter or its step count changed
+/// (`restartComponent`, seen by the editor's idle). A bank of another size is then scaled for its
+/// own size. One atomic per channel holds the parameter and its step count together.
+#[derive(Default)]
+struct ProgramSlots([AtomicU64; MIDI_CHANNELS]);
+
+/// A slot's mark that a parameter is assigned.
+const ASSIGNED: u64 = 1 << 63;
+
+impl ProgramSlots {
+    fn set(&self, params: &ProgramParams) {
+        for (slot, p) in self.0.iter().zip(params) {
+            let bits = p.map_or(0, |(id, steps)| ASSIGNED | u64::from(steps.clamp(0, i32::MAX).unsigned_abs()) << 32 | u64::from(id));
+            slot.store(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// The parameter Program Change drives on `channel`, and its step count.
+    fn get(&self, channel: usize) -> Option<(u32, i32)> {
+        let bits = self.0.get(channel)?.load(Ordering::Relaxed);
+        let id = u32::try_from(bits & 0xFFFF_FFFF).ok()?;
+        let steps = i32::try_from((bits >> 32) & 0x7FFF_FFFF).ok()?;
+        (bits & ASSIGNED != 0).then_some((id, steps))
+    }
+
+    /// Whether `id` is the program parameter of any channel.
+    fn has(&self, id: u32) -> bool {
+        (0..MIDI_CHANNELS).any(|channel| self.get(channel).is_some_and(|(p, _)| p == id))
+    }
+}
+
+/// The normalized value of Program Change `program` for a parameter of `steps` steps:
+/// `program / steps`, the 128 programs over the range of a continuous one (step count 0). A
+/// program past the last one is `None`: it is ignored and the current program stays, as on an
+/// instrument without that patch.
+fn program_value(program: u8, steps: i32) -> Option<f64> {
+    let steps = if steps > 0 { steps } else { 127 };
+    (i32::from(program) <= steps).then(|| f64::from(program) / f64::from(steps))
+}
 
 /// How a SoundCraft parameter value maps to the VST3 normalized value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,8 +89,13 @@ pub struct Vst3Plugin {
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
-    /// Controller points for the next block: (time, param id, normalized value). Bounded.
-    controls: Vec<(u32, u32, f64)>,
+    /// What Program Change drives on each channel; shared with the editor, which reads it again
+    /// when the plugin reports a change.
+    programs: Arc<ProgramSlots>,
+    program_times: Vec<u32>,
+    /// Controller points for the next block: (time, param id, normalized value, arrival order),
+    /// sorted by time and then arrival. Bounded.
+    controls: Vec<(u32, u32, f64, usize)>,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
@@ -91,6 +141,8 @@ impl Vst3Plugin {
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
+            programs: Arc::default(),
+            program_times: Vec::with_capacity(EVENT_CAP),
             controls: Vec::with_capacity(EVENT_CAP),
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
@@ -164,6 +216,12 @@ impl Vst3Plugin {
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
+    }
+
+    /// Reads again what Program Change drives on each channel (main thread).
+    fn read_programs(&mut self) {
+        self.inst.host().program_params_changed.store(false, Ordering::Relaxed);
+        self.programs.set(&self.inst.program_params());
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -244,6 +302,7 @@ impl Plugin for Vst3Plugin {
                 self.latency = self.inst.latency() as usize;
                 self.tail = self.inst.tail() as usize;
                 self.midi_map = self.inst.midi_mapping();
+                self.read_programs();
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
@@ -318,30 +377,45 @@ impl Plugin for Vst3Plugin {
         for c in &mut self.controls {
             c.0 = c.0.min(last);
         }
+        // Retain arrival order at equal offsets (including bank messages before Program).
+        self.controls.sort_unstable_by_key(|&(time, _, _, order)| (time, order));
+        self.program_times.clear();
+        self.program_times.extend(self.controls.iter().filter(|(_, id, _, _)| self.programs.has(*id)).map(|&(time, _, _, _)| time));
+        self.program_times.dedup();
+        let mut program_times = self.program_times.iter().copied().peekable();
+        let mut note_start = 0;
+        let mut control_start = 0;
         let mut start = 0usize;
         while start < frames {
-            let n = (frames - start).min(self.max_block);
+            let mut n = (frames - start).min(self.max_block);
+            // A parameter queue holds one point per id. Preserve distinct program offsets.
+            while program_times.next_if(|&time| time as usize <= start).is_some() {}
+            if let Some(&time) = program_times.peek() {
+                n = n.min(time as usize - start);
+            }
             let end = u32::try_from(start + n).unwrap_or(u32::MAX);
             // Feed the main input bus (mono sources fill every bus channel).
             if self.has_input {
                 feed_input(&mut self.inputs, 0, io, ch, (start, n));
             }
-            let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
+            let note_end = note_start + self.notes.get(note_start..).unwrap_or(&[]).partition_point(|event| event.time() < end);
+            let control_end = control_start + self.controls.get(control_start..).unwrap_or(&[]).partition_point(|event| event.0 < end);
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
-            let notes = self.notes.get(..k).unwrap_or(&[]);
+            let notes = self.notes.get(note_start..note_end).unwrap_or(&[]);
             let r = self.inst.process(ProcessInput {
                 frames: n,
                 inputs: &mut self.inputs,
                 outputs: &mut self.outputs,
                 params: &self.pending,
-                controls: &self.controls,
+                controls: self.controls.get(control_start..control_end).unwrap_or(&[]),
                 notes,
                 offset,
                 project_time: self.position,
                 transport: self.transport.as_ref(),
             });
             self.pending.clear();
-            self.notes.drain(..k);
+            note_start = note_end;
+            control_start = control_end;
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
             match r {
                 Ok(()) if self.has_output => {
@@ -352,6 +426,7 @@ impl Plugin for Vst3Plugin {
             }
             start += n;
         }
+        self.notes.clear();
         self.controls.clear();
     }
 
@@ -401,20 +476,30 @@ impl Plugin for Vst3Plugin {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         let [_, d1, d2] = msg.map(|b| b & 0x7F);
+        let channel = usize::from(msg[0] & 0x0F);
         let (ctrl, value) = match msg[0] & 0xF0 {
             0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
             0xD0 => (AFTERTOUCH, f64::from(d1) / 127.0),
             0xE0 => (PITCH_BEND, f64::from(u16::from(d2) << 7 | u16::from(d1)) / 16383.0),
+            0xC0 => {
+                if let Some((id, steps)) = self.programs.get(channel)
+                    && let Some(value) = program_value(d1, steps)
+                    && self.controls.len() < self.controls.capacity()
+                {
+                    self.controls.push((time, id, value, self.controls.len()));
+                }
+                return;
+            }
             0xA0 if self.event_input => {
                 self.push_note(NoteEvent::Pressure { time, key: d1, pressure: f32::from(d2) / 127.0 });
                 return;
             }
             _ => return,
         };
-        if let Some(&Some(id)) = self.midi_map.get(ctrl)
+        if let Some(id) = map_index(channel, ctrl).and_then(|i| self.midi_map.get(i).copied().flatten())
             && self.controls.len() < self.controls.capacity()
         {
-            self.controls.push((time, id, value));
+            self.controls.push((time, id, value, self.controls.len()));
         }
     }
 
@@ -430,6 +515,8 @@ impl Plugin for Vst3Plugin {
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
+            // A state may bring a bank of another size.
+            self.read_programs();
         }
         ok
     }
@@ -455,6 +542,7 @@ impl Plugin for Vst3Plugin {
             units: self.ids.iter().map(|id| units.remove(id).unwrap_or_default()).collect(),
             ids: self.ids.clone(),
             maps: self.maps.clone(),
+            programs: Arc::clone(&self.programs),
         }))
     }
 
@@ -485,6 +573,8 @@ struct Vst3Editor {
     units: Vec<String>,
     ids: Vec<u32>,
     maps: Vec<Mapping>,
+    /// The instance's program parameters, read again here when the plugin reports a change.
+    programs: Arc<ProgramSlots>,
 }
 
 impl Vst3Editor {
@@ -531,6 +621,14 @@ impl PluginEditor for Vst3Editor {
 
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
+        // The plugin changed its program parameter or bank size (`restartComponent`): Program
+        // Change is scaled for the new one from the next message on.
+        if self.host.program_params_changed.swap(false, Ordering::Relaxed) {
+            match self.link.program_params() {
+                Some(params) => self.programs.set(&params),
+                None => self.host.program_params_changed.store(true, Ordering::Relaxed),
+            }
+        }
         let mut out = Vec::new();
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
@@ -567,6 +665,34 @@ impl PluginEditor for Vst3Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_past_the_last_is_ignored() {
+        // Eight programs: 0-7.
+        assert_eq!(program_value(0, 7), Some(0.0));
+        assert_eq!(program_value(7, 7), Some(1.0));
+        assert_eq!(program_value(8, 7), None);
+        assert_eq!(program_value(127, 7), None);
+        // A continuous parameter takes all 128.
+        assert_eq!(program_value(127, 0), Some(1.0));
+    }
+
+    #[test]
+    fn program_slots_hold_the_parameter_and_its_step_count_per_channel() {
+        let slots = ProgramSlots::default();
+        assert_eq!(slots.get(0), None);
+        let mut params: ProgramParams = [None; MIDI_CHANNELS];
+        params[0] = Some((2000, 7));
+        params[9] = Some((u32::MAX, i32::MAX));
+        slots.set(&params);
+        assert_eq!((slots.get(0), slots.get(1), slots.get(9)), (Some((2000, 7)), None, Some((u32::MAX, i32::MAX))));
+        assert!(slots.has(2000) && !slots.has(7));
+        // The plugin reports a bank of 16: the new step count replaces the old.
+        params[0] = Some((2000, 15));
+        slots.set(&params);
+        assert_eq!(slots.get(0), Some((2000, 15)));
+        assert_eq!(slots.get(MIDI_CHANNELS), None);
+    }
 
     /// A queue full of releases still has room to release every held key after a reset.
     #[test]
