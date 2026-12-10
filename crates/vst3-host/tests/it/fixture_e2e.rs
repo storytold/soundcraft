@@ -46,9 +46,11 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert_eq!((g.name, g.min, g.max, g.default, g.unit, g.taper), ("Gain", 0.0, 2.0, 1.0, Unit::Db, Taper::Linear));
     let mode = info.param("3").unwrap();
     assert_eq!((mode.unit, mode.min, mode.max), (Unit::Choice, 0.0, 2.0));
-    // Choice labels come from the controller's text, which is main-thread only (see
-    // `editor_main_thread`) wherever editors are hosted: macOS, Windows and X11 (Linux, BSDs).
-    // Elsewhere the host's check is a stub and the labels are real.
+    // Choice labels come from the controller's text, which is main-thread only wherever editors
+    // are hosted: macOS, Windows and X11 (Linux, BSDs). No test thread here is the main thread,
+    // so the labels are step numbers. That info is provisional: the first lookup on the main
+    // thread replaces it with the real labels (`editor_main_thread`). Elsewhere the host's check
+    // is a stub and the labels are real.
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
     } else {
