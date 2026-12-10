@@ -1025,8 +1025,9 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let sh = shuffle(e.session());
     let s = e.session_mut();
     let previous = s.edit.selection;
-    // Only a range owned by this clip follows its trim. A time or multi-clip selection keeps its bounds.
-    let follows = s.edit.selected_clips.as_slice() == [id] && s.find_clip(id).is_some_and(|(_, clip)| clip.range() == previous);
+    // A matching range on another track, or across tracks, is still an independent time selection.
+    let follows = s.edit.selected_clips.as_slice() == [id]
+        && s.find_clip(id).is_some_and(|(track, clip)| s.edit.selected_tracks.as_slice() == [track] && clip.range() == previous);
     let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
     if follows {
         s.edit.selection = c.range();
@@ -1286,6 +1287,38 @@ mod tests {
             assert_eq!(edit.selected_clips, selected);
             assert_eq!(edit.selected_tracks, [t]);
             assert_eq!(bounds(&e, t), [(20_000, 27_000, 0), (40_000, 45_000, 0)]);
+        }
+    }
+
+    #[test]
+    fn trim_clip_only_moves_the_matching_range_on_its_own_track() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+
+        let (engine, track, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        let mut session = engine.session().clone();
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let original = Range::new(20_000, 30_000);
+        let trimmed = Range::new(20_000, 27_000);
+
+        for (tracks, expected) in [(vec![track], trimmed), (vec![other], original), (vec![track, other], original)] {
+            let mut e = Engine::new(session.clone());
+            e.execute("options.link_timeline_edit", &json!({"value": true})).unwrap();
+            e.execute("edit.select", &json!({"clips": ids})).unwrap();
+            e.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+
+            let check = |e: &Engine, range, clip_end| {
+                let edit = &e.session().edit;
+                assert_eq!(edit.selection, range);
+                assert_eq!(edit.timeline_selection, range);
+                assert_eq!(edit.selected_tracks, tracks);
+                assert_eq!(edit.selected_clips, ids);
+                assert_eq!(bounds(e, track), [(20_000, clip_end, 0)]);
+            };
+            check(&e, original, 30_000);
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            check(&e, expected, 27_000);
+            assert_eq!(e.execute("edit.undo", &json!({})).unwrap(), json!({"undone": true}));
+            check(&e, original, 30_000);
         }
     }
 
