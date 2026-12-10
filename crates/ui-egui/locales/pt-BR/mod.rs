@@ -887,6 +887,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Channel format" => "Formato de canal",
         "Create up to 128 tracks at a time." => "Crie até 128 faixas por vez.",
         "Input trim (dB)" => "Trim de entrada (dB)",
+        "Preamp input trim for {} (dB)" => "Pré-amp: trim de entrada de {} (dB)",
         "Score composer" => "Compositor da partitura",
         "Score title" => "Título da partitura",
         "Send level" => "Nível do envio",
