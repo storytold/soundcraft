@@ -27,12 +27,19 @@ const UNKNOWN_LENGTH_W: f32 = 64.0;
 pub struct FileDrops {
     /// This frame's timeline rect, when the Edit window is drawn.
     tl: Option<Rect>,
-    /// This frame's audio lanes.
-    lanes: Vec<(Rect, TrackId)>,
+    /// This frame's audio lanes: where the pointer counts as over the track, the track, and the lane its active
+    /// playlist is drawn in, which is where a file lands and so where its ghost is shown.
+    lanes: Vec<(Rect, TrackId, Rect)>,
     /// The bottom of the lowest lane of any kind.
     bottom: f32,
     /// A file of this drop already went onto the lane under the pointer: the rest make tracks.
     lane_used: bool,
+    /// Where the pointer was last reported while files hovered: where the ghost is. `None` while nothing hovers,
+    /// and on a system that reports no pointer during a file drag, where egui's own position is the one from
+    /// before the drag.
+    pointer: Option<Pos2>,
+    /// Where the files waiting to be routed were released ([`FileDrops::released`]).
+    release: Option<Pos2>,
     hover: Option<Hover>,
     /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
     /// are dragged in and out.
@@ -52,10 +59,31 @@ struct Hover {
     decoded: Option<DecodedImport>,
 }
 
+/// Whether the pointer's position was reported in this pass (not carried over from an earlier one).
+fn pointer_reported(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)))
+}
+
+impl FileDrops {
+    /// Files were released in this pass. Where: where their ghost was last shown, so that they land where the
+    /// preview said, or else the pointer if this pass reports it. Neither known, they are not placed at a point:
+    /// a position from before the drag says nothing of where they were let go, and the shell imports them as
+    /// before.
+    pub(crate) fn released(&mut self, i: &egui::InputState) {
+        self.release = self.pointer.or_else(|| i.pointer.latest_pos().filter(|_| pointer_reported(i)));
+    }
+
+    /// Where the files being routed were released, if that is known.
+    pub(crate) fn release_point(&self) -> Option<Pos2> {
+        self.release
+    }
+}
+
 /// Where a file released at the pointer goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Landing {
-    /// The audio track under the pointer and its lane; `None` below the last track (new tracks).
+    /// The audio track under the pointer and the lane of its active playlist; `None` below the last track (new
+    /// tracks).
     pub(crate) track: Option<(TrackId, Rect)>,
     pub(crate) at: Samples,
 }
@@ -79,7 +107,17 @@ impl FileDrops {
     pub(super) fn lane(&mut self, track: &Track, lane: Rect) {
         self.bottom = self.bottom.max(lane.max.y);
         if track.kind == TrackKind::Audio {
-            self.lanes.push((lane, track.id));
+            self.lanes.push((lane, track.id, lane));
+        }
+    }
+
+    /// One of `track`'s alternate playlists is drawn at `lane` this frame. A file released there lands on the
+    /// track, which means on its active playlist: the import has no other. So the ghost and the outline are
+    /// shown on the active playlist's lane, where the file will be and where a clip already there would give way.
+    pub(super) fn alternate_lane(&mut self, track: &Track, lane: Rect) {
+        self.bottom = self.bottom.max(lane.max.y);
+        if let Some(active) = self.lanes.iter().find(|(_, id, _)| *id == track.id).map(|(.., active)| *active) {
+            self.lanes.push((lane, track.id, active));
         }
     }
 }
@@ -110,8 +148,8 @@ pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
     let tl = d.tl.filter(|tl| tl.contains(p))?;
     let s = app.engine.session();
     let at = drag_snap(s, sample_at(s, tl, p.x).max(0), flip);
-    if let Some((lane, track)) = d.lanes.iter().rev().find(|(lane, _)| lane.contains(p)) {
-        return Some(Landing { track: Some((*track, *lane)), at });
+    if let Some((_, track, active)) = d.lanes.iter().rev().find(|(over, ..)| over.contains(p)) {
+        return Some(Landing { track: Some((*track, *active)), at });
     }
     (p.y >= d.bottom).then_some(Landing { track: None, at })
 }
@@ -198,9 +236,12 @@ impl Hover {
 /// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Call it
 /// once a frame, after the drops of the frame were routed.
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let (path, p, flip) = ctx
-        .input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p)), i.pointer.latest_pos(), i.modifiers.command));
+    let (path, reported, flip) = ctx.input(|i| {
+        let path = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p));
+        (path, i.pointer.latest_pos().filter(|_| pointer_reported(i)), i.modifiers.command)
+    });
     let Some(path) = path else {
+        app.file_drops.pointer = None;
         // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
         // is kept until it ends, so the same file dragged back in does not start another.
         if let Some(h) = &mut app.file_drops.hover {
@@ -211,6 +252,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
         return;
     };
+    // Only a position reported during the drag: no ghost at a place the pointer left before it.
+    if reported.is_some() {
+        app.file_drops.pointer = reported;
+    }
+    let p = app.file_drops.pointer;
     let rate = app.engine.session().sample_rate.hz();
     if app.file_drops.hover.as_ref().is_some_and(|h| h.path != path || h.rate != rate) {
         // Another file: a decode of the last one ends unheard, and this one's waits for it.

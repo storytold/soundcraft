@@ -144,7 +144,9 @@ impl SoundApp {
             // are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
             let Some(track) = self.drop_track(pos).filter(|_| claim) else {
-                if !crate::edit_window::file_drop::take(self, ctx, file.path(), pos, flip_snap) {
+                // Not `pos`: egui's last pointer position may be from before the drag.
+                let released = self.file_drops.release_point();
+                if !crate::edit_window::file_drop::take(self, ctx, file.path(), released, flip_snap) {
                     self.host_drops.push(file);
                 }
                 continue;
