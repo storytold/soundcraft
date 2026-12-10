@@ -1464,3 +1464,7 @@ automation	trim	微调
 	{path}: its name isn't valid Unicode	{path}：名称不是有效的 Unicode
 	Link to the file instead of copying it	链接到文件而不复制
 	The session plays the file from where it is. Moving or changing the file changes the session.	会话直接播放原位置的文件。移动或更改该文件会影响会话。
+	AAF imported, with {n} recording(s) offline.	AAF 已导入，有 {n} 个录音离线。
+	Type: AAF • external MXF recordings	类型：AAF • 外部 MXF 录音
+	Locate source files in:	在此处查找源文件：
+	MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package.	MXF 录音不会被复制。它们从原位置播放，并通过文件包在媒体文件夹中查找。

@@ -1237,10 +1237,11 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search).
+/// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
+/// recordings are only named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
-    use soundcraft_interchange::aaf::{AafOptions, read_aaf};
+    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover};
     let (file, aaf) = open_aaf(path, media_dir)?;
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
@@ -1249,8 +1250,21 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
-        .map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 512 * 1024 * 1024), &mut bytes).map_err(|e| EngineError::Io(e.to_string()))?;
+    let plan = match read_turnover(&bytes, &options, &mut media) {
+        Some(Ok(plan)) => Ok(plan),
+        turnover => {
+            // Its WAVs alone may still be readable, as they are in an AAF without MXF recordings.
+            let wavs = read_aaf(std::io::Cursor::new(&bytes), &options, &mut media);
+            match turnover {
+                Some(Err(why)) => wavs.map_err(|_| why),
+                _ => wavs,
+            }
+        }
+    };
+    let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
 }
 

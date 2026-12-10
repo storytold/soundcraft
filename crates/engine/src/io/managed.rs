@@ -49,7 +49,7 @@ impl Settings {
     }
 
     /// Whether `path` is inside a Media Folder that is in use.
-    fn holds(&self, path: &Path) -> bool {
+    pub(crate) fn holds(&self, path: &Path) -> bool {
         self.enabled
             && super::canonical_path(path).is_ok_and(|path| self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| path.starts_with(f))))
     }
@@ -118,6 +118,34 @@ impl Finder {
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
+        choose(self.candidates(identity)?, &self.settings, expected)
+    }
+
+    /// Where the recording is now: at `path`, or in the Media Folders. No audio is read at `path`.
+    pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
+        let there = file_access::check_read(path).map_err(error).and_then(|()| Catalog::identify(path).map_err(error));
+        match there {
+            Ok(Some((id, info))) if id == key(identity) && info.kind == MediaKind::Audio => Ok(path.to_owned()),
+            _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
+            _ => Err(error(format!("{}: not found", path.display()))),
+        }
+    }
+
+    /// An error when a Media Folder holds other audio under the identity of the file at `path`,
+    /// whose digest is `digest`.
+    pub(crate) fn agrees(&mut self, identity: &MediaIdentity, path: &Path, digest: [u8; 32]) -> Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let others: Vec<_> = self.candidates(identity).unwrap_or_default().into_iter().filter(|c| c.blake3 != digest).collect();
+        if others.is_empty() {
+            return Ok(());
+        }
+        Err(error(format!("conflict: several files have this recording's ID and different audio: {}, {}", path.display(), paths(&others))))
+    }
+
+    /// The audio files of the recording in the Media Folders.
+    fn candidates(&mut self, identity: &MediaIdentity) -> Result<Vec<Candidate>> {
         if self.busy {
             return Err(error("the Media Folders are being searched"));
         }
@@ -134,14 +162,14 @@ impl Finder {
             open().map_err(|err| err.to_string())
         });
         let catalog = catalog.as_ref().map_err(|err| error(format!("the media catalog can't be read: {err}")))?;
-        choose(catalog.lookup(key(identity)).map_err(error)?.candidates, &self.settings, expected)
+        let candidates = catalog.lookup(key(identity)).map_err(error)?.candidates;
+        // A folder removed since the last search is out of it at once.
+        let listed = |root: &Path| self.settings.folders.iter().any(|f| f.components().eq(root.components()));
+        Ok(candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect())
     }
 }
 
-fn choose(candidates: Vec<Candidate>, settings: &Settings, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
-    // A folder removed since the last search is out of it at once.
-    let listed = |root: &Path| settings.folders.iter().any(|f| f.components().eq(root.components()));
-    let found: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect();
+fn choose(found: Vec<Candidate>, settings: &Settings, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
     let Some(first) = found.first() else {
         return Err(error("not found in the Media Folders. Scan them if it was added since"));
     };
@@ -251,7 +279,7 @@ pub struct Refreshed {
     /// Media Folders that aren't connected.
     pub offline: Vec<PathBuf>,
     rate: u32,
-    found: Vec<(Source, std::result::Result<(PathBuf, Arc<SourceAudio>), String>)>,
+    found: Vec<(Source, std::result::Result<(PathBuf, [u8; 32], Arc<SourceAudio>), String>)>,
 }
 
 impl Refresh {
@@ -280,7 +308,7 @@ impl Refresh {
             let Some(identity) = &src.media_identity else { continue };
             let loaded = finder
                 .find(identity, src.reference.digest)
-                .and_then(|(path, _)| load_source(&src, identity, &path, self.rate).map(|l| (path, l.audio)))
+                .and_then(|(path, _)| load_source(&src, identity, &path, self.rate).map(|l| (path, l.digest, l.audio)))
                 .map_err(|err| err.to_string());
             found.push((src, loaded));
         }
@@ -319,11 +347,13 @@ impl Refreshed {
             e.update_media(|s| {
                 for i in 0..s.sources.len() {
                     let Some((id, loaded)) = s.sources.get(i).and_then(|src| Some((src.id, waiting(s, src)?))) else { continue };
-                    if let Ok((_, audio)) = loaded {
+                    if let Ok((_, _, audio)) = loaded {
                         s.pool.insert(id, Arc::clone(audio));
                     }
                     if let Some(src) = s.sources.get_mut(i) {
-                        src.reference.location = Some(loaded.as_ref().map(|(path, _)| path.clone()).map_err(Clone::clone));
+                        src.reference.location = Some(loaded.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
+                        // An AAF's recording that was never found has no digest to check it by yet.
+                        src.reference.digest = src.reference.digest.or(loaded.as_ref().ok().map(|(_, digest, _)| *digest));
                     }
                 }
             });

@@ -91,8 +91,8 @@ pub(crate) struct SourceReader {
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
 }
 
-/// Where a source's file is, and its audio.
-type Found = std::result::Result<(PathBuf, Arc<SourceAudio>), String>;
+/// Where a source's file is, its audio and, for an identified recording, its digest.
+type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), String>;
 
 impl SourceReader {
     /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
@@ -113,10 +113,11 @@ impl SourceReader {
     pub(crate) fn read(&mut self, src: &mut Source, links: &Path) -> std::result::Result<Arc<SourceAudio>, String> {
         let found = self.find(src, links);
         if linked(src) {
-            src.reference.location = Some(found.as_ref().map(|(path, _)| path.clone()).map_err(Clone::clone));
-            return found.map(|(_, audio)| audio).map_err(|why| format!("{}: {why}", src.name));
+            src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
+            src.reference.digest = src.reference.digest.or(found.as_ref().ok().and_then(|(_, _, digest)| *digest));
+            return found.map(|(_, audio, _)| audio).map_err(|why| format!("{}: {why}", src.name));
         }
-        found.map(|(_, audio)| audio)
+        found.map(|(_, audio, _)| audio)
     }
 
     fn find(&mut self, src: &Source, links: &Path) -> Found {
@@ -136,7 +137,7 @@ impl SourceReader {
         }
         let path = saved?;
         let audio = decode_file(&mut self.files, &path, self.rate)?;
-        Ok((path, audio))
+        Ok((path, audio, None))
     }
 
     /// A recording is played from where it was saved while it is there, and from the Media Folders
@@ -146,7 +147,7 @@ impl SourceReader {
         use super::managed::load_source;
         let why = match saved {
             Ok(path) => match load_source(src, identity, &path, self.rate) {
-                Ok(loaded) => return Ok((path, loaded.audio)),
+                Ok(loaded) => return Ok((path, loaded.audio, Some(loaded.digest))),
                 Err(err) => err.to_string(),
             },
             Err(why) => why,
@@ -156,7 +157,7 @@ impl SourceReader {
         }
         let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
         let loaded = load_source(src, identity, &path, self.rate).map_err(|err| format!("{why}; {err}"))?;
-        Ok((path, loaded.audio))
+        Ok((path, loaded.audio, Some(loaded.digest)))
     }
 }
 

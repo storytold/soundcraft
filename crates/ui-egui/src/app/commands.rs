@@ -22,6 +22,10 @@ impl SoundApp {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
                 }
+                #[cfg(any(unix, windows))]
+                if id == "file.import_aaf" && v["offline"].as_array().is_some_and(|o| !o.is_empty()) {
+                    self.media.session_opened();
+                }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();

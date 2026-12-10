@@ -2,6 +2,12 @@
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
         "AAF with embedded audio" => "AAF com áudio incorporado",
+        "AAF imported, with {n} recording(s) offline." => "AAF importado, com {n} gravação(ões) off-line.",
+        "Type: AAF • external MXF recordings" => "Tipo: AAF • gravações MXF externas",
+        "Locate source files in:" => "Localizar arquivos de origem em:",
+        "MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package." => {
+            "As gravações MXF não são copiadas. Elas são reproduzidas de onde estão e encontradas nas pastas de mídia pelo pacote de arquivo."
+        }
         "Media Catalog" => "Catálogo de mídia",
         "Enable Media Catalog" => "Ativar o catálogo de mídia",
         "Media Folders" => "Pastas de mídia",

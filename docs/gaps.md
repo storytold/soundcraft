@@ -104,7 +104,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
-- **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
+- Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
+  the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- **Missing:** for AAFs with external media, clip gain, fades, transitions and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
   transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
