@@ -105,6 +105,14 @@ pub fn text(source: &str) -> &str {
     current_language().text(source)
 }
 
+/// Case-folds text for UI search, stripping the combining dot (`U+0307`) that Unicode
+/// `to_lowercase()` appends after Turkish `'İ'` so `"İptal"` matches `"iptal"`.
+pub fn fold_case(s: &str) -> String {
+    let mut folded = s.to_lowercase();
+    folded.retain(|c| c != '\u{0307}');
+    folded
+}
+
 /// Translates an engine error message for display. Messages are matched against the catalog's
 /// error templates and their embedded values are carried over; text that matches no template is
 /// returned unchanged, so low-level library errors stay in English.
@@ -543,10 +551,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("tr", include_str!("../locales/tr/mod.rs"), super::tr::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.

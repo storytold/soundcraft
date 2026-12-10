@@ -35,8 +35,8 @@ fn score(hay: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
-    let h = hay.to_lowercase();
-    let n = needle.to_lowercase();
+    let h = crate::localization::fold_case(hay);
+    let n = crate::localization::fold_case(needle);
     if let Some(i) = h.find(&n) {
         return Some(1000 - i32::try_from(i).unwrap_or(999));
     }
@@ -138,5 +138,11 @@ mod tests {
         assert!(super::score("Duplicate", "dup") > super::score("Duplicate", "dpl"));
         assert!(super::score("Bounce Mix", "xyz").is_none());
         assert_eq!(super::score("anything", ""), Some(0));
+    }
+
+    #[test]
+    fn scoring_matches_turkish_dotted_i_as_substring() {
+        assert_eq!(super::score("İptal", "iptal"), super::score("iptal", "iptal"));
+        assert_eq!(super::score("MIDI İşlemleri", "işlem"), super::score("MIDI işlemleri", "işlem"));
     }
 }
