@@ -10,7 +10,7 @@ use serde_json::json;
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
 /// The least content width of Preferences in a window of its own.
-const PREFERENCES_TABS_WIDTH: f32 = 760.0;
+const PREFERENCES_TABS_WIDTH: f32 = 780.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
@@ -848,7 +848,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         tabs(ui, &mut page, &search, agents_shown);
-        ui.separator();
+        ui.add_space(6.0);
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
@@ -1018,11 +1018,17 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 /// page follows them when `agents` is set.
 fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
     let t = Tokens::current();
+    let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
+    let page_fill = ui.visuals().window_fill;
+    let mut shown = None;
+    let mut bottom = f32::NAN;
     // Tabs wider than the window scroll; the faded edges show it, a scroll bar would cover the page below.
-    egui::ScrollArea::horizontal().id_salt("preferences_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
-        ui,
-        |ui| {
+    let strip = egui::ScrollArea::horizontal()
+        .id_salt("preferences_tabs")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
                     let hit = page_matches(candidate, search);
                     let text = if !search.is_empty() && hit {
@@ -1030,13 +1036,51 @@ fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: boo
                     } else {
                         RichText::new(crate::localization::text(candidate.label()))
                     };
-                    if ui.selectable_label(*page == candidate, text).clicked() {
+                    let selected = *page == candidate;
+                    let galley =
+                        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+                    let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, galley.text()));
+                    if response.clicked() {
                         *page = candidate;
                     }
+                    bottom = rect.bottom();
+                    // A folder tab: the shown one has the page's colour and opens onto it; the others sit behind.
+                    let top = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+                    if selected {
+                        ui.painter().rect(rect, top, page_fill, line, egui::StrokeKind::Inside);
+                        let gap = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + line.width, rect.bottom() - line.width),
+                            rect.right_bottom() - vec2(line.width, 0.0),
+                        );
+                        ui.painter().rect_filled(gap, 0.0, page_fill);
+                        shown = Some(rect);
+                    } else {
+                        let fill =
+                            if response.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { ui.visuals().widgets.inactive.weak_bg_fill };
+                        ui.painter().rect(rect.with_min_y(rect.top() + 2.0), top, fill, line, egui::StrokeKind::Inside);
+                    }
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(rect.shrink(2.0), 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                    }
+                    let color = if selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                    ui.painter().galley(rect.center() - galley.size() / 2.0 + vec2(0.0, 1.0), galley, color);
                 }
             });
-        },
-    );
+        });
+    // The line the tabs stand on, open under the shown tab.
+    let clip = strip.inner_rect;
+    let y = bottom - line.width / 2.0;
+    let full = ui.max_rect().x_range();
+    match shown.map(|tab| tab.intersect(clip)).filter(|tab| tab.is_positive()) {
+        Some(tab) => {
+            ui.painter().hline(full.min..=tab.left(), y, line);
+            ui.painter().hline(tab.right()..=full.max, y, line);
+        }
+        None => {
+            ui.painter().hline(full, y, line);
+        }
+    }
 }
 
 /// Draws one page using its standard two-column section layout.
