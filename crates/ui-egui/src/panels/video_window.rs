@@ -51,8 +51,22 @@ fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: O
         }
     };
     if let Some(m) = msg {
-        painter.text(img.center(), Align2::CENTER_CENTER, m, regular(12.0), Color32::from_gray(170));
+        let galley = message_galley(painter, m, img.width());
+        painter.galley(pos2(img.center().x, img.center().y - galley.size().y / 2.0), galley, Color32::from_gray(170));
     }
+}
+
+/// The space kept free on each side of a message shown in place of the picture.
+const MESSAGE_MARGIN: f32 = 8.0;
+
+/// A message shown in place of the picture, centred and wrapped to fit a picture `width` wide: a reason can be a
+/// whole sentence ("hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)"), longer than the
+/// window at its default size. Drawn at the top centre of where it goes.
+fn message_galley(painter: &egui::Painter, text: String, width: f32) -> std::sync::Arc<egui::Galley> {
+    let wrap = (width - 2.0 * MESSAGE_MARGIN).max(40.0);
+    let mut job = egui::text::LayoutJob::simple(text, regular(12.0), Color32::from_gray(170), wrap);
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
 }
 
 fn video(app: &mut SoundApp, ctx: &egui::Context) {
@@ -80,8 +94,11 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
+                // One line beside the checkbox: what does not fit is cut with an ellipsis and shown in full on
+                // hover. A reason the picture cannot be shown is also written out, wrapped, where the picture goes.
                 let text = video_status_text(app, pic.as_ref());
-                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
+                let label = egui::Label::new(egui::RichText::new(&text).font(regular(10.5)).color(Color32::from_gray(150))).truncate();
+                ui.add(label).on_hover_text(text);
             });
             let avail = ui.available_rect_before_wrap();
             let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
@@ -215,7 +232,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_position, thumb_xs};
+    use super::{MESSAGE_MARGIN, message_galley, strip_position, thumb_xs};
 
     #[test]
     fn thumbnails_of_a_clip_far_left_of_the_strip_are_evenly_spaced() {
@@ -254,5 +271,25 @@ mod tests {
         assert_eq!(strip_position(0.0, LEFT, WIDTH, END, -48_000), -48_000);
         assert_eq!(strip_position(52.0, LEFT, WIDTH, END, -48_000), -48_000);
         assert_eq!(strip_position(200.0, LEFT, WIDTH, END, -48_000), 100_000);
+    }
+
+    /// #1756: a reason longer than the window is wide was drawn on one line and cut off at the window's edge.
+    #[test]
+    fn a_long_message_wraps_inside_the_picture() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let long = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let mut laid = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let lay = |text: &str, width: f32| message_galley(ui.painter(), text.to_string(), width);
+            laid = Some((lay(long, 300.0), lay(long, 2000.0), lay("Video Track Offline", 300.0)));
+        })
+        .textures_delta
+        .clear();
+        let (narrow, wide, short) = laid.unwrap();
+        assert!(narrow.rows.len() > 1, "wrapped: {} row(s)", narrow.rows.len());
+        assert!(narrow.size().x <= 300.0 - 2.0 * MESSAGE_MARGIN, "inside the picture: {}", narrow.size().x);
+        assert_eq!(narrow.text(), long, "nothing is left out");
+        assert_eq!((wide.rows.len(), short.rows.len()), (1, 1), "what fits stays on one line");
     }
 }
