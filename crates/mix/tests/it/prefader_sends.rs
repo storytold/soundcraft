@@ -1,33 +1,39 @@
-//! A pre-fader send keeps feeding its return while the source is muted or left out of a solo;
-//! a post-fader send stops with the source.
+//! Soloing a track keeps its send return playing, and that return then carries the pre-fader
+//! sends of tracks outside the solo too; their post-fader sends stay out. (The send bus itself
+//! under mute, solo and VCA mute is covered in `tests/send_automation.rs`.)
 use craft_audio::AudioBuffer;
 use soundcraft_mix::render_range;
-use soundcraft_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 
 const LEN: usize = 1024;
 
-/// A source heard only through a send to a Solo Safe return (as a reverb return usually is).
-fn session(pre_fader: bool) -> (Session, TrackId) {
+/// "Drums" (with audio) and "Vocal" (silent) both send to the "Verb" return; neither goes to the
+/// main mix directly. Soloing Vocal keeps Verb playing.
+fn session(pre_fader: bool, solo_vocal: bool) -> Session {
     let mut s = Session::default();
     s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; LEN]] })));
-    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Source"));
-    let clip = s.new_clip_id();
-    let bus = s.add_bus("Send", ChannelFormat::Stereo);
-    let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Return"));
-    let r = s.track_mut(ret).unwrap();
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let verb = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let r = s.track_mut(verb).unwrap();
     r.mixer.input = Route::Bus(bus);
     r.mixer.output = Route::Main;
-    r.mixer.solo_safe = true;
-    let tr = s.track_mut(t).unwrap();
-    tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(902), 0, 0, LEN as i64));
-    tr.mixer.output = Route::None;
-    let mut send = SendSlot::new(Route::Bus(bus));
-    send.level_db = 0.0;
-    send.pre_fader = pre_fader;
-    tr.mixer.sends[0] = Some(send);
-    (s, t)
+    for name in ["Drums", "Vocal"] {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+        let clip = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        if name == "Drums" {
+            tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "hits", SourceId(902), 0, 0, LEN as i64));
+        }
+        tr.mixer.solo = name == "Vocal" && solo_vocal;
+        tr.mixer.output = Route::None;
+        let mut send = SendSlot::new(Route::Bus(bus));
+        send.level_db = 0.0;
+        send.pre_fader = pre_fader;
+        tr.mixer.sends[0] = Some(send);
+    }
+    s
 }
 
 fn peak(s: &Session) -> f32 {
@@ -35,31 +41,15 @@ fn peak(s: &Session) -> f32 {
 }
 
 #[test]
-fn muting_or_soloing_others_stops_post_fader_sends_only() {
+fn a_soloed_tracks_return_carries_other_tracks_pre_fader_sends_only() {
     for pre in [false, true] {
-        let (open, _) = session(pre);
-        let heard = peak(&open);
-        assert!(heard > 0.05, "the return carries the send");
-        for case in ["mute", "solo another", "VCA mute"] {
-            let (mut s, t) = session(pre);
-            match case {
-                "mute" => s.track_mut(t).unwrap().mixer.mute = true,
-                "solo another" => {
-                    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-                    s.track_mut(other).unwrap().mixer.solo = true;
-                }
-                _ => {
-                    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
-                    s.track_mut(vca).unwrap().mixer.mute = true;
-                    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
-                }
-            }
-            let got = peak(&s);
-            if pre {
-                assert!((got - heard).abs() < 1e-6, "{case}: pre-fader send keeps sending ({got} vs {heard})");
-            } else {
-                assert!(got < 1e-6, "{case}: post-fader send stops ({got})");
-            }
+        let heard = peak(&session(pre, false));
+        assert!(heard > 0.05, "the return carries the Drums send");
+        let soloed = peak(&session(pre, true));
+        if pre {
+            assert!((soloed - heard).abs() < 1e-6, "pre-fader Drums send still heard ({soloed} vs {heard})");
+        } else {
+            assert!(soloed < 1e-6, "post-fader Drums send is out of the solo ({soloed})");
         }
     }
 }
