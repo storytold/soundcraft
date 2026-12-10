@@ -2818,35 +2818,58 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
 
-/// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing, and its
-/// lines are never closer together than the spacing at which a Grid is drawn at all.
+/// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing. No two
+/// lines are closer than the spacing at which a Grid is drawn at all (including the uneven gaps of
+/// dotted and triplet values, which restart at each bar), and every line is a line of the Grid's
+/// kind, counted from the same origin as its ruler: once lines are a foot, a second or a bar apart,
+/// they fall on whole feet, timecode seconds or bars.
 #[test]
 fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
     use soundcraft_time::{FeetFramesValue, TimecodeValue};
     let width = 1600.0;
+    let note = |value, dotted, triplet| GridValue::Note { value, dotted, triplet };
+    // Values of each kind, finest first; a line of a coarser value is a line of every finer one.
+    let kind_values = |g: GridValue| match g {
+        GridValue::Note { .. } => vec![note(NoteValue::SixtyFourth, false, false), note(NoteValue::Bar, false, false)],
+        GridValue::FeetFrames(_) => vec![GridValue::FeetFrames(FeetFramesValue::SubFrame), GridValue::FeetFrames(FeetFramesValue::Foot)],
+        GridValue::Timecode(_) => vec![GridValue::Timecode(TimecodeValue::SubFrame), GridValue::Timecode(TimecodeValue::Second)],
+        g => vec![g],
+    };
     let grids = [
-        GridValue::default(),
-        GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: true },
+        note(NoteValue::Sixteenth, false, false),
+        note(NoteValue::Eighth, true, false),
+        note(NoteValue::Sixteenth, false, true),
         GridValue::Seconds(0.001),
         GridValue::Samples(1),
         GridValue::Timecode(TimecodeValue::SubFrame),
         GridValue::FeetFrames(FeetFramesValue::Frame),
     ];
     for grid in grids {
-        for spp in [10.0, 1_000.0, 100_000.0, 1_000_000.0] {
+        // Includes 4,600-9,100 samples/pt, where a dotted or triplet Bar-sized value is nominally wide enough.
+        for spp in [10.0, 1_000.0, 4_800.0, 6_000.0, 9_000.0, 100_000.0, 1_000_000.0] {
             let mut s = Session::default();
             (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) = (grid, true, spp);
+            s.timecode_start = 12_345;
+            s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), 7.0);
             let view = Range::new(0, soundcraft_time::to_samples(width * spp));
             let lines = super::clips::visible_grid(&s, view, width as usize);
-            assert!(lines.len() >= 2, "{grid:?} at {spp} samples/pt: {} lines", lines.len());
-            for pair in lines.windows(2) {
-                let gap = (pair[1] - pair[0]) as f64 / spp;
-                assert!(gap >= super::clips::GRID_MIN_PX - 1.0, "{grid:?} at {spp} samples/pt: lines {gap} pt apart");
-            }
-            // Where the Grid itself is wide enough to draw, it is drawn unchanged.
-            let step = grid.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate) as f64 / spp;
-            if step > super::clips::GRID_MIN_PX {
+            let step = |g: GridValue| g.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
+            if step(grid) as f64 / spp > super::clips::GRID_MIN_PX {
+                // Wide enough to draw as it is: the Grid itself, as before.
                 assert_eq!(lines, s.grid_lines(view.start, view.end, width as usize), "{grid:?} at {spp}");
+                continue;
+            }
+            assert!(lines.len() >= 2, "{grid:?} at {spp} samples/pt: {} lines", lines.len());
+            let gaps: Vec<Samples> = lines.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            for gap in &gaps {
+                let pt = *gap as f64 / spp;
+                assert!(pt > super::clips::GRID_MIN_PX, "{grid:?} at {spp} samples/pt: lines {pt} pt apart");
+            }
+            let smallest = gaps.iter().copied().min().unwrap_or(0);
+            let mut kind = s.clone();
+            kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= smallest).unwrap_or(grid);
+            for &at in &lines {
+                assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
             }
         }
     }

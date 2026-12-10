@@ -5,7 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
-use soundcraft_time::GridScale;
+use soundcraft_time::{FeetFramesValue, GridScale};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -72,8 +72,9 @@ pub(super) const GRID_MIN_PX: f64 = 7.0;
 const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
 
 /// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
-/// that is not, so a Grid stays visible at every zoom: larger values of the same kind, then every 2nd,
-/// 4th, 8th… bar for a musical Grid, or whole seconds otherwise.
+/// that is not, so a Grid stays visible at every zoom: larger plain values of the same kind, then
+/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, or whole
+/// seconds otherwise. A coarser spacing is used only if every gap between its lines is wide enough.
 pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
     let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
     let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
@@ -91,47 +92,81 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             .map(|at| at.saturating_sub(origin))
             .collect(),
     };
-    let mut g = grid;
-    while g.stepped(true) != g {
-        g = g.stepped(true);
+    // Dotted and triplet lines restart at each bar, so their gaps are uneven: step through plain values.
+    let mut g = match grid {
+        GridValue::Note { value, .. } => GridValue::Note { value, dotted: false, triplet: false },
+        g => g,
+    };
+    loop {
         if wide(g) {
-            return lines(g);
+            let candidate = lines(g);
+            if spaced(&candidate, spp) {
+                return candidate;
+            }
         }
-    }
-    if let GridValue::Note { .. } = grid {
-        return every_nth_bar(s, view, max);
-    }
-    COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).find(|g| wide(*g)).map_or_else(Vec::new, lines)
-}
-
-/// Bar lines across `view`, every `n`th bar counted from the session's first, with `n` the smallest
-/// power of two that spaces them wider than [`GRID_MIN_PX`].
-fn every_nth_bar(s: &Session, view: Range, max: usize) -> Vec<Samples> {
-    let (sr, map) = (s.sample_rate, &s.tempo);
-    let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
-    let bar_px = bar.step_samples(view.start, sr, map, s.frame_rate) as f64 / s.edit.zoom.samples_per_px.max(0.01);
-    let mut n: i64 = 2;
-    while (n as f64) * bar_px <= GRID_MIN_PX && n < 1 << 40 {
-        n *= 2;
-    }
-    let first = map.bar_beat_at_tick(0).bar;
-    let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
-    let mut b = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
-    let mut out = Vec::new();
-    while out.len() < max {
-        let at = map.tick_to_samples(map.bar_start_tick(b), sr);
-        if at >= view.end {
+        let up = g.stepped(true);
+        if up == g {
             break;
         }
-        if at >= view.start {
-            out.push(at);
-        }
-        match b.checked_add(n) {
-            Some(next) => b = next,
-            None => break,
-        }
+        g = up;
     }
-    out
+    match grid {
+        GridValue::Note { .. } => {
+            let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
+            let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
+            let bar_start = |b| map.tick_to_samples(map.bar_start_tick(b), sr);
+            every_nth(view, max, spp, bar.step_samples(view.start, sr, map, rate), map.bar_beat_at_tick(0).bar, at_start, bar_start)
+        }
+        GridValue::FeetFrames(_) => {
+            // Foot `i` starts at frame 16 i less the counter's frame origin, as the ruler counts it.
+            let ff_origin = s.feet_frames_start();
+            let (num, den) = rate.rational();
+            let frame = (i128::from(view.start) * i128::from(num)).div_euclid((i128::from(sr.hz()) * i128::from(den)).max(1));
+            let foot = (frame + i128::from(ff_origin)).div_euclid(16);
+            let at_start = i64::try_from(foot).unwrap_or(if foot < 0 { i64::MIN } else { i64::MAX });
+            let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
+            let step = GridValue::FeetFrames(FeetFramesValue::Foot).step_samples(view.start, sr, map, rate);
+            every_nth(view, max, spp, step, 0, at_start, foot_start)
+        }
+        _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
+    }
+}
+
+/// Whether every gap between neighbouring `lines` is wider than [`GRID_MIN_PX`].
+fn spaced(lines: &[Samples], spp: f64) -> bool {
+    lines.windows(2).all(|pair| pair[1].saturating_sub(pair[0]) as f64 / spp > GRID_MIN_PX)
+}
+
+/// The lines at `at(i)` across `view` for every `n`th index `i` counted from `first`, with `n` the
+/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `unit` is the nominal
+/// distance in samples between neighbouring indices and `at_start` the index at `view.start`.
+fn every_nth(view: Range, max: usize, spp: f64, unit: Samples, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
+    const LIMIT: i64 = 1 << 40;
+    let mut n: i64 = 2;
+    while (n as f64) * unit as f64 / spp <= GRID_MIN_PX && n < LIMIT {
+        n *= 2;
+    }
+    loop {
+        let mut i = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
+        let mut out = Vec::new();
+        while out.len() < max {
+            let line = at(i);
+            if line >= view.end {
+                break;
+            }
+            if line >= view.start {
+                out.push(line);
+            }
+            match i.checked_add(n) {
+                Some(next) => i = next,
+                None => break,
+            }
+        }
+        if n >= LIMIT || spaced(&out, spp) {
+            return out;
+        }
+        n *= 2;
+    }
 }
 
 /// Whether clips show their name (View › Clip › Name) in a lane tall enough to carry it.
