@@ -104,6 +104,29 @@ fn document_command_status_clears_only_when_the_replacement_commits() {
 }
 
 #[test]
+fn localized_duplicate_track_rename_status_clears_on_committed_new() {
+    let mut h = harness();
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::Spanish;
+    h.state_mut().dialogs.open_rename_track(track, "Kick");
+    steps(&mut h);
+    h.event(egui::Event::Text("Keys".into()));
+    h.step();
+    h.key_press(egui::Key::Enter);
+    steps(&mut h);
+
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().engine.session().track(track).unwrap().name, "Kick");
+    let status = &h.state().ui.status;
+    assert!(status.contains("ya existe una pista llamada `Keys`"), "{status}");
+
+    dialogs::run_or_ask(h.state_mut(), "session.new", json!({"name": "Fresh Session"})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().engine.session().name, "Fresh Session");
+    assert!(h.state().ui.status.is_empty());
+}
+
+#[test]
 fn replacement_preserves_a_newer_device_warning_or_explicit_status() {
     let mut h = harness();
     h.state_mut().run("track.view", json!({"track": "Kick", "view": "nonsense"})).unwrap_err();
