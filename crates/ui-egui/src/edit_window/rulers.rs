@@ -463,8 +463,8 @@ fn draw_pins(painter: &egui::Painter, stops: &[MarkerStop], xs: &[f32], row: Rec
 }
 
 /// Each end of a stored selection gets a two-tone tick, dark outside and light inside, so it
-/// reads on any band, stripe or other selection, and over its own pin: ticks go on after every
-/// fill and pin. Names, painted last, may cover them.
+/// reads on any band, stripe, other selection or name chip: ticks go on last, after every fill,
+/// pin and name, so a name running across a selection's end leaves that end showing.
 fn draw_ticks(painter: &egui::Painter, selections: &[(Rect, Color32)]) {
     for (rect, _) in selections {
         for x in [rect.min.x, rect.max.x] {
@@ -485,7 +485,7 @@ struct RulerName {
     chip: Color32,
 }
 
-/// One marker ruler: its bands, stored selections, pins and names, painted in that order, and
+/// One marker ruler: its bands, stored selections, pins, names and selection ends, painted in that order, and
 /// its clicks: recall a marker, Alt-click deletes it, double-click renames it or adds one.
 fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, id: &str, place: &RulerRow) {
     let RulerRow { tl, row, .. } = *place;
@@ -499,7 +499,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let font = bold(11.0);
     let in_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
     // Painted in layers whatever order the markers are stored in: bands, then stored selections,
-    // then pins, then names, so a selection always shows over a band and every name over both.
+    // then pins, then names, then the selections' end ticks, so a selection always shows over a
+    // band, every name over both, and a selection's ends over everything.
     // `seen` marks each location that painted something in view, for the description: a band
     // its point markers, a selection itself, and a pin or a name every location of its stop.
     let mut seen: Vec<Vec<bool>> = stops.iter().map(|stop| vec![false; stop.markers.len()]).collect();
@@ -565,7 +566,6 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         }
     }
     draw_pins(painter, &stops[..names.len()], &xs, row, &mut seen);
-    draw_ticks(painter, &selections);
     // Every name sits on a chip of the colour its ink was chosen for, so it keeps its contrast
     // whatever is under it. Names go left to right, and one that would start under a name
     // already drawn (a stop scrolled off to the left, under a band's name kept in view) is left
@@ -588,6 +588,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         clipped.rect_filled(at.expand(1.0), 2.0, name.chip);
         clipped.galley(at.min, galley, ink);
     }
+    draw_ticks(painter, &selections);
     let shown: Vec<&MemoryLocation> =
         stops.iter().zip(&seen).flat_map(|(stop, seen)| stop.markers.iter().zip(seen).filter(|(_, seen)| **seen).map(|(m, _)| *m)).collect();
     describe_marker_ruler(ui, s, crate::localization::text(ruler_label(id)), &shown, row);

@@ -3270,6 +3270,25 @@ fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
 }
 
 #[test]
+fn a_selection_end_shows_over_a_name_that_runs_across_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (from, verse, to, chorus) = (at(200.0), at(300.0), at(380.0), at(700.0));
+    let s = h.state_mut().engine.session_mut();
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Verse, with a name long enough to run past the take's end", verse, 1, [200, 40, 40]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    let end = x_of(s, tl, to);
+    let name = texts(&h, "Verse, with a name long enough to run past the take's end");
+    assert!(name.iter().any(|(at, _, clip, _)| at.x < end && clip.max.x > end), "the name runs across the take's end: {name:?}");
+    tick_shows(&h, end, row, &[rgb([200, 40, 40])]).unwrap();
+}
+
+#[test]
 fn the_name_of_the_band_at_the_view_edge_wins_over_an_earlier_long_name() {
     // (view-only location, Verse), in pixels from the view's left edge: with Verse's name moved
     // to the edge, and with Verse close enough that its name needs no moving.
