@@ -560,6 +560,22 @@ fn zoom_toggle_memory_forgets_a_track_undo_removed() {
 }
 
 #[test]
+fn a_height_edit_on_a_toggled_track_still_undoes_after_cancel() {
+    let (mut e, t, _) = engine("slip");
+    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    let fitted = height(&e);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    let large = height(&e);
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+    assert!(e.undo());
+    assert_eq!(height(&e), fitted, "undo reverted the height edit");
+    assert!(e.redo());
+    assert_eq!(height(&e), large, "redo made it again");
+}
+
+#[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": -5000, "end": 500}));

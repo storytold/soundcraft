@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -434,8 +434,9 @@ impl Engine {
     }
 
     /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
-    /// they are now. When Zoom Toggle was turned on or off since the restored snapshot, the tracks
-    /// it sized (or put back) keep their current heights too; other height changes still undo.
+    /// they are now. When Zoom Toggle was turned on or off since the restored snapshot, a track
+    /// whose two heights differ only by that toggle (fitted on one side, the remembered height on
+    /// the other) keeps its current height too; every other height change still undoes.
     fn keep_view(&mut self, from: &Session) {
         let ed = &self.doc.edit;
         let toggled = ed.zoom_toggle != from.edit.zoom_toggle;
@@ -443,7 +444,18 @@ impl Engine {
             return;
         }
         let held: Vec<TrackId> = if toggled {
-            [&ed.zoom_toggle, &from.edit.zoom_toggle].into_iter().flatten().flat_map(|z| z.heights.iter().map(|(id, _)| *id)).collect()
+            let height = |s: &Session, id: TrackId| s.tracks.iter().find(|t| t.id == id).map(|t| t.height);
+            let sized = |on: &Session, off: &Session| -> Vec<TrackId> {
+                let Some(z) = &on.edit.zoom_toggle else { return Vec::new() };
+                z.heights
+                    .iter()
+                    .filter(|(id, saved)| matches!(height(on, *id), Some(TrackHeight::Fit(_))) && height(off, *id) == Some(*saved))
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
+            let mut ids = sized(&self.doc, from);
+            ids.extend(sized(from, &self.doc));
+            ids
         } else {
             Vec::new()
         };
