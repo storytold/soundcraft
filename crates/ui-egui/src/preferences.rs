@@ -1388,9 +1388,14 @@ mod tests {
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
         assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
 
-        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false, "preferences_page": "editing"})).unwrap();
+        harness.get_by_label("Display").click();
         harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Editing);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
+
+        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false, "preferences_page": "metering"})).unwrap();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+        assert!(harness.query_by_label("Metering").is_none());
         assert!(harness.query_by_label("UI Theme").is_some());
 
         // Explicitly choosing the already highlighted fallback replaces the hidden request.
@@ -1407,29 +1412,30 @@ mod tests {
     fn page_shortcuts_keep_their_digits_when_tabs_are_hidden() {
         let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
         harness.ctx.set_os(egui::os::OperatingSystem::Windows);
-        harness.state_mut().ui.preferences_page = PreferencesPage::Metering;
         harness.run_steps(4);
-        assert!(harness.query_by_label("Editing").is_none());
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
+        assert!(harness.query_by_label("Metering").is_none());
 
         let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
-        harness.key_press_modifiers(modifiers, Key::Num3);
+        harness.key_press_modifiers(modifiers, Key::Num5);
         harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
         assert!(harness.query_by_label("UI Theme").is_some());
 
         harness.key_press_modifiers(modifiers, Key::Num4);
         harness.run_steps(2);
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
-        assert!(harness.query_by_label("Sends Default to").is_some());
+        assert!(!harness.get_by_value("−∞ dB").accesskit_node().is_disabled());
 
         harness.get_by_label("Show unavailable settings").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
-        assert!(harness.query_by_label("Editing").is_some());
+        assert!(harness.query_by_label("Metering").is_some());
 
-        harness.key_press_modifiers(modifiers, Key::Num3);
+        harness.key_press_modifiers(modifiers, Key::Num5);
         harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Editing);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+        assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
     }
 
     /// Implemented preferences use commands without becoming document edits.
