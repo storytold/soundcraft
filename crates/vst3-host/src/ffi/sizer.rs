@@ -145,6 +145,11 @@ impl ViewSizer {
         self.replace_view(None)
     }
 
+    /// Whether this thread is inside a call into the view negotiating a user resize.
+    pub(super) fn negotiating_here(&self) -> bool {
+        *self.holder() == Some(std::thread::current().id())
+    }
+
     pub fn resizable(&self) -> bool {
         self.resizable.load(Ordering::Relaxed)
     }
@@ -246,7 +251,7 @@ pub(super) fn sizing_rect(edge: usize, (left, top, right, bottom): (i32, i32, i3
 
 #[cfg(test)]
 mod tests {
-    use super::super::editor::PlugFrame;
+    use super::super::editor::{EditorLink, PlugFrame};
     use super::super::{Class, ComWrapper, IPlugFrameTrait, c_void};
     use super::*;
     use std::sync::Arc;
@@ -269,6 +274,12 @@ mod tests {
         answers: Mutex<Vec<sb::tresult>>,
         /// How many `onSize` calls are running (nested ones included).
         depth: std::sync::atomic::AtomicUsize,
+        /// Closes this editor link from inside `checkSizeConstraint`, once (the user closing the
+        /// editor while the plugin pumps a nested event loop there).
+        close_link: Mutex<Option<Arc<EditorLink>>>,
+        /// `removed` calls, in all and as `checkSizeConstraint` returns.
+        removed: std::sync::atomic::AtomicUsize,
+        removed_in_check: std::sync::atomic::AtomicUsize,
     }
 
     impl SizedView {
@@ -282,6 +293,9 @@ mod tests {
                 retries: std::sync::atomic::AtomicUsize::new(1),
                 answers: Mutex::new(Vec::new()),
                 depth: std::sync::atomic::AtomicUsize::new(0),
+                close_link: Mutex::new(None),
+                removed: std::sync::atomic::AtomicUsize::new(0),
+                removed_in_check: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -298,6 +312,7 @@ mod tests {
             sb::kResultOk
         }
         unsafe fn removed(&self) -> sb::tresult {
+            self.removed.fetch_add(1, Ordering::Relaxed);
             sb::kResultOk
         }
         unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
@@ -352,6 +367,11 @@ mod tests {
                     sizer.set_view(reopen, true);
                 }
             }
+            let link = self.close_link.lock().unwrap().take();
+            if let Some(link) = link {
+                link.close();
+            }
+            self.removed_in_check.store(self.removed.load(Ordering::Relaxed), Ordering::Relaxed);
             // SAFETY: the host passes a valid, writable rect.
             let r = unsafe { &mut *r };
             r.right = r.left + (r.right - r.left).clamp(200, 800);
@@ -496,6 +516,40 @@ mod tests {
         assert!(followed);
         assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached a view removed while the window followed");
         assert!(sizer.view.lock().unwrap().is_none(), "the close took effect");
+    }
+
+    /// The editor closed from inside `checkSizeConstraint` is not `removed` under that call: the
+    /// link reads as closed at once and tears the view down at its next `idle`.
+    #[test]
+    fn a_close_during_check_size_constraint_waits_for_it_to_return() {
+        // Editor calls are main-thread only, and the link checks.
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let fake = ComWrapper::new(SizedView::new());
+                let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+                let link = Arc::new(EditorLink::default());
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                sizer.set_view(Some(view.clone()), true);
+                {
+                    let mut g = link.inner.lock().unwrap();
+                    g.view = Some(view);
+                    // No window (null): only the negotiation and the link run.
+                    g.frame = Some(ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone())));
+                }
+                *fake.close_link.lock().unwrap() = Some(link.clone());
+                sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+                assert_eq!(fake.removed_in_check.load(Ordering::Relaxed), 0, "the view was removed under checkSizeConstraint");
+                assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached a closed editor");
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                link.idle();
+                assert_eq!(fake.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
+                link.idle();
+                assert_eq!(fake.removed.load(Ordering::Relaxed), 1, "the view was removed twice");
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
     }
 
     /// A refused nested `resizeView` must leave the outer one's guard in place: every further

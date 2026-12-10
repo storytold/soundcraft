@@ -114,6 +114,9 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// The editor was closed while the view was inside a call negotiating a user resize: it is
+    /// torn down once that call returns (by the next `idle`).
+    pub(super) closing: bool,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -187,13 +190,18 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if let Some(w) = &g.window {
-            if w.is_visible() {
+        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+            if let Some(w) = &g.window {
                 w.raise();
-                return Ok(());
             }
-            // The user closed the window: start over.
-            EditorLink::teardown(&mut g);
+            return Ok(());
+        }
+        // A close still pending, or the user closed the window: start over.
+        if g.closing || g.window.is_some() {
+            EditorLink::close_view(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
         }
         let view = EditorLink::create_view(&g)?;
         // SAFETY: valid view; `platform` is a static NUL-terminated string.
@@ -238,7 +246,21 @@ impl EditorLink {
         Ok(())
     }
 
+    /// Closes the editor: tears the view down, or, when this thread is inside a call into the
+    /// view negotiating a user resize (a plugin pumping a nested event loop in
+    /// `checkSizeConstraint`), takes the view away from resizes now and leaves `removed` to
+    /// `idle`, once that call returned.
+    fn close_view(g: &mut EditorInner) {
+        if let Some(f) = g.frame.as_ref().filter(|f| f.sizer.negotiating_here()) {
+            f.sizer.set_view(None, false);
+            g.closing = true;
+            return;
+        }
+        EditorLink::teardown(g);
+    }
+
     fn teardown(g: &mut EditorInner) {
+        g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
             f.sizer.set_view(None, false);
@@ -300,12 +322,15 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::teardown(&mut self.lock());
+            EditorLink::close_view(&mut self.lock());
         }
     }
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
+        if g.closing {
+            return false;
+        }
         match &g.window {
             Some(w) if window::on_main_thread() => w.is_visible(),
             Some(_) => true,
@@ -319,8 +344,8 @@ impl EditorLink {
             return;
         }
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
-            EditorLink::teardown(&mut g);
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
             // the transport keeps the queue busy (#1447)
