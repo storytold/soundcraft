@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod audiosuite;
 mod files;
+pub mod memory_location;
 mod strip_silence;
 
 #[cfg(test)]
@@ -36,7 +37,8 @@ pub enum Dialog {
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
-    RenameMarker { id: soundcraft_model::MarkerId, name: String },
+    // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
+    MemoryLocation(Box<memory_location::Location>),
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
@@ -97,7 +99,8 @@ impl Dialogs {
             Dialog::Bounce { .. } => "bounce",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
-            Dialog::RenameMarker { .. } => "rename_marker",
+            Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
+            Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
@@ -137,7 +140,7 @@ impl Dialogs {
             Some(
                 Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
-                    | Dialog::RenameMarker { .. }
+                    | Dialog::MemoryLocation(_)
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::AutoRename { .. }
@@ -157,8 +160,17 @@ impl Dialogs {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
     }
 
-    pub fn open_rename_marker(&mut self, id: soundcraft_model::MarkerId, name: &str) {
-        self.set(Dialog::RenameMarker { id, name: name.to_string() });
+    /// The memory-location dialog for a new location of `kind`, at `at` (or where `markers.add` would put it) on
+    /// marker ruler `ruler`. Nothing is added until OK.
+    pub fn open_new_marker(&mut self, e: &Engine, kind: soundcraft_model::MarkerKind, at: Option<Samples>, ruler: u8) {
+        self.set(Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, kind, at, ruler))));
+    }
+
+    /// The memory-location dialog for the existing location `id`. False when it is gone.
+    pub fn open_edit_marker(&mut self, e: &Engine, id: soundcraft_model::MarkerId) -> bool {
+        let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
+        self.set(Dialog::MemoryLocation(Box::new(d)));
+        true
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -211,6 +223,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
             "file.bounce_mix" => {
@@ -523,7 +536,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
-        Dialog::RenameMarker { .. } => "Rename Marker",
+        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
+        Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
@@ -626,11 +640,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
-                Dialog::RenameMarker { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name})));
-                    }
+                Dialog::MemoryLocation(l) => {
+                    action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
                 }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
@@ -1087,8 +1098,12 @@ mod tests {
             assert_eq!(track_fields(&app), (1, "Mono", "aux", "samples", "Aux"));
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "audio");
+            // The type list starts with the folder and wraps from it to the last type.
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
+            assert_eq!(track_fields(&app).2, "folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "video");
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
             assert_eq!(track_fields(&app).4, "Audio");
             assert!(app.engine.session().tracks.is_empty());

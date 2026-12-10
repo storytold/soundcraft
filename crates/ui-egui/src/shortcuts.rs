@@ -194,8 +194,9 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
+        // The add-marker key opens the memory-location dialog; the location is added on its OK.
         Key::Enter if plain => {
-            let _ = app.run("markers.add", json!({}));
+            let _ = crate::menus::invoke_shortcut_dialog(app, "markers.add");
             true
         }
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
