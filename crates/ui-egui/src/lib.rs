@@ -142,6 +142,12 @@ pub struct UiState {
     /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
     #[serde(skip)]
     pub color_palette_held: Option<[u8; 3]>,
+    /// What the Color Palette colours.
+    #[serde(skip)]
+    pub color_palette_target: crate::panels::PaletteTarget,
+    /// The group or memory location id the Color Palette colours, when it colours one.
+    #[serde(skip)]
+    pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     pub show_task_manager: bool,
@@ -226,6 +232,8 @@ impl Default for UiState {
             show_color_palette: false,
             color_palette_hold: false,
             color_palette_held: None,
+            color_palette_target: crate::panels::PaletteTarget::Tracks,
+            color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
             show_task_manager: false,

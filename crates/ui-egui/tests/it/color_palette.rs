@@ -235,3 +235,105 @@ fn shift_clicks_with_no_clips_leave_the_hold_alone() {
     shift_click(&mut h, "Color 5, row 1");
     assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "neither did the swatch");
 }
+
+fn choose(h: &mut Harness<'_, SoundApp>, combo: &str, option: &str) {
+    h.get_by_role_and_label(Role::ComboBox, combo).click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, option).click();
+    h.run_steps(2);
+}
+
+fn clip_colors(h: &Harness<'_, SoundApp>, track: &str) -> Vec<Option<[u8; 3]>> {
+    let s = h.state().engine.session();
+    s.tracks.iter().filter(|t| t.name == track).flat_map(|t| t.clips().iter().map(|c| c.color)).collect()
+}
+
+/// #1985: "Apply to" Clips in Tracks colours every clip on the selected track and nothing else.
+#[test]
+fn clips_in_tracks_colours_every_clip_on_the_selected_track() {
+    let (mut h, _) = palette_open_on("Kick");
+    let snare = clip_colors(&h, "Snare");
+    choose(&mut h, "Apply to", "Clips in Tracks");
+    click(&mut h, "Color 9, row 1");
+    let kick = clip_colors(&h, "Kick");
+    assert!(kick.len() > 1 && kick.iter().all(|c| *c == palette_color(0, 8)), "every Kick clip takes the swatch: {kick:?}");
+    assert_eq!(clip_colors(&h, "Snare"), snare, "clips on other tracks keep theirs");
+    assert_eq!(chosen(&h, "Color 9, row 1"), Some(Toggled::True), "the clips' colour is the one marked");
+    click(&mut h, "None");
+    assert!(clip_colors(&h, "Kick").iter().all(|c| *c == palette_color(0, 8)), "None, not available for clips yet, leaves them alone");
+    click(&mut h, "Default");
+    assert!(clip_colors(&h, "Kick").iter().all(Option::is_none), "Default takes the clips' own colour away");
+}
+
+/// #1985: Clips in Clip List colours the selected clips only, and with none selected colours nothing (not the clip
+/// under the edit cursor) and says why.
+#[test]
+fn clips_in_clip_list_colours_only_selected_clips() {
+    let (mut h, _) = palette_open_on("Kick");
+    let before = clip_colors(&h, "Kick");
+    h.state_mut().engine.session_mut().edit.selected_clips.clear();
+    h.state_mut().ui.status.clear();
+    choose(&mut h, "Apply to", "Clips in Clip List");
+    click(&mut h, "Color 4, row 1");
+    assert_eq!(clip_colors(&h, "Kick"), before, "with no clip selected nothing is coloured");
+    assert!(!h.state().ui.status.is_empty(), "and the status bar says why");
+    let second = h.state().engine.session().track_by_name("Kick").and_then(|t| t.clips().get(1).map(|c| c.id)).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![second];
+    h.run_steps(2);
+    click(&mut h, "Color 4, row 1");
+    let after = clip_colors(&h, "Kick");
+    assert_eq!(after[1], palette_color(0, 3), "the selected clip takes the swatch");
+    assert_eq!(after[0], before[0], "the others keep theirs");
+}
+
+/// #1985: "Apply to" Markers colours the memory location picked beside it.
+#[test]
+fn markers_colours_the_picked_memory_location() {
+    let (mut h, _) = palette_open_on("Kick");
+    let color_of = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).and_then(|m| m.color);
+    let intro = color_of(&h, "Intro");
+    choose(&mut h, "Apply to", "Markers");
+    let verse = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").map(|m| format!("{} Verse", m.number)).unwrap();
+    choose(&mut h, "Marker", &verse);
+    click(&mut h, "Color 12, row 3");
+    assert_eq!(color_of(&h, "Verse"), palette_color(2, 11), "the picked memory location takes the swatch");
+    assert_eq!(color_of(&h, "Intro"), intro, "the others keep theirs");
+    click(&mut h, "Default");
+    assert_eq!(color_of(&h, "Verse"), None, "Default gives it the default marker colour back");
+    assert!(
+        h.query_by_role_and_label(Role::Image, "Current color: nothing selected").is_none(),
+        "the chip shows the default colour Verse is drawn in, not nothing"
+    );
+}
+
+/// #1985: "Apply to" Groups colours the picked group; a group has no automatic colour, so Default is unavailable.
+#[test]
+fn groups_colours_the_picked_group() {
+    let (mut h, kick) = palette_open_on("Kick");
+    h.state_mut().run("track.group", serde_json::json!({"name": "Drums", "tracks": [kick.0]})).unwrap();
+    h.run_steps(2);
+    choose(&mut h, "Apply to", "Groups");
+    click(&mut h, "Color 3, row 1");
+    let group = h.state().engine.session().groups.iter().find(|g| g.name == "Drums").map(|g| g.color);
+    assert_eq!(group, palette_color(0, 2));
+    assert!(h.get_by_role_and_label(Role::Button, "Default").accesskit_node().is_disabled(), "Default is shown unavailable for groups");
+}
+
+/// #1985: with the palette on Groups, clicking a group in the Groups list makes it the one the palette colours.
+#[test]
+fn clicking_a_group_retargets_the_palette() {
+    let (mut h, kick) = palette_open_on("Kick");
+    let snare = h.state().engine.session().track_by_name("Snare").map(|t| t.id).unwrap();
+    h.state_mut().run("track.group", serde_json::json!({"name": "Drums", "tracks": [kick.0]})).unwrap();
+    h.state_mut().run("track.group", serde_json::json!({"name": "Tops", "tracks": [snare.0]})).unwrap();
+    h.run_steps(2);
+    choose(&mut h, "Apply to", "Groups");
+    h.get_by_role_and_label(Role::CheckBox, "Tops").click();
+    h.run_steps(2);
+    let active = |h: &Harness<'_, SoundApp>| h.state().engine.session().groups.iter().find(|g| g.name == "Tops").map(|g| g.active);
+    assert_eq!(active(&h), Some(true), "picking the group for the palette leaves it enabled");
+    click(&mut h, "Color 6, row 2");
+    let color = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().groups.iter().find(|g| g.name == name).map(|g| g.color);
+    assert_eq!(color(&h, "Tops"), palette_color(1, 5), "the clicked group takes the swatch");
+    assert_ne!(color(&h, "Drums"), palette_color(1, 5), "the first group is left alone");
+}

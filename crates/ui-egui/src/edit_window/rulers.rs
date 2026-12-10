@@ -91,6 +91,9 @@ pub(super) fn selection_marker_colour(t: &Tokens, armed: bool) -> Color32 {
 }
 
 /// How far a half of the selection arrow reaches out from its cut edge, in px.
+/// The flag colour of a memory location without its own.
+pub(crate) const DEFAULT_MARKER_COLOR: [u8; 3] = [232, 200, 64];
+
 const ARROW_REACH: f32 = 10.0;
 
 /// Corner points of one half of the selection arrow, tip first: the whole arrow points down at
@@ -248,7 +251,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
                 for m in s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)) {
                     let x = x_of(&s, tl, m.start);
-                    let col = m.color.map_or(Color32::from_rgb(232, 200, 64), rgb);
+                    let col = rgb(m.color.unwrap_or(DEFAULT_MARKER_COLOR));
                     if m.kind == soundcraft_model::MarkerKind::Selection {
                         let x1 = x_of(&s, tl, m.end);
                         painter.rect_filled(Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), 2.0, col.gamma_multiply(0.5));
@@ -291,6 +294,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     {
                         let command = if ui.input(|i| i.modifiers.alt) { "markers.delete" } else { "markers.recall" };
                         let _ = app.run(command, json!({"number": m.number}));
+                        crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
                     }
                 }
             }

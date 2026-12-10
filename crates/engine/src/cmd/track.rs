@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.group", "Group...", ["Track"], Some("Cmd+G"), "{name?, tracks?, edit?: true, mix?: true}", has_selection, group),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
-        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?}", always, modify_group),
+        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b]}", always, modify_group),
         cmd!(
             "track.duplicate",
             "Duplicate...",
@@ -430,17 +430,31 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(n)
         }
     };
+    let color = match p.get("color") {
+        None => None,
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let ch: Vec<u8> = a.iter().filter_map(Value::as_u64).filter_map(|v| u8::try_from(v).ok()).collect();
+            match ch[..] {
+                [r, g, b] => Some([r, g, b]),
+                _ => return Err(bad(CMD, "`color` components must be integers 0..=255")),
+            }
+        }
+        Some(_) => return Err(bad(CMD, "`color` must be [r,g,b]")),
+    };
     let s = e.session_mut();
     let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) else { return Err(bad(CMD, "unknown `group`")) };
     if let Some(n) = name {
         gr.name = n;
+    }
+    if let Some(c) = color {
+        gr.color = c;
     }
     if let Some(m) = members {
         gr.members = m;
     }
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix}))
+    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {

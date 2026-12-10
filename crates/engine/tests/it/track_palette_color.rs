@@ -35,3 +35,20 @@ fn default_restores_the_colour_each_track_was_added_with() {
     assert_eq!(now, added);
     assert!(engine.execute("track.color", &json!({"tracks": ids, "color": "nothing"})).is_err());
 }
+
+/// #1985: a group's colour is set by `track.group_modify`, and a colour that isn't one is refused.
+#[test]
+fn group_modify_sets_the_group_colour() {
+    let mut session = Session::default();
+    let a = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let mut engine = Engine::new(session);
+    engine.execute("track.group", &json!({"name": "Drums", "tracks": [a.0]})).unwrap();
+    let before = engine.session().groups[0].color;
+    let other = if before == [1, 2, 3] { [4, 5, 6] } else { [1, 2, 3] };
+    engine.execute("track.group_modify", &json!({"group": "Drums", "color": other})).unwrap();
+    assert_eq!(engine.session().groups[0].color, other);
+    for bad in [json!([1, 2]), json!([1, 2, 300]), json!("red")] {
+        assert!(engine.execute("track.group_modify", &json!({"group": "Drums", "color": bad})).is_err());
+        assert_eq!(engine.session().groups[0].color, other, "a refused colour changes nothing");
+    }
+}
