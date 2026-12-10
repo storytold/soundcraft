@@ -277,10 +277,10 @@ impl HostWindow {
         self.live().unwrap_or(std::ptr::null_mut())
     }
 
+    /// Shows the window and brings it forward. One the user closed stays closed: its plugin is
+    /// off resizes already, and the editor link frees it and makes a new one.
     pub fn raise(&self) {
-        if let Some(h) = self.live() {
-            // Shown again, it is open again.
-            self.state.closed.store(false, Ordering::Relaxed);
+        if let Some(h) = self.live().filter(|_| self.is_open()) {
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
@@ -355,27 +355,41 @@ mod tests {
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-    /// An editor window hidden (as with its minimized owner) stays open; only the user's close
-    /// (`WM_CLOSE`) closes it, and raising it opens it again.
+    /// An editor window that Windows hides along with its minimized owner (the app window) stays
+    /// open and comes back with it. Only the user's close (`WM_CLOSE`) closes it, for good.
     #[test]
     fn host_window_is_closed_only_by_the_user() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SendMessageW};
         // Host windows live on the thread named "main" (the app's UI thread).
         let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            // Stands in for the app window: once shown it is the thread's active window, which
+            // `new` makes the owner.
+            let app = HostWindow::new("App", 300.0, 200.0).expect("app window");
+            app.raise();
             let w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
             let h = w.raw();
-            assert!(w.is_open());
+            w.raise();
             // SAFETY: our live window, on its own thread.
-            unsafe { ShowWindow(h, SW_HIDE) };
+            assert_eq!(unsafe { GetWindow(h, GW_OWNER) }, app.raw(), "the app window owns the editor");
+            // SAFETY: both are our live windows, on their own thread.
+            let visible_after = |cmd| unsafe {
+                ShowWindow(app.raw(), cmd);
+                IsWindowVisible(h) != 0
+            };
+            assert!(!visible_after(SW_MINIMIZE), "Windows hides the editor with its owner");
             assert!(w.is_open(), "hidden is not closed");
+            assert!(visible_after(SW_RESTORE), "the editor comes back with its owner");
             // SAFETY: as above; the window procedure runs before this returns.
             unsafe { SendMessageW(h, WM_CLOSE, 0, 0) };
             assert!(!w.is_open(), "closed by the user");
             w.raise();
-            assert!(w.is_open(), "raised: open again");
+            assert!(!w.is_open(), "raising a closed window does not reopen it");
+            // SAFETY: our live window, on its own thread.
+            assert_eq!(unsafe { IsWindowVisible(h) }, 0, "nor show it");
             w.close();
             // SAFETY: `IsWindow` accepts any value.
             assert_eq!(unsafe { IsWindow(h) }, 0, "closed: destroyed");
+            app.close();
         });
         assert!(t.expect("spawn").join().is_ok());
     }
