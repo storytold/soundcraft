@@ -1983,8 +1983,5 @@ fn punching_out_of_a_midi_only_take_places_the_clip() {
     assert_eq!(app.engine.undo_history().last().unwrap(), "Record");
     // That one undo removes the placed clip alone.
     app.run("edit.undo", json!({})).unwrap();
-    assert!(
-        app.engine.session().track(keys).unwrap().clips().iter().all(|c| c.start != start),
-        "undo removes the punched-out MIDI take"
-    );
+    assert!(app.engine.session().track(keys).unwrap().clips().iter().all(|c| c.start != start), "undo removes the punched-out MIDI take");
 }
