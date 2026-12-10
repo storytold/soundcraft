@@ -93,11 +93,30 @@ impl ViewSizer {
     /// deferred until `f` returns instead of deadlocking on the lock.
     fn with_view<R>(&self, f: impl FnOnce(&ComPtr<sb::IPlugView>) -> R) -> Option<R> {
         let mut g = self.view.lock().unwrap_or_else(PoisonError::into_inner);
-        *self.holder() = Some(std::thread::current().id());
+        let outer = self.holder().replace(std::thread::current().id());
         let out = g.as_ref().map(f);
-        *self.holder() = None;
-        if let Some(v) = self.pending().take() {
+        *self.holder() = outer;
+        // Inside `holding`, the change waits for that to return.
+        if outer.is_none()
+            && let Some(v) = self.pending().take()
+        {
             *g = v;
+        }
+        out
+    }
+
+    /// Runs `f`, a call into the view outside `with_view` (a plugin `resizeView` sizing the window
+    /// and calling `onSize`), the same way: a view change requested from inside it on this thread
+    /// is deferred until it returns, and the editor link defers its teardown meanwhile.
+    pub(super) fn holding<R>(&self, f: impl FnOnce() -> R) -> R {
+        let outer = self.holder().replace(std::thread::current().id());
+        let out = f();
+        *self.holder() = outer;
+        // The outermost call holds no view lock: taking it here cannot deadlock.
+        if outer.is_none()
+            && let Some(v) = self.pending().take()
+        {
+            *self.view.lock().unwrap_or_else(PoisonError::into_inner) = v;
         }
         out
     }
@@ -145,7 +164,8 @@ impl ViewSizer {
         self.replace_view(None)
     }
 
-    /// Whether this thread is inside a call into the view negotiating a user resize.
+    /// Whether this thread is inside a call into the view negotiating a resize (`with_view` or
+    /// `holding`).
     pub(super) fn negotiating_here(&self) -> bool {
         *self.holder() == Some(std::thread::current().id())
     }
@@ -280,6 +300,9 @@ mod tests {
         /// `removed` calls, in all and as `checkSizeConstraint` returns.
         removed: std::sync::atomic::AtomicUsize,
         removed_in_check: std::sync::atomic::AtomicUsize,
+        /// The same from inside `onSize`.
+        close_link_in_size: Mutex<Option<Arc<EditorLink>>>,
+        removed_in_size: std::sync::atomic::AtomicUsize,
     }
 
     impl SizedView {
@@ -296,6 +319,8 @@ mod tests {
                 close_link: Mutex::new(None),
                 removed: std::sync::atomic::AtomicUsize::new(0),
                 removed_in_check: std::sync::atomic::AtomicUsize::new(0),
+                close_link_in_size: Mutex::new(None),
+                removed_in_size: std::sync::atomic::AtomicUsize::new(usize::MAX),
             }
         }
     }
@@ -336,6 +361,11 @@ mod tests {
             }
             if let Some(sizer) = self.close_inside.lock().unwrap().take() {
                 sizer.set_view(None, false);
+            }
+            let link = self.close_link_in_size.lock().unwrap().take();
+            if let Some(link) = link {
+                link.close();
+                self.removed_in_size.store(self.removed.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             let outermost = self.depth.fetch_add(1, Ordering::Relaxed) == 0;
             let frame = self.frame.lock().unwrap().clone();
@@ -550,6 +580,43 @@ mod tests {
                 assert_eq!(fake.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
                 link.idle();
                 assert_eq!(fake.removed.load(Ordering::Relaxed), 1, "the view was removed twice");
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
+    }
+
+    /// The editor closed from inside the `onSize` of a plugin `resizeView` is not torn down under
+    /// that call (its frame and window would go while the plugin still runs in them): the link
+    /// reads as closed and tears the view down at its next `idle`.
+    // Not on macOS: see `a_close_during_check_size_constraint_waits_for_it_to_return`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_close_during_a_plugin_resize_waits_for_it_to_return() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let fake = ComWrapper::new(SizedView::new());
+                let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+                let link = Arc::new(EditorLink::default());
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                // No window (null): only the negotiation and the link run.
+                let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+                let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+                sizer.set_view(Some(view.clone()), true);
+                {
+                    let mut g = link.inner.lock().unwrap();
+                    g.view = Some(view.clone());
+                    g.frame = Some(frame);
+                }
+                *fake.close_link_in_size.lock().unwrap() = Some(link.clone());
+                let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+                // SAFETY: our own frame, called with the attached view and a valid rect.
+                unsafe { f.resizeView(view.as_ptr(), &mut r) };
+                assert_eq!(fake.removed_in_size.load(Ordering::Relaxed), 0, "the view was removed under onSize");
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                link.idle();
+                assert_eq!(fake.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
             })
             .expect("spawn")
             .join()

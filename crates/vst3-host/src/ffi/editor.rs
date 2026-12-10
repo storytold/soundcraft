@@ -89,19 +89,23 @@ impl IPlugFrameTrait for PlugFrame {
         let (w, h) = rect_size(r);
         // The window notifications this resize causes are not user resizes: don't negotiate them.
         let _guard = self.sizer.applying();
-        window::resize(self.window.load(Ordering::Relaxed), w, h);
-        // Resizing the window runs its procedure synchronously, which may close the editor: a
-        // view taken away meanwhile is not told the size.
-        if self.sizer.attached() != view {
-            return sb::kResultFalse;
-        }
-        self.sizer.set_last(w, h);
-        // SAFETY: the plugin passes its own live view (checked against the attached one above).
-        if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
-            // SAFETY: valid view; `r` is the plugin's own writable rect.
-            unsafe { v.onSize(r) };
-        }
-        sb::kResultOk
+        // An editor closed meanwhile (a plugin pumping a nested event loop in `onSize`) is torn
+        // down once this returns: its window and this frame stay while the plugin runs in them.
+        self.sizer.holding(|| {
+            window::resize(self.window.load(Ordering::Relaxed), w, h);
+            // Resizing the window runs its procedure synchronously, which may close the editor: a
+            // view taken away meanwhile is not told the size.
+            if self.sizer.attached() != view {
+                return sb::kResultFalse;
+            }
+            self.sizer.set_last(w, h);
+            // SAFETY: the plugin passes its own live view (checked against the attached one above).
+            if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
+                // SAFETY: valid view; `r` is the plugin's own writable rect.
+                unsafe { v.onSize(r) };
+            }
+            sb::kResultOk
+        })
     }
 }
 
