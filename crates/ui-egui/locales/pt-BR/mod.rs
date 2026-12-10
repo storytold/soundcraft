@@ -101,6 +101,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delete {n} tracks ({names})?" => "Excluir {n} faixas ({names})?",
         "{names} and {n} more" => "{names} e mais {n}",
         " The tracks inside the folder stay in the session." => " As faixas dentro da pasta permanecem na sessão.",
+        "The tracks changed since Delete was chosen; nothing was deleted." => "As faixas mudaram desde que Excluir foi escolhido; nada foi excluído.",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
         "DESTINATION" => "DESTINO",

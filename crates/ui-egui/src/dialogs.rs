@@ -42,8 +42,8 @@ pub enum Dialog {
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
-    // Track › Delete: the tracks `track.delete` takes, and the question that names them.
-    DeleteTracks { tracks: Vec<TrackId>, message: String },
+    // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
+    DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -197,8 +197,17 @@ impl Dialogs {
     /// Track › Delete: confirm before tracks leave the session. False when none of `tracks` is in it.
     pub fn open_delete_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
         let Some(message) = delete_tracks_message(e.session(), &tracks) else { return false };
-        self.set(Dialog::DeleteTracks { tracks, message });
+        let names = tracks.iter().map(|id| e.session().track(*id).map_or_else(String::new, |t| t.name.clone())).collect();
+        self.set(Dialog::DeleteTracks { tracks, names, message });
         true
+    }
+
+    /// Undo or Redo ran. They roll the session's id counter back, so a track made afterwards can take the id of one
+    /// an open Delete Track question names: close the question rather than let it delete the wrong track.
+    pub(crate) fn history_moved(&mut self) {
+        if matches!(self.open, Some(Dialog::DeleteTracks { .. })) {
+            self.open = None;
+        }
     }
 
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
@@ -316,6 +325,11 @@ impl Dialogs {
         self.set(d);
         true
     }
+}
+
+/// Whether every track the Delete Track question named is still in the session under the name it showed.
+fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
+    tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
 /// The Delete Track question: the track's name, or how many tracks and the first few names. None when none of
@@ -688,12 +702,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                     }
                 }
-                Dialog::DeleteTracks { tracks, message } => {
+                Dialog::DeleteTracks { tracks, names, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
                     // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
                     if buttons_focused(ui, "Delete", enter, first_frame) {
-                        action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
+                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+                        } else {
+                            // Something replaced the named tracks while the question was open: delete nothing.
+                            keep = false;
+                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                        }
                     }
                 }
                 Dialog::Unloop { clips } => {
@@ -1008,7 +1028,21 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
         if focus {
             r.request_focus();
         }
-        if r.clicked() {
+        // egui presses a focused button on a repeated Enter or Space too, so a key still held from the action that
+        // opened the dialog would press OK. Only a fresh key press, or the pointer, counts.
+        let held_key_only = ui.input(|i| {
+            let keys = i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+                _ => None,
+            });
+            let (mut any, mut fresh) = (false, false);
+            for repeat in keys {
+                any = true;
+                fresh |= !repeat;
+            }
+            any && !fresh
+        });
+        if r.clicked() && !(held_key_only && !r.clicked_by(egui::PointerButton::Primary)) {
             pressed = true;
         }
     });
@@ -1680,5 +1714,57 @@ mod tests {
         assert!(d.open_delete_tracks(&e, vec![folder]));
         let with_folder = message(&d);
         assert!(with_folder.len() > plain.len() && with_folder.contains("stay"), "{with_folder}");
+    }
+
+    /// Undo and Redo roll the id counter back, so a new track can take the id an open Delete Track question names. The
+    /// question closes when they run, and if the named tracks change anyway, Delete removes nothing.
+    #[test]
+    fn a_delete_question_never_deletes_a_track_it_did_not_name() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let before: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        let made = app.engine.session().tracks.iter().map(|t| t.id).find(|t| !before.contains(t)).unwrap();
+        assert!(app.dialogs.open_delete_tracks(&app.engine, vec![made]));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.dialogs.open.is_none(), "Undo must close a question about tracks it may have taken away");
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        assert!(app.engine.session().track(made).is_some(), "the new track took the old id, which is the hazard");
+
+        // A change the question was not closed for: the track under the id it shows is not the one it named.
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        assert!(app.dialogs.open_delete_tracks(&app.engine, vec![kick]));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.engine.execute("track.rename", &json!({"track": kick.0, "name": "Not Kick"})).unwrap();
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert!(app.engine.session().track(kick).is_some(), "Delete must not remove a track the question did not name");
+        assert!(!app.ui.status.is_empty(), "the refusal is reported");
+    }
+
+    /// An Enter still held from the action that opened Delete Track repeats into the dialog; only a fresh press deletes.
+    #[test]
+    fn a_held_enter_does_not_press_delete() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        assert!(app.dialogs.open_delete_tracks(&app.engine, vec![kick]));
+        // The Enter that chose Delete goes down in the frame the dialog opens, and is still held after.
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(crate::framework::widget_has_keyboard(&ctx), "Delete holds the focus");
+        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![held.clone()]);
+        }
+        assert!(app.engine.session().track(kick).is_some(), "a repeated Enter must not delete");
+        assert_eq!(app.dialogs.open_name(), Some("delete_tracks"));
+        let release = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        dialog_frame(&ctx, &mut app, vec![release]);
+        assert!(app.engine.session().track(kick).is_some());
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.engine.session().track(kick).is_none(), "a fresh Enter deletes");
     }
 }
