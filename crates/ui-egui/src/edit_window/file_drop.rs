@@ -38,8 +38,14 @@ pub struct FileDrops {
     /// and on a system that reports no pointer during a file drag, where egui's own position is the one from
     /// before the drag.
     pointer: Option<Pos2>,
+    /// The time under `pointer` when the ghost was last drawn, before snapping; `None` while no ghost is shown.
+    shown_time: Option<Samples>,
     /// Where the files waiting to be routed were released ([`FileDrops::released`]).
     release: Option<Pos2>,
+    /// The time the ghost stood for at the release, before snapping, when the files were released on their ghost.
+    /// They land there even if the timeline scrolled since (playback turning the page in the pass of the release),
+    /// when the same point on screen has become another time.
+    release_time: Option<Samples>,
     hover: Option<Hover>,
     /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
     /// are dragged in and out.
@@ -71,6 +77,13 @@ impl FileDrops {
     /// before.
     pub(crate) fn released(&mut self, i: &egui::InputState) {
         self.release = self.pointer.or_else(|| i.pointer.latest_pos().filter(|_| pointer_reported(i)));
+        self.release_time = self.pointer.and(self.shown_time);
+    }
+
+    /// The session on screen was replaced: a time shown in the last one means nothing in this one.
+    pub(crate) fn forget_times(&mut self) {
+        self.shown_time = None;
+        self.release_time = None;
     }
 
     /// Where the files being routed were released, if that is known.
@@ -144,10 +157,16 @@ fn covered(app: &SoundApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// Where a file released at `p` would land, if the Edit window takes it there. `flip` reverses
 /// grid snapping, as Command/Ctrl does for other drags.
 pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
+    landing_at(app, p, None, flip)
+}
+
+/// [`landing`], with the time `p` stands for given by `time` (before snapping) when it is known from an earlier
+/// frame, instead of read from the timeline as it is scrolled now.
+fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Option<Landing> {
     let d = &app.file_drops;
     let tl = d.tl.filter(|tl| tl.contains(p))?;
     let s = app.engine.session();
-    let at = drag_snap(s, sample_at(s, tl, p.x).max(0), flip);
+    let at = drag_snap(s, time.unwrap_or_else(|| sample_at(s, tl, p.x)).max(0), flip);
     if let Some((_, track, active)) = d.lanes.iter().rev().find(|(over, ..)| over.contains(p)) {
         return Some(Landing { track: Some((*track, *active)), at });
     }
@@ -170,7 +189,8 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
     if !placeable(path) {
         return false;
     }
-    let Some(land) = pos.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip)) else { return false };
+    let shown = app.file_drops.release_time;
+    let Some(land) = pos.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing_at(app, p, shown, flip)) else { return false };
     let Ok(text) = crate::dialogs::unicode(path) else { return false };
     let mut params = json!({"path": text, "at": land.at});
     // Several files dropped on a lane: the first goes on that track, the others beside it.
@@ -242,6 +262,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     });
     let Some(path) = path else {
         app.file_drops.pointer = None;
+        app.file_drops.shown_time = None;
         // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
         // is kept until it ends, so the same file dragged back in does not start another.
         if let Some(h) = &mut app.file_drops.hover {
@@ -263,6 +284,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.file_drops.hover = None;
     }
     let land = p.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip));
+    // What the ghost drawn below stands for, kept for the release.
+    app.file_drops.shown_time = match (land, p, app.file_drops.tl) {
+        (Some(_), Some(p), Some(tl)) => Some(sample_at(app.engine.session(), tl, p.x)),
+        _ => None,
+    };
     // Decoded only over a place that would take it, and one file at a time.
     if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
         app.file_drops.hover = Hover::start(&path, rate, ctx, app.file_drops.decoding.clone());

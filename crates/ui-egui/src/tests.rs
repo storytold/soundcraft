@@ -1957,6 +1957,28 @@ fn a_drop_lands_where_the_ghost_was_and_never_at_a_position_from_before_the_drag
     assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
 }
 
+/// Playback can turn the timeline's page in the very pass that handles the release, after the last ghost was drawn.
+/// The file still lands at the time its ghost showed, not at what the same point on screen has become.
+#[test]
+fn a_drop_lands_at_the_ghosts_time_when_the_timeline_scrolls_as_it_is_released() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("scrolled-release.wav");
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > 48_000))
+        .unwrap();
+    let shown_at = landing(&app, p, false).unwrap().at;
+    drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    app.engine.execute("view.scroll", &serde_json::json!({"to": 480_000})).unwrap();
+    assert_ne!(landing(&app, p, false).unwrap().at, shown_at, "the same point is another time now");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![shown_at]);
+}
+
 /// In playlists view the alternate lanes belong to their track: a file released on one lands on that track, not on
 /// a new one. It lands on the active playlist, so that is the lane the ghost is shown on, not the one under the
 /// pointer.

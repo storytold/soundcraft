@@ -13,6 +13,7 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        self.file_drops.forget_times();
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
