@@ -102,7 +102,7 @@ pub(super) fn level_icon(r: Rect) -> Rect {
 }
 
 /// Draw one insert slot. Clicking a filled slot opens its plugin window; Cmd/Ctrl-click toggles bypass;
-/// clicking its dot opens the plugin list to replace it ([`insert_dot`]).
+/// right-click opens the plugin list; a plain click on its dot opens the list too ([`insert_dot`]).
 pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -111,6 +111,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", (b'A' + slot as u8) as char, track.name))
     });
+    // A short track's square is all mark: it stays one button, with the list on right-click.
+    let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
     match &ins {
@@ -121,8 +123,12 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
     }
-    if resp.clicked() && ins.is_some() {
-        if ui.input(|i| i.modifiers.command) {
+    let command = ui.input(|i| i.modifiers.command);
+    // Only a plain click is the dot's own: Cmd/Ctrl-click and right-click on it act as on the rest of the slot.
+    let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);
+    let dot_secondary = dot.as_ref().is_some_and(egui::Response::secondary_clicked);
+    if (resp.clicked() || (dot_clicked && command)) && ins.is_some() {
+        if command {
             let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         } else if !app.ui.plugin_windows.contains(&(id, slot)) {
             app.ui.plugin_windows.push((id, slot));
@@ -132,28 +138,35 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
+    let popup = if dot_secondary { popup.open_memory(egui::SetOpenCommand::Bool(true)) } else { popup };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
-    // A short track's square is all mark: it stays one button, with the list on right-click.
-    if ins.is_some() && r.width() >= COMPACT_SLOT {
-        insert_dot(app, ui, track, slot, r);
+    if let Some(dot) = dot {
+        dot_list(app, ui, id, slot, &dot, dot_clicked && !command);
     }
 }
 
-/// The dot at the left of a used insert slot's name: a button of its own, above the slot, that opens the
-/// plugin list. A plugin picked there replaces the slot's plugin in one undo step, and the new
-/// one starts from its own defaults. Tab reaches it after its slot; Enter or Space opens the list.
-fn insert_dot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
-    let (id, letter) = (track.id, (b'A' + slot as u8) as char);
+/// The dot at the left of a used insert slot's name: a button of its own, above the slot. A plain
+/// click on it, or Enter or Space once Tab reaches it after its slot, opens the plugin list. A plugin
+/// picked there replaces the slot's plugin in one undo step, and the new one starts from its own
+/// defaults.
+fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Response {
+    let letter = (b'A' + slot as u8) as char;
     let dot = r.expand(1.0).with_max_x(r.min.x + DOT_WIDTH);
-    let resp = ui.interact(dot, ui.scope_id().with(("ins-dot", id.0, slot)), Sense::click());
+    let resp = ui.interact(dot, ui.scope_id().with(("ins-dot", track.id.0, slot)), Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Replace Insert {} for {}", letter, track.name))
     });
-    if resp.has_focus() {
-        ui.painter().rect_stroke(dot.shrink(0.5), 1.0, Stroke::new(1.5, Tokens::current().accent), egui::StrokeKind::Inside);
+    resp
+}
+
+/// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
+fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
+    if dot.has_focus() {
+        ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, Tokens::current().accent), egui::StrokeKind::Inside);
     }
-    let resp = resp.on_hover_text(crate::localization::text("Click to replace the plugin"));
-    let popup = egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
+    let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
+    let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, true));
 }

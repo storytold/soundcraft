@@ -165,3 +165,36 @@ fn enter_on_a_focused_dot_opens_the_plugin_list() {
     assert!(h.query_by_label(&category).is_some(), "Enter opened the plugin list");
     assert!(h.state().ui.plugin_windows.is_empty());
 }
+
+/// #1979 review: only a plain click is the dot's own. Right-click on it opens the slot's menu and
+/// Cmd/Ctrl-click bypasses, as anywhere else on the slot.
+#[test]
+fn right_and_command_clicks_on_the_dot_act_as_on_the_slot() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (_, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let at = h.get_by_label("Replace Insert A for Vox").rect().center();
+    let press = |h: &mut Harness<SoundApp>, button: PointerButton, modifiers: Modifiers| {
+        h.hover_at(at);
+        h.event(Event::ModifiersChanged(modifiers));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button, pressed, modifiers });
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(3);
+    };
+    let bypassed = |h: &Harness<SoundApp>| h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().bypass;
+
+    press(&mut h, PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("no insert").is_some(), "right-click on the dot opens the slot's menu");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("no insert").is_none());
+
+    let command = Modifiers { ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), command: true, ..Modifiers::NONE };
+    press(&mut h, PointerButton::Primary, command);
+    assert!(bypassed(&h), "Cmd/Ctrl-click on the dot bypasses the plugin");
+    assert!(h.query_by_label("no insert").is_none(), "and opens no list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "nor the plugin's window");
+}
