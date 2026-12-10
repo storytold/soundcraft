@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "List Plugin Parameters",
         [],
         None,
-        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}]}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log. Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, SoundCraft instantiates the plugin once, restores its state and stored parameters, reads live values with value_source \"plugin\", and asks it for display, display_min and display_max text (falling back to SoundCraft formatting). Probing is read-only with no session side effects, but large hosted instruments can take seconds to instantiate.",
+        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}]}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log. Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, SoundCraft instantiates the plugin once and restores its state and stored parameters. A parameter stored in the session is authoritative: value is that stored value and value_source is \"session\". A parameter that is not stored is read from the instance with value_source \"plugin\". The instance supplies display, display_min and display_max text (falling back to SoundCraft formatting). Probing is read-only with no session side effects, but large hosted instruments can take seconds to instantiate.",
         has_selection,
         plugin_params
     )]
@@ -60,7 +60,14 @@ fn parameter_json(param: &ParamInfo, insert: &Insert, hosted: bool, plugin: Opti
         _ => (None, Vec::new()),
     };
     let (stored, stored_source) = stored_value(param, insert);
-    let (value, value_source) = plugin.as_ref().and_then(|plugin| plugin.param(param.id)).map_or((stored, stored_source), |value| (value, "plugin"));
+    // A stored key is the value the session holds, and the probe instance had it applied: the
+    // session wins and the plugin only renders that value. A key the session does not hold is
+    // read from the plugin.
+    let (value, value_source) = if insert.params.contains_key(param.id) {
+        (stored, stored_source)
+    } else {
+        plugin.as_ref().and_then(|plugin| plugin.param(param.id)).map_or((stored, stored_source), |value| (value, "plugin"))
+    };
     let mut result = json!({
         "id": param.id,
         "name": param.name,
@@ -236,7 +243,17 @@ mod tests {
         let param = listed_params(&result).iter().find(|param| param.get("id") == Some(&json!("mid_gain"))).unwrap();
         let info = soundcraft_dsp::plugin_info("eq_7band").unwrap().param("mid_gain").unwrap();
         assert_eq!(param.get("value"), Some(&json!(7.5)));
-        assert_eq!(param.get("value_source"), Some(&json!("plugin")));
+        assert_eq!(param.get("value_source"), Some(&json!("session")), "a stored parameter is the session's value");
+        // mix.insert stores every default: take one key out to see a parameter the session lacks.
+        let id = soundcraft_model::TrackId(track);
+        e.session_mut().track_mut(id).and_then(|tr| tr.mixer.inserts[0].as_mut()).unwrap().params.remove("mid_freq");
+        let probed = e.execute(CMD, &json!({"track": track, "slot": 0, "filter": "mid_freq", "probe": true})).unwrap();
+        let unstored = listed_params(&probed)
+            .iter()
+            .find(|param| param.get("id") == Some(&json!("mid_freq")))
+            .and_then(|param| param.get("value_source"))
+            .cloned();
+        assert_eq!(unstored, Some(json!("plugin")), "a parameter the session does not hold is read from the plugin");
         assert_eq!(param.get("display"), Some(&json!(info.format(7.5))));
         assert_eq!(param.get("display_min"), Some(&json!(info.format(info.min))));
         assert_eq!(param.get("display_max"), Some(&json!(info.format(info.max))));
