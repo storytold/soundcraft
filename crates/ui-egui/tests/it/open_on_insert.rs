@@ -112,3 +112,56 @@ fn the_edit_windows_inserts_column_opens_it_too() {
     let id = vox_id(&h);
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)]);
 }
+
+/// #1979: a filled insert with `first` in slot A, its first parameter moved off its default.
+fn filled_with_a_tweak(first: &soundcraft_dsp::PluginInfo) -> (soundcraft_engine::Engine, String, f32) {
+    let mut engine = vox();
+    let track = engine.session().tracks[0].id;
+    engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
+    let p = first.params.first().expect("a built-in effect with a parameter");
+    let value = if p.default == p.max { p.min } else { p.max };
+    engine.execute("mix.insert_param", &json!({"track": track.0, "slot": 0, "param": p.id, "value": value})).unwrap();
+    (engine, p.id.to_string(), value)
+}
+
+/// #1979: clicking the dot of a filled insert opens the plugin list, not the plugin's window; the
+/// plugin picked there replaces the old one, starting from its own defaults, and one undo brings
+/// the old plugin back with its settings.
+#[test]
+fn the_dot_of_a_filled_insert_replaces_its_plugin_in_one_undo_step() {
+    let (category, first, second) = two_effects();
+    let (engine, param, tweaked) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let track = vox_id(&h);
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    assert!(h.state().ui.plugin_windows.is_empty(), "the dot opens the list, not the plugin's window");
+    h.get_by_label(&category).hover();
+    h.run_steps(3);
+    h.get_by_label(second.name).click();
+    h.run_steps(3);
+    let ins = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!(ins.plugin, second.id);
+    let kept: Vec<&String> = ins.params.keys().filter(|k| !second.params.iter().any(|p| p.id == k.as_str())).collect();
+    assert!(kept.is_empty(), "the old plugin's parameters are dropped, found {kept:?}");
+    assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)], "the new plugin opens, as any pick does");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let back = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!(back.plugin, first.id, "one undo brings the old plugin back");
+    assert_eq!(back.params.get(&param).copied(), Some(tweaked), "with its own settings");
+}
+
+/// #1979: the dot is reachable by keyboard: focused, Enter opens the plugin list.
+#[test]
+fn enter_on_a_focused_dot_opens_the_plugin_list() {
+    let (category, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    assert!(h.query_by_label(&category).is_none(), "no list before");
+    h.get_by_label("Replace Insert A for Vox").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.query_by_label(&category).is_some(), "Enter opened the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty());
+}

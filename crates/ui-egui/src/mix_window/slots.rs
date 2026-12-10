@@ -41,6 +41,9 @@ pub(super) const COMPACT_SLOT: f32 = 30.0;
 
 const NAME_SIZE: f32 = 9.5;
 
+/// The width of a slot's mark, left of its groove: an insert's dot is a button of its own there.
+const DOT_WIDTH: f32 = 10.5;
+
 fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     let at = r.min + vec2(4.75, 4.75);
     match mark {
@@ -76,7 +79,7 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
     if r.width() < COMPACT_SLOT {
         return;
     }
-    let groove_x = r.min.x + 10.5;
+    let groove_x = r.min.x + DOT_WIDTH;
     groove(p, groove_x, r.y_range(), top);
     let mut text = r.with_min_x(groove_x + 1.5);
     if let Some(k) = level {
@@ -98,7 +101,8 @@ pub(super) fn level_icon(r: Rect) -> Rect {
     Rect::from_min_max(pos2(outer.max.x - 9.0, outer.min.y + 2.0), pos2(outer.max.x - 4.0, outer.max.y - 2.0))
 }
 
-/// Draw one insert slot. Clicking a filled slot opens its plugin window; Cmd/Ctrl-click toggles bypass.
+/// Draw one insert slot. Clicking a filled slot opens its plugin window; Cmd/Ctrl-click toggles bypass;
+/// clicking its dot opens the plugin list to replace it ([`insert_dot`]).
 pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -130,4 +134,26 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
+    // A short track's square is all mark: it stays one button, with the list on right-click.
+    if ins.is_some() && r.width() >= COMPACT_SLOT {
+        insert_dot(app, ui, track, slot, r);
+    }
+}
+
+/// The dot at the left of a used insert slot's name: a button of its own, above the slot, that opens the
+/// plugin list. A plugin picked there replaces the slot's plugin in one undo step, and the new
+/// one starts from its own defaults. Tab reaches it after its slot; Enter or Space opens the list.
+fn insert_dot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
+    let (id, letter) = (track.id, (b'A' + slot as u8) as char);
+    let dot = r.expand(1.0).with_max_x(r.min.x + DOT_WIDTH);
+    let resp = ui.interact(dot, ui.scope_id().with(("ins-dot", id.0, slot)), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Replace Insert {} for {}", letter, track.name))
+    });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(dot.shrink(0.5), 1.0, Stroke::new(1.5, Tokens::current().accent), egui::StrokeKind::Inside);
+    }
+    let resp = resp.on_hover_text(crate::localization::text("Click to replace the plugin"));
+    let popup = egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    popup.show(|ui| plugin_menu(app, ui, id, slot, true));
 }
