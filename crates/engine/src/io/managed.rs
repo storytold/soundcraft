@@ -28,6 +28,8 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     /// The folder to play from when several hold the same recording.
     pub preferred: Option<PathBuf>,
+    /// The folder recordings are made in, instead of the session's own.
+    pub record_to: Option<PathBuf>,
 }
 
 fn error(e: impl std::fmt::Display) -> EngineError {
@@ -45,6 +47,12 @@ impl Settings {
         if self.preferred.as_ref().is_some_and(|p| !self.folders.contains(p)) {
             return Err(error("the preferred folder must be one of the Media Folders"));
         }
+        if let Some(folder) = &self.record_to {
+            if !self.folders.contains(folder) {
+                return Err(error("the recording folder must be one of the Media Folders"));
+            }
+            file_access::check_write(folder).map_err(error)?;
+        }
         Ok(())
     }
 
@@ -53,11 +61,7 @@ impl Settings {
         if !self.enabled || !self.folders.iter().any(|f| f == folder) {
             return Err(error(format!("{}: not one of the Media Folders in use", folder.display())));
         }
-        file_access::check_write(folder).map_err(error)?;
-        if !folder.is_dir() {
-            return Err(error(format!("the Media Folder isn't connected: {}", folder.display())));
-        }
-        Ok(())
+        super::check_folder(folder)
     }
 
     /// Whether `path` is inside a Media Folder that is in use.

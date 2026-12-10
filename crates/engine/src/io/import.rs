@@ -155,13 +155,33 @@ pub(crate) type MediaCopy = craft_media_catalog::PendingWave;
 #[derive(Debug)]
 pub(crate) struct Link {
     /// Its full path.
-    path: String,
+    pub(super) path: String,
     /// What identifies the recording in it, and the digest of its bytes.
     #[cfg(any(unix, windows))]
-    identity: Option<(soundcraft_model::MediaIdentity, [u8; 32])>,
+    pub(super) identity: Option<(soundcraft_model::MediaIdentity, [u8; 32])>,
 }
 
 impl Link {
+    /// The file of a recording in a Media Folder.
+    #[cfg(any(unix, windows))]
+    pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
+        let path = wave.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", wave.path.display())))?;
+        Ok(Link { path: path.to_owned(), identity: Some((soundcraft_model::MediaIdentity::BroadcastWave(wave.umid), wave.digest)) })
+    }
+
+    /// Makes `src` play from the file.
+    pub(super) fn attach(self, src: &mut Source) {
+        src.unsaved = false;
+        src.reference.external = true;
+        src.reference.location = Some(Ok(PathBuf::from(&self.path)));
+        src.path = self.path;
+        #[cfg(any(unix, windows))]
+        if let Some((identity, digest)) = self.identity {
+            src.media_identity = Some(identity);
+            src.reference.digest = Some(digest);
+        }
+    }
+
     /// Why a session couldn't open the file again ([`stored_path`]).
     pub(crate) fn refusal(&self, session: Option<&str>) -> Option<String> {
         #[cfg(any(unix, windows))]
@@ -226,15 +246,13 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
     bwf.time_reference = time_reference;
     let wave = craft_media_catalog::ManagedWave::new(file.file_stem().and_then(OsStr::to_str).unwrap_or("Audio"));
     let copy = wave.prepare(folder, &audio.buffer, bwf, Some(info.layout)).map_err(|err| EngineError::Io(err.to_string()))?;
-    let out = copy.output();
-    let stored = out.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", out.path.display())))?.to_owned();
-    let identity = (soundcraft_model::MediaIdentity::BroadcastWave(out.umid), out.digest);
+    let link = Link::to_wave(copy.output())?;
     Ok(DecodedImport {
         key: file_key(file),
         rate,
         metadata: (FileFormat::Wav, time_reference),
         audio,
-        link: Some(Link { path: stored, identity: Some(identity) }),
+        link: Some(link),
         copy: Some((folder.to_owned(), copy)),
     })
 }
@@ -287,14 +305,7 @@ pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: 
     };
     let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
     if let Some(src) = e.session_mut().sources.last_mut() {
-        src.unsaved = false;
-        src.reference.external = true;
-        src.reference.location = Some(Ok(PathBuf::from(&link.path)));
-        #[cfg(any(unix, windows))]
-        if let Some((identity, digest)) = link.identity {
-            src.media_identity = Some(identity);
-            src.reference.digest = Some(digest);
-        }
+        link.attach(src);
     }
     Ok(placed)
 }

@@ -156,6 +156,14 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                     if named(check, &label).changed() {
                         media.preferred = preferred.then(|| folder.clone());
                     }
+                    let mut record = media.record_to.as_ref() == Some(folder);
+                    let label = crate::localized_format!("Record into {folder}", folder = shown);
+                    let check = ui
+                        .checkbox(&mut record, text("Record"))
+                        .on_hover_text(text("Make new recordings in this folder instead of the session's. Recording waits until it's connected."));
+                    if named(check, &label).changed() {
+                        media.record_to = record.then(|| folder.clone());
+                    }
                     if named(ui.small_button(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
                         remove = Some(i);
                     }
@@ -166,6 +174,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
         if let Some(i) = remove {
             let gone = media.folders.remove(i);
             media.preferred = media.preferred.take().filter(|p| *p != gone);
+            media.record_to = media.record_to.take().filter(|p| *p != gone);
         }
         if let Some(pick) = &app.services.pick_folder
             && ui.button(text("Add Media Folder…")).clicked()

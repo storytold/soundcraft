@@ -191,23 +191,28 @@ impl SoundApp {
     /// autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
+        let media_folder = soundcraft_engine::io::record_folder(&self.engine).map_err(|e| e.to_string())?;
         // Without a settings folder the takes go under the temporary folder, in a folder of this
         // run's own that nobody else could have made first.
         let unsaved_dir = match &self.autosave_dir {
             Some(d) => d.join(name),
             // A saved session records beside its file: `plan_takes` never uses this folder.
-            None if self.engine.path.is_some() => std::path::PathBuf::new(),
+            None if media_folder.is_some() || self.engine.path.is_some() => std::path::PathBuf::new(),
             None => self.fallback_take_dir()?,
         };
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
+        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
         // The takes are unsaved work: on Unix the folder they go into is owner-only, like the
         // autosaves, before the recorder makes anything in it (other systems get the folder's
         // inherited access: no ACLs are set, so the temporary folder's own per-user access applies).
-        if self.engine.path.is_none() {
+        if let Some(folder) = &media_folder {
+            for (_, _, path) in &mut plan {
+                *path = soundcraft_engine::io::take_into(folder, path);
+            }
+        } else if self.engine.path.is_none() {
             for dir in plan.iter().filter_map(|(_, _, path)| path.parent()) {
                 soundcraft_engine::autosave::create_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
@@ -220,6 +225,7 @@ impl SoundApp {
         let files = soundcraft_playback::record::TakeFiles {
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
         };
         r.arm(plan, files)?;
         Ok(takes)

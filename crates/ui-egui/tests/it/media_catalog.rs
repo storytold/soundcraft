@@ -82,7 +82,7 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
         h.state_mut().ui.preferences_page = PreferencesPage::Operation;
         h.state_mut().ui.show_preferences = true;
         h.run_steps(3);
-        for label in ["Enable Media Catalog", "Add Media Folder…", &format!("Prefer {folder}")] {
+        for label in ["Enable Media Catalog", "Add Media Folder…", &format!("Prefer {folder}"), &format!("Record into {folder}")] {
             h.get_by_label(label).scroll_to_me();
             h.run_steps(3);
             h.get_by_label(label).click();
@@ -95,7 +95,7 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
         assert_eq!(h.state().engine.media_catalog.enabled, button == "OK");
     }
     let settings = h.state().engine.media_catalog.clone();
-    assert_eq!((settings.folders, settings.preferred), (vec![dir.media()], Some(dir.media())));
+    assert_eq!((settings.folders, settings.preferred, settings.record_to), (vec![dir.media()], Some(dir.media()), Some(dir.media())));
 
     // The preferences file keeps them, and recalling a window layout doesn't change them.
     let saved = serde_json::to_value(&h.state().ui).unwrap();
@@ -114,7 +114,24 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
     h.get_by_label("OK").click();
     h.run_steps(3);
     let settings = &h.state().engine.media_catalog;
-    assert!(settings.folders.is_empty() && settings.preferred.is_none());
+    assert!(settings.folders.is_empty() && settings.preferred.is_none() && settings.record_to.is_none());
+}
+
+#[test]
+fn recording_waits_for_its_media_folder_to_be_connected() {
+    let dir = Scratch::new("record-away");
+    let mut h = harness(Services::default());
+    let app = h.state_mut();
+    app.run("media.configure", json!({"enabled": true, "folders": [dir.media()], "record_to": dir.media()})).unwrap();
+    app.run("track.new", json!({"format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+    std::fs::remove_dir_all(dir.media()).unwrap();
+    app.run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.ui.status.contains(&dir.media().display().to_string()), "{}", app.ui.status);
+    assert!(!app.engine.transport.recording && !dir.media().exists());
 }
 
 #[test]

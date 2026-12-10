@@ -34,6 +34,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{path}: its name isn't valid Unicode" => "{path}: o nome não é Unicode válido",
         "Link to the file instead of copying it" => "Vincular ao arquivo em vez de copiá-lo",
         "Copy to" => "Copiar para",
+        "Record into {folder}" => "Gravar em {folder}",
+        "Make new recordings in this folder instead of the session's. Recording waits until it's connected." => {
+            "Faz as novas gravações nesta pasta em vez da pasta da sessão. Só é possível gravar quando ela está conectada."
+        }
         "The session's folder" => "A pasta da sessão",
         "The session plays the file from where it is. Moving or changing the file changes the session." => {
             "A sessão reproduz o arquivo de onde ele está. Mover ou alterar o arquivo altera a sessão."

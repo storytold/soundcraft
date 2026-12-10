@@ -118,7 +118,8 @@ works across the suite) keep the agent to the folders you give it:
   `file.import_clip_groups`, `file.import_session_data`, `track.load_preset` and
   `mix.sampler_load`. The media a session file names is read too, so an opened session whose
   audio paths lead outside the read roots loads without that audio and lists it under `missing`.
-  `media.configure` takes only Media Folders inside a read root.
+  `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
+  root.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,

@@ -32,7 +32,8 @@ pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
-pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub(crate) use record::take_file;
+pub use record::{Recording, Take, add_recording, live_span, place_recording, record_folder, take_file_samples, take_header, take_into, take_part};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
@@ -236,6 +237,18 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+/// An error unless files can be written to Media Folder `dir` now: inside the automation write root
+/// when there is one, and connected. It isn't made when it's missing: that would hide that its
+/// drive is away.
+#[cfg(any(unix, windows))]
+pub(crate) fn check_folder(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    if !dir.is_dir() {
+        return Err(EngineError::Io(format!("the Media Folder isn't connected: {}", dir.display())));
+    }
+    Ok(())
 }
 
 /// `path` with its links followed, inside the automation read root when there is one. The root is

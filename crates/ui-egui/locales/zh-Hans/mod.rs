@@ -114,6 +114,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{path}: its name isn't valid Unicode" => "{path}：名称不是有效的 Unicode",
         "Link to the file instead of copying it" => "链接到文件而不复制",
         "Copy to" => "复制到",
+        "Record into {folder}" => "录制到 {folder}",
+        "Make new recordings in this folder instead of the session's. Recording waits until it's connected." => {
+            "将新录音保存在此文件夹，而不是会话文件夹。连接该文件夹后才能录音。"
+        }
         "The session's folder" => "会话文件夹",
         "The session plays the file from where it is. Moving or changing the file changes the session." => "会话直接播放原位置的文件。移动或更改该文件会影响会话。",
         "AFL (After Fader Listen)" => "推子后监听 (AFL)",

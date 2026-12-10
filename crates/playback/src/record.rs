@@ -29,6 +29,9 @@ pub struct TakeFiles {
     /// The path of the take's `n`-th file (`n` = 2, 3, …) after `first`. It has to name a file
     /// that doesn't exist yet: one that does stops the take there, as any file it can't make.
     pub part: fn(&Path, usize) -> PathBuf,
+    /// The header of the file at a path, for its rate, channels and frames so far. Its length is the same
+    /// whatever the frames: it is rewritten in place as the file grows.
+    pub header: fn(&Path, u32, u16, u64) -> std::io::Result<Vec<u8>>,
 }
 
 /// Frames each block of a [`LiveTake`] sums up.
@@ -409,25 +412,23 @@ struct TakeWriter {
     before: u64,
     /// Frames a file holds at most.
     limit: u64,
-    /// Names the take's next file ([`TakeFiles::part`]).
-    part: fn(&Path, usize) -> PathBuf,
+    files: TakeFiles,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`, its folder made if needed; never one that's there already.
+/// A new take file at `path`; never one that's there already.
 fn create_take_file(path: &Path) -> Result<File, String> {
-    let file = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| File::create_new(path));
-    file.map_err(|e| format!("{}: {e}", path.display()))
+    File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| format!("{}: {e}", path.display()))?;
         let file = create_take_file(&path)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
-        let (full, part) = (Vec::new(), files.part);
-        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live };
+        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -465,7 +466,7 @@ impl TakeWriter {
             return;
         }
         let first = self.full.first().unwrap_or(&self.path);
-        let next = (self.part)(first, self.full.len() + 2);
+        let next = (self.files.part)(first, self.full.len() + 2);
         match create_take_file(&next) {
             Ok(file) => {
                 self.file = file;
@@ -496,7 +497,7 @@ impl TakeWriter {
     }
 
     fn write_header(&mut self) {
-        let header = match craft_audio::wav_float_header(self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
+        let header = match (self.files.header)(&self.path, self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
@@ -524,8 +525,12 @@ mod tests {
         first.with_file_name(format!("{}-{n}.wav", first.file_stem().unwrap().to_string_lossy()))
     }
 
+    fn header(_: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other)
+    }
+
     /// Files no take in these tests fills.
-    const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part };
+    const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part, header };
 
     #[test]
     fn a_full_ring_owes_the_lost_samples_as_silence() {
@@ -677,7 +682,7 @@ mod tests {
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-parts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let files = TakeFiles { samples: 200, part };
+        let files = TakeFiles { samples: 200, ..ONE_FILE };
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
         let vox = TakeWriter::create(TrackId(2), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
         let live = Arc::clone(&gtr.live);
@@ -705,7 +710,7 @@ mod tests {
         assert_eq!(live[0], [(1.0, 382.0), (385.0, 748.0)], "the live take runs on across the files");
 
         // A take that ends just as its file fills makes no empty file after it.
-        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         bass.write(&[0.5; 300], 3);
         assert!(bass.full.is_empty() && !part(&bass.path, 2).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -717,7 +722,7 @@ mod tests {
     fn a_take_whose_next_file_cannot_be_made_stops_there() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-part-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         std::fs::write(dir.join("Vox_01-2.wav"), b"someone else's").unwrap();
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
