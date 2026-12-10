@@ -434,13 +434,26 @@ impl Engine {
     }
 
     /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
-    /// they are now.
+    /// they are now. When Zoom Toggle was turned on or off since the restored snapshot, the tracks
+    /// it sized (or put back) keep their current heights too; other height changes still undo.
     fn keep_view(&mut self, from: &Session) {
         let ed = &self.doc.edit;
-        if ed.zoom != from.edit.zoom || ed.zoom_toggle != from.edit.zoom_toggle {
-            let ed = &mut Arc::make_mut(&mut self.doc).edit;
-            ed.zoom = from.edit.zoom;
-            ed.zoom_toggle = from.edit.zoom_toggle.clone();
+        let toggled = ed.zoom_toggle != from.edit.zoom_toggle;
+        if ed.zoom == from.edit.zoom && !toggled {
+            return;
+        }
+        let held: Vec<TrackId> = if toggled {
+            [&ed.zoom_toggle, &from.edit.zoom_toggle].into_iter().flatten().flat_map(|z| z.heights.iter().map(|(id, _)| *id)).collect()
+        } else {
+            Vec::new()
+        };
+        let doc = Arc::make_mut(&mut self.doc);
+        doc.edit.zoom = from.edit.zoom;
+        doc.edit.zoom_toggle = from.edit.zoom_toggle.clone();
+        for track in doc.tracks.iter_mut().filter(|t| held.contains(&t.id)) {
+            if let Some(now) = from.tracks.iter().find(|t| t.id == track.id) {
+                track.height = now.height;
+            }
         }
     }
 

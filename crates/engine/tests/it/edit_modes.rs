@@ -517,19 +517,27 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
 #[test]
 fn undo_and_redo_leave_the_view_alone() {
     let (mut e, t, _) = engine("slip");
+    let other = new_track(&mut e);
     let before = e.session().edit.zoom;
+    let heights = |e: &Engine| e.session().tracks.iter().map(|t| (t.id, t.height)).collect::<Vec<_>>();
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
     run(&mut e, "view.zoom_in", json!({}));
     run(&mut e, "view.scroll", json!({"by_px": 300}));
     run(&mut e, "view.zoom_toggle", json!({}));
-    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone());
+    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone(), heights(&e));
     assert_ne!(view.0, before, "the view changed after the edit");
     let cut = clips(&e, t);
     for step in [Engine::undo, Engine::redo] {
         assert!(step(&mut e));
-        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone()), view);
+        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone(), heights(&e)), view);
     }
     assert_eq!(clips(&e, t), cut, "redo brought the cut back");
+    // A height change the user made is still an edit that undoes.
+    run(&mut e, "track.height", json!({"tracks": [other.0], "height": "large"}));
+    let sized = heights(&e);
+    assert!(e.undo());
+    assert_ne!(heights(&e), sized, "undo reverted the height change");
     assert!(e.undo());
     assert_ne!(clips(&e, t), cut, "undo reverted the cut");
 }
