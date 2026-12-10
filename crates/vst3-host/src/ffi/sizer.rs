@@ -208,6 +208,11 @@ impl ViewSizer {
             let mut r = size_rect(cw, ch);
             if (r.right, r.bottom) != (want.right, want.bottom) {
                 set_window(cw, ch);
+                // Resizing the window runs its procedure synchronously, which may close the
+                // editor too.
+                if self.view_replaced() {
+                    return;
+                }
             }
             if self.last() != (cw, ch) {
                 self.set_last(cw, ch);
@@ -472,6 +477,25 @@ mod tests {
         sizer.set_view(Some(view), true);
         sizer.user_resized(1000.0, 50.0, |_, _| {});
         assert_eq!(*fake.sizes.lock().unwrap(), vec![(800, 100)]);
+    }
+
+    /// A `set_window` that closes the editor (the window procedure running a close the resize
+    /// caused) leaves the removed view without an `onSize`.
+    #[test]
+    fn a_close_while_the_window_follows_stops_the_resize() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        sizer.set_view(Some(view), true);
+        let mut followed = false;
+        // Outside the view's range, so the window follows the constrained size.
+        sizer.user_resized(1000.0, 50.0, |_, _| {
+            followed = true;
+            sizer.set_view(None, false);
+        });
+        assert!(followed);
+        assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached a view removed while the window followed");
+        assert!(sizer.view.lock().unwrap().is_none(), "the close took effect");
     }
 
     /// A refused nested `resizeView` must leave the outer one's guard in place: every further

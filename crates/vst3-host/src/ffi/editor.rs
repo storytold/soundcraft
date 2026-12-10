@@ -90,6 +90,11 @@ impl IPlugFrameTrait for PlugFrame {
         // The window notifications this resize causes are not user resizes: don't negotiate them.
         let _guard = self.sizer.applying();
         window::resize(self.window.load(Ordering::Relaxed), w, h);
+        // Resizing the window runs its procedure synchronously, which may close the editor: a
+        // view taken away meanwhile is not told the size.
+        if self.sizer.attached() != view {
+            return sb::kResultFalse;
+        }
         self.sizer.set_last(w, h);
         // SAFETY: the plugin passes its own live view (checked against the attached one above).
         if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
