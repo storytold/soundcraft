@@ -20,7 +20,22 @@ fn cancel(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(json!({"on": false, "canceled": was_on}))
 }
 
+/// Turn Zoom Toggle on or off. The track heights it sets are view, not edits: the same change is
+/// made in the undo history, so Undo and Redo leave them alone.
 fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
+    let before: Vec<_> = e.session().tracks.iter().map(|t| (t.id, t.height)).collect();
+    let on = switch(e, p);
+    let changes: Vec<_> = e
+        .session()
+        .tracks
+        .iter()
+        .filter_map(|t| before.iter().find(|(id, _)| *id == t.id).filter(|(_, was)| *was != t.height).map(|(id, was)| (*id, *was, t.height)))
+        .collect();
+    e.resize_in_history(&changes);
+    Ok(json!({"on": on}))
+}
+
+fn switch(e: &mut Engine, p: &Value) -> bool {
     let s = e.session_mut();
     if let Some(back) = s.edit.zoom_toggle.take() {
         s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
@@ -28,7 +43,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
         for t in &mut s.tracks {
             t.height = back.heights.iter().find(|(id, _)| *id == t.id).map_or(t.height, |(_, h)| *h);
         }
-        return Ok(json!({"on": false}));
+        return false;
     }
     let heights: Vec<_> = s.tracks.iter().filter(|t| !t.hidden && s.edit.selected_tracks.contains(&t.id)).map(|t| (t.id, t.height)).collect();
     // Rows sit 1 point apart.
@@ -43,7 +58,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
         z.samples_per_px = (r.len() as f64 / f64_or(p, "width_px", 1200.0).max(100.0)).clamp(0.25, 1_000_000.0);
         z.scroll = r.start;
     }
-    Ok(json!({"on": true}))
+    true
 }
 
 #[cfg(test)]

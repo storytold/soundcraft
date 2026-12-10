@@ -561,18 +561,50 @@ fn zoom_toggle_memory_forgets_a_track_undo_removed() {
 
 #[test]
 fn a_height_edit_on_a_toggled_track_still_undoes_after_cancel() {
+    // Starting at Large, the hand-set height equals the one Zoom Toggle remembers.
+    for start in ["medium", "large"] {
+        let (mut e, t, _) = engine("slip");
+        let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+        run(&mut e, "track.height", json!({"tracks": [t.0], "height": start}));
+        run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+        run(&mut e, "view.zoom_toggle", json!({}));
+        let fitted = height(&e);
+        run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+        let large = height(&e);
+        run(&mut e, "view.zoom_toggle_cancel", json!({}));
+        assert!(e.undo());
+        assert_eq!(height(&e), fitted, "undo reverted the height edit (from {start})");
+        assert!(e.redo());
+        assert_eq!(height(&e), large, "redo made it again (from {start})");
+    }
+}
+
+#[test]
+fn heights_zoom_toggle_set_survive_cancel_and_undo() {
     let (mut e, t, _) = engine("slip");
     let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
     run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
     run(&mut e, "view.zoom_toggle", json!({}));
     let fitted = height(&e);
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
-    let large = height(&e);
     run(&mut e, "view.zoom_toggle_cancel", json!({}));
     assert!(e.undo());
-    assert_eq!(height(&e), fitted, "undo reverted the height edit");
-    assert!(e.redo());
-    assert_eq!(height(&e), large, "redo made it again");
+    assert_eq!(height(&e), fitted, "undoing the cut kept the fitted height");
+}
+
+#[test]
+fn undoing_an_unrelated_edit_keeps_the_height_zoom_toggle_put_back() {
+    let (mut e, t, _) = engine("slip");
+    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    let medium = height(&e);
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert_eq!(height(&e), medium, "turning the toggle off put the height back");
+    assert!(e.undo());
+    assert_eq!(height(&e), medium, "undoing the rename left the height alone");
 }
 
 #[test]

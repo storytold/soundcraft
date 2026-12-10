@@ -419,6 +419,24 @@ impl Engine {
         true
     }
 
+    /// Track heights a view command (Zoom Toggle) set are part of the view, so Undo and Redo must
+    /// not bring the old ones back: make the same change, `(track, was, now)`, in every snapshot
+    /// where that track still has the height it replaced. A height chosen by hand differs from the
+    /// replaced one in the snapshots that record it, so it still undoes and redoes.
+    pub(crate) fn resize_in_history(&mut self, changes: &[(TrackId, TrackHeight, TrackHeight)]) {
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            let stale = |t: &soundcraft_model::Track| changes.iter().any(|(id, was, _)| t.id == *id && t.height == *was);
+            if !entry.doc.tracks.iter().any(stale) {
+                continue;
+            }
+            for t in &mut Arc::make_mut(&mut entry.doc).tracks {
+                if let Some((.., now)) = changes.iter().find(|(id, was, _)| t.id == *id && t.height == *was) {
+                    t.height = *now;
+                }
+            }
+        }
+    }
+
     /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all).
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
@@ -434,39 +452,15 @@ impl Engine {
     }
 
     /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
-    /// they are now. When Zoom Toggle was turned on or off since the restored snapshot, a track
-    /// whose two heights differ only by that toggle (fitted on one side, the remembered height on
-    /// the other) keeps its current height too; every other height change still undoes.
+    /// they are now. (Track heights Zoom Toggle sets are kept by [`Engine::resize_in_history`].)
     fn keep_view(&mut self, from: &Session) {
         let ed = &self.doc.edit;
-        let toggled = ed.zoom_toggle != from.edit.zoom_toggle;
-        if ed.zoom == from.edit.zoom && !toggled {
+        if ed.zoom == from.edit.zoom && ed.zoom_toggle == from.edit.zoom_toggle {
             return;
         }
-        let held: Vec<TrackId> = if toggled {
-            let height = |s: &Session, id: TrackId| s.tracks.iter().find(|t| t.id == id).map(|t| t.height);
-            let sized = |on: &Session, off: &Session| -> Vec<TrackId> {
-                let Some(z) = &on.edit.zoom_toggle else { return Vec::new() };
-                z.heights
-                    .iter()
-                    .filter(|(id, saved)| matches!(height(on, *id), Some(TrackHeight::Fit(_))) && height(off, *id) == Some(*saved))
-                    .map(|(id, _)| *id)
-                    .collect()
-            };
-            let mut ids = sized(&self.doc, from);
-            ids.extend(sized(from, &self.doc));
-            ids
-        } else {
-            Vec::new()
-        };
         let doc = Arc::make_mut(&mut self.doc);
         doc.edit.zoom = from.edit.zoom;
         doc.edit.zoom_toggle = from.edit.zoom_toggle.clone();
-        for track in doc.tracks.iter_mut().filter(|t| held.contains(&t.id)) {
-            if let Some(now) = from.tracks.iter().find(|t| t.id == track.id) {
-                track.height = now.height;
-            }
-        }
         // A track the restored document lacks may get its id again; the kept memory must not
         // size that new track when Zoom Toggle goes back.
         if let Some(z) = &mut doc.edit.zoom_toggle {
