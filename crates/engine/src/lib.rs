@@ -45,6 +45,15 @@ pub fn shutdown_plugin_hosts() {
     soundcraft_vst3_host::shutdown();
 }
 
+/// The number a new memory location gets: one past the highest, or the lowest free one when that
+/// is taken (the highest is `u32::MAX`), so no two locations share a number.
+pub fn free_marker_number(s: &Session) -> u32 {
+    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
+    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
+    // A session cannot hold u32::MAX locations, so a free number exists.
+    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
+}
+
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and
 /// not held by another scheme in `s`. Native builds seed the hash from the system, so each run of
 /// the app gives other ids.
@@ -232,8 +241,17 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine::new(Session::default())
+        let mut s = Session::default();
+        new_session_view(&mut s);
+        Engine::new(s)
     }
+}
+
+/// View settings a new session starts with on top of the session format's defaults: Clip Gain
+/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
+/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+pub fn new_session_view(s: &mut Session) {
+    s.edit.set_flag("view.clip.gain_info", true);
 }
 
 impl Engine {
