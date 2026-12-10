@@ -102,6 +102,14 @@ impl ViewSizer {
         out
     }
 
+    /// Whether the view was replaced (the editor closed, or closed and reopened) from inside the
+    /// call running under `with_view`: the view that call holds is then stale, and may already
+    /// be `removed`.
+    #[cfg(any(target_os = "macos", windows, test))]
+    fn view_replaced(&self) -> bool {
+        self.pending().is_some()
+    }
+
     /// Replaces the view, or defers that when this thread is inside `with_view` (see there).
     /// Returns the previous view when it was replaced right away.
     fn replace_view(&self, view: ViewSlot) -> ViewSlot {
@@ -190,6 +198,12 @@ impl ViewSizer {
         let _guard = self.applying();
         self.with_view(|view| {
             let (cw, ch) = constrain_view(view, w, h);
+            // `checkSizeConstraint` may pump a nested event loop that closes the editor: the
+            // view is removed (or replaced), so nothing more goes to it, and the window is left
+            // to the close.
+            if self.view_replaced() {
+                return;
+            }
             let want = size_rect(w, h);
             let mut r = size_rect(cw, ch);
             if (r.right, r.bottom) != (want.right, want.bottom) {
@@ -240,6 +254,9 @@ mod tests {
         nested: Mutex<Option<Arc<ViewSizer>>>,
         /// Closes the editor (takes the view away) from inside `onSize`, once.
         close_inside: Mutex<Option<Arc<ViewSizer>>>,
+        /// Closes the editor from inside `checkSizeConstraint`, once, reopening it with the view
+        /// given (none: it stays closed).
+        close_in_check: Mutex<Option<(Arc<ViewSizer>, Option<ComPtr<sb::IPlugView>>)>>,
         /// Re-requests its size through this frame from inside `onSize` (as `view`, `retries`
         /// times, from the outermost `onSize` only), recording what the host answered.
         frame: Mutex<Option<(ComPtr<sb::IPlugFrame>, usize)>>,
@@ -255,6 +272,7 @@ mod tests {
                 sizes: Mutex::new(Vec::new()),
                 nested: Mutex::new(None),
                 close_inside: Mutex::new(None),
+                close_in_check: Mutex::new(None),
                 frame: Mutex::new(None),
                 retries: std::sync::atomic::AtomicUsize::new(1),
                 answers: Mutex::new(Vec::new()),
@@ -322,6 +340,13 @@ mod tests {
             sb::kResultTrue
         }
         unsafe fn checkSizeConstraint(&self, r: *mut sb::ViewRect) -> sb::tresult {
+            let close = self.close_in_check.lock().unwrap().take();
+            if let Some((sizer, reopen)) = close {
+                sizer.set_view(None, false);
+                if reopen.is_some() {
+                    sizer.set_view(reopen, true);
+                }
+            }
             // SAFETY: the host passes a valid, writable rect.
             let r = unsafe { &mut *r };
             r.right = r.left + (r.right - r.left).clamp(200, 800);
@@ -424,6 +449,29 @@ mod tests {
             sizer.set_view(None, false);
             assert_eq!(f.resizeView(view.as_ptr(), &mut r), sb::kInvalidArgument);
         }
+    }
+
+    /// A view removed while `checkSizeConstraint` runs gets no `onSize` afterwards, and the window
+    /// is left alone; the same when the editor is reopened inside the call.
+    #[test]
+    fn a_close_during_check_size_constraint_stops_the_resize() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        for reopen in [None, Some(view.clone())] {
+            let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+            sizer.set_view(Some(view.clone()), true);
+            *fake.close_in_check.lock().unwrap() = Some((sizer.clone(), reopen.clone()));
+            // Outside the view's range, so both the window and `onSize` would follow.
+            sizer.user_resized(1000.0, 50.0, |_, _| panic!("the window of a closed editor is not resized"));
+            assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached a view removed during checkSizeConstraint");
+            assert_eq!(sizer.last(), (320.0, 240.0), "the abandoned size is not remembered");
+            assert_eq!(sizer.view.lock().unwrap().is_some(), reopen.is_some(), "the close (and reopen) took effect");
+        }
+        // Without a close, the same view is told its constrained size.
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        sizer.set_view(Some(view), true);
+        sizer.user_resized(1000.0, 50.0, |_, _| {});
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(800, 100)]);
     }
 
     /// A refused nested `resizeView` must leave the outer one's guard in place: every further
