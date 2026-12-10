@@ -1,0 +1,135 @@
+//! The EQ's response plot in its plugin window: each band's node edits that band's parameters and
+//! nothing else, through the same command as the parameter list, as one undo step per gesture.
+
+use egui::accesskit::Role;
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+use egui_kittest::{Harness, kittest::Queryable};
+use serde_json::json;
+use soundcraft_model::TrackId;
+use soundcraft_ui_egui::{Services, SoundApp};
+use std::collections::BTreeMap;
+
+const SLOT: usize = 4;
+
+/// The demo session with EQ 7-Band in a free insert slot of its first track and that slot's window open.
+fn harness() -> (Harness<'static, SoundApp>, TrackId) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let track = app.engine.session().tracks[0].id;
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
+    app.ui.plugin_windows = vec![(track, SLOT)];
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    (h, track)
+}
+
+/// The EQ's stored parameters, defaults filled in.
+fn params(h: &Harness<'_, SoundApp>, track: TrackId) -> BTreeMap<&'static str, f32> {
+    let session = h.state().engine.session();
+    let insert = session.track(track).and_then(|t| t.mixer.inserts[SLOT].clone()).unwrap();
+    let info = soundcraft_dsp::plugin_info("eq_7band").unwrap();
+    info.params.iter().map(|p| (p.id, insert.params.get(p.id).copied().unwrap_or(p.default))).collect()
+}
+
+/// The ids whose values differ between `a` and `b`.
+fn changed(a: &BTreeMap<&'static str, f32>, b: &BTreeMap<&'static str, f32>) -> Vec<&'static str> {
+    a.iter().filter(|(id, v)| b.get(*id).is_none_or(|w| (*v - w).abs() > 1e-6)).map(|(id, _)| *id).collect()
+}
+
+/// The hit square of the node named `label` (the parameter list beside it has a switch of the same name).
+fn node(h: &Harness<'_, SoundApp>, label: &str) -> Rect {
+    h.get_by_role_and_label(Role::Group, label).rect()
+}
+
+fn pointer(h: &mut Harness<'_, SoundApp>, pos: Pos2, pressed: bool) {
+    h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+}
+
+fn move_to(h: &mut Harness<'_, SoundApp>, pos: Pos2) {
+    h.event(Event::PointerMoved(pos));
+    h.run_steps(1);
+}
+
+/// Drags the node named `label` by `by` in eight steps.
+fn drag(h: &mut Harness<'_, SoundApp>, label: &str, by: egui::Vec2) {
+    let from = node(h, label).center();
+    move_to(h, from);
+    pointer(h, from, true);
+    for i in 1..=8 {
+        move_to(h, from + by * (i as f32 / 8.0));
+    }
+    pointer(h, from + by, false);
+    h.run_steps(2);
+}
+
+#[test]
+fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let steps = h.state().engine.undo_history().len();
+    drag(&mut h, "LMF", vec2(60.0, -50.0));
+    let after = params(&h, track);
+    assert_eq!(changed(&before, &after), vec!["low_mid_freq", "low_mid_gain"], "{before:?}\n{after:?}");
+    assert!(after["low_mid_freq"] > before["low_mid_freq"] && after["low_mid_gain"] > before["low_mid_gain"], "{after:?}");
+    // The whole drag is one undo step, and undoing it puts both values back.
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+    h.state_mut().engine.undo();
+    assert!(changed(&before, &params(&h, track)).is_empty());
+}
+
+#[test]
+fn a_pass_filter_node_moves_only_its_frequency() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    drag(&mut h, "HPF", vec2(80.0, -80.0));
+    assert_eq!(changed(&before, &params(&h, track)), vec!["hpf_freq"]);
+}
+
+#[test]
+fn the_arrow_keys_move_a_focused_node() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    h.get_by_role_and_label(Role::Group, "MF").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    let right = params(&h, track);
+    assert_eq!(changed(&before, &right), vec!["mid_freq"]);
+    assert!(right["mid_freq"] > before["mid_freq"]);
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    let up = params(&h, track);
+    assert_eq!(changed(&right, &up), vec!["mid_gain"]);
+    assert!(up["mid_gain"] > right["mid_gain"]);
+}
+
+/// A click arms the node for the wheel (the shared widgets take the wheel only after a press, so scrolling past
+/// one changes nothing); then the wheel turns the band's Q and nothing else.
+#[test]
+fn the_wheel_over_a_clicked_node_turns_its_q() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let at = node(&h, "HMF").center();
+    move_to(&mut h, at);
+    pointer(&mut h, at, true);
+    pointer(&mut h, at, false);
+    assert!(changed(&before, &params(&h, track)).is_empty(), "a click moved the node");
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(2);
+    let after = params(&h, track);
+    assert_eq!(changed(&before, &after), vec!["high_mid_q"]);
+}

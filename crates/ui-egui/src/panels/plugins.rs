@@ -1,4 +1,4 @@
-use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
+use super::{SoundApp, Tokens, Ui, json, mono};
 use std::io::Write as _;
 
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from the list.
@@ -20,7 +20,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
             .id(egui::Id::unique(("plugin", tid.0, slot)))
             .open(&mut open)
-            .default_width(340.0)
+            .default_width(if info.view().is_some() { 560.0 } else { 340.0 })
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -66,8 +66,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     crate::sampler_window::sample_strip(app, ui, tid, &ins);
                     ui.add_space(4.0);
                 }
-                if info.id == "eq_7band" || info.id == "eq_1band" {
-                    eq_curve(ui, info.id, &ins);
+                if !instrument
+                    && !soundcraft_mix::is_third_party(&ins.plugin)
+                    && let Some(soundcraft_dsp::PluginView::Eq(view)) = info.view()
+                {
+                    // The response with a node per band; the parameter list stays below it.
+                    super::plugin_view::eq_view(app, ui, tid, slot, info, view, &ins);
+                    ui.add_space(4.0);
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
@@ -155,30 +160,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.plugin_windows = keep;
-}
-
-fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
-    let t = Tokens::current();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 110.0), Sense::hover());
-    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(14, 18, 22));
-    let n = 160;
-    let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-    let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let resp = if id == "eq_7band" {
-        soundcraft_dsp::eq7_response(&params, &freqs, 48_000.0)
-    } else {
-        soundcraft_dsp::eq1_response(&params, &freqs, 48_000.0)
-    };
-    for db in [-12.0f32, 0.0, 12.0] {
-        let y = r.center().y - db / 18.0 * r.height() * 0.5;
-        ui.painter().line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], Stroke::new(1.0, Color32::from_rgb(40, 50, 60)));
-    }
-    let pts: Vec<egui::Pos2> = resp
-        .iter()
-        .enumerate()
-        .map(|(i, db)| pos2(r.min.x + r.width() * i as f32 / (n - 1) as f32, r.center().y - db.clamp(-18.0, 18.0) / 18.0 * r.height() * 0.5))
-        .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.counter_text)));
 }
 
 /// Folder for a plugin's user presets.

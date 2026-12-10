@@ -14,6 +14,7 @@ pub mod strip;
 pub mod synth;
 pub mod utility;
 
+use crate::view::PluginView;
 use crate::{Plugin, PluginInfo};
 
 /// Every built-in plugin, in menu order.
@@ -85,6 +86,15 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
         "sampler" => Box::new(sampler::Sampler::new()),
+        _ => return None,
+    })
+}
+
+/// What the window of the built-in plugin `id` draws above its parameters.
+pub(crate) fn view(id: &str) -> Option<PluginView> {
+    Some(match id {
+        "eq_7band" => PluginView::Eq(&eq::EQ7_VIEW),
+        "eq_1band" => PluginView::Eq(&eq::EQ1_VIEW),
         _ => return None,
     })
 }
