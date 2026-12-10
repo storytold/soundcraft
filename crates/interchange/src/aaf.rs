@@ -317,6 +317,20 @@ fn property_total(current: usize, additional: usize) -> Result<usize> {
     current.checked_add(additional).filter(|total| *total <= MAX_PROPERTY_BYTES).ok_or_else(|| fail("AAF retained property data exceeds 128 MiB"))
 }
 
+/// The `urn:smpte:umid:` text [`AafOptions::composition`] matches, for a MobID written as its 32
+/// bytes in 64 hexadecimal digits (the form `craft-aaf` reports); `None` if `hex` isn't that.
+pub fn mob_urn_from_hex(hex: &str) -> Option<String> {
+    // `from_str_radix` also takes a sign, so check the digits first.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut b = [0u8; 32];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(mob_urn(&b))
+}
+
 /// `urn:smpte:umid:` text identical to pyaaf2 and Pro Tools' MobID notation.
 fn mob_urn(b: &[u8; 32]) -> String {
     let label: String = b[..12].chunks(4).map(|c| c.iter().map(|x| format!("{x:02x}")).collect::<String>()).collect::<Vec<_>>().join(".");
@@ -1092,6 +1106,12 @@ mod tests {
         b[22..24].copy_from_slice(&0x1e50u16.to_le_bytes());
         b[24..32].copy_from_slice(&[0x06, 0x0e, 0x2b, 0x34, 0x7f, 0x7f, 0x2a, 0x80]);
         assert_eq!(mob_urn(&b), "urn:smpte:umid:060a2b34.01010101.01010f00.13000000.060e2b34.7f7f2a80.4fa5c20f.4e301e50");
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(mob_urn_from_hex(&hex), Some(mob_urn(&b)));
+        assert_eq!(mob_urn_from_hex(&hex[1..]), None);
+        assert_eq!(mob_urn_from_hex(&format!("{}zz", &hex[2..])), None);
+        // a sign is not a hex digit, though `from_str_radix` would take one
+        assert_eq!(mob_urn_from_hex(&format!("+{}", &hex[1..])), None);
     }
 
     fn wav(tag: u16, channels: u16, bits: u16, data: u32, junk: u32) -> Vec<u8> {
