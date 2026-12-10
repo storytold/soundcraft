@@ -307,13 +307,14 @@ fn a_bypass_away_from_the_focus_is_announced() {
 #[test]
 fn a_mouse_bypass_reports_in_the_interface_language() {
     let mut h = harness(&[0, 1], &[], &[]);
-    h.state_mut().run("ui.language", json!({"language": "zh-Hans"})).unwrap();
+    // Portuguese: its letters are in egui's own fonts, so it draws on a machine without CJK fonts.
+    h.state_mut().run("ui.language", json!({"language": "pt-BR"})).unwrap();
     h.run_steps(2);
-    let a = at(&h, "插入 A（One）");
+    let a = at(&h, "Insert A para One");
     press(&mut h, a, CMD);
     release(&mut h, a, CMD);
     h.run_steps(2);
-    assert_eq!(h.state().ui.status, "插入旁通：1 个已旁通，0 个已启用", "a mouse bypass reports in the chosen language");
+    assert_eq!(h.state().ui.status, "Ignorar inserts: 1 ignorados, 0 ativos", "a mouse bypass reports in the chosen language");
 }
 
 #[test]
