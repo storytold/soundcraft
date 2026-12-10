@@ -335,6 +335,8 @@ pub struct Bounce {
     gain: f32,
     peak: f32,
     meter: soundcraft_dsp::meter::LoudnessMeter,
+    /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
+    integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
 }
 
@@ -409,6 +411,7 @@ impl Bounce {
             peak: 0.0,
             meter,
             enc: Some(enc),
+            integer: opts.bit_depth != craft_audio::BitDepth::Float32,
         })
     }
 
@@ -438,6 +441,19 @@ impl Bounce {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, self.gain);
                     self.done += n;
+                    if !self.measuring {
+                        // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
+                        // infinities to +-1, so the report must describe what it writes.
+                        for v in self.block.iter_mut().flatten() {
+                            *v = if v.is_nan() {
+                                0.0
+                            } else if self.integer || v.is_infinite() {
+                                v.clamp(-1.0, 1.0)
+                            } else {
+                                *v
+                            };
+                        }
+                    }
                     self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
                     if !self.measuring {
                         self.meter.process(&self.block, n);
@@ -1097,7 +1113,8 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 }
 
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`) and a new take file
+/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
+/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
@@ -1113,7 +1130,11 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
                 }
                 _ => 0,
             };
-            let inputs = (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect();
+            let inputs = if t.mixer.input == soundcraft_model::Route::None {
+                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+            } else {
+                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+            };
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
             let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
             (t.id, inputs, path)
@@ -1241,7 +1262,10 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
     Err(EngineError::Io("AAF import needs the desktop app: its media files are read from a local folder".into()))
 }
 
+// Every test here plants a link, so the module and its helper are Unix-only. `cfg(test)` stays an
+// attribute of its own: clippy allows `unwrap` in tests only under a plain `#[cfg(test)]`.
 #[cfg(test)]
+#[cfg(unix)]
 mod exclusive_tests {
     use super::*;
 
