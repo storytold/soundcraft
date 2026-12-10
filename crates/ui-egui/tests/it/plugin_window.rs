@@ -58,3 +58,31 @@ fn space_plays_and_stops_from_a_focused_plugin_window_button() {
     assert_eq!(bypassed(&h), before, "Space doesn't also press the focused Bypass button");
     assert!(h.ctx.memory(|m| m.focused()).is_some(), "the button keeps the keyboard");
 }
+
+/// A Space chord that runs no command, such as Alt+Space, still reaches the focused plugin window control (#2007).
+#[test]
+fn a_space_chord_that_runs_no_command_reaches_the_focused_plugin_window_button() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows = vec![(kick, 0)];
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let bypassed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().bypass;
+    let before = bypassed(&h);
+    h.get_by_label("Bypass").focus();
+    h.run_steps(2);
+    let alt_space = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::ALT };
+    h.event(alt_space(true));
+    h.run_steps(1);
+    h.event(alt_space(false));
+    h.run_steps(2);
+    assert!(!h.state().is_playing(), "Alt+Space runs no transport command");
+    assert_ne!(bypassed(&h), before, "the focused Bypass button takes the Alt+Space press");
+}
