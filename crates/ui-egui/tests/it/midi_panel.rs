@@ -114,12 +114,12 @@ fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
 }
 
 fn history_key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
-    h.input_mut().modifiers = modifiers;
+    h.event(Event::ModifiersChanged(modifiers));
     for pressed in [true, false] {
         h.event(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
     }
     h.step();
-    h.input_mut().modifiers = Modifiers::NONE;
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.step();
 }
 
