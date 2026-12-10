@@ -154,6 +154,10 @@ impl SoundApp {
             if let Some(v) = r["value"].as_f64() {
                 for id in linked.iter().filter_map(serde_json::Value::as_u64) {
                     self.linked_echoes.record((TrackId(id), slot, param.clone()), v as f32, now);
+                    // A sibling's open editor shows the linked value too: setting the plugin's
+                    // value doesn't reach a VST3 editor's controls by itself. Its report of the
+                    // value is then the echo just recorded.
+                    self.correct_editor(TrackId(id), slot, &param, v as f32);
                 }
             }
         }

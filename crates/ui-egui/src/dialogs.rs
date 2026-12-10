@@ -605,6 +605,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
     if first_frame {
         ctx.memory_mut(|m| m.stop_text_input());
+        // A preset save's outcome belongs to the dialog that made it, however that one closed
+        // (Cancel, OK, or a replaced session).
+        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
@@ -1152,9 +1155,16 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                     *flag = on;
                 }
                 let now = flags.to_vec();
-                ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (n, now)));
+                ui.ctx().memory_mut(|m| {
+                    m.data.insert_temp(shown_key, (n, now));
+                    m.data.remove::<String>(outcome_key);
+                });
             }
-            Err(err) => app.ui.status = err,
+            Err(err) => {
+                app.ui.status = err;
+                let said = crate::localization::text("Could not load the preset").to_owned();
+                ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
+            }
         }
     }
     let mut name: String = ui.ctx().memory(|m| m.data.get_temp(name_key)).unwrap_or_else(|| crate::localization::text("Group attributes").to_owned());
@@ -1165,19 +1175,21 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         );
         if ui.button(crate::localization::text("Save preset")).clicked() {
             let clean = soundcraft_engine::io::sanitize_name(&name);
+            // The name the engine stores: a blank one falls back to the file name.
+            let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
             let path = dir.join(format!("{clean}.json"));
             let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
             // Another name can make the same file name ("Vox/Lead", "Vox_Lead"): keep that preset.
             let taken = path.exists()
                 && app
                     .run("track.group_attributes_load_preset", json!({"path": path}))
-                    .map_or(true, |held| held["name"].as_str() != Some(name.trim()));
+                    .map_or(true, |held| held["name"].as_str() != Some(stored_name));
             let saved = if taken {
                 Err(crate::localization::text("Another preset already uses this file name").to_owned())
             } else {
                 attribute_preset_target(&dir, &path)
                     .and_then(|()| {
-                        app.run("track.group_attributes_save_preset", json!({"path": path, "name": name.trim(), "attributes": on})).map(|_| ())
+                        app.run("track.group_attributes_save_preset", json!({"path": path, "name": stored_name, "attributes": on})).map(|_| ())
                     })
                     .map_err(|_| crate::localization::text("Could not save the preset").to_owned())
             };

@@ -1719,6 +1719,8 @@ fn assert_history_unchanged(
 #[test]
 fn plugin_window_edits_link_to_the_group_without_echoing_back() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // A pause of the test process must not expire the echoes this test expects.
+    app.advance_test_clock(std::time::Duration::ZERO);
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let snare = app.engine.session().track_by_name("Snare").unwrap().id;
     for t in [kick, snare] {
@@ -1794,7 +1796,20 @@ fn an_out_of_order_echo_does_not_override_a_newer_edit() {
     gain_report(&mut app, snare, -3.0);
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
     // Snare's editor is shown the value the session kept, not left at the late one.
-    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -6.0)][..]));
+    assert_eq!(app.editor_corrections.as_ref().and_then(|c| c.last()), Some(&(snare, 1, "gain".to_string(), -6.0)));
+}
+
+/// An edit in one member's editor is shown in the other members' open editors too: setting a
+/// plugin's value doesn't reach a VST3 editor's controls by itself.
+#[test]
+fn a_linked_edit_is_shown_in_the_siblings_editors() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]), "only Snare's editor is told");
+    // Its editor then reports the value back: an echo, which links nothing more.
+    let revision = app.engine.revision;
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(app.engine.revision, revision);
 }
 
 /// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
