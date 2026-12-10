@@ -451,8 +451,8 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
 /// The settings the input opens with. In WASAPI Exclusive mode the input runs with the open
 /// output (`output`: its rate and the buffer it runs at): at its rate when none is chosen, and at
 /// the period it runs at, so a buffer the driver raised for the output is asked of the input too
-/// and both sides run at the same period (the reference DAW warns that differing periods in
-/// shared mode may cause errors, Reference Guide p. 114). Other modes and systems are unchanged.
+/// and both sides run at the same period (an input and an output at different periods in shared
+/// mode can cause errors). Other modes and systems are unchanged.
 fn exclusive_input_config(cfg: &soundcraft_playback::AudioConfig, output: Option<(u32, Option<u32>)>) -> soundcraft_playback::AudioConfig {
     let mut cfg = cfg.clone();
     if cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive
