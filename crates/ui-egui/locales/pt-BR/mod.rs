@@ -1033,6 +1033,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Send {} for {}" => "Envio {} de {}",
         "Send {} · {}" => "Envio {} · {}",
         "Send {which} level for {track}" => "Nível do envio {which} da faixa {track}",
+        "{letter}, Send {which} for {track}" => "{letter}, envio {which} de {track}",
+        "{dest}, Send {which} level for {track}" => "{dest}, nível do envio {which} da faixa {track}",
         "(redo) {r}" => "(refazer) {r}",
         "{} / {} / {}{}" => "Faixa: {} / Playlist: {} / Clipe: {}{}",
         "{}  (missing)" => "{}  (ausente)",

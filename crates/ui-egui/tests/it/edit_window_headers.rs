@@ -177,7 +177,7 @@ fn a_sends_letter_picks_its_destination_and_its_name_opens_its_level() {
     let send_a = |x: f32| pos2(row[0] + HEADER_W + x, row[1] + 8.5);
 
     // The letter, at the slot's left, picks the destination.
-    let slot = h.get_by_label("Send A for Snare").rect();
+    let slot = h.get_by_label("a, Send A for Snare").rect();
     click(&mut h, pos2(slot.min.x + 4.0, slot.center().y));
     assert!(h.query_by_label("DESTINATION").is_some());
     assert_eq!(h.state().ui.send_window, None);

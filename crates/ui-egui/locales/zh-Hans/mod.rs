@@ -984,6 +984,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send {which} · Choose destination" => "发送 {which} · 选择目标",
         "Send {which} · {name}" => "发送 {which} · {name}",
         "Send {} for {}" => "{} 的发送 {}",
+        "{letter}, Send {which} for {track}" => "{letter}，{track} 的发送 {which}",
+        "{dest}, Send {which} level for {track}" => "{dest}，{track} 的发送 {which} 电平",
         "Send {} · {}" => "发送 {} · {}",
         "Sends A-E" => "发送 A-E",
         "Sends F-J" => "发送 F-J",
