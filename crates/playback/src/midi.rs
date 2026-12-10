@@ -240,6 +240,9 @@ struct SysexStore {
     whole: VecDeque<(u64, Vec<u8>)>,
     /// The bytes of `whole` and of `open` together.
     bytes: usize,
+    /// The bytes of the messages the UI has collected for the take of this pass: they count
+    /// against its budget too ([`MAX_SYSEX_BYTES`]).
+    collected: usize,
     /// The number the next message gets.
     next: u64,
     /// Messages stored in `whole` since the pass began.
@@ -251,6 +254,11 @@ struct SysexStore {
 }
 
 impl SysexStore {
+    /// The bytes of the pass held here or collected by the UI.
+    fn held(&self) -> usize {
+        self.bytes.saturating_add(self.collected)
+    }
+
     /// The bytes of the message the placeholder `id` names. The placeholders come out of the
     /// queues in the order the messages were stored, so the ones before it were not recorded
     /// (their placeholder was dropped): they go. A pass keeps at most [`MAX_SYSEX_MESSAGES`],
@@ -425,11 +433,13 @@ impl MidiFeed {
     fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
         let Some(&first) = bytes.first() else { return };
         let sysex_open = self.sysex_open.load(Ordering::Acquire) & midi_port_bit(port) != 0;
+        // Outside a pass nothing is kept, but the readout still follows a message the port began.
+        let arriving = self.sysex_arriving.load(Ordering::Relaxed) & midi_port_bit(port) != 0;
         // A SysEx message, or the next piece of one: pieces after the first start with a data
         // byte, or are the closing `F7` alone (WinMM hands a message over 1 KiB at a time, so one
         // of 1024·k + 1 bytes ends with that). Real-time bytes may come inside a message and do
         // not end it.
-        if first == RecordedMidi::SYSEX || first < 0x80 || first == SYSEX_END || (first >= 0xF8 && sysex_open) {
+        if first == RecordedMidi::SYSEX || first < 0x80 || first == SYSEX_END || (first >= 0xF8 && (sysex_open || arriving)) {
             self.sysex_activity(open, port, bytes);
             self.receive_sysex(open, port, bytes);
             return;
@@ -468,8 +478,10 @@ impl MidiFeed {
     /// not. The last event shown is a SysEx (status `F0`) of the port.
     fn sysex_activity(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
         let bit = midi_port_bit(port);
+        // Real-time bytes leading a piece are not part of the message: the piece is what follows.
+        let bytes = &bytes[bytes.iter().take_while(|b| **b >= 0xF8).count()..];
         let Some(&first) = bytes.first() else { return };
-        if shut_off(open) || first >= 0xF8 {
+        if shut_off(open) {
             return;
         }
         if first != RecordedMidi::SYSEX && self.sysex_arriving.load(Ordering::Relaxed) & bit == 0 {
@@ -545,7 +557,7 @@ impl MidiFeed {
                 0xF8..=0xFF => {}
                 // No room for this byte in the pass's budget: the message goes before it is copied
                 // any further (a device may hand over a huge one in one piece).
-                SYSEX_END | RecordedMidi::SYSEX | 0..=0x7F if st.bytes.saturating_add(msg.len()) >= MAX_SYSEX_BYTES => {
+                SYSEX_END | RecordedMidi::SYSEX | 0..=0x7F if st.held().saturating_add(msg.len()) >= MAX_SYSEX_BYTES => {
                     st.dropped = st.dropped.saturating_add(1);
                     return;
                 }
@@ -564,7 +576,7 @@ impl MidiFeed {
         }
         // One budget for the messages kept and the ones still coming in, on every port (checked
         // byte by byte above), and a number of messages for the pass.
-        if st.bytes.saturating_add(msg.len()) > MAX_SYSEX_BYTES || (ended && st.kept >= MAX_SYSEX_MESSAGES) {
+        if st.held().saturating_add(msg.len()) > MAX_SYSEX_BYTES || (ended && st.kept >= MAX_SYSEX_MESSAGES) {
             st.dropped = st.dropped.saturating_add(1);
             return;
         }
@@ -963,6 +975,9 @@ impl MidiFeed {
                 match (msg, place) {
                     (msg, Some(place)) if kept.bytes.saturating_add(msg.len()) <= MAX_SYSEX_BYTES => {
                         kept.bytes += msg.len();
+                        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.collected = st.collected.saturating_add(msg.len());
+                        drop(st);
                         kept.messages.push(msg);
                         [e.data1, e.data2] = place.to_le_bytes();
                     }
@@ -1731,6 +1746,38 @@ mod tests {
         let (out, _) = record_all(&f);
         assert_eq!(out.iter().map(|e| e.status).collect::<Vec<_>>(), [0x80]);
         assert_eq!((f.take_recorded_lost(), f.take_sysex_dropped()), (0, 1));
+    }
+
+    #[test]
+    fn sysex_the_ui_has_collected_still_counts_against_the_budget_of_the_pass() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        let mut nine = vec![0x01; 9 << 20];
+        nine[0] = 0xF0;
+        let whole = [&nine[..], &[0xF7]].concat();
+        f.receive(0, &whole);
+        let (_, sysex) = record_all(&f);
+        assert_eq!(sysex.messages.len(), 1);
+        // The take holds 9 MiB: a second message of 9 MiB does not fit beside it while it comes in.
+        f.receive(0, &nine);
+        assert_eq!(f.take_sysex_dropped(), 1);
+        assert_eq!(f.sysex.lock().unwrap().bytes, 0);
+        // A new pass has the whole budget again.
+        f.begin_pass();
+        f.receive(0, &nine);
+        assert_eq!((f.take_sysex_dropped(), f.sysex.lock().unwrap().bytes), (0, 9 << 20));
+    }
+
+    #[test]
+    fn a_sysex_piece_led_by_a_real_time_byte_counts_and_can_end_the_message() {
+        let f = MidiFeed::default();
+        f.receive(2, &[0xF0, 0x01]);
+        f.receive(2, &[0xFA, 0x02, 0xF7]);
+        assert_eq!(f.activity().0, 2);
+        f.receive(2, &[0x03]);
+        assert_eq!(f.activity().0, 2, "after the `F7` a data byte is stray");
+        f.receive(2, &[0xF8]);
+        assert_eq!(f.activity().0, 2, "real-time bytes alone are not a piece");
     }
 
     #[test]
