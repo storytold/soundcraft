@@ -193,7 +193,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Place on New Track" => "Colocar em nova faixa",
         "Place on Selected Track" => "Colocar na faixa selecionada",
         "Play (Space)" => "Reproduzir (Espaço)",
-        "Play the selected notes (or the whole clip) backwards" => "Toca as notas selecionadas (ou o clipe inteiro) de trás para frente",
         "Playlists" => "Playlists",
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
@@ -228,6 +227,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Reset" => "Redefinir",
         "Reverse the order" => "Inverter a ordem",
         "Reverse Notes" => "Retrogradar notas",
+        "Reverse the selected notes (or the whole clip). Controller data, such as the sustain pedal, is not affected." => {
+            "Retrograda as notas selecionadas (ou o clipe inteiro). Os dados de controlador, como o pedal de sustentação, não são afetados."
+        }
         "Revert" => "Reverter",
         "Route as an immersive object or to the bed" => "Rotear como objeto imersivo ou para a camada base",
         "Sample rate" => "Taxa de amostragem",

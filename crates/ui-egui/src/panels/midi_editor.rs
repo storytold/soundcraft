@@ -255,7 +255,9 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     }
     if tb
         .small_button(crate::localization::text("Reverse Notes"))
-        .on_hover_text(crate::localization::text("Play the selected notes (or the whole clip) backwards"))
+        .on_hover_text(crate::localization::text(
+            "Reverse the selected notes (or the whole clip). Controller data, such as the sustain pedal, is not affected.",
+        ))
         .clicked()
     {
         note_op = Some("event.reverse_notes");

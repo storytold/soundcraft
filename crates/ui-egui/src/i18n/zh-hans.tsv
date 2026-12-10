@@ -361,7 +361,6 @@
 	Pitch Shift	移调
 	Pitch Shift Legacy	旧版移调
 	Play Edit	播放编辑选区
-	Play the selected notes (or the whole clip) backwards	倒序播放所选音符（或整个片段）
 	Play Timeline	播放时间线
 	Playback Engine...	播放引擎...
 	Plugin Automation	插件自动化
@@ -406,6 +405,7 @@
 	Reverb	混响
 	Reverse	反转
 	Reverse Notes	音符倒序
+	Reverse the selected notes (or the whole clip). Controller data, such as the sustain pedal, is not affected.	倒序排列所选音符（或整个片段）。控制器数据（如延音踏板）不受影响。
 	Revert Session to Saved...	将会话恢复到已保存状态...
 	Ruler Lane Color	标尺道颜色
 	Ruler Lines	标尺线
