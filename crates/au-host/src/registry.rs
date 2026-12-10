@@ -5,6 +5,7 @@ use crate::plugin::AuPlugin;
 use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Most labels for an indexed parameter shown as a choice (more become a plain range).
@@ -68,8 +69,16 @@ fn list() -> Vec<AuDescriptor> {
     out
 }
 
+/// How many times the system's component registry has been listed.
+static LISTINGS: AtomicU64 = AtomicU64::new(0);
+
+pub fn listings() -> u64 {
+    LISTINGS.load(Ordering::Relaxed)
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<AuDescriptor> {
     if r.scanned.is_none() {
+        LISTINGS.fetch_add(1, Ordering::Relaxed);
         r.scanned = Some(list());
     }
     r.scanned.get_or_insert_with(Vec::new)
