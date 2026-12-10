@@ -282,8 +282,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
-    // A clip drag draws the clips it carries where the drop will leave them, see-through over the
-    // lane, waveform included.
+    draw_live_take(app, &painter, &s, track, tl, lane);
+    crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
+    // A clip drag draws the clips it carries where the drop will leave them, waveform included,
+    // see-through over everything the lane drew for the clips as they are now, video thumbnails
+    // too. A video clip's preview is its body only.
     let moving = move_lane_preview(app, ui.ctx(), &s, id, view);
     if !moving.is_empty() {
         let mut ghost = painter.clone();
@@ -294,8 +297,6 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
         }
     }
-    draw_live_take(app, &painter, &s, track, tl, lane);
-    crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }

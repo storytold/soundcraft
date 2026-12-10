@@ -2968,3 +2968,59 @@ fn a_shuffle_drag_is_painted_on_the_slot_the_drop_takes() {
     slots.dedup();
     assert!(slots.len() > 2, "the drags reach different slots: {slots:?}");
 }
+
+#[test]
+fn a_shuffle_drag_that_has_not_moved_is_painted_where_the_clip_is() {
+    // Clips at 0..48_000, 96_000..192_000 and 384_000..480_000: the middle one sits off the slot
+    // at 48_000, which a vertical drag inside its own row must not draw it on.
+    let (mut h, a, b) = move_harness("shuffle");
+    let c = h.state_mut().engine.session_mut().new_clip_id();
+    {
+        let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+        for (id, start, len) in [(a, 0, 48_000), (b, 96_000, 96_000)] {
+            let k = pl.clips.iter_mut().find(|k| k.id == id).unwrap();
+            k.start = start;
+            k.length = len;
+        }
+        pl.clips.push(Clip::audio(c, "C", soundcraft_model::SourceId(900), 0, 384_000, 96_000));
+        pl.sort();
+    }
+    h.step();
+    let from = pos2(clip_x(&h, 96_000) + 40.0, row(&h, 0).min.y + 8.0);
+    let to = pos2(from.x, row(&h, 0).max.y - 8.0);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips { delta, from_track, to_track, .. }) = h.state().gesture.clone() else { panic!("not moving") };
+    assert_eq!((delta, to_track), (0, from_track), "the drag stays where it started");
+    let (_, start) = move_landing(&h, b);
+    assert_eq!(start, 96_000, "the clip is previewed where it is");
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(b).unwrap().1.start, start, "and the drop leaves it there");
+}
+
+#[test]
+fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
+    let (mut h, a, _) = move_harness("slip");
+    {
+        let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+        // A movie the session does not hold: the lane writes a notice where the thumbnails go.
+        pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    }
+    h.step();
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(30.0, 0.0));
+    let (_, start) = move_landing(&h, a);
+    let r = row(&h, 0);
+    let x0 = clip_x(&h, start);
+    let shapes = &h.output().shapes;
+    let notice = shapes
+        .iter()
+        .position(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text().contains("movie missing") && r.contains(t.pos)))
+        .expect("the original's thumbnail area is painted");
+    let preview = shapes
+        .iter()
+        .position(|c| matches!(&c.shape, Shape::Rect(b) if b.fill.a() > 0 && (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center())))
+        .expect("the preview is painted");
+    assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
+}

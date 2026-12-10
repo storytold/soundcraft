@@ -285,6 +285,11 @@ pub(super) fn drag_plan(
 /// cannot land on the target.
 pub(super) fn move_landings(plan: &DragPlan, delta: Samples) -> Vec<(ClipId, TrackId, Samples)> {
     let Some(dest) = &plan.dest else { return Vec::new() };
+    // No move on the same track is no edit at all: the drop runs nothing, even in Shuffle where
+    // a clip off a slot would otherwise be drawn on the nearest one.
+    if delta == 0 && dest.is_empty() {
+        return plan.moving.iter().map(|&(id, t, start, _)| (id, t, start)).collect();
+    }
     let delta = plan.floor.map_or(delta, |first| delta.max(first.saturating_neg()));
     plan.moving
         .iter()
