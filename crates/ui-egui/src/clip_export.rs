@@ -632,7 +632,9 @@ mod tests {
         assert!(app.editor_states.is_empty());
 
         crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected approval for the replacement edit") };
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else {
+            panic!("expected approval for the replacement edit")
+        };
         app.run(&then.0, then.1).unwrap();
         release.send(()).unwrap();
         let out = settle(&ctx, &mut app);

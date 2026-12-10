@@ -19,11 +19,7 @@ pub(crate) fn editor_changes(
             pending.push(instance);
         }
     }
-    let due: Vec<_> = pending
-        .iter()
-        .copied()
-        .filter(|instance| !reported.contains(instance) || closed((instance.track, instance.slot)))
-        .collect();
+    let due: Vec<_> = pending.iter().copied().filter(|instance| !reported.contains(instance) || closed((instance.track, instance.slot))).collect();
     let states = if due.is_empty() { Vec::new() } else { capture(&due) };
     (edits, states)
 }

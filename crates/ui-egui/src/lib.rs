@@ -529,9 +529,8 @@ pub struct SoundApp {
 }
 
 #[cfg(test)]
-type EditorPollFixture = Box<
-    dyn FnMut(&mut Vec<soundcraft_playback::PluginInstance>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::EditorStates),
->;
+type EditorPollFixture =
+    Box<dyn FnMut(&mut Vec<soundcraft_playback::PluginInstance>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::EditorStates)>;
 #[cfg(test)]
 type EditorInstanceFixture = Box<dyn Fn(TrackId, usize) -> Option<soundcraft_playback::PluginInstance>>;
 #[cfg(all(test, not(target_arch = "wasm32")))]
