@@ -2829,12 +2829,33 @@ fn folder_headers_take_the_tab_shape_and_say_they_are_folders() {
     h.run_steps(2);
     let ids = row_ids(&h);
     let folder_row = ids.iter().position(|id| *id == folder).unwrap();
-    // Rows that paint a closed outline whose right part sits lower than its left: the folder tab.
-    let tabbed = painted_rows(&h, |shape| match shape {
-        Shape::Path(p) if p.closed && p.points.len() == 6 && p.points[4].y > p.points[2].y => Some(p.points[0].y - 1.0),
-        _ => None,
-    });
+    // A folder-tab outline: closed, with upright sides, a flat tab top and a lower, flat body top.
+    let is_tab = |shape: &Shape| match shape {
+        Shape::Path(p) if p.closed && p.points.len() == 6 => {
+            let q = &p.points;
+            q[0].x == q[1].x && q[1].y == q[2].y && q[3].y == q[4].y && q[4].x == q[5].x && q[4].y > q[2].y && q[4].x > q[2].x
+        }
+        _ => false,
+    };
+    let tabbed = painted_rows(&h, |shape| is_tab(shape).then(|| shape.visual_bounding_rect().center().y));
     assert_eq!(tabbed, [folder_row], "only the folder's header is drawn with the tab outline");
+    // The cut corner right of the tab is what makes the shape: nothing painted after the outline
+    // may cover it, short of the meter that starts at the header's right end.
+    let shapes = &h.output().shapes;
+    let (at, path) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Path(p) if is_tab(&c.shape) => Some((i, p)),
+            _ => None,
+        })
+        .unwrap();
+    let meter_x = path.points[1].x - 0.5 + layout::HEADER_W - layout::METER_W;
+    let corner = Rect::from_min_max(pos2(path.points[3].x, path.points[2].y + 1.0), pos2(meter_x - 1.0, path.points[4].y - 1.0));
+    assert!(corner.width() > 5.0 && corner.height() > 5.0, "the cut corner is big enough to see");
+    let covering: Vec<_> =
+        shapes[at + 1..].iter().filter(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect).intersects(corner)).map(|c| &c.shape).collect();
+    assert!(covering.is_empty(), "the folder's cut corner is covered by {covering:?}");
     let head = row(&h, folder_row);
     let outline = tracks::folder_outline(head);
     assert!(outline.iter().all(|p| head.contains(*p)), "the outline stays inside the header");

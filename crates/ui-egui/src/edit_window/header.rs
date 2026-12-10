@@ -21,7 +21,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
     name_plate(app, ui, track, head, selected);
-    playlist_menu(app, ui, track, head, head_bg);
+    // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
+    // cut corner right of its tab in view.
+    if !track.is_folder() {
+        playlist_menu(app, ui, track, head, head_bg);
+    }
     toggle_keys(app, ui, track, head);
     // The controls that start just right of the strip move with it, keeping their right edges, so
     // none of them covers the shifted strip or its automation-lane toggle.
