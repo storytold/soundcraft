@@ -2825,14 +2825,15 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
 /// they fall on whole feet, timecode seconds or bars.
 #[test]
 fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
-    use soundcraft_time::{FeetFramesValue, TimecodeValue};
+    use soundcraft_time::{FeetFramesValue, FrameRate, TimecodeValue};
     let width = 1600.0;
     let note = |value, dotted, triplet| GridValue::Note { value, dotted, triplet };
-    // Values of each kind, finest first; a line of a coarser value is a line of every finer one.
+    // Plain values of each kind, finest first; the lines of the coarsest one no longer than the widest
+    // gap must include the drawn lines (drop-frame seconds have a short gap at each minute).
     let kind_values = |g: GridValue| match g {
-        GridValue::Note { .. } => vec![note(NoteValue::SixtyFourth, false, false), note(NoteValue::Bar, false, false)],
-        GridValue::FeetFrames(_) => vec![GridValue::FeetFrames(FeetFramesValue::SubFrame), GridValue::FeetFrames(FeetFramesValue::Foot)],
-        GridValue::Timecode(_) => vec![GridValue::Timecode(TimecodeValue::SubFrame), GridValue::Timecode(TimecodeValue::Second)],
+        GridValue::Note { .. } => NoteValue::ALL.iter().rev().map(|&value| note(value, false, false)).collect(),
+        GridValue::FeetFrames(_) => FeetFramesValue::ALL.iter().rev().map(|&v| GridValue::FeetFrames(v)).collect(),
+        GridValue::Timecode(_) => TimecodeValue::ALL.iter().rev().map(|&v| GridValue::Timecode(v)).collect(),
         g => vec![g],
     };
     let grids = [
@@ -2844,11 +2845,13 @@ fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
         GridValue::Timecode(TimecodeValue::SubFrame),
         GridValue::FeetFrames(FeetFramesValue::Frame),
     ];
-    for grid in grids {
+    // Timecode also at fractional rates, where real seconds drift off the timecode ruler.
+    let fractional = [FrameRate::Fps23_976, FrameRate::Fps29_97Drop].map(|rate| (GridValue::Timecode(TimecodeValue::SubFrame), rate));
+    for (grid, rate) in grids.map(|g| (g, Session::default().frame_rate)).into_iter().chain(fractional) {
         // Includes 4,600-9,100 samples/pt, where a dotted or triplet Bar-sized value is nominally wide enough.
         for spp in [10.0, 1_000.0, 4_800.0, 6_000.0, 9_000.0, 100_000.0, 1_000_000.0] {
             let mut s = Session::default();
-            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) = (grid, true, spp);
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px, s.frame_rate) = (grid, true, spp, rate);
             s.timecode_start = 12_345;
             s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), 7.0);
             let view = Range::new(0, soundcraft_time::to_samples(width * spp));
@@ -2865,11 +2868,11 @@ fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
                 let pt = *gap as f64 / spp;
                 assert!(pt > super::clips::GRID_MIN_PX, "{grid:?} at {spp} samples/pt: lines {pt} pt apart");
             }
-            let smallest = gaps.iter().copied().min().unwrap_or(0);
+            let widest = gaps.iter().copied().max().unwrap_or(0);
             let mut kind = s.clone();
-            kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= smallest).unwrap_or(grid);
+            kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= widest).unwrap_or(grid);
             for &at in &lines {
-                assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
+                assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {rate:?}, {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
             }
         }
     }

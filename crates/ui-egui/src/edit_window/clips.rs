@@ -5,7 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
-use soundcraft_time::{FeetFramesValue, GridScale};
+use soundcraft_time::{FeetFramesValue, GridScale, TimecodeValue};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -73,8 +73,9 @@ const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0,
 
 /// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
 /// that is not, so a Grid stays visible at every zoom: larger plain values of the same kind, then
-/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, or whole
-/// seconds otherwise. A coarser spacing is used only if every gap between its lines is wide enough.
+/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, every 2nd,
+/// 4th… timecode second for Timecode, or whole seconds otherwise. A coarser spacing is used only if
+/// every gap between its lines is wide enough.
 pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
     let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
     let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
@@ -127,6 +128,26 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
             let step = GridValue::FeetFrames(FeetFramesValue::Foot).step_samples(view.start, sr, map, rate);
             every_nth(view, max, spp, step, 0, at_start, foot_start)
+        }
+        GridValue::Timecode(_) | GridValue::Frames(_) => {
+            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero as the ruler counts
+            // them. Snapping an estimate onto the one-second line keeps the ruler's own mapping,
+            // including drop-frame labels, without drifting at fractional rates.
+            let second = GridValue::Timecode(TimecodeValue::Second);
+            let unit = second.step_samples(view.start, sr, map, rate);
+            // Drop-frame seconds track real seconds; others are a whole number of frames each.
+            let estimate = |k: i64| {
+                if rate.is_drop() {
+                    soundcraft_time::to_samples(k as f64 * sr.as_f64())
+                } else {
+                    rate.samples_at_frame(k.saturating_mul(rate.nominal()), sr)
+                }
+            };
+            let line = |k: i64| second.snap(estimate(k), sr, map, rate).saturating_sub(origin);
+            let per_second = if rate.is_drop() { sr.as_f64() } else { unit as f64 };
+            let first_line = second.line_at_or_before(view.start.saturating_add(origin), sr, map, rate);
+            let at_start = (first_line as f64 / per_second.max(1.0)).round() as i64;
+            every_nth(view, max, spp, unit, 0, at_start.saturating_sub(1), line)
         }
         _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
     }
