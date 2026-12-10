@@ -13,27 +13,8 @@ fn main() {
     }
     let dir = common::fixture_dir();
     let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
-    // The first introspection runs off the main thread, where the controller's text cannot be
-    // read: its choice labels are step numbers, and that info must not stay cached.
-    let off_main = std::thread::spawn({
-        let gain = gain.clone();
-        move || soundcraft_vst3_host::plugin_info(&gain).expect("info").param("3").expect("mode").choices.to_vec()
-    })
-    .join()
-    .expect("off-main lookup");
-    if cfg!(any(target_os = "macos", windows, unix)) {
-        assert_eq!(off_main, ["0", "1", "2"], "off the main thread the labels cannot be read");
-    }
+    choice_labels_off_the_main_thread_are_replaced(&gain);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
-    let info = soundcraft_vst3_host::plugin_info(&gain).expect("info");
-    assert_eq!(info.param("3").expect("mode").choices, &["A", "B", "C"], "the main thread reads the plugin's choice text");
-    let again = std::thread::spawn({
-        let gain = gain.clone();
-        move || soundcraft_vst3_host::plugin_info(&gain).expect("info").param("3").expect("mode").choices.to_vec()
-    })
-    .join()
-    .expect("off-main lookup");
-    assert_eq!(again, ["A", "B", "C"], "once read on the main thread, every thread gets the real labels");
     // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(p.editor_size(), Ok((320, 240)));
@@ -80,4 +61,18 @@ fn main() {
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
     println!("editor_main_thread: ok");
+}
+
+/// The first introspection runs off the main thread, where the controller's text cannot be read:
+/// its choice labels are step numbers, and that info must not stay cached. The main thread, and
+/// every thread after it, gets the plugin's own labels.
+fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
+    let mode_labels = || soundcraft_vst3_host::plugin_info(gain).expect("info").param("3").expect("mode").choices.to_vec();
+    let off_main = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert_eq!(off_main, ["0", "1", "2"], "off the main thread the labels cannot be read");
+    }
+    assert_eq!(mode_labels(), ["A", "B", "C"], "the main thread reads the plugin's choice text");
+    let again = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
+    assert_eq!(again, ["A", "B", "C"], "once read on the main thread, every thread gets the real labels");
 }
