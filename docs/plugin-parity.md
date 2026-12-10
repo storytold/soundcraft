@@ -1,6 +1,6 @@
 # Plugin parity: built-in processors and plugin hosting
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-09 · **Change:** trivial (Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: text values are read in the units `display` shows, also for built-ins; an occupied automation slot with no parameter list is an error; a parameter key may be an id, a number, or a name; in the app, parameter text and `mix.plugin_params` probe read the live plugin instance instead of creating a temporary one; plugin parameters accept text; `mix.plugin_params` parameter discovery; hosted instruments' parameters and automation by command (#1065); previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-10 · **Change:** trivial (the desktop app no longer loads a temporary plugin to read parameter text; previously trivial: Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: text values are read in the units `display` shows, also for built-ins; an occupied automation slot with no parameter list is an error; a parameter key may be an id, a number, or a name; in the app, parameter text and `mix.plugin_params` probe read the live plugin instance instead of creating a temporary one; plugin parameters accept text; `mix.plugin_params` parameter discovery; hosted instruments' parameters and automation by command (#1065); previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Pro Tools users live in plugins: the bundled set covers everyday mixing, and third-party plugins
 cover the rest. This doc tracks both. Our plugins have our own names and are written from
@@ -58,6 +58,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | trivial | The desktop app no longer loads a temporary plugin to read parameter text; text for a plugin not yet running in its slot is refused with a reason (CLI and headless MCP still load one) |
 | 2026-11-09 | trivial | Modulation: Frequency Shifter (`freq_shifter`); 28 processors + 3 instruments |
 | 2026-11-02 | minor | Offline renders give hosted plugins main-thread time between blocks: CLAP callbacks and restarts, VST3 latency read again; a latency found on the first block restarts the render (#1287) |
 | 2026-10-27 | minor | Editors: VST3 and embedded CLAP editors on Linux/X11, with the host run loop (VST3 `IRunLoop`, CLAP timer and fd support) (#527) |

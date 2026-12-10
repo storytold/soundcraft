@@ -35,6 +35,13 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
 pub use soundcraft_model::{LivePlugins, LiveSlot};
 
+/// Where a command may read a hosted plugin's parameter text: the app's live instance, and
+/// whether a temporary instance may be loaded ([`Engine::set_temporary_plugins`]).
+pub(crate) struct PluginSources<'a> {
+    pub(crate) live: Option<&'a mut dyn LivePlugins>,
+    pub(crate) temporary: bool,
+}
+
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// Upper bound on a single journaled entry's params (serialized), so junk fields from MCP or the
@@ -252,6 +259,9 @@ pub struct Engine {
     imports: Vec<io::DecodedImport>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
+    /// Whether a command may load a temporary plugin instance to read parameter text (see
+    /// [`Engine::set_temporary_plugins`]).
+    temporary_plugins: bool,
 }
 
 impl Default for Engine {
@@ -297,6 +307,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             live_plugins: None,
+            temporary_plugins: true,
         }
     }
 
@@ -309,6 +320,20 @@ impl Engine {
     /// Whether [`set_live_plugins`](Self::set_live_plugins) installed a source.
     pub fn has_live_plugins(&self) -> bool {
         self.live_plugins.is_some()
+    }
+
+    /// Whether commands may load a temporary plugin instance to read parameter text a live
+    /// instance cannot answer. On by default (CLI, headless MCP). The desktop app turns it off:
+    /// loading a large hosted plugin there would stall the window, so text for a plugin that is
+    /// not running in its slot yet is refused with an error that says so.
+    pub fn set_temporary_plugins(&mut self, allowed: bool) {
+        self.temporary_plugins = allowed;
+    }
+
+    /// The live instances and whether a temporary one may be loaded, for one command.
+    pub(crate) fn plugin_sources(&mut self) -> PluginSources<'_> {
+        let temporary = self.temporary_plugins;
+        PluginSources { live: self.live_plugins_mut(), temporary }
     }
 
     pub(crate) fn live_plugins_mut(&mut self) -> Option<&mut dyn LivePlugins> {

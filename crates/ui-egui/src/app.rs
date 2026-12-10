@@ -144,6 +144,9 @@ impl SoundApp {
             #[cfg(test)]
             synthetic_applied_batches: 0,
         };
+        // Loading a hosted plugin to read parameter text would stall the window: the app reads
+        // text only through the running instance.
+        app.engine.set_temporary_plugins(false);
         app.set_player(player);
         app
     }

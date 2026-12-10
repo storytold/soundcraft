@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track?, slot?: 0..9 | a..j, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise instantiates it temporarily. Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
+            "{track?, slot?: 0..9 | a..j, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, headless MCP) instantiates it temporarily; the desktop app never loads a plugin just to read text and refuses it until the plugin runs in the slot. Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
             has_selection,
             insert
         ),
@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Plugin Parameter",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise instantiates it temporarily}. The session stores the id.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, headless MCP) instantiates it temporarily; the desktop app never loads a plugin just to read text and refuses it until the plugin runs in the slot}. The session stores the id.",
             has_selection,
             insert_param
         ),
@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Plugin Parameters",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise instantiates it temporarily. Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, headless MCP) instantiates it temporarily; the desktop app never loads a plugin just to read text and refuses it until the plugin runs in the slot. Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
             has_selection,
             insert_params
         ),
@@ -461,20 +461,16 @@ pub(super) struct ParameterValueResolver<'a> {
     track: TrackId,
     slot: usize,
     live: Option<&'a mut dyn crate::LivePlugins>,
+    /// Whether a temporary instance may be loaded (off in the desktop app).
+    may_load: bool,
 }
 
 impl<'a> ParameterValueResolver<'a> {
     /// Takes the caller's copy of the plugin's `Insert` (its state blob can be large): the session
     /// cannot stay borrowed while the live plugins are, so a copy is needed, but only one.
-    pub(super) fn new(
-        cmd: &'static str,
-        insert: Insert,
-        sample_rate: f32,
-        track: TrackId,
-        slot: usize,
-        live: Option<&'a mut dyn crate::LivePlugins>,
-    ) -> Self {
-        Self { cmd, insert, sample_rate, instance: None, tried_instance: false, track, slot, live }
+    pub(super) fn new(cmd: &'static str, insert: Insert, sample_rate: f32, track: TrackId, slot: usize, sources: crate::PluginSources<'a>) -> Self {
+        let crate::PluginSources { live, temporary: may_load } = sources;
+        Self { cmd, insert, sample_rate, instance: None, tried_instance: false, track, slot, live, may_load }
     }
 
     /// The live instance in this slot when it is the same plugin. A mismatch (the slot still holds
@@ -506,6 +502,15 @@ impl<'a> ParameterValueResolver<'a> {
     /// One temporary instance per resolver. Created only when a string needs the plugin's parser,
     /// then reused for every later string in the same command. Stored parameters are applied first.
     fn instance(&mut self) -> Result<&mut (dyn soundcraft_dsp::Plugin + 'static)> {
+        if !self.may_load && self.instance.is_none() {
+            let plugin = &self.insert.plugin;
+            return Err(bad(
+                self.cmd,
+                format!(
+                    "`{plugin}` is not running in this slot yet, and the app does not load a plugin just to read text; pass a number, or send the text again once it runs"
+                ),
+            ));
+        }
         if !self.tried_instance {
             self.tried_instance = true;
             let state = self.insert.state_bytes();
@@ -644,7 +649,17 @@ impl<'a> ParameterValueResolver<'a> {
     /// Test seam: the next string parse uses `instance` instead of loading the insert's plugin.
     #[cfg(test)]
     fn with_instance(cmd: &'static str, insert: &Insert, sample_rate: f32, instance: Box<dyn soundcraft_dsp::Plugin>) -> Self {
-        Self { cmd, insert: insert.clone(), sample_rate, instance: Some(instance), tried_instance: true, track: TrackId(0), slot: 0, live: None }
+        Self {
+            cmd,
+            insert: insert.clone(),
+            sample_rate,
+            instance: Some(instance),
+            tried_instance: true,
+            track: TrackId(0),
+            slot: 0,
+            live: None,
+            may_load: true,
+        }
     }
 }
 
@@ -892,9 +907,9 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         let obj = params.as_object().ok_or_else(|| bad("mix.insert", "`params` must be an object"))?;
         // Every key resolves before a value is parsed or the slot is written.
         let bound = bind_param_values("mix.insert", info, obj)?;
-        let live = e.live_plugins_mut();
+        let sources = e.plugin_sources();
         // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
-        let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, live);
+        let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, sources);
         for (pi, v) in bound {
             let val = resolver.resolve(pi, v)?;
             ins.params.insert(pi.id.to_string(), val);
@@ -953,8 +968,8 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         let ins = plugin_ref(e.session(), t, slot, "mix.insert_param")?.clone();
         let rate = e.session().sample_rate.as_f64() as f32;
-        let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.insert_param", ins, rate, t, index, live);
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new("mix.insert_param", ins, rate, t, index, sources);
         resolver.resolve(pi, value)?
     };
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
@@ -976,8 +991,8 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let rate = e.session().sample_rate.as_f64() as f32;
     let mut values = Vec::with_capacity(bound.len());
     {
-        let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.insert_params", ins, rate, t, index, live);
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new("mix.insert_params", ins, rate, t, index, sources);
         for (pi, value) in bound {
             values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }

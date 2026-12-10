@@ -950,7 +950,14 @@ fn text_the_live_instance_refuses_does_not_load_a_temporary_plugin() {
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut live = RefusingLive::default();
     let insert = Insert::new("clap:not.installed");
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", insert, 48_000.0, TrackId(0), 0, Some(&mut live));
+    let mut resolver = ParameterValueResolver::new(
+        "mix.insert_param",
+        insert,
+        48_000.0,
+        TrackId(0),
+        0,
+        crate::PluginSources { live: Some(&mut live), temporary: true },
+    );
     let err = resolver.resolve(gain, &json!("loud")).unwrap_err().to_string();
     assert!(!resolver.tried_instance, "no temporary instance for refused text");
     drop(resolver);
@@ -960,6 +967,29 @@ fn text_the_live_instance_refuses_does_not_load_a_temporary_plugin() {
         "examples are the live text at min, default, max: {err}"
     );
     assert_eq!(live.parsed, [("gain".to_string(), "loud".to_string())], "the live instance was asked once, for this parameter and text");
+}
+
+/// With temporary plugins off (the desktop app), text for a hosted plugin that has no live
+/// instance is refused with an error that says why, instead of loading the plugin.
+#[test]
+fn without_temporary_plugins_text_for_a_plugin_that_is_not_running_is_refused() {
+    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let sources = crate::PluginSources { live: None, temporary: false };
+    // An Audio Unit reads text on any thread, so this reaches the temporary-instance step on a
+    // test thread too (CLAP and VST3 stop at the main-thread check first).
+    let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new("au:aufx:none:test"), 48_000.0, TrackId(0), 0, sources);
+    let err = resolver.resolve(gain, &json!("-6 dB")).unwrap_err().to_string();
+    assert!(err.contains("is not running in this slot yet") && err.contains("pass a number"), "{err}");
+    assert!(!resolver.tried_instance, "no temporary instance was loaded");
+    assert_eq!(resolver.resolve(gain, &json!(0.5)).unwrap(), 0.5, "a number still works");
+
+    let mut e = Engine::default();
+    e.set_temporary_plugins(false);
+    e.execute("track.new", &json!({})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    // A built-in reads its own text without an instance, so it is unaffected.
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "gain", "value": "-6 dB"})).unwrap();
 }
 
 #[test]
@@ -1042,7 +1072,14 @@ fn plugin_display_text_in_an_error_is_bounded_and_has_no_control_characters() {
 #[test]
 fn text_for_a_built_in_never_loads_a_temporary_instance() {
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
+    let mut resolver = ParameterValueResolver::new(
+        "mix.insert_param",
+        Insert::new("gain"),
+        48_000.0,
+        TrackId(0),
+        0,
+        crate::PluginSources { live: None, temporary: true },
+    );
 
     assert_eq!(resolver.resolve(gain, &json!(" -3 ")).unwrap(), -3.0);
     let err = resolver.resolve(gain, &json!("loud")).unwrap_err().to_string();
@@ -1056,7 +1093,14 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
     // that value again, within the display's precision. So text means the displayed units for
     // built-ins as it does for hosted plugins, and error examples are valid input.
     for info in soundcraft_dsp::plugins() {
-        let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new(info.id), 48_000.0, TrackId(0), 0, None);
+        let mut resolver = ParameterValueResolver::new(
+            "mix.insert_param",
+            Insert::new(info.id),
+            48_000.0,
+            TrackId(0),
+            0,
+            crate::PluginSources { live: None, temporary: true },
+        );
         for param in info.params {
             for value in [param.min, param.default, param.max] {
                 let shown = param.format(value);
@@ -1067,7 +1111,14 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
         assert!(!resolver.tried_instance, "{}: a built-in reads its own display", info.id);
     }
     let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
-    let mut resolver = ParameterValueResolver::new("mix.insert_param", Insert::new("gain"), 48_000.0, TrackId(0), 0, None);
+    let mut resolver = ParameterValueResolver::new(
+        "mix.insert_param",
+        Insert::new("gain"),
+        48_000.0,
+        TrackId(0),
+        0,
+        crate::PluginSources { live: None, temporary: true },
+    );
     assert_eq!(resolver.resolve(gain, &json!("-3 dB")).unwrap(), -3.0);
     assert_eq!(resolver.resolve(gain, &json!("-3 db")).unwrap(), -3.0, "units ignore case");
     let err = resolver.resolve(gain, &json!("-3 ms")).unwrap_err().to_string();

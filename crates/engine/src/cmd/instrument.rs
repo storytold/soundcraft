@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument",
             [],
             None,
-            "{track?, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} — an instrument track's instrument: built-in, `clap:`, `vst3:` or `au:` id. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise instantiates it temporarily. Values are clamped; unknown keys, invalid values, two keys that resolve to the same id, and other fields are errors. Nothing is stored if any key fails.",
+            "{track?, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} — an instrument track's instrument: built-in, `clap:`, `vst3:` or `au:` id. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, headless MCP) instantiates it temporarily; the desktop app never loads a plugin just to read text and refuses it until the plugin runs in the slot. Values are clamped; unknown keys, invalid values, two keys that resolve to the same id, and other fields are errors. Nothing is stored if any key fails.",
             has_selection,
             set_instrument
         ),
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument Parameter",
             [],
             None,
-            "{track?, param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise instantiates it temporarily}. One parameter of an instrument track's instrument, built in or hosted (clamped into range). The session stores the id. The same as mix.insert_param with slot \"instrument\".",
+            "{track?, param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, headless MCP) instantiates it temporarily; the desktop app never loads a plugin just to read text and refuses it until the plugin runs in the slot}. One parameter of an instrument track's instrument, built in or hosted (clamped into range). The session stores the id. The same as mix.insert_param with slot \"instrument\".",
             has_selection,
             set_instrument_param
         ),
@@ -69,8 +69,8 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut values = Vec::with_capacity(bound.len());
     let rate = e.session().sample_rate.as_f64() as f32;
     if !bound.is_empty() {
-        let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new("mix.instrument", ins.clone(), rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new("mix.instrument", ins.clone(), rate, t, soundcraft_mix::INSTRUMENT_SLOT, sources);
         for (pi, v) in bound {
             values.push((pi.id.to_string(), resolver.resolve(pi, v)?));
         }
@@ -103,8 +103,8 @@ fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         let ins = instrument(e, t, id)?.clone();
         let rate = e.session().sample_rate.as_f64() as f32;
-        let live = e.live_plugins_mut();
-        let mut resolver = ParameterValueResolver::new(id, ins, rate, t, soundcraft_mix::INSTRUMENT_SLOT, live);
+        let sources = e.plugin_sources();
+        let mut resolver = ParameterValueResolver::new(id, ins, rate, t, soundcraft_mix::INSTRUMENT_SLOT, sources);
         resolver.resolve(pi, value)?
     };
     let ins = e.session_mut().track_mut(t).and_then(|tr| tr.instrument.as_mut()).ok_or_else(|| bad(id, "the track has no instrument"))?;
