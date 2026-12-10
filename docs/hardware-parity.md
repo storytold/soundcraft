@@ -21,7 +21,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Buffer size (32–2048) | ✅ | 🟡 device buffer when the driver allows it (not yet verified); mix in 512-sample blocks | 🟡 device buffer 16–8192 (verified 128 on ASIO, 256 on WASAPI); mix in 512-sample blocks | 🟡 (not yet verified) | 🟡 | ❌ |
 | Duplex stream on one clock | ✅ | ❌ separate input/output streams | ❌ | ❌ | ❌ | ❌ |
 | Hardware I/O mapping (I/O Setup to physical channels) | ✅ | 🟡 multichannel output in order; no per-channel map | 🟡 | 🟡 | 🟡 | ❌ |
-| Low-latency monitoring | ✅ | ❌ (`options.low_latency_monitoring` is a stored flag) | 🟡 opt-in ASIO build: with input and output on one ASIO device, SoundCraft's software copy of a monitored input is muted so the interface's own monitor mix is heard (the copy was 744 samples behind on a TASCAM Model 12); interfaces without a monitor mix (ASIO4ALL) hear nothing for that track; otherwise a stored flag | ❌ | ❌ | ❌ |
+| Low-latency monitoring | ✅ | ❌ (`options.low_latency_monitoring` is a stored flag) | 🟡 opt-in ASIO build: with input and output on one ASIO device, SoundCraft's software copy of a monitored input is muted so the interface's own monitor mix is heard (the copy was 744 samples behind on a TASCAM Model 12); interfaces without a monitor mix (ASIO4ALL) hear nothing for that track, as in Pro Tools (p.785), and the status line and `options.low_latency_monitoring` (`direct_monitoring`) say so; otherwise a stored flag | ❌ | ❌ | ❌ |
 | Latency reporting and record offset compensation | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Sample rate follows the session; resample when it can't | ✅ (switches device) | 🟡 resamples (input pitch bug fixed, #28) | 🟡 | 🟡 | 🟡 | 🟡 |
 | Avid HDX / HD Native DSP, Hybrid Engine DSP mode | ✅ | ❌ (out of reach: Avid hardware) | ❌ | ❌ | ❌ | ❌ |

@@ -34,6 +34,19 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                if id == "options.low_latency_monitoring" {
+                    // Say what the option does now (AGENTS.md rule 15): with the input on the open
+                    // ASIO device, monitored inputs are left to the interface's own monitor mix.
+                    let direct = self.direct_monitoring_device();
+                    if let Some(device) = &direct {
+                        self.ui.status = super::audio::low_latency_monitoring_note(device);
+                    }
+                    let mut v = v;
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("direct_monitoring".into(), direct.is_some().into());
+                    }
+                    return Ok(v);
+                }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }

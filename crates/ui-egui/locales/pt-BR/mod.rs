@@ -961,6 +961,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Configuration {n}" => "Configuração {n}",
         "Default ({default})" => "Padrão ({default})",
         "Default (same as output)" => "Padrão (igual à saída)",
+        "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one (ASIO4ALL, for example) plays them nowhere." => {
+            "Monitoramento de baixa latência: o SoundCraft não reproduz mais as entradas monitoradas em “{device}”; só o mixer de monitoração da própria interface as reproduz. Uma interface sem ele (o ASIO4ALL, por exemplo) não as reproduz em lugar nenhum."
+        }
         "Device default" => "Padrão do dispositivo",
         "Importing {name}{more}" => "Importando {name}{more}",
         "Main output: {}" => "Saída principal: {}",

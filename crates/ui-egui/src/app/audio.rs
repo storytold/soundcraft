@@ -47,9 +47,20 @@ impl SoundApp {
             Ok(r) => {
                 player.set_recorder_input(&r);
                 self.recorder = Some(r);
+                if let Some(device) = self.direct_monitoring_device() {
+                    self.ui.status = low_latency_monitoring_note(&device);
+                }
             }
             Err(e) => self.input_failed(&e),
         }
+    }
+
+    /// The device whose own monitor mix plays the monitored inputs instead of SoundCraft: Low
+    /// Latency Monitoring is on and the input runs on the open ASIO output. `None` while SoundCraft
+    /// plays them itself.
+    pub(super) fn direct_monitoring_device(&self) -> Option<String> {
+        let r = self.recorder.as_ref().filter(|r| r.shares_asio_output())?;
+        self.engine.session().edit.flag("options.low_latency_monitoring").then(|| r.device_name.clone())
     }
 
     /// The input could not open: it is not tried again until Reconnect audio device. When the
@@ -206,6 +217,16 @@ fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool)
     }
 }
 
+/// The status line while Low Latency Monitoring leaves the monitored inputs on `device` to the
+/// interface (AGENTS.md rule 15): SoundCraft no longer plays them, and an interface without a
+/// monitor mix of its own plays them nowhere (Pro Tools Reference Guide p.785).
+pub(super) fn low_latency_monitoring_note(device: &str) -> String {
+    crate::localized_format!(
+        "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one (ASIO4ALL, for example) plays them nowhere.",
+        device = device
+    )
+}
+
 #[cfg(test)]
 mod audio_input_tests {
     use super::{input_failure_status, wants_audio_input};
@@ -224,6 +245,20 @@ mod audio_input_tests {
         assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
     }
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Low Latency Monitoring says what it does (rule 15): the status names the device and that an
+    /// interface without its own monitor mix plays the inputs nowhere, and the command result says
+    /// whether the interface monitors now (not without an input on the open ASIO device).
+    #[test]
+    fn low_latency_monitoring_says_who_plays_the_monitored_inputs() {
+        let note = super::low_latency_monitoring_note("Model 12");
+        assert!(note.contains("“Model 12”") && note.contains("ASIO4ALL"), "{note}");
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let on = app.run("options.low_latency_monitoring", serde_json::json!({"value": true})).unwrap();
+        assert_eq!(on["direct_monitoring"], false, "{on}");
+        assert_eq!(on["value"], true, "{on}");
+        assert!(app.direct_monitoring_device().is_none());
+    }
 
     /// The output a failed shared ASIO capture took down is reopened where the transport was, with
     /// the transport stopped; a capture that failed on its own leaves the output alone.
