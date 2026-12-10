@@ -151,9 +151,11 @@ impl ViewSizer {
         self.applying.load(Ordering::Relaxed) > 0
     }
 
-    /// Starts a plugin `resizeView`; `None` while one is already in progress.
+    /// Starts a plugin `resizeView`; `None` while one is already in progress. The guard is made
+    /// only when this call took the flag: a refused request must not clear the flag the running
+    /// one holds (dropping a guard clears it).
     pub(super) fn plugin_resize(&self) -> Option<PluginResize<'_>> {
-        (!self.plugin_resizing.swap(true, Ordering::Relaxed)).then_some(PluginResize(&self.plugin_resizing))
+        if self.plugin_resizing.swap(true, Ordering::Relaxed) { None } else { Some(PluginResize(&self.plugin_resizing)) }
     }
 
     pub(super) fn set_last(&self, w: f64, h: f64) {
@@ -238,10 +240,13 @@ mod tests {
         nested: Mutex<Option<Arc<ViewSizer>>>,
         /// Closes the editor (takes the view away) from inside `onSize`, once.
         close_inside: Mutex<Option<Arc<ViewSizer>>>,
-        /// Re-requests its size through this frame from inside `onSize` (as `view`, once per
-        /// `onSize`), recording what the host answered.
+        /// Re-requests its size through this frame from inside `onSize` (as `view`, `retries`
+        /// times, from the outermost `onSize` only), recording what the host answered.
         frame: Mutex<Option<(ComPtr<sb::IPlugFrame>, usize)>>,
+        retries: std::sync::atomic::AtomicUsize,
         answers: Mutex<Vec<sb::tresult>>,
+        /// How many `onSize` calls are running (nested ones included).
+        depth: std::sync::atomic::AtomicUsize,
     }
 
     impl SizedView {
@@ -251,7 +256,9 @@ mod tests {
                 nested: Mutex::new(None),
                 close_inside: Mutex::new(None),
                 frame: Mutex::new(None),
+                retries: std::sync::atomic::AtomicUsize::new(1),
                 answers: Mutex::new(Vec::new()),
+                depth: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -292,13 +299,17 @@ mod tests {
             if let Some(sizer) = self.close_inside.lock().unwrap().take() {
                 sizer.set_view(None, false);
             }
+            let outermost = self.depth.fetch_add(1, Ordering::Relaxed) == 0;
             let frame = self.frame.lock().unwrap().clone();
-            if let Some((f, me)) = frame {
-                let mut r = sb::ViewRect { left: 0, top: 0, right: 333, bottom: 222 };
-                // SAFETY: our own frame, called with this view and a valid rect.
-                let answer = unsafe { f.resizeView(me as *mut sb::IPlugView, &mut r) };
-                self.answers.lock().unwrap().push(answer);
+            if let Some((f, me)) = frame.filter(|_| outermost) {
+                for _ in 0..self.retries.load(Ordering::Relaxed) {
+                    let mut r = sb::ViewRect { left: 0, top: 0, right: 333, bottom: 222 };
+                    // SAFETY: our own frame, called with this view and a valid rect.
+                    let answer = unsafe { f.resizeView(me as *mut sb::IPlugView, &mut r) };
+                    self.answers.lock().unwrap().push(answer);
+                }
             }
+            self.depth.fetch_sub(1, Ordering::Relaxed);
             sb::kResultOk
         }
         unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
@@ -413,6 +424,30 @@ mod tests {
             sizer.set_view(None, false);
             assert_eq!(f.resizeView(view.as_ptr(), &mut r), sb::kInvalidArgument);
         }
+    }
+
+    /// A refused nested `resizeView` must leave the outer one's guard in place: every further
+    /// request from inside the same `onSize` is refused too, not just the first.
+    #[test]
+    fn every_nested_plugin_resize_is_refused_while_one_is_in_progress() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+        let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        sizer.expect_view(&view);
+        *fake.frame.lock().unwrap() = Some((f.clone(), view.as_ptr() as usize));
+        fake.retries.store(3, Ordering::Relaxed);
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+        // SAFETY: calls through our own implementation with valid pointers.
+        assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+        assert_eq!(*fake.answers.lock().unwrap(), vec![sb::kResultFalse; 3], "each nested request is refused");
+        assert_eq!(fake.sizes.lock().unwrap().len(), 1, "only the outer resize reached onSize");
+        // Once the outer resize returns, the next request goes through.
+        *fake.frame.lock().unwrap() = None;
+        // SAFETY: as above.
+        assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+        assert_eq!(fake.sizes.lock().unwrap().len(), 2);
     }
 
     #[test]
