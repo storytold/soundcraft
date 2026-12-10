@@ -20,6 +20,7 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
         }
         ClipContent::Midi { sequence } => {
             v["notes"] = json!(sequence.notes.len());
+            v["past_end"] = json!(crate::cmd::notes_past_end(s, c.id));
         }
         ClipContent::Video { source, offset } => {
             v["video"] = json!(source);

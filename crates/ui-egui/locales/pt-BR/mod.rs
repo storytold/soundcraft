@@ -150,8 +150,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
-        "Make the selected notes (or the whole clip) take half as long" => "Faz as notas selecionadas (ou o clipe inteiro) durarem a metade",
-        "Make the selected notes (or the whole clip) take twice as long" => "Faz as notas selecionadas (ou o clipe inteiro) durarem o dobro",
+        "Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip." => {
+            "Faz as notas selecionadas (ou o clipe inteiro) durarem a metade. Os dados de controlador, como o pedal de sustentação, só se movem com o clipe inteiro."
+        }
+        "Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip." => {
+            "Faz as notas selecionadas (ou o clipe inteiro) durarem o dobro. Os dados de controlador, como o pedal de sustentação, só se movem com o clipe inteiro."
+        }
         "MIDI Operations" => "Operações MIDI",
         "MIDI Real-Time Properties" => "Propriedades MIDI em tempo real",
         "Min strip duration ms" => "Duração mínima do trecho (ms)",
@@ -2099,6 +2103,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{n} tracks" => "{n} faixas",
         "1 note now starts past the clip's end and won't play" => "1 nota agora começa depois do fim do clipe e não vai tocar",
         "{count} notes now start past the clip's end and won't play" => "{count} notas agora começam depois do fim do clipe e não vão tocar",
+        "1 note starts past the clip's end and won't play" => "1 nota começa depois do fim do clipe e não vai tocar",
+        "{count} notes start past the clip's end and won't play" => "{count} notas começam depois do fim do clipe e não vão tocar",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",
         "{seconds:.2} s" => "{seconds:.2} s",
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",

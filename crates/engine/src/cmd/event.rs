@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Double Length",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them; the clip grows to hold them and the result gives their new indices. past_end counts the notes this moves past the clip's end, where they don't play.",
+            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the clip grows to hold them and the result gives their new indices. past_end counts the notes this moves past the clip's end, where they don't play.",
             has_selection,
             |e, p| time_scale(e, p, "event.double_length", 2, 1)
         ),
@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Halve Length",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} — the notes take half as long: starts (from the clip start) and lengths halve, controllers and SysEx move with them, and the clip halves too. With indices, only those notes of clip, from the earliest of them, and the result gives their new indices.",
+            "{clips?} | {clip, indices: [n]} — the notes take half as long: starts (from the clip start) and lengths halve, controllers and SysEx move with them, and the clip halves too. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the result gives their new indices.",
             has_selection,
             |e, p| time_scale(e, p, "event.halve_length", 1, 2)
         ),
@@ -296,7 +296,8 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
 /// - Whole clips: the notes, controllers and SysEx scale from the clip start, and so does the
 ///   clip's own length.
 /// - With `indices`: only those notes of `clip`, from the earliest of them; the clip only grows,
-///   to hold them.
+///   to hold them. Controllers and SysEx stay where they are: the notes left unselected, which
+///   don't move, play with them too.
 ///
 /// A clip never grows over the next clip on its track. `past_end` counts the notes this moves from
 /// before the clip's end to at or after it, where they don't play. Clips that don't change are left
@@ -393,10 +394,26 @@ fn clip_end(s: &Session, id: ClipId) -> Samples {
 /// and moved by the track's MIDI delay. Only these notes count, so one the clip has grown over
 /// can't cancel one this left behind.
 fn silenced(s: &Session, id: ClipId, ended: Samples, starts: &[(i64, i64)]) -> usize {
-    let Some((t, c)) = s.find_clip(id) else { return 0 };
+    let Some((on, end)) = note_ons(s, id) else { return 0 };
+    starts.iter().filter(|&&(before, after)| on(before) < ended && on(after) >= end).count()
+}
+
+/// How many notes of the MIDI clip `id` start at or after its end, where playback puts their
+/// note-on, so they don't play; 0 for any other clip. The MIDI Editor shows the clip only up to
+/// its end, so it reports these.
+pub fn notes_past_end(s: &Session, id: ClipId) -> usize {
+    let Some((_, Clip { content: ClipContent::Midi { sequence }, .. })) = s.find_clip(id) else { return 0 };
+    let Some((on, end)) = note_ons(s, id) else { return 0 };
+    sequence.notes.iter().filter(|n| on(n.start) >= end).count()
+}
+
+/// Where playback puts the note-on of a note `tick` ticks into the clip `id`: in samples, and moved
+/// by its track's MIDI delay. With the clip's end, after which a note doesn't play.
+fn note_ons(s: &Session, id: ClipId) -> Option<(impl Fn(i64) -> Samples + '_, Samples)> {
+    let (t, c) = s.find_clip(id)?;
     let (base, delay) = (s.tempo.samples_to_ticks(c.start, s.sample_rate), super::track_more::rtp_of(s, t).delay_ticks);
-    let on = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), s.sample_rate);
-    starts.iter().filter(|&&(before, after)| on(before) < ended && on(after) >= c.end()).count()
+    let on = move |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), s.sample_rate);
+    Some((on, c.end()))
 }
 
 /// Moves the clip's end to `ticks` after its start's tick, which can fall between ticks. If `grow`,
@@ -925,6 +942,7 @@ mod tests {
         assert_eq!(clip(&e, next), behind, "the next clip is left alone");
         assert!(clip(&e, id).end() <= behind.start, "the clip doesn't grow over the next one");
         assert!(r["past_end"].as_u64().unwrap() > 0, "the note pushed past the end is reported: {r}");
+        assert_eq!(super::notes_past_end(e.session(), id) as u64, r["past_end"], "the clip still reports it afterwards");
     }
 
     #[test]

@@ -284,8 +284,8 @@
 	Machine Track Arming Profiles...	机器轨道待录配置文件...
 	Main Counter	主计数器
 	Make Inactive	设为非活动
-	Make the selected notes (or the whole clip) take half as long	使所选音符（或整个片段）的时长减半
-	Make the selected notes (or the whole clip) take twice as long	使所选音符（或整个片段）的时长加倍
+	Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长减半。控制器数据（如延音踏板）仅随整个片段移动。
+	Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip.	使所选音符（或整个片段）的时长加倍。控制器数据（如延音踏板）仅随整个片段移动。
 	Marker Controls	标记控制
 	Marker Displays	标记显示
 	Marker Target Follows First Selected Track	标记目标跟随首个所选轨道
@@ -1358,6 +1358,8 @@ automation	trim	微调
 	1 track	1 条轨道
 	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
 	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
+	1 note starts past the clip's end and won't play	1 个音符从片段结尾之后开始，不会播放
+	{count} notes start past the clip's end and won't play	{count} 个音符从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}

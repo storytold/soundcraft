@@ -1,5 +1,7 @@
 //! Reverse Notes and Invert Pitches in the MIDI Editor act on the selected notes and keep them
-//! selected, or on the whole clip when no note is selected.
+//! selected, or on the whole clip when no note is selected. The editor says when notes are past
+//! the clip's end, where it doesn't draw them.
+use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::{Value, json};
@@ -85,4 +87,31 @@ fn from_the_menu_with_the_editor_hidden_the_selection_does_not_land_on_other_not
         let selected = &h.state().midi.selected;
         assert!(selected.is_empty(), "{label}: the selection {selected:?} now names other notes: {after:?}");
     }
+}
+
+#[test]
+fn the_editor_says_a_note_is_past_the_clips_end_for_as_long_as_it_is_there() {
+    // The next clip starts where this one ends, so Double Length can't lengthen it, and the note
+    // at tick 4800 lands past its end, where the roll no longer draws it.
+    let (mut h, clip) = editor(&[(60, 0, 480), (64, 4800, 480)]);
+    h.state_mut().run("midi.new_clip", json!({"track": "Melody", "start": 192_000, "end": 384_000})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip]})).unwrap();
+    h.run_steps(3);
+    let warned = |h: &Harness<'_, SoundApp>| {
+        let past = "1 note starts past the clip's end and won't play";
+        let drawn = h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text().starts_with(past)));
+        let read = h.query_by(|n| n.role() == Role::Label && n.value().is_some_and(|v| v.starts_with(past))).is_some();
+        assert_eq!(drawn, read, "the warning is drawn {drawn} but read {read}");
+        drawn
+    };
+    assert!(!warned(&h), "every note plays before Double Length");
+    h.get_by_label("Double Length").click();
+    h.run_steps(3);
+    assert!(warned(&h), "the header doesn't say the note past the end won't play");
+    h.state_mut().ui.status.clear();
+    h.run_steps(3);
+    assert!(warned(&h), "the warning went with the status line while the note is still past the end");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!warned(&h), "the warning stays after Undo brought the note back inside the clip");
 }

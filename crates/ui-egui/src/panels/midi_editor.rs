@@ -213,20 +213,25 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
     // The help text stops short of the toolbar instead of running under its buttons.
     let help = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
-    hint_text(
-        ui,
-        help,
-        pos2(help.min.x, header.center().y),
-        Align2::LEFT_CENTER,
-        crate::localized_format!(
-            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
-            name = clip.name,
-            notes = sequence.notes.len(),
-            selected = app.midi.selected.len()
-        ),
-        regular(11.0),
-        t.text_dim,
+    let hint = crate::localized_format!(
+        "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+        name = clip.name,
+        notes = sequence.notes.len(),
+        selected = app.midi.selected.len()
     );
+    // The roll ends at the clip's end, so notes past it aren't drawn: say so for as long as they
+    // are there, first, where a narrow header still has room for it.
+    let mut parts = vec![(hint, t.text_dim)];
+    let past = soundcraft_engine::cmd::notes_past_end(app.engine.session(), cid);
+    if past > 0 {
+        let warning = if past == 1 {
+            crate::localized_format!("1 note starts past the clip's end and won't play")
+        } else {
+            crate::localized_format!("{count} notes start past the clip's end and won't play", count = past)
+        };
+        parts.splice(0..0, [(warning, t.text), (" · ".into(), t.text_dim)]);
+    }
+    hint_text(ui, help, pos2(help.min.x, header.center().y), Align2::LEFT_CENTER, &parts, regular(11.0));
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -329,12 +334,12 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
             ),
             (
                 crate::localization::text("Double Length"),
-                crate::localization::text("Make the selected notes (or the whole clip) take twice as long"),
+                crate::localization::text("Make the selected notes (or the whole clip) take twice as long. Controller data, such as the sustain pedal, moves only with the whole clip."),
                 "event.double_length",
             ),
             (
                 crate::localization::text("Halve Length"),
-                crate::localization::text("Make the selected notes (or the whole clip) take half as long"),
+                crate::localization::text("Make the selected notes (or the whole clip) take half as long. Controller data, such as the sustain pedal, moves only with the whole clip."),
                 "event.halve_length",
             ),
         ];
@@ -370,16 +375,20 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     left
 }
 
-/// Paints the header's help text as [`egui::Painter::text`] does, within `bounds`. Text that
-/// doesn't fit ends in "…" instead of being cut mid-word, and hovering it shows the whole text.
-/// Screen readers get the whole text as a label.
-fn hint_text(ui: &Ui, bounds: Rect, pos: egui::Pos2, anchor: Align2, text: String, font: egui::FontId, color: Color32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font, color);
+/// Paints the header's help text as [`egui::Painter::text`] does, within `bounds`: `parts` in a
+/// row, each in its colour. Text that doesn't fit ends in "…" instead of being cut mid-word, and
+/// hovering it shows the whole text. Screen readers get the whole text as a label.
+fn hint_text(ui: &Ui, bounds: Rect, pos: egui::Pos2, anchor: Align2, parts: &[(String, Color32)], font: egui::FontId) {
+    let mut job = egui::text::LayoutJob { break_on_newline: false, ..Default::default() };
+    for (text, color) in parts {
+        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), *color));
+    }
     job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width().max(0.0));
+    let text = job.text.clone();
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
     let rect = anchor.anchor_size(pos, galley.size());
-    ui.painter().with_clip_rect(bounds).galley(rect.min, galley, color);
+    ui.painter().with_clip_rect(bounds).galley(rect.min, galley, Tokens::current().text_dim);
     let r = ui.interact(rect.intersect(bounds), ui.scope_id().with("midi-editor-hint"), Sense::hover());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
     if elided {
