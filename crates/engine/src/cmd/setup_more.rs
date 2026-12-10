@@ -325,14 +325,20 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     // The name a bus or output takes. Routing reads a built-in route word as that route, never
     // as this bus or output, so such a name is refused; only the first output path, which is
-    // the main output, may take a name routing reads as the main output.
+    // the main output, may take a name routing reads as the main output: by renaming it, or by
+    // creating it when the output list is empty.
     let taken = match action {
         "create_bus" | "create_output" => Some(name.as_str()),
         "rename_bus" | "rename_output" => new_name.as_deref(),
         _ => None,
     };
     if let Some((word, route)) = taken.and_then(|n| super::track::built_in_route(n).map(|r| (n, r))) {
-        let main_path = action == "rename_output" && e.session().outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name));
+        let outputs = &e.session().outputs;
+        let main_path = match action {
+            "rename_output" => outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name)),
+            "create_output" => outputs.is_empty(),
+            _ => false,
+        };
         if !(main_path && route == Route::Main) {
             return Err(super::track::built_in_route_name_error(id, word));
         }
@@ -674,6 +680,26 @@ mod tests {
         let bus = s.bus_by_name("Main 2").unwrap().id;
         assert_eq!(super::super::track::parse_route(s, "Main 2"), Route::Bus(bus));
         assert_eq!(super::super::track::parse_route(s, "Master Out"), Route::Hardware("Master Out".into()));
+    }
+
+    #[test]
+    fn io_recreates_the_main_output_under_a_main_name_after_the_last_is_deleted() {
+        let mut e = crate::demo::demo_engine();
+        for o in e.session().outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>() {
+            e.execute("setup.io", &json!({"action": "delete_output", "name": o})).unwrap();
+        }
+        assert!(e.session().outputs.is_empty());
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        assert_eq!(e.session().outputs[0].name, "Main");
+        // Only that first path may: a later output still may not take a main-route name.
+        for word in ["Out 1-2", "master", "None"] {
+            let err = e.execute("setup.io", &json!({"action": "create_output", "name": word})).unwrap_err().to_string();
+            assert!(err.contains("reserved"), "{word}: {err}");
+        }
+        // An empty list does not open the no-route words to the first path.
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
+        assert!(e.session().outputs.is_empty());
     }
 
     #[test]
