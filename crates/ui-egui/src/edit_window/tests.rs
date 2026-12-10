@@ -676,7 +676,7 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
 fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
     let s = h.state().engine.session();
     let at = match &h.state().gesture {
-        Some(Gesture::MoveClips { delta, .. }) => clip.start + delta,
+        Some(Gesture::MoveClips(drag)) => clip.start + drag.delta,
         Some(Gesture::TrimStart { to, .. } | Gesture::TrimEnd { to, .. }) => *to,
         g => panic!("unexpected gesture {g:?}"),
     };
