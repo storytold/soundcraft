@@ -99,6 +99,14 @@ impl GuiSizer {
         out
     }
 
+    /// Whether the target was replaced (the editor closed, or closed and reopened) from inside the
+    /// call running under `with_target`: the target that call holds is then stale, and its GUI
+    /// may already be destroyed.
+    #[cfg(any(windows, test))]
+    fn target_replaced(&self) -> bool {
+        self.pending().is_some()
+    }
+
     /// Hands the plugin over once its GUI is parented and shown (`can_resize` decides whether
     /// user resizes are negotiated); `None` takes it away again (before the GUI is destroyed).
     pub(super) fn set_target(&self, target: Option<SizeTarget>, resizable: bool) {
@@ -161,6 +169,11 @@ impl GuiSizer {
         self.with_target(|t| {
             let (w, h) = (px(w), px(h));
             let (aw, ah) = adjust(t, w, h);
+            // `adjust_size` may pump a nested event loop that closes the editor: its GUI is gone
+            // (or replaced), so nothing more goes to it, and the window is left to the close.
+            if self.target_replaced() {
+                return;
+            }
             let last = self.last();
             let accepted = last == (aw, ah)
                 || match t.set_size {
@@ -302,6 +315,56 @@ mod tests {
         assert!(!sizer.resizable());
         sizer.user_resized(500.0, 500.0, |_, _| panic!("no plugin"));
         assert_eq!(sizes().len(), 4);
+    }
+
+    /// The sizer the fake `adjust_size` below closes the editor of, and the target it reopens
+    /// it with (none: it stays closed), from inside the call.
+    static CLOSE_IN_ADJUST: Mutex<Option<(Arc<GuiSizer>, Option<SizeTarget>)>> = Mutex::new(None);
+    /// `set_size` calls reaching the plugins of the close-in-adjust test.
+    static LATE_SET_SIZES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    /// Shrinks the proposal (so a `set_size` follows) after closing the editor from inside the
+    /// call, the way a plugin pumping a nested event loop that delivers the close can.
+    unsafe extern "C" fn closing_adjust(_p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        if let Some((s, reopen)) = CLOSE_IN_ADJUST.lock().unwrap().take() {
+            s.set_target(None, false);
+            if let Some(t) = reopen {
+                s.set_target(Some(t), true);
+            }
+        }
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w -= 1;
+            *h -= 1;
+        }
+        true
+    }
+
+    unsafe extern "C" fn recording_set_size(_p: *const clap_plugin, w: u32, h: u32) -> bool {
+        LATE_SET_SIZES.lock().unwrap().push((w, h));
+        true
+    }
+
+    /// A GUI destroyed while `adjust_size` runs gets no `set_size` afterwards, and the window is
+    /// left alone; the same when the editor is reopened inside the call (the call's target is
+    /// stale either way).
+    #[test]
+    fn a_close_during_adjust_size_stops_the_resize() {
+        let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(closing_adjust), set_size: Some(recording_set_size) };
+        for reopen in [None, Some(target)] {
+            let sizer = Arc::new(GuiSizer::new(320, 240));
+            sizer.set_target(Some(target), true);
+            *CLOSE_IN_ADJUST.lock().unwrap() = Some((sizer.clone(), reopen));
+            sizer.user_resized(500.0, 400.0, |_, _| panic!("the window of a closed editor is not resized"));
+            assert!(LATE_SET_SIZES.lock().unwrap().is_empty(), "set_size reached a GUI closed during adjust_size");
+            assert_eq!(sizer.last(), (320, 240), "the abandoned size is not remembered");
+            assert_eq!(sizer.target.lock().unwrap().is_some(), reopen.is_some(), "the close (and reopen) took effect");
+        }
+        // Without a close, the same plugin is told its adjusted size.
+        let sizer = Arc::new(GuiSizer::new(320, 240));
+        sizer.set_target(Some(target), true);
+        sizer.user_resized(500.0, 400.0, |_, _| {});
+        assert_eq!(*LATE_SET_SIZES.lock().unwrap(), vec![(499, 399)]);
     }
 
     #[test]
