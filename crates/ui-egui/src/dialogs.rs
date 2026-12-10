@@ -59,7 +59,21 @@ pub enum Dialog {
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
+    // Setup > Click/Countoff… and double-clicking Click or Count Off.
+    ClickCountoff(ClickCountoffForm),
     SaveChanges { then: (String, Value) },
+}
+
+/// The Click/Countoff Options dialog's values; OK sends them all to `setup.click_countoff` at once.
+#[derive(Debug, Clone)]
+pub struct ClickCountoffForm {
+    pub volume_db: f64,
+    pub accent_note: f64,
+    pub normal_note: f64,
+    pub accent_velocity: f64,
+    pub normal_velocity: f64,
+    pub only_during_record: bool,
+    pub countoff_bars: u32,
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -116,6 +130,7 @@ impl Dialogs {
             Dialog::Session { .. } => "session",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
+            Dialog::ClickCountoff(_) => "click_countoff",
             Dialog::SaveChanges { .. } => "save_changes",
         })
     }
@@ -275,6 +290,18 @@ impl Dialogs {
                 let s = e.session();
                 let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
                 Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+            }
+            "setup.click_countoff" => {
+                let ed = &e.session().edit;
+                Dialog::ClickCountoff(ClickCountoffForm {
+                    volume_db: ed.value("click.volume_db", -6.0),
+                    accent_note: ed.value("click.accent_note", 84.0),
+                    normal_note: ed.value("click.normal_note", 72.0),
+                    accent_velocity: ed.value("click.accent_velocity", 127.0),
+                    normal_velocity: ed.value("click.normal_velocity", 100.0),
+                    only_during_record: ed.flag("click.only_during_record"),
+                    countoff_bars: ed.countoff_bars,
+                })
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {
@@ -551,6 +578,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Session { .. } => "Session Setup",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
+        Dialog::ClickCountoff(_) => "Click/Countoff Options",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
     }
@@ -810,6 +838,54 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some((
                             "file.score_setup".into(),
                             json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
+                        ));
+                    }
+                }
+                Dialog::ClickCountoff(f) => {
+                    let ClickCountoffForm { volume_db, accent_note, normal_note, accent_velocity, normal_velocity, only_during_record, countoff_bars } = f;
+                    egui::Grid::new("click_countoff").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                        ui.label(crate::localization::text("Click level"));
+                        ui.add(egui::DragValue::new(volume_db).speed(0.1).range(-60.0..=12.0).suffix(" dB").max_decimals(1))
+                            .accessible_name(crate::localization::text("Click level"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Accented note"));
+                        ui.add(egui::DragValue::new(accent_note).speed(1.0).range(0.0..=127.0).max_decimals(0))
+                            .accessible_name(crate::localization::text("Accented note"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Accented velocity"));
+                        ui.add(egui::DragValue::new(accent_velocity).speed(1.0).range(1.0..=127.0).max_decimals(0))
+                            .accessible_name(crate::localization::text("Accented velocity"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Unaccented note"));
+                        ui.add(egui::DragValue::new(normal_note).speed(1.0).range(0.0..=127.0).max_decimals(0))
+                            .accessible_name(crate::localization::text("Unaccented note"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Unaccented velocity"));
+                        ui.add(egui::DragValue::new(normal_velocity).speed(1.0).range(1.0..=127.0).max_decimals(0))
+                            .accessible_name(crate::localization::text("Unaccented velocity"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Count-off bars"));
+                        ui.add(egui::DragValue::new(countoff_bars).speed(1.0).range(1..=16))
+                            .accessible_name(crate::localization::text("Count-off bars"));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Click heard"));
+                        ui.radio_value(only_during_record, false, crate::localization::text("During play and record"));
+                        ui.radio_value(only_during_record, true, crate::localization::text("Only during record"));
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some((
+                            "setup.click_countoff".into(),
+                            json!({
+                                "volume_db": volume_db,
+                                "accent_note": accent_note,
+                                "normal_note": normal_note,
+                                "accent_velocity": accent_velocity,
+                                "normal_velocity": normal_velocity,
+                                "only_during_record": only_during_record,
+                                "countoff_bars": countoff_bars,
+                            }),
                         ));
                     }
                 }
