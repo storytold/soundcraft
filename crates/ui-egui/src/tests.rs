@@ -164,6 +164,29 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
+/// point instead of playing a single sample and stopping.
+#[test]
+fn play_selection_plays_on_from_an_insertion_point() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(48_000, 48_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((48_000, None, None)), "an insertion point plays on");
+    app.handle_transport(0.25);
+    assert!(app.is_playing(), "still playing after a quarter second");
+
+    app.stop_play();
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(12_000, 24_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -904,8 +927,8 @@ fn holding_a_zoom_chord_keeps_zooming() {
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
 }
 
-/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once and a held
-/// `fixed` key (Enter) still adds one marker.
+/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
+/// `fixed` key (Enter) opens the new-marker dialog once without its repeats pressing OK.
 #[test]
 fn holding_cmd_z_or_enter_still_runs_once() {
     let (ctx, mut app) = app_for_keys();
@@ -917,7 +940,21 @@ fn holding_cmd_z_or_enter_still_runs_once() {
     assert_eq!(app.engine.undo_history().len(), depth - 1, "auto-repeats of Cmd+Z are ignored");
     let markers = app.engine.session().markers.len();
     hold_key(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(app.engine.session().markers.len(), markers + 1, "auto-repeats of Enter are ignored");
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
+    assert_eq!(app.engine.session().markers.len(), markers, "auto-repeats of Enter do not press its OK");
+    key_pass(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    key_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(app.engine.session().markers.len(), markers + 1, "a fresh Enter presses OK once");
 }
 
 /// A fresh physical Cmd+Z and an identical scripted Cmd+Z in one frame are distinct actions.

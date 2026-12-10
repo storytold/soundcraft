@@ -502,8 +502,11 @@ impl SoundApp {
                     self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
+                    // A range plays once and stops at its end; an insertion point plays on from
+                    // there, as Play does.
                     let sel = self.engine.session().edit.selection;
-                    self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
+                    let end = (!sel.is_empty()).then_some(sel.end);
+                    self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {

@@ -102,6 +102,7 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input_roots: None,
+            remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -151,7 +152,7 @@ impl SoundApp {
         self
     }
 
-    /// Lets agents into this window while the ArtCraft Launcher's switch names SoundCraft.
+    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
         self.agents = Some(agents);
