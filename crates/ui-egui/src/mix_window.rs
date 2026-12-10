@@ -290,7 +290,7 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
     p.galley(Align2::CENTER_CENTER.anchor_size(pos2(r.center().x, r.min.y + 7.0), galley.size()).min, galley, color);
 }
 
-/// Draw one mixer channel strip: preamp, instrument, object, insert and send sections, EQ curve, routing, fader and
+/// Draw one mixer channel strip: preamp, instrument, insert and send sections, EQ curve, routing, fader and
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
@@ -358,11 +358,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     let views = app.ui.mix_views.clone();
     let all = views.iter().any(|x| x == "all");
     let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all };
-    // Preamp, instrument and object rows keep their height on every strip so sections line up;
+    // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
     y = instrument_section(app, ui, &cx, y);
-    y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, y);
     y = io_section(app, ui, &cx, y);
@@ -423,28 +422,6 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
             }
             None => {}
-        }
-        y = sec.max.y + 4.0;
-    }
-    y
-}
-
-/// The object/bed switch.
-fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, x0, inner_w, .. } = *cx;
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
-    if cx.shows("object") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0));
-        if has_input {
-            let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(crate::localization::text(if on { "OBJECT" } else { "BED" })).font(bold(9.0));
-            if c.add_sized(sec.size(), egui::Button::new(label).selected(on))
-                .on_hover_text(crate::localization::text("Route as an immersive object or to the bed"))
-                .clicked()
-            {
-                let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
-            }
         }
         y = sec.max.y + 4.0;
     }

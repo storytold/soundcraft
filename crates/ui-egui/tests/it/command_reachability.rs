@@ -34,6 +34,10 @@ const KNOWN_UNREACHED: &[&str] = &[
     "video.offset",
 ];
 
+/// Commands that store state for a feature that isn't implemented yet, kept off the GUI on purpose so
+/// no control claims an effect it doesn't have (AGENTS.md rule 15). Remove one when its feature lands.
+const NOT_IMPLEMENTED: &[&str] = &["track.object"];
+
 fn ui_source() -> String {
     fn walk(dir: &Path, out: &mut String) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -78,6 +82,10 @@ fn every_command_has_a_ui_path() {
             continue;
         }
         let reached = in_menus.contains(c.id) || c.shortcut.is_some() || src.contains(&format!("\"{}\"", c.id));
+        if NOT_IMPLEMENTED.contains(&c.id) {
+            assert!(!reached, "{} isn't implemented, but the GUI offers it", c.id);
+            continue;
+        }
         let known = KNOWN_UNREACHED.contains(&c.id);
         if !reached && !known {
             unreached.push(c.id);
