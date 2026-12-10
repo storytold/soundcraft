@@ -229,7 +229,7 @@ fn tab_reveals_the_box_for_a_long_mix_comment_without_horizontal_scroll() {
     let box_y = |f: &Footer| Rangef::new(f.plate.bottom() + 4.0, f.band.bottom() - 8.0);
 
     let plate = footer(&h, track).plate;
-    h.get_by(|node| node.bounding_box().is_some() && node.rect() == plate).focus();
+    h.get_all_by(|node| node.bounding_box().is_some()).find(|node| node.rect() == plate).expect("the name plate has a focus node").focus();
     h.run_steps(20);
     let before = footer(&h, track);
     assert_eq!(focused(&h), Some(before.plate));
