@@ -869,6 +869,52 @@ fn cut_time_removes_a_locked_clip_inside_the_range() {
     }
 }
 
+#[test]
+fn cut_prunes_removed_clip_ids_but_keeps_the_selected_left_fragment() {
+    for (mode, next_start) in [("slip", 3000), ("shuffle", 1500)] {
+        let (mut e, track, ids) = long(mode, &[(0, 1000, 0), (1500, 100, 2000), (3000, 1000, 0)]);
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0, ids[1].0]}));
+        let before = e.session().edit.selection;
+        let undo_depth = e.undo_history().len();
+
+        let result = e.execute("edit.cut", &json!({"start": 500, "end": 2000})).unwrap();
+        assert_eq!(result, json!({"clips": 2, "length": 1500}), "{mode}");
+        assert!(e.session().find_clip(ids[1]).is_none(), "{mode}");
+        assert_eq!(e.session().find_clip(ids[0]).unwrap().1.length, 500);
+        let inspected = e.execute("session.inspect", &json!({})).unwrap();
+        assert_eq!(inspected["selection"], json!({"start": 500, "end": 500, "tracks": [track], "clips": [ids[0]]}), "{mode}");
+        assert_eq!(clips(&e, track), [(0, 500), (next_start, 1000)]);
+        assert_eq!(start(&e, ids[2]), next_start);
+        assert_eq!((e.clipboard.length, e.clipboard.cut_from), (1500, Some(500)));
+        let copied: Vec<_> = e.clipboard.tracks[0].iter().map(|c| (c.start, c.length, c.source_offset())).collect();
+        assert_eq!(copied, [(0, 500, 500), (1000, 100, 2000)]);
+        assert_eq!(e.undo_history().len(), undo_depth + 1);
+
+        assert!(e.undo());
+        assert_eq!(e.session().edit.selection, before);
+        assert_eq!(e.session().edit.selected_clips, [ids[0], ids[1]]);
+        assert_eq!(clips(&e, track), [(0, 1000), (1500, 100), (3000, 1000)]);
+        assert!(e.redo());
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::point(500));
+        assert_eq!(e.session().edit.selected_clips, [ids[0]]);
+        assert_eq!(e.session().edit.selected_tracks, [track]);
+        assert_eq!(clips(&e, track), [(0, 500), (next_start, 1000)]);
+    }
+}
+
+#[test]
+fn shuffle_cut_lets_mute_find_the_next_clip_at_the_cursor() {
+    let (mut e, track, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000)]);
+    run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+    run(&mut e, "edit.cut", json!({}));
+    assert_eq!(e.session().edit.selection, soundcraft_time::Range::point(0));
+    assert_eq!(e.session().edit.selected_tracks, [track]);
+    assert_eq!(start(&e, ids[1]), 0);
+
+    run(&mut e, "edit.mute_clips", json!({}));
+    assert!(e.session().find_clip(ids[1]).unwrap().1.muted);
+}
+
 /// Cut is a move: it puts on the clipboard only what it removes. A time- or edit-locked clip it leaves in place,
 /// inside the range or across its end, stays off the clipboard, so a later paste doesn't duplicate it. Copy still
 /// copies locked clips, and the copies stay locked (Pro Tools: copied Edit-locked clips paste "also Edit-locked").
