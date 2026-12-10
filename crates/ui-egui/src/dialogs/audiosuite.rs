@@ -13,7 +13,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = true;
     let title = soundcraft_dsp::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
     let window = egui::Window::new(format!("AudioSuite · {title}")).open(&mut open).default_width(360.0);
-    if crate::os_dialog::show(ctx, window, &format!("AudioSuite · {title}"), false, None, |ui| {
+    if crate::os_dialog::show(ctx, window, &format!("AudioSuite · {title}"), false, crate::os_dialog::Size::Content, |ui| {
         let key = egui::Id::unique(("as_params", process.clone()));
         let mut params: std::collections::BTreeMap<String, f32> = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_default();
         if let Some(info) = soundcraft_dsp::plugin_info(&process) {

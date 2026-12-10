@@ -26,18 +26,22 @@ struct Placement {
     size: Vec2,
 }
 
+/// How large a dialog's OS window is.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Size {
+    /// As large as its content; not resizable.
+    Content,
+    /// Opens at this size; the user resizes it either way.
+    Free(Vec2),
+    /// Opens at this size; the user resizes only its height.
+    Height(Vec2),
+}
+
 /// Shows a dialog: `window` where dialogs are egui windows, otherwise an OS window titled `title`, in front of the main
-/// window: as large as its content, or, given a `resizable` size, at that size and resizable. Returns whether the OS
+/// window, sized as `size` says. Returns whether the OS
 /// window was asked to close (its close button), which the dialog takes as Cancel or Close. `body` reads its keys from
 /// the window it is in; egui may draw it more than once a frame.
-pub(crate) fn show(
-    ctx: &Context,
-    window: egui::Window<'_>,
-    title: &str,
-    modal: bool,
-    resizable: Option<Vec2>,
-    mut body: impl FnMut(&mut Ui),
-) -> bool {
+pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: bool, size: Size, mut body: impl FnMut(&mut Ui)) -> bool {
     if !native(ctx) {
         window.show(ctx, body);
         return false;
@@ -50,24 +54,31 @@ pub(crate) fn show(
     // A window that is not open yet is placed anew, over the middle of the main window, as its egui window was.
     let open = ctx.input(|input| input.raw.viewports.contains_key(&viewport));
     let placement = ctx.data(|data| data.get_temp::<Placement>(key)).filter(|_| open).unwrap_or_else(|| {
-        let size = resizable.unwrap_or(vec2(420.0, 180.0));
+        let size = match size {
+            Size::Content => vec2(420.0, 180.0),
+            Size::Free(size) | Size::Height(size) => size,
+        };
         let main = ctx.input_for(ViewportId::ROOT, |input| input.viewport().outer_rect).unwrap_or(Rect::ZERO);
         Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size }
     });
-    let builder = crate::os_window::builder()
+    let mut builder = crate::os_window::builder()
         .with_title(title)
         .with_position(placement.position)
         .with_inner_size(placement.size)
-        .with_resizable(resizable.is_some())
+        .with_resizable(size != Size::Content)
         .with_minimize_button(false)
         .with_maximize_button(false);
+    if let Size::Height(size) = size {
+        // A finite height taller than any screen: egui-winit drops a non-finite maximum when it updates the window.
+        builder = builder.with_min_inner_size(vec2(size.x, 200.0)).with_max_inner_size(vec2(size.x, 10_000.0));
+    }
     let mut closed = false;
     ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if !open {
             ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
         }
-        if resizable.is_some() {
+        if size != Size::Content {
             // The user sizes the window; the content fills it.
             egui::CentralPanel::default()
                 .frame(egui::Frame::window(ui.style()).corner_radius(0.0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE))

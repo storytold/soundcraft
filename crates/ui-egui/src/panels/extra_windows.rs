@@ -117,7 +117,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .default_size(vec2(380.0, 440.0))
         .resizable(true);
-    if crate::os_dialog::show(ctx, window, crate::localization::text("Renderer"), false, Some(vec2(380.0, 440.0)), |ui| {
+    if crate::os_dialog::show(ctx, window, crate::localization::text("Renderer"), false, crate::os_dialog::Size::Free(vec2(380.0, 440.0)), |ui| {
         ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
         let side = ui.available_width().min(360.0);
         let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
@@ -171,7 +171,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .default_size(vec2(320.0, 210.0))
         .resizable(false);
-    if crate::os_dialog::show(ctx, window, crate::localization::text("Appearance"), false, None, |ui| {
+    if crate::os_dialog::show(ctx, window, crate::localization::text("Appearance"), false, crate::os_dialog::Size::Content, |ui| {
         // Each control carries its own visible label, which is also its accessible name. A
         // label in a neighbouring grid cell is only painted text: a screen reader (and the
         // kittest accessibility check) would see an unnamed slider, checkbox or combo box.

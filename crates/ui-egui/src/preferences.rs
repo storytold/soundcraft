@@ -9,8 +9,10 @@ use serde_json::json;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
-/// The least content width of Preferences in a window of its own.
+/// The content width of Preferences in a window of its own: every tab shows in English.
 const PREFERENCES_TABS_WIDTH: f32 = 780.0;
+/// The footer under the page: its separator and the Cancel and OK row.
+const PREFERENCES_FOOTER_HEIGHT: f32 = 40.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
@@ -824,25 +826,35 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut esc = false;
     let mut enter = false;
     let title = crate::localization::text("SoundCraft Preferences");
-    let closed = crate::os_dialog::show(ctx, window, title, true, None, |ui| {
+    // In a window of its own Preferences is as wide as its tabs and as tall as the user makes it; the page scrolls.
+    let native = crate::os_dialog::native(ctx);
+    let size = crate::os_dialog::Size::Height(vec2(PREFERENCES_TABS_WIDTH + 12.0, window_height - 40.0));
+    let closed = crate::os_dialog::show(ctx, window, title, true, size, |ui| {
         // The keys come from the window Preferences is in.
         let keys = ui.ctx().clone();
         select_page_from_keyboard(&keys, &mut page);
         // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
         // ownership before drawing so Enter in Search cannot also apply and close the window.
         let typing = crate::framework::widget_has_keyboard(&keys);
-        // Wide enough for every tab in English; a window that takes its content's size would otherwise be narrower.
-        ui.set_min_width(PREFERENCES_TABS_WIDTH);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
             let search_label = ui.label(crate::localization::text("Search"));
+            // The field leaves room for Clear, which shows once there is text: a field that took the whole row would
+            // push Clear out and widen a window that takes its content's size, a little more every frame.
+            let clear = crate::localization::text("Clear");
+            let clear_width = if search.is_empty() {
+                0.0
+            } else {
+                let text = egui::WidgetText::from(clear).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Small);
+                text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+            };
             let edit = egui::TextEdit::singleline(&mut search)
                 .id(egui::Id::unique("preferences_search"))
                 .hint_text(crate::localization::text("Type to search preferences"))
-                .desired_width(f32::INFINITY);
+                .desired_width(ui.available_width() - clear_width);
             ui.add(edit).labelled_by(search_label.id);
-            if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
+            if !search.is_empty() && ui.small_button(clear).clicked() {
                 search.clear();
             }
         });
@@ -853,6 +865,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
+        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(160.0) } else { body_height };
         let body_top = ui.cursor().top();
         if page == PreferencesPage::Agents {
             // The shared page has no scroller of its own: keep the footer reachable on short screens.
@@ -862,7 +875,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| agents_page(app, ui));
-        } else if window_height < PREFERENCES_WINDOW_HEIGHT {
+        } else if native || window_height < PREFERENCES_WINDOW_HEIGHT {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
