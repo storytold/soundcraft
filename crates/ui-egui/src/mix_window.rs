@@ -406,23 +406,26 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
     y
 }
 
-/// The instrument slot.
+/// The instrument slot. Instrument and MIDI tracks, and any track already holding an instrument
+/// plugin, show it; other strips keep the row's height, an empty panel, so sections line up.
 fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "INSTRUMENT", narrow);
-        let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
         let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        match slot {
-            _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            Some(k) => insert_slot(app, ui, track, k, sr),
-            None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
+        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
+        if hosts {
+            section_label(ui, sec, "INSTRUMENT", narrow);
+            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            match slot {
+                _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
+                Some(k) => insert_slot(app, ui, track, k, sr),
+                None => {
+                    ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
+                }
             }
-            None => {}
         }
         y = sec.max.y + 4.0;
     }
