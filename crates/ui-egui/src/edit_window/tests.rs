@@ -2817,3 +2817,103 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+/// Two audio tracks; on the first, clips A (48_000..144_000) and B (192_000..240_000) from a 10 s
+/// file, in view at 400 samples a pixel, with the Grabber in `mode`.
+fn move_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
+    let (mut h, a, b) = trim_harness(mode, 96_000);
+    {
+        let s = h.state_mut().engine.session_mut();
+        let pl = s.tracks[0].playlist_mut().unwrap();
+        let c = pl.clips.iter_mut().find(|c| c.id == b).unwrap();
+        c.start = 192_000;
+        c.length = 48_000;
+    }
+    h.state_mut().run("track.new", json!({"count": 1})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+    (h, a, b)
+}
+
+/// The filled clip bodies painted in row `i` that start at `x0`, with their fill (the drop
+/// outline, which is only stroked, is not one).
+fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32)> {
+    let r = row(h, i);
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(b)
+                if b.fill.a() > 0
+                    && (b.rect.min.x - x0).abs() < 1.0
+                    && b.rect.height() > 20.0
+                    && r.contains(b.rect.center())
+                    && b.rect.width() > 4.0 =>
+            {
+                Some((b.rect, b.fill))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the current clip drag will leave `clip`: its track and start.
+fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
+    let Some(Gesture::MoveClips { clips, grab_at, delta, from_track, to_track }) = h.state().gesture.clone() else { panic!("not moving") };
+    let s = h.state().engine.session_arc();
+    let plan = super::drag::drag_plan(&h.ctx, &s, h.state().engine.revision, &clips, (from_track, to_track), grab_at);
+    let (_, t, start) = super::drag::move_landings(&plan, delta).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    (t, start)
+}
+
+#[test]
+fn a_clip_drag_paints_the_clip_where_the_drop_will_leave_it() {
+    for mode in ["slip", "grid"] {
+        let (mut h, a, _) = move_harness(mode);
+        let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let original = bodies_in_row(&h, 0, clip_x(&h, old_a.start))[0];
+        let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+        let to = from + vec2(57.0, 0.0);
+        hold_drag(&mut h, from, to);
+        assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "{mode}: the session changes only on release");
+        let (t, start) = move_landing(&h, a);
+        assert!(start > old_a.start, "{mode}: the clip moves right");
+        let ghost = bodies_in_row(&h, 0, clip_x(&h, start));
+        let &(r, fill) = ghost.first().unwrap_or_else(|| panic!("{mode}: the moving clip is painted where it lands"));
+        assert!((r.max.x - clip_x(&h, start + old_a.length)).abs() < 1.5, "{mode}: at its full length");
+        assert!(fill.a() < original.1.a(), "{mode}: see-through, over the lane");
+        // The original stays where it is until the drop.
+        assert!(!bodies_in_row(&h, 0, clip_x(&h, old_a.start)).is_empty(), "{mode}");
+        h.drop_at(to);
+        h.step();
+        let s = h.state().engine.session();
+        let (t2, c) = s.find_clip(a).unwrap();
+        assert_eq!((t2, c.start), (t, start), "{mode}: the drop lands where the preview was drawn");
+    }
+}
+
+#[test]
+fn a_clip_dragged_to_another_track_is_painted_on_that_track() {
+    let (mut h, a, b) = move_harness("slip");
+    h.state_mut().run("edit.select", json!({"clips": [a.0, b.0]})).unwrap();
+    h.step();
+    let s = h.state().engine.session_arc();
+    let old_a = s.find_clip(a).unwrap().1.clone();
+    let second = s.tracks[1].id;
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(from.x + 30.0, row(&h, 1).center().y);
+    hold_drag(&mut h, from, to);
+    for clip in [a, b] {
+        let (t, start) = move_landing(&h, clip);
+        assert_eq!(t, second, "both selected clips go to the track below");
+        assert!(!bodies_in_row(&h, 1, clip_x(&h, start)).is_empty(), "{clip:?} is painted on the track below");
+    }
+    let landings = [move_landing(&h, a), move_landing(&h, b)];
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    for (clip, want) in [a, b].into_iter().zip(landings) {
+        let (t, c) = s.find_clip(clip).unwrap();
+        assert_eq!((t, c.start), want, "{clip:?} lands where it was drawn");
+    }
+}

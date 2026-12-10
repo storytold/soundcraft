@@ -230,11 +230,11 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
 
 /// What a clip drag works out once per target track rather than every frame: where the tracks go
 /// (None when the clips can't land there), each destination's earliest clip and Shuffle slots,
-/// the clips that move (track, start, length) and the clip Grid snaps.
+/// the clips that move (id, track, start, length) and the clip Grid snaps.
 pub(super) struct DragPlan {
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
-    pub(super) moving: Vec<(TrackId, Samples, Samples)>,
+    pub(super) moving: Vec<(ClipId, TrackId, Samples, Samples)>,
     moving_ids: Vec<ClipId>,
     grabbed: Option<Clip>,
 }
@@ -266,13 +266,54 @@ pub(super) fn drag_plan(
     };
     let ids: HashSet<ClipId> = clips.iter().copied().collect();
     let movable = |c: &&Clip| ids.contains(&c.id) && !ops::locked(c);
-    let moving: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| (t.id, c.start, c.length))).collect();
-    let moving_ids: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| c.id)).collect();
+    let moving: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| (c.id, t.id, c.start, c.length))).collect();
+    let moving_ids: Vec<_> = moving.iter().map(|m| m.0).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
     let plan = Arc::new(DragPlan { dest, groups, moving, moving_ids, grabbed });
     ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
     plan
+}
+
+/// Where each moving clip of `plan` lands when dragged by `delta`: its id, the track it goes to
+/// and its new start, as `edit.move_clips` places it (in Shuffle, on the target track's nearest
+/// slot). Empty when the clips cannot land on the target.
+pub(super) fn move_landings(plan: &DragPlan, delta: Samples) -> Vec<(ClipId, TrackId, Samples)> {
+    let Some(dest) = &plan.dest else { return Vec::new() };
+    plan.moving
+        .iter()
+        .map(|&(id, t, start, _)| {
+            let d = ops::lands(dest, t);
+            let start = plan.groups.iter().find(|g| g.0 == d).map_or(start.saturating_add(delta), |(_, first, slots)| {
+                ops::nearest_slot(slots, first.saturating_add(delta)).saturating_add(start - first)
+            });
+            (id, d, start)
+        })
+        .collect()
+}
+
+/// The moving clips of a clip drag that land on `track`, each a copy placed where the drop will
+/// leave it, so the lane can draw them (waveform included) before release. The plan is cached per
+/// target, so a frame only copies the clips that land on this track inside `view`.
+pub(super) fn move_lane_preview(app: &SoundApp, ctx: &egui::Context, s: &Session, track: TrackId, view: Range) -> Vec<Clip> {
+    let Some(Gesture::MoveClips { clips, grab_at, delta, from_track, to_track }) = &app.gesture else { return Vec::new() };
+    let plan = drag_plan(ctx, s, app.engine.revision, clips, (*from_track, *to_track), *grab_at);
+    let mut out = Vec::new();
+    for (id, d, start) in move_landings(&plan, *delta) {
+        if d != track {
+            continue;
+        }
+        let Some((_, c)) = s.find_clip(id) else { continue };
+        if !Range::new(start, start.saturating_add(c.length)).overlaps(&view) {
+            continue;
+        }
+        let mut c = c.clone();
+        c.start = start;
+        out.push(c);
+    }
+    // In the order the playlist sorts them on release.
+    out.sort_by_key(|c| (c.start, c.id.0));
+    out
 }
 
 /// How far a Grabber drag by `raw` from track `from` takes the clips in the current Edit mode.

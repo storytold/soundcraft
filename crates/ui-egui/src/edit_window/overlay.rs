@@ -1,8 +1,8 @@
-use super::drag::drag_plan;
+use super::drag::{drag_plan, move_landings};
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, EditMode, Gesture, Rect, Samples, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, ops, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Samples, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
@@ -84,18 +84,10 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         layout.last_follow_to = follow_to;
         scroll_to = follow_to;
     }
-    // Ghost of a clip move.
-    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture
-        && let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at)
-        && let Some(dest) = &plan.dest
-    {
-        for &(t, start, len) in &plan.moving {
-            let d = ops::lands(dest, t);
-            let start = plan
-                .groups
-                .iter()
-                .find(|g| g.0 == d)
-                .map_or(start + delta, |(_, first, slots)| ops::nearest_slot(slots, first + delta) + (start - first));
+    // Outline of where a clip move lands (the lanes draw the clips themselves there).
+    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture {
+        let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at);
+        for (&(_, _, _, len), (_, d, start)) in plan.moving.iter().zip(move_landings(&plan, *delta)) {
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
                 let x0 = x_of(s, tl, start);
                 let x1 = x_of(s, tl, start + len);

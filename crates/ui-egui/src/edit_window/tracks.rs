@@ -1,5 +1,6 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
@@ -7,6 +8,9 @@ use super::{
     Align2, AutoParam, Clip, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2,
     regular, rgb, vec2,
 };
+
+/// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
+const MOVE_PREVIEW_OPACITY: f32 = 0.6;
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
     ops::shown(s, t)
@@ -277,6 +281,18 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+    }
+    // A clip drag draws the clips it carries where the drop will leave them, see-through over the
+    // lane, waveform included.
+    let moving = move_lane_preview(app, ui.ctx(), &s, id, view);
+    if !moving.is_empty() {
+        let mut ghost = painter.clone();
+        ghost.multiply_opacity(MOVE_PREVIEW_OPACITY);
+        let moving_refs: Vec<&Clip> = moving.iter().collect();
+        let ghost_lane = ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane };
+        for clip in &moving {
+            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
+        }
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
