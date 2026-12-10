@@ -26,6 +26,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let reusable = app.reusable_plugin_window();
     let mut gone = Vec::new();
     let mut closed = Vec::new();
+    // Each window's open Presets menu: its popup layer, which isn't the window's.
+    let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
     while let Some(&at) = app.ui.plugin_windows.get(i) {
@@ -100,7 +102,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if ui.button(label).clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    ui.menu_button(crate::localization::text("Presets v"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
+                    ui.menu_button(crate::localization::text("Presets v"), |ui| {
+                        popups.push((ui.layer_id(), at));
+                        preset_menu(app, ui, tid, slot, info, &ins);
+                    });
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
                     let open = app.player.as_ref().is_some_and(|p| p.editor_open(tid, slot));
@@ -240,9 +245,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     for at in closed {
         app.close_plugin_window(at);
     }
-    // The window keyboard focus is in, for Hide All to return focus from.
-    let focused = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).map(|r| r.layer_id.id);
-    app.ui.plugin_window_focus.holder = app.ui.plugin_windows.iter().copied().find(|at| Some(window_id(*at)) == focused);
+    // The window keyboard focus is in, for Hide All to return focus from. Focus in a window's
+    // Presets menu is in that window.
+    let layer = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).map(|r| r.layer_id);
+    let holder = layer.and_then(|l| {
+        let in_popup = popups.iter().find(|(p, _)| *p == l).map(|(_, at)| *at);
+        in_popup.or_else(|| app.ui.plugin_windows.iter().copied().find(|at| window_id(*at) == l.id))
+    });
+    app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {

@@ -397,3 +397,22 @@ fn hiding_all_windows_returns_focus_from_a_kept_window() {
     assert!(open(&h).is_empty());
     assert!(h.get_by_label("Insert A for Gtr").is_focused(), "focus went back to the insert");
 }
+
+/// Focus in a window's popup, such as the Presets menu, counts as focus in that
+/// window: Hide All puts it back on the window's insert.
+#[test]
+fn hiding_all_windows_returns_focus_from_a_windows_popup() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    // The menu's first control; its name field is only there in the desktop app.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").focus();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "<factory default>").is_focused());
+    let r = h.state_mut().run("window.hide_floating", json!({}));
+    assert!(r.is_ok(), "{r:?}");
+    h.run_steps(4);
+    assert!(open(&h).is_empty());
+    assert!(h.get_by_label("Insert A for Gtr").is_focused(), "focus went back to the insert");
+}
