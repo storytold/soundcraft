@@ -74,7 +74,13 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    if crate::framework::widget_has_keyboard(ctx) || dialog_open(app) {
+    if dialog_open(app) {
+        return;
+    }
+    // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
+    // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
+    let transport_only = crate::framework::widget_has_keyboard(ctx);
+    if transport_only && !crate::panels::plugin_window_has_keyboard(app, ctx) {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -95,9 +101,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             })
             .collect()
     });
+    if transport_only {
+        // Taken out of the input, so the focused button doesn't also take the Space (or its auto-repeat) as a press.
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, .. })));
+    }
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     for (key, physical, mods, repeat) in events {
+        if transport_only && key != Key::Space {
+            continue;
+        }
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
