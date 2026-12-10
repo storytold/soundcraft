@@ -110,16 +110,18 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                             // Right-click: MIDI Merge Release mode (p.814). Dimmed too, as the mode
                             // is a preference for later passes: a container menu opens on a
                             // right-click over a disabled widget, which a plain one does not see.
-                            let current = app.ui.midi_merge_release;
-                            r.container_context_menu(|ui| {
-                                ui.label(crate::localization::text("MIDI Merge Release Mode"));
-                                for mode in soundcraft_engine::io::MergeRelease::ALL {
-                                    if ui.radio(current == mode, crate::localization::text(mode.label())).clicked() {
-                                        let _ = app.run("ui.midi_merge_release", json!({"mode": mode.id()}));
-                                        ui.close();
-                                    }
-                                }
+                            r.container_context_menu(|ui| release_mode_menu(app, ui, false));
+                            // The same menu from a button beside it, which the keyboard reaches
+                            // (AGENTS.md rule 21) and which stays enabled while MIDI Merge is dimmed.
+                            let name = crate::localization::text("MIDI Merge Release Mode");
+                            let mode = crate::localization::text(app.ui.midi_merge_release.label());
+                            let b = ui.button("⏷").on_hover_text(name);
+                            b.widget_info(|| egui::WidgetInfo {
+                                current_text_value: Some(mode.to_owned()),
+                                ..egui::WidgetInfo::labeled(egui::Role::Button, true, name)
                             });
+                            let opened = b.clicked();
+                            egui::Popup::menu(&b).show(|ui| release_mode_menu(app, ui, opened));
                         }
                     }
                 });
@@ -154,6 +156,24 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), t.counter_text);
         });
     app.ui.show_big_counter = open;
+}
+
+/// The MIDI Merge Release Mode choices (Reference Guide p.814): the right-click menu on MIDI Merge
+/// and the menu of the button beside it. `opened`: the button opened it this frame, so the keyboard
+/// focus moves to the current mode.
+fn release_mode_menu(app: &mut SoundApp, ui: &mut egui::Ui, opened: bool) {
+    let current = app.ui.midi_merge_release;
+    ui.label(crate::localization::text("MIDI Merge Release Mode"));
+    for mode in soundcraft_engine::io::MergeRelease::ALL {
+        let r = ui.radio(current == mode, crate::localization::text(mode.label()));
+        if opened && current == mode {
+            r.request_focus();
+        }
+        if r.clicked() {
+            let _ = app.run("ui.midi_merge_release", json!({"mode": mode.id()}));
+            ui.close();
+        }
+    }
 }
 
 /// What the MIDI Merge button switches (Reference Guide p.813).

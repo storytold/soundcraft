@@ -39,7 +39,10 @@ fn transport() -> Harness<'static, SoundApp> {
 fn menu_mode(h: &mut Harness<'static, SoundApp>) -> Vec<(&'static str, Option<Toggled>)> {
     h.get_by_label("MIDI Merge").click_secondary();
     h.run_steps(3);
-    assert!(h.query_by_label("MIDI Merge Release Mode").is_some(), "the menu is titled with the Pro Tools name");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "MIDI Merge Release Mode").is_some(),
+        "the menu is titled with the Pro Tools name"
+    );
     let modes = ["Latch", "Latch Until Next Event"].map(|m| (m, h.get_by_label(m).accesskit_node().toggled()));
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
@@ -57,7 +60,7 @@ fn the_release_mode_is_chosen_from_the_midi_merge_button_menu_and_shown_there() 
     h.get_by_label("Latch").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.midi_merge_release, MergeRelease::Latch);
-    assert!(h.query_by_label("MIDI Merge Release Mode").is_none(), "picking a mode closes the menu");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "MIDI Merge Release Mode").is_none(), "picking a mode closes the menu");
     assert!(!h.state().engine.session().edit.midi_merge, "a right-click does not switch MIDI Merge itself");
     assert_eq!(h.state().engine.is_dirty(), dirty, "the release mode is a preference, not a session edit");
     assert_eq!(menu_mode(&mut h), [("Latch", Some(Toggled::True)), ("Latch Until Next Event", Some(Toggled::False))]);

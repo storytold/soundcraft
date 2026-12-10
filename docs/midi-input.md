@@ -116,7 +116,9 @@ What a pass does with the MIDI already on a track depends on the record mode, as
 already there. It applies to control changes (the sustain pedal, the mod wheel…), pitch bend and
 channel aftertouch; program changes and polyphonic aftertouch are merged as they are. Set it in
 **Setup › Preferences › MIDI**, or right-click the **MIDI Merge** button in the Transport window
-(View › Transport › MIDI Controls), also while it is dimmed in Loop Record. It is kept on this
+(View › Transport › MIDI Controls), also while it is dimmed in Loop Record. The **⏷** button next to
+MIDI Merge opens the same menu from the keyboard (Tab to it, then Enter); it is not in Pro Tools,
+which offers the right-click menu and the preference (p.814). It is kept on this
 computer, not in the session. The mode set when a pass stops applies to the whole pass, also to
 the rounds recorded before it was changed.
 
