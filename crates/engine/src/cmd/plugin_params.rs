@@ -285,7 +285,17 @@ mod tests {
         let param = listed_params(&result).iter().find(|param| param.get("id") == Some(&json!("mid_gain"))).unwrap();
         let info = soundcraft_dsp::plugin_info("eq_7band").unwrap().param("mid_gain").unwrap();
         assert_eq!(param.get("value"), Some(&json!(7.5)));
-        assert_eq!(param.get("value_source"), Some(&json!("session")));
+        assert_eq!(param.get("value_source"), Some(&json!("session")), "a stored parameter is the session's value");
+        // mix.insert stores every default: take one key out to see a parameter the session lacks.
+        let id = soundcraft_model::TrackId(track);
+        e.session_mut().track_mut(id).and_then(|tr| tr.mixer.inserts[0].as_mut()).unwrap().params.remove("mid_freq");
+        let probed = e.execute(CMD, &json!({"track": track, "slot": 0, "filter": "mid_freq", "probe": true})).unwrap();
+        let unstored = listed_params(&probed)
+            .iter()
+            .find(|param| param.get("id") == Some(&json!("mid_freq")))
+            .and_then(|param| param.get("value_source"))
+            .cloned();
+        assert_eq!(unstored, Some(json!("plugin")), "a parameter the session does not hold is read from the plugin");
         assert_eq!(param.get("display"), Some(&json!(info.format(7.5))));
         assert_eq!(param.get("display_min"), Some(&json!(info.format(info.min))));
         assert_eq!(param.get("display_max"), Some(&json!(info.format(info.max))));
