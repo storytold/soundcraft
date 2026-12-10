@@ -1,9 +1,8 @@
 //! MIDI Merge: what a record pass played, written into the MIDI already on a track.
 //!
-//! Pro Tools Reference Guide: "When MIDI Merge is on (Merge mode), recorded MIDI is merged with
-//! existing track material" (p.813); "existing MIDI clips are never overwritten … the existing
-//! clip boundaries remain. New MIDI clips are only created to fill the gaps between existing MIDI
-//! clip boundaries" (p.819); MIDI Merge Release mode (p.814, p.176) for controllers.
+//! With MIDI Merge on, recorded MIDI is added to what the track already holds: no MIDI clip is
+//! overwritten and the existing clip boundaries stay, while new clips are made only for the gaps
+//! between them. MIDI Merge Release mode decides how recorded controllers are written.
 
 use super::{Clip, MergeRelease, Range, Samples, Session, TrackId};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
@@ -11,9 +10,8 @@ use soundcraft_model::{ClipContent, ClipId};
 use std::collections::HashMap;
 
 /// A controller of one channel: what MIDI Merge Release mode applies to. `None` for the kinds it
-/// does not: program changes and polyphonic aftertouch, which are merged as they are. Pro Tools
-/// lists volume, pan, pitch bend, mono aftertouch and controllers 0–127 as its continuous
-/// controller events (Reference Guide p.1042–1043).
+/// does not: program changes and polyphonic aftertouch, which are merged as they are. The
+/// continuous controllers are volume, pan, pitch bend, mono aftertouch and controllers 0–127.
 fn controller(c: &CtrlEvent) -> Option<(u8, u8, u8)> {
     match c.kind {
         CtrlKind::Cc(n) => Some((c.channel, 0, n)),
@@ -59,10 +57,10 @@ struct Host {
 ///   clip shorter than a tick, which would end such a note at its start, takes a note only when no
 ///   gap does (a controller there stays in it). A
 ///   note is stored whole even when it runs past the end of its clip (into a clip after it):
-///   Pro Tools allows notes to "extend beyond the clip boundary" (p.819), but playback and MIDI
+///   a note may run past its clip's end, but playback and MIDI
 ///   export end every note at its clip's end today, so its tail is not heard.
-/// - An edit-locked clip is not merged into: "Clips that are Edit-locked cannot be edited"
-///   (p.1237). What was played over it goes into a new clip laid over it, as a replacing take
+/// - An edit-locked clip is not merged into, as an edit-locked clip cannot be edited. What was
+///   played over it goes into a new clip laid over it, as a replacing take
 ///   does.
 /// - A note played over a note of the same key and channel on the track: the earlier of the two
 ///   ends where the later starts (a key cannot sound twice); two that start together are one

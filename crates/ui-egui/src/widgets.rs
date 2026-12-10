@@ -231,7 +231,7 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
 }
 
 /// Names the record mode at a Record button: a tooltip line and the button's accessible
-/// description, so the loop symbol drawn on it is not the only sign (Reference Guide p.771).
+/// description, so the loop symbol drawn on it is not the only sign.
 pub fn record_mode_hint(resp: Response, mode: Option<&str>) -> Response {
     let Some(mode) = mode else { return resp };
     let mode = crate::localization::text(mode);

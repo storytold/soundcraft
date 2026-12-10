@@ -111,14 +111,14 @@ struct RoundTake {
     seq: Sequence,
     /// Whether the track received new material in this round: a note played or a controller
     /// moved. The part of a key held over from the round before, a lone release or dropped
-    /// input are not new material (Pro Tools makes a Loop Record take "when new MIDI material is
-    /// received", Reference Guide p.826).
+    /// input are not new material (a Loop Record take is made only for a round that received new
+    /// MIDI).
     fresh: bool,
 }
 
 /// [`midi_take_sequence`], round by round. With `split` and a loop pass whose rounds are marked,
 /// each round of the loop is a take of its own: a note belongs to the round of its key press
-/// ("Note Ons can never precede the beginning of a clip", Reference Guide p.819), a key held into
+/// (a note never starts before its clip), a key held into
 /// the next rounds sounds on in them from the loop start, and a controller belongs to the round it
 /// was moved in. Otherwise (and for any other pass) everything is in one take, laid out as
 /// [`midi_take_sequence`] says.
@@ -292,8 +292,7 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// Turn the MIDI played during a record pass that went once over `range` into a clip on every
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
-/// received nothing gets no clip. One undo step ("MIDI Recording", as Pro Tools names it, Reference
-/// Guide p.820); with `same_pass` the clips join the step the audio takes of this pass already
+/// received nothing gets no clip. One undo step ("MIDI Recording"); with `same_pass` the clips join the step the audio takes of this pass already
 /// made ("Record"). The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
@@ -327,10 +326,9 @@ pub fn add_midi_recording_from(
     record_midi(e, range, pass, events, devices, inputs, Write::Piled { same_pass })
 }
 
-/// How MIDI Merge Release mode writes controllers recorded in MIDI Merge mode (Reference Guide
-/// p.814, p.176). It applies to the continuous controllers: control changes, pitch bend and
-/// channel (mono) aftertouch, the kinds Pro Tools lists as continuous controller events
-/// (p.1042–1043). Program changes and polyphonic aftertouch are merged as they are.
+/// How MIDI Merge Release mode writes controllers recorded in MIDI Merge mode. It applies to the
+/// continuous controllers: control changes, pitch bend and channel (mono) aftertouch. Program
+/// changes and polyphonic aftertouch are merged as they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeRelease {
@@ -376,7 +374,7 @@ pub struct MidiRecordStyle {
     /// Loop Record: every round of the loop in which a track received new material is a take of
     /// its own, the length of the loop, replacing what the loop covers without deleting it: the
     /// first on the track's playlist, each further one on a new playlist that becomes the
-    /// track's. MIDI Merge has no effect (Reference Guide p.774, p.813, p.825–826).
+    /// track's. MIDI Merge has no effect.
     pub loop_record: bool,
     /// MIDI Merge, round by round of the pass (one entry for a pass that did not loop): on, what
     /// was played is merged into the MIDI already on the track; off, it replaces what the range
@@ -404,9 +402,9 @@ impl MidiRecordStyle {
 /// [`add_midi_recording_from`], recorded as `style` says ([`MidiRecordStyle`]). A loop pass is
 /// taken round by round: with MIDI Merge each round is merged into the track in turn, so what
 /// was played in a round counts as already there for the next (drum machine style loop
-/// recording, Reference Guide p.824–825). Without it the last round that received new material
-/// replaces the range, and a round with nothing new played changes nothing ("each subsequent take
-/// destructively replaces the previous take", p.824). The pass is one undo step, with every take
+/// recording). Without it the last round that received new material replaces the range, and a
+/// round with nothing new played changes nothing (each later take replaces the one before it).
+/// The pass is one undo step, with every take
 /// and playlist it made.
 pub fn add_midi_recording_with(
     e: &mut Engine,
@@ -550,11 +548,11 @@ fn write_rounds(
             }
         } else if !empty && (r.fresh || !looped) {
             // A last loop round cut short by Stop replaces only what it covered: what was there
-            // after the stop stays (Replace overwrites "within the record range", Reference Guide
-            // p.823–824). A Loop Record take is the loop's length (p.826).
+            // after the stop stays (Replace overwrites only within the record range). A Loop
+            // Record take is the loop's length.
             let end = if style.loop_record { range.end } else { until };
             // A first round punched in while the loop played covers only from the punch-in
-            // point: what lies before it was not recorded over and stays (p.819). That point is
+            // point: what lies before it was not recorded over and stays. That point is
             // where the audio engine began the pass; should it be the UI's playhead instead,
             // which may lag behind (even by a round), the round starts no later than the first
             // thing it recorded.
@@ -1008,7 +1006,7 @@ mod tests {
         let range = Range::new(0, 48_000);
         let events = [ev(100, 0, 0x90, 60, 100), ev(200, 0, 0x80, 60, 0)];
         let clips = |e: &Engine| e.session().track(t).unwrap().clips().len();
-        // On its own the take is one undo step called MIDI Recording (p.820).
+        // On its own the take is one undo step called MIDI Recording.
         let before = e.undo_label().map(str::to_string);
         assert_eq!(add_midi_recording(&mut e, range, &events, &[], false).clips.len(), 1);
         assert_eq!(e.undo_label(), Some("MIDI Recording"));
@@ -1102,7 +1100,7 @@ mod tests {
         let pass = MidiPass::Loop { stopped: Some(2 * Q), marked: true };
         let before = e.undo_label().map(str::to_string);
         for merge in [false, true] {
-            // MIDI Merge has no effect in Loop Record (Reference Guide p.813).
+            // MIDI Merge has no effect in Loop Record.
             let take = record(&mut e, LOOP, pass, &events, &style(true, &[merge], MergeRelease::default()));
             assert_eq!(take.clips.len(), 3, "rounds 1, 3 and 4; round 2 played nothing new");
             let track = e.session().track(t).unwrap();

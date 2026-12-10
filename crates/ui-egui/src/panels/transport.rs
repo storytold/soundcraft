@@ -25,7 +25,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ("record", "transport.record"),
                 ] {
                     let mode = if cmd == "transport.record" { app.record_mode() } else { None };
-                    // Loop Record shows a loop symbol on the Record button (Reference Guide p.771).
+                    // Loop Record shows a loop symbol on the Record button.
                     let icon = if mode.is_some() { "record_loop" } else { icon };
                     let resp = crate::widgets::icon_button(
                         ui,
@@ -90,8 +90,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ("Loop Rec", loop_rec, "options.loop_record"),
                         ("Pre/Post", prepost, "options.pre_post_roll"),
                     ] {
-                        // In Loop Record mode MIDI Merge has no effect, and the button is dimmed
-                        // (Reference Guide p.813): for a Loop Record pass, and when stopped for
+                        // In Loop Record mode MIDI Merge has no effect, and the button is dimmed:
+                        // for a Loop Record pass, and when stopped for
                         // the pass Record would start. A punch-in while playing records as a
                         // normal pass, where MIDI Merge counts (`SoundApp::record_mode`).
                         let dimmed = cmd == "options.midi_merge" && loop_pass;
@@ -107,7 +107,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                             let _ = app.run(cmd, json!({}));
                         }
                         if cmd == "options.midi_merge" {
-                            // Right-click: MIDI Merge Release mode (p.814). Dimmed too, as the mode
+                            // Right-click: MIDI Merge Release mode. Dimmed too, as the mode
                             // is a preference for later passes: a container menu opens on a
                             // right-click over a disabled widget, which a plain one does not see.
                             r.container_context_menu(|ui| release_mode_menu(app, ui, false));
@@ -158,7 +158,7 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_big_counter = open;
 }
 
-/// The MIDI Merge Release Mode choices (Reference Guide p.814): the right-click menu on MIDI Merge
+/// The MIDI Merge Release Mode choices: the right-click menu on MIDI Merge
 /// and the menu of the button beside it. `opened`: the button opened it this frame, so the keyboard
 /// focus moves to the current mode.
 fn release_mode_menu(app: &mut SoundApp, ui: &mut egui::Ui, opened: bool) {
@@ -176,11 +176,11 @@ fn release_mode_menu(app: &mut SoundApp, ui: &mut egui::Ui, opened: bool) {
     }
 }
 
-/// What the MIDI Merge button switches (Reference Guide p.813).
+/// What the MIDI Merge button switches.
 const MERGE_OR_REPLACE: &str =
     "On (Merge): recorded MIDI is merged with the MIDI already on the track.\nOff (Replace): recorded MIDI replaces the MIDI in the recorded range.";
 
-/// The MIDI Merge button's tooltip: `first`, then where the release mode is chosen (p.814).
+/// The MIDI Merge button's tooltip: `first`, then where the release mode is chosen.
 fn merge_tip(first: &str) -> String {
     format!("{}\n{}", crate::localization::text(first), crate::localization::text("Right-click to choose the MIDI Merge Release Mode."))
 }

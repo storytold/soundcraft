@@ -21,7 +21,7 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.circle_filled(r.center(), r.width() * 0.27, c);
         }
         "record_loop" => {
-            // Record in Loop Record mode: the dot inside a loop (Reference Guide p.771), drawn in
+            // Record in Loop Record mode: the dot inside a loop, drawn in
             // a square so a wide button does not stretch the loop over the dot.
             let q = Rect::from_center_size(r.center(), vec2(r.width().min(r.height()), r.width().min(r.height())));
             painter.circle_filled(q.center(), q.width() * 0.15, c);

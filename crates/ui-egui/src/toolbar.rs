@@ -606,7 +606,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Record")));
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
-                // Loop Record shows a loop symbol on the Record button (Reference Guide p.771).
+                // Loop Record shows a loop symbol on the Record button.
                 let mode = app.record_mode();
                 icons::draw(ui.painter(), r.shrink(5.0), if mode.is_some() { "record_loop" } else { "record" }, t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.

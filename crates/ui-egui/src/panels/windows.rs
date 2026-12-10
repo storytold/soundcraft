@@ -447,7 +447,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
-    // MIDI Merge Release Mode is a per-machine preference (Pro Tools: Preferences › MIDI).
+    // MIDI Merge Release Mode is a per-machine preference (Preferences › MIDI).
     st.midi_merge_release = app.ui.midi_merge_release;
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);

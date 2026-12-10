@@ -1,5 +1,5 @@
 //! The Transport window's MIDI Merge button is dimmed while Loop Record is on, where it has no
-//! effect (Pro Tools Reference Guide p.813).
+//! effect.
 
 use egui::vec2;
 use egui_kittest::Harness;

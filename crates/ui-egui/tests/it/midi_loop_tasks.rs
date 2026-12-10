@@ -1,10 +1,10 @@
 //! The MIDI loop and merge tasks as a user does them in the UI (usability pass on G-02):
-//! choose the MIDI Merge Release Mode from the MIDI Merge button's right-click menu (Reference
-//! Guide p.814), switch MIDI Merge and Loop Record from the Transport window's MIDI controls
-//! (p.813), pick an earlier Loop Record take from the track's playlist selector (p.801, p.826),
-//! and take a loop pass back with one undo, named MIDI Recording (p.820). Loop Record shows on
-//! the Record buttons (p.771), the MIDI Merge button explains itself and keeps its menu while
-//! dimmed, and the Preferences say new playlists are always made when loop recording (p.801).
+//! choose the MIDI Merge Release Mode from the MIDI Merge button's right-click menu,
+//! switch MIDI Merge and Loop Record from the Transport window's MIDI controls, pick an earlier
+//! Loop Record take from the track's playlist selector, and take a loop pass back with one undo,
+//! named MIDI Recording. Loop Record shows on the Record buttons, the MIDI Merge button explains
+//! itself and keeps its menu while dimmed, and the Preferences say new playlists are always made
+//! when loop recording.
 
 use egui::accesskit::Toggled;
 use egui::{Event, Modifiers, PointerButton, pos2, vec2};
@@ -27,7 +27,7 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     h
 }
 
-/// A Transport window showing its MIDI controls (View > Transport > MIDI Controls, p.813).
+/// A Transport window showing its MIDI controls (View > Transport > MIDI Controls).
 fn transport() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.show_transport = true;
@@ -39,10 +39,7 @@ fn transport() -> Harness<'static, SoundApp> {
 fn menu_mode(h: &mut Harness<'static, SoundApp>) -> Vec<(&'static str, Option<Toggled>)> {
     h.get_by_label("MIDI Merge").click_secondary();
     h.run_steps(3);
-    assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "MIDI Merge Release Mode").is_some(),
-        "the menu is titled with the Pro Tools name"
-    );
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "MIDI Merge Release Mode").is_some(), "the menu is titled with the mode's name");
     let modes = ["Latch", "Latch Until Next Event"].map(|m| (m, h.get_by_label(m).accesskit_node().toggled()));
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
@@ -75,7 +72,7 @@ fn loop_rec_in_the_transport_dims_midi_merge_and_keeps_its_state() {
     h.run_steps(2);
     let e = h.state().engine.session().edit.clone();
     assert!(e.loop_record && e.midi_merge, "Loop Rec switches Loop Record; MIDI Merge stays on underneath");
-    assert!(h.get_by_label("MIDI Merge").accesskit_node().is_disabled(), "dimmed in Loop Record (p.813)");
+    assert!(h.get_by_label("MIDI Merge").accesskit_node().is_disabled(), "dimmed in Loop Record");
     h.get_by_label("Loop Rec").click();
     h.run_steps(2);
     assert!(!h.get_by_label("MIDI Merge").accesskit_node().is_disabled());
@@ -92,9 +89,9 @@ fn hover(h: &mut Harness<'static, SoundApp>, label: &str) {
 fn the_midi_merge_button_says_what_merge_and_replace_do_and_where_the_release_mode_is() {
     let mut h = transport();
     hover(&mut h, "MIDI Merge");
-    assert!(h.query_by_label_contains("On (Merge): recorded MIDI is merged").is_some(), "p.813");
+    assert!(h.query_by_label_contains("On (Merge): recorded MIDI is merged").is_some(), "Merge explained");
     assert!(h.query_by_label_contains("Off (Replace): recorded MIDI replaces").is_some());
-    assert!(h.query_by_label_contains("Right-click to choose the MIDI Merge Release Mode.").is_some(), "p.814");
+    assert!(h.query_by_label_contains("Right-click to choose the MIDI Merge Release Mode.").is_some(), "release mode menu named");
 }
 
 #[test]
@@ -122,7 +119,7 @@ fn loop_record_shows_on_both_record_buttons() {
     let mode = |h: &Harness<'static, SoundApp>, label: &str| {
         h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.lines().any(|l| l == "Loop Record mode"))
     };
-    // Normal mode shows nothing (p.771).
+    // Normal mode shows nothing.
     assert_eq!((mode(&h, "Record"), mode(&h, "transport.record")), (false, false));
     h.state_mut().run("options.loop_record", json!({"value": true})).unwrap();
     h.run_steps(2);
@@ -130,7 +127,7 @@ fn loop_record_shows_on_both_record_buttons() {
     assert_eq!((mode(&h, "Record"), mode(&h, "transport.record")), (true, true));
     for button in ["Record", "transport.record"] {
         hover(&mut h, button);
-        assert_eq!(h.query_all_by_label("Loop Record mode").count(), 1, "{button}'s tooltip names the mode (p.826 step 2)");
+        assert_eq!(h.query_all_by_label("Loop Record mode").count(), 1, "{button}'s tooltip names the mode");
         h.event(Event::PointerGone);
         h.run_steps(3);
     }

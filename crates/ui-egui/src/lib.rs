@@ -182,7 +182,7 @@ pub struct UiState {
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
     /// Preferences › MIDI › MIDI Merge Release Mode (`ui.midi_merge_release`): how controllers
-    /// recorded in MIDI Merge mode are written. Per machine, as in Pro Tools' MIDI preferences.
+    /// recorded in MIDI Merge mode are written. Per machine, like the other MIDI preferences.
     pub midi_merge_release: soundcraft_engine::io::MergeRelease,
 }
 

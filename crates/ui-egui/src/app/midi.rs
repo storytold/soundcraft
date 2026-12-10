@@ -181,7 +181,7 @@ impl SoundApp {
         }
     }
 
-    /// MIDI Merge can be switched while recording (Reference Guide p.813): the round under way
+    /// MIDI Merge can be switched while recording: the round under way
     /// takes the state it has now ([`note_merge`]), counting the rounds the take entries collected
     /// since the last look went through.
     fn follow_midi_merge(&mut self) {

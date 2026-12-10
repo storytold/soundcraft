@@ -24,12 +24,12 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
-    /// The record mode the Record buttons show, by its Pro Tools name, or `None` in Normal mode,
-    /// which shows nothing (Reference Guide p.771). Loop Record is the only other mode drawn yet.
+    /// The record mode the Record buttons show, by its name, or `None` in Normal mode,
+    /// which shows nothing. Loop Record is the only other mode drawn yet.
     /// It is shown for a pass that loop-records and, when stopped, for the pass Record would
     /// start. Record pressed while playing punches in, and a punch-in pass records as a normal
-    /// pass even when Loop Record is on and a loop plays ("Looping playback does not enable loop
-    /// recording", p.753; audio records it in a line too).
+    /// pass even when Loop Record is on and a loop plays (looping playback does not turn on loop
+    /// recording; audio records it in a line too).
     pub(crate) fn record_mode(&self) -> Option<&'static str> {
         let t = &self.engine.transport;
         let looping = if t.recording {
@@ -178,7 +178,7 @@ impl SoundApp {
             self.plan_recording(takes, Some(sel.len()));
         } else if let Some(from) = midi_loop_pass(&e, audio_tracks) {
             // Loop Playback with only MIDI to record: the selection loops, after the pre-roll,
-            // for loop recording in MIDI Merge mode (Reference Guide p.824–825). The MIDI is taken
+            // for loop recording in MIDI Merge mode. The MIDI is taken
             // round by round over the loop that plays (`play_loop`).
             self.record_start = from;
             self.punch = None;
@@ -581,9 +581,8 @@ impl SoundApp {
 
 /// Where a record pass started from stop plays from when it loops for MIDI: Loop Playback is on,
 /// Loop Record is not, the selection is one the transport loops, and no audio track records
-/// (`audio`). Pro Tools records audio in a line whatever Loop Playback says ("Pro Tools ignores
-/// Loop Playback when recording", Reference Guide p.801), and its MIDI loop recording steps say to
-/// record-enable no audio track (p.825). `None` for a pass in a line.
+/// (`audio`). Audio records in a line whatever Loop Playback says, so a pass that records audio
+/// is not a MIDI loop pass. `None` for a pass in a line.
 fn midi_loop_pass(e: &soundcraft_model::EditState, audio: bool) -> Option<Samples> {
     let sel = e.selection;
     let pre = if e.pre_post_roll { e.pre_roll } else { 0 };
@@ -616,7 +615,7 @@ mod tests {
         app.engine.session_mut().edit.loop_record = true;
         assert_eq!(app.record_mode(), Some("Loop Record mode"), "stopped: Record starts a Loop Record pass");
         // Playing: Record punches in, which records in Normal mode (Loop Playback does not enable
-        // loop recording, Reference Guide p.753).
+        // loop recording).
         app.engine.transport.playing = true;
         assert_eq!(app.record_mode(), None);
         app.engine.transport.recording = true;
