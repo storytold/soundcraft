@@ -51,6 +51,8 @@ fn space_plays_and_stops_from_a_focused_plugin_window_button() {
     };
     press(&mut h);
     assert!(h.state().is_playing(), "Space starts playback from the plugin window");
+    // Checked after each press: Bypass toggles, so a second press taken by the button would hide the first.
+    assert_eq!(bypassed(&h), before, "Space doesn't also press the focused Bypass button");
     press(&mut h);
     assert!(!h.state().is_playing(), "Space stops playback from the plugin window");
     assert_eq!(bypassed(&h), before, "Space doesn't also press the focused Bypass button");
