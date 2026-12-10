@@ -69,7 +69,7 @@ pub(crate) struct Strip {
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
-    pub(crate) clipbuf: Vec<Vec<f32>>,
+    clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
     /// Sample ages of the selected send taps after their actual applied alignment.
@@ -307,14 +307,6 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
         for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
             *d = src.get(i).copied().unwrap_or(0.0);
         }
-    }
-}
-
-#[cfg(test)]
-impl Strip {
-    /// Where the clip-effect buffer's channels live, to tell whether a block reallocated them.
-    pub(crate) fn clipbuf_ptrs(&self) -> Vec<*const f32> {
-        self.clipbuf.iter().map(|c| c.as_ptr()).collect()
     }
 }
 

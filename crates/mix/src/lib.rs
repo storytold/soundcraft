@@ -75,7 +75,6 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
-pub use clips::{ClipEffects, ClipEffectsShadow};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
@@ -238,15 +237,14 @@ impl MixEngine {
         std::mem::take(&mut self.retired)
     }
 
-    /// Every instance this engine holds (strips, instruments, clip effects) plus the retired and
-    /// waiting ones, leaving the engine empty: hand them to another thread to drop before
-    /// replacing the engine.
+    /// Every instance this engine holds (strips, instruments, clip effects excluded) plus the
+    /// retired and waiting ones, leaving the engine empty: hand them to another thread to drop
+    /// before replacing the engine.
     pub fn drain_plugins(&mut self) -> Vec<Box<dyn Plugin>> {
         let mut out = std::mem::take(&mut self.retired);
         for st in self.strips.values_mut() {
             out.extend(st.plugins.iter_mut().filter_map(Option::take).map(|s| s.plugin));
             out.extend(st.instrument.take().map(|s| s.plugin));
-            clips::retire_all(st, &mut out);
         }
         out.extend(self.adopt.drain().map(|(_, p)| p.plugin));
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
@@ -350,8 +348,6 @@ impl MixEngine {
                     cx.retire(p);
                 }
                 cx.retire(st.instrument.take());
-                // Normally given up before, with the session that deleted the track.
-                clips::retire_all(&mut st, cx.retired);
             }
         }
         for t in &s.tracks {
@@ -422,33 +418,6 @@ impl MixEngine {
             self.order = processing_order(s);
             self.synced = key;
         }
-    }
-
-    /// Takes clip effects built off the audio thread ([`ClipEffectsShadow::prepare`]) for `s`, the
-    /// session in place: a clip's first block then makes none. What the engine gives up (its old
-    /// maps, the effects of clips that went, modules nobody needs) goes into `fx`, to be dropped
-    /// where it was built. Allocates and frees nothing, unless a track of `s` has no strip yet:
-    /// then the engine syncs to `s` first, as it would before its next block anyway.
-    pub fn adopt_clip_effects(&mut self, s: &Session, fx: &mut ClipEffects) {
-        if !clips::adopt(&mut self.strips, fx, false) {
-            self.ensure_synced(s);
-            clips::adopt(&mut self.strips, fx, true);
-        }
-    }
-
-    /// Gives up every clip effect this engine holds into `fx`, built for the engine that replaces
-    /// it at a new sample rate ([`ClipEffectsShadow::prepare`] made room for them), so they are
-    /// dropped where `fx` was built. Allocates nothing.
-    pub fn give_clip_effects(&mut self, fx: &mut ClipEffects) {
-        for st in self.strips.values_mut() {
-            clips::retire_all(st, &mut fx.spent);
-        }
-    }
-
-    /// The sample rate the engine's clip effects for `clip` of `track` were made for, if it holds
-    /// any.
-    pub fn clip_effects_rate(&self, track: TrackId, clip: u64) -> Option<f32> {
-        self.strips.get(&track).and_then(|st| st.clip_fx.get(&clip)).map(|fx| fx.sr)
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.

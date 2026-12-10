@@ -35,7 +35,7 @@ pub mod record;
 pub use devices::AudioConfig;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{ClipEffects, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -128,15 +128,9 @@ pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
     /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    /// A session, with the plugin instances and clip effects it newly needs, built off the audio
-    /// thread ([`soundcraft_mix::ClipEffectsShadow`]). They arrive together, so no block renders
-    /// the session without them.
-    Session(Arc<Session>, Vec<PreparedInstance>, ClipEffects),
+    Session(Arc<Session>, Vec<PreparedInstance>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
-    /// Where the audio thread returns clip effects once adopted, with what the engine gave up
-    /// in them, to be dropped on the UI thread.
-    SpentClipEffects(SyncSender<ClipEffects>),
     Input(Arc<record::InputRing>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
@@ -477,9 +471,13 @@ impl Player {
     /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
     /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>) {
-        let cmds = session_cmds(&mut self.side(), s);
-        for c in cmds {
-            let _ = self.tx.send(c);
+        let (instances, gone) = {
+            let mut side = self.side();
+            (side.prepare(&s), side.gone_tracks(&s))
+        };
+        let _ = self.tx.send(Cmd::Session(s, instances));
+        if !gone.is_empty() {
+            let _ = self.tx.send(Cmd::Forget(gone));
         }
     }
 
@@ -647,20 +645,6 @@ impl Player {
         let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
         take_meter_snapshot(&mut source, out)
     }
-}
-
-/// What [`Player::update_session`] sends for `s`: the session with the plugin instances it newly
-/// needs, the clip effects it newly needs (built here, off the audio thread), and the tracks that
-/// went.
-fn session_cmds(side: &mut Side, s: Arc<Session>) -> Vec<Cmd> {
-    let instances = side.prepare(&s);
-    let fx = side.clip_fx.prepare(&s, BLOCK);
-    let gone = side.gone_tracks(&s);
-    let mut cmds = vec![Cmd::Session(s, instances, fx)];
-    if !gone.is_empty() {
-        cmds.push(Cmd::Forget(gone));
-    }
-    cmds
 }
 
 #[cfg(test)]
