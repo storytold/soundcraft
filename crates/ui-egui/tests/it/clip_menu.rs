@@ -220,7 +220,7 @@ fn separate_in_the_clip_menu_splits_the_clip_at_the_insertion_point() {
 /// An item shows its shortcut only where pressing the shortcut does what clicking the item does: not on a clip outside
 /// the selection, which the item acts on alone while the shortcut acts on the selection, and not for Delete on clips
 /// selected one by one, which it removes by id while the shortcut clears their whole span, unless that span holds only
-/// the one selected clip and Clear would remove it too.
+/// the one selected clip and Clear would remove it too, outside Shuffle.
 #[test]
 fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
     let shows = |h: &Harness<'_, SoundApp>, item: &str| menu_item(h, item).0 != item;
@@ -258,4 +258,9 @@ fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
         h.state_mut().engine.execute("clip.edit_lock", &serde_json::json!({})).unwrap();
     });
     assert!(!shows(&h, "Delete"), "Delete removes a locked clip, which Clear keeps");
+    let h = menu_after(&|h: &mut Harness<'_, SoundApp>| {
+        click_kick_with(h, "grabber");
+        h.state_mut().engine.execute("edit.mode", &serde_json::json!({"mode": "shuffle"})).unwrap();
+    });
+    assert!(!shows(&h, "Delete"), "in Shuffle, Clear closes gaps that Delete leaves");
 }

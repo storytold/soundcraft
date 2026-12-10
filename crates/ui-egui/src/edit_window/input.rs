@@ -678,16 +678,19 @@ pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str
 
 /// Whether Delete on `clicked`, a clip of the edit selection, does what its shortcut, Clear, does. Clear clears the
 /// selected range on the selected tracks; so does Delete for a range selection. Delete removes selected clips by id
-/// instead, which comes to the same only when `clicked` is the one selected clip, on a selected track, unlocked, and
-/// the range is its span with no other clip on a selected track inside it: Clear keeps locked clips, trims clips
-/// layered under the range and wipes unselected clips between selected ones.
+/// instead, which comes to the same only outside Shuffle, when `clicked` is the one selected clip, on a selected
+/// track, unlocked, and the range is its span with no other clip on a selected track inside it: Clear keeps locked
+/// clips, trims clips layered under the range and wipes unselected clips between selected ones. In Shuffle, Clear
+/// also closes the gap on every selected track, and keeps the automation under a clip that nothing follows, which
+/// Delete removes with the clip.
 fn delete_matches_clear(s: &Session, clicked: ClipId) -> bool {
     let ed = &s.edit;
     if ed.selected_clips.is_empty() {
         return true;
     }
     let r = ed.selection;
-    ed.selected_clips == [clicked]
+    ed.edit_mode != EditMode::Shuffle
+        && ed.selected_clips == [clicked]
         && s.find_clip(clicked).is_some_and(|(t, c)| ed.selected_tracks.contains(&t) && !ops::locked(c) && c.range() == r)
         && s.tracks.iter().filter(|t| ed.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).all(|c| c.id == clicked || !c.range().overlaps(&r))
 }
