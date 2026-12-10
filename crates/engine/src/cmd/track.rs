@@ -1044,6 +1044,11 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
     }
 }
 
+/// The error for a bus or output name `parse_route` reads as a built-in route.
+pub(crate) fn built_in_route_name_error(cmd: &str, name: &str) -> crate::EngineError {
+    bad(cmd, format!("`{name}` is reserved for a built-in route; choose another name"))
+}
+
 pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
     if v.is_empty() {
         return Route::None;

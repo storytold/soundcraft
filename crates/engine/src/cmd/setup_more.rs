@@ -334,7 +334,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some((word, route)) = taken.and_then(|n| super::track::built_in_route(n).map(|r| (n, r))) {
         let main_path = action == "rename_output" && e.session().outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name));
         if !(main_path && route == Route::Main) {
-            return Err(bad(id, format!("`{word}` is reserved for a built-in route; choose another name")));
+            return Err(super::track::built_in_route_name_error(id, word));
         }
     }
     let s = e.session_mut();
