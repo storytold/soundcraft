@@ -296,6 +296,8 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 const STRIP_FOOT_H: f32 = 64.0;
 /// The least height of a strip's fader.
 const MIN_FADER_H: f32 = 120.0;
+/// The height of the comments box at the foot of a strip, under the name plate.
+const COMMENTS_H: f32 = 44.0;
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -315,6 +317,16 @@ impl StripCtx<'_> {
     /// Whether the mixer shows the section named `view`.
     fn shows(&self, view: &str) -> bool {
         self.all || self.views.iter().any(|x| x == view)
+    }
+
+    /// How much the comments box adds to the strip's footer: the box and the gap above it, when the Mix shows it.
+    fn comments_h(&self) -> f32 {
+        if self.shows("comments") { COMMENTS_H + 4.0 } else { 0.0 }
+    }
+
+    /// The height of the strip's footer under the fader: volume readout, name plate and, when shown, comments.
+    fn foot_h(&self) -> f32 {
+        STRIP_FOOT_H + self.comments_h()
     }
 }
 
@@ -353,14 +365,15 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, y);
-    y = comments_section(app, ui, &cx, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    let needed = y - r.min.y + MIN_FADER_H + STRIP_FOOT_H;
+    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
+    // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
+    comments_section(app, ui, &cx);
     (column, needed)
 }
 
@@ -503,24 +516,35 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     y
 }
 
-/// The comments field.
-fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+/// The comments field, at the foot of the strip: under the name plate and over the track colour band.
+fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
+    let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     if cx.shows("comments") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 44.0));
+        // `name_and_readout` raises the footer by `comments_h`, so its name plate ends 8 pt above that raised
+        // bottom: the box starts 4 pt under the plate and ends 8 pt above the strip's foot, over the colour band.
+        let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, COMMENTS_H));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
+        // A multiline editor grows with its text: it scrolls inside the box instead of drawing over the colour band.
+        child.set_clip_rect(sec.intersect(ui.clip_rect()));
         let hint = if narrow { "" } else { crate::localization::text("comments") };
-        let field = crate::widgets::named_text_field(
-            child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
-            &crate::localized_format!("Comments for {}", track.name),
-        );
+        let field = egui::ScrollArea::vertical()
+            .id_salt(("mix-comments", id.0))
+            .max_height(sec.height())
+            // The scroll area's default least height (64 pt) is taller than the box, and would hide its last line.
+            .min_scrolled_height(sec.height())
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                crate::widgets::named_text_field(
+                    ui.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
+                    &crate::localized_format!("Comments for {}", track.name),
+                )
+            })
+            .inner;
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
-        y = sec.max.y + 4.0;
     }
-    y
 }
 
 /// Whether a track shows an input selector. A master fader has no input of its own:
@@ -750,7 +774,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.
-    let fh = (r.max.y - STRIP_FOOT_H - y).max(MIN_FADER_H);
+    let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
@@ -788,8 +812,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, x0, inner_w, r, w, selected, .. } = *cx;
     let t = Tokens::current();
-    // Volume readout and name.
-    let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
+    // Volume readout and name, raised over the comments box when it shows.
+    let bottom = r.max.y - cx.comments_h();
+    let vr = Rect::from_min_size(pos2(x0 + 4.0, bottom - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
         ui,
@@ -817,7 +842,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
-    let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
+    let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
     ui.painter().rect(
         nr,
         CornerRadius::same(2),

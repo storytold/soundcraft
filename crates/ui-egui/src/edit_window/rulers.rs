@@ -598,10 +598,15 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let hit = marker_hit(&stops, |at| x_of(s, tl, at), p, top, bottom);
         if resp.double_clicked() {
             match hit {
-                Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
-                None => {
-                    let _ = app.run("markers.add", json!({"at": sample_at(s, tl, p.x).max(0), "ruler": lane}));
+                Some(m) => {
+                    let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                 }
+                None => app.dialogs.open_new_marker(
+                    &app.engine,
+                    MarkerKind::Marker,
+                    Some(sample_at(s, tl, p.x).max(0)),
+                    lane,
+                ),
             }
         } else if resp.clicked()
             && let Some(m) = hit
