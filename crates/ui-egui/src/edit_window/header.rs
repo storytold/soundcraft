@@ -189,10 +189,9 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         let target_row = rows.iter().position(|(_, r)| p.y < (r[1] + r[3]) * 0.5).unwrap_or(rows.len());
         // Convert the visible-row index to a session index.
         let s = app.engine.session();
-        let to = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
-        let from = s.track_index(id).unwrap_or(0);
-        let to = if to > from { to - 1 } else { to };
-        if to != from {
+        let before = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
+        // The engine moves a folder with its members and sets membership from the drop position.
+        if let Some(to) = soundcraft_engine::folders::drop_index(s, id, before) {
             let _ = app.run("track.move", json!({"track": id.0, "to": to}));
         }
     }

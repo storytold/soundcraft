@@ -22,10 +22,11 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
 /// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in. `rows` are
 /// the listed tracks in order; a closed folder's members are not among them, so the gap is counted
 /// in rows and dropping before a row lands before that track in the session (after the members of
-/// a closed folder above it).
+/// a closed folder above it). A folder moves with its members, and the dragged track joins the
+/// folder of the row it lands before (`track.move`).
 fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dropped: bool) {
     let s = app.engine.session();
-    let (Some(from), Some(from_row), Some(p)) =
+    let (Some(_), Some(from_row), Some(p)) =
         (s.track_index(soundcraft_model::TrackId(id)), rows.iter().position(|r| *r == id), ui.ctx().pointer_latest_pos())
     else {
         return;
@@ -40,12 +41,11 @@ fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dro
         return;
     }
     if dropped {
-        let to = match rows.get(gap as usize) {
-            Some(next) => s.track_index(soundcraft_model::TrackId(*next)).unwrap_or(from),
-            None => s.tracks.len(),
+        let before = match rows.get(gap as usize) {
+            Some(next) => s.track_index(soundcraft_model::TrackId(*next)),
+            None => Some(s.tracks.len()),
         };
-        let to = if to > from { to - 1 } else { to };
-        if to != from {
+        if let Some(to) = before.and_then(|before| soundcraft_engine::folders::drop_index(s, soundcraft_model::TrackId(id), before)) {
             let _ = app.run("track.move", json!({"track": id, "to": to}));
         }
     } else {

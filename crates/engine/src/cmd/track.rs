@@ -88,7 +88,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |t| t.hidden
         )),
         cmd!("track.pin", "Pin Track", [], None, "{tracks?}", has_selection, |e, p| flag(e, p, "track.pin", |t, v| t.pinned = v, |t| t.pinned)),
-        cmd!("track.move", "Move Track", [], None, "{track, to: index}", has_tracks, move_track),
+        cmd!(
+            "track.move",
+            "Move Track",
+            [],
+            None,
+            "{track, to: index in the list without the moved block, folder?: folder track or null for the top level} — moves the track with its folder members; it joins the folder of the track it lands before unless `folder` says",
+            has_tracks,
+            move_track
+        ),
         cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
             e,
             p,
@@ -607,16 +615,7 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Whether `track` sits inside `folder`, directly or through nested folders.
 fn in_folder(s: &Session, track: TrackId, folder: TrackId) -> bool {
-    let mut current = s.track(track).and_then(|track| track.folder);
-    // The depth cap guards against a cyclic folder chain in a hostile session file.
-    for _ in 0..64 {
-        match current {
-            Some(parent) if parent == folder => return true,
-            Some(parent) => current = s.track(parent).and_then(|track| track.folder),
-            None => return false,
-        }
-    }
-    false
+    crate::folders::is_inside(s, track, folder)
 }
 
 /// Keep a folder's members together immediately below it, preserving their relative order.
@@ -939,15 +938,79 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"view": v}))
 }
 
+/// Move a track with its whole folder block (itself and every descendant). `to` counts in the track
+/// list with that block taken out, so it can never land inside the block. The block takes the
+/// folder of the track it lands before (the top level at the end): dropping before a folder's
+/// member makes it a member, before a top-level track takes it out. `folder` (a folder track, or
+/// `null` for the top level) chooses the folder instead; `to` then moves to the nearest place in
+/// that folder that splits no other folder. Outputs follow the new folder the way
+/// `track.move_to_folder` and `track.remove_from_folder` route them.
 fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.move", p, "track")?.ok_or_else(|| bad("track.move", "`track` required"))?;
     let to = i64_or(p, "to", 0).max(0) as usize;
-    let s = e.session_mut();
-    if let Some(i) = s.track_index(t) {
-        let tr = s.tracks.remove(i);
-        s.tracks.insert(to.min(s.tracks.len()), tr);
+    let chosen = match p.get("folder") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => Some(Some(track_param(e, "track.move", p, "folder")?.ok_or_else(|| bad("track.move", "`folder` required"))?)),
+    };
+    let s = e.session();
+    // Plan on track ids, on the order the folder rule gives, so a session that breaks it is mended too.
+    let order = crate::folders::folder_order(s);
+    let block: Vec<TrackId> = {
+        let start = order.iter().position(|id| *id == t).unwrap_or(0);
+        order.iter().skip(start).take_while(|id| **id == t || in_folder(s, **id, t)).copied().collect()
+    };
+    let rest: Vec<TrackId> = order.iter().filter(|id| !block.contains(id)).copied().collect();
+    let parent = |id: TrackId| crate::folders::parent_of(s, id);
+    let (at, folder) = match chosen {
+        None => {
+            let at = to.min(rest.len());
+            (at, rest.get(at).and_then(|next| parent(*next)))
+        }
+        Some(folder) => {
+            if let Some(f) = folder
+                && (!s.track(f).is_some_and(Track::is_folder) || block.contains(&f))
+            {
+                return Err(bad("track.move", "`folder` must be a folder track outside the moved track's own block"));
+            }
+            // The places that keep every block whole: before each of the folder's own tracks, or after its last.
+            let (first, last) = match folder {
+                Some(f) => {
+                    let start = rest.iter().position(|id| *id == f).map_or(0, |i| i + 1);
+                    (start, start + rest.iter().skip(start).take_while(|id| in_folder(s, **id, f)).count())
+                }
+                None => (0, rest.len()),
+            };
+            let at = (first..=last)
+                .filter(|q| *q == last || rest.get(*q).is_some_and(|next| parent(*next) == folder))
+                .min_by_key(|q| q.abs_diff(to))
+                .unwrap_or(last);
+            (at, folder)
+        }
+    };
+    let mut new_order = rest;
+    new_order.splice(at..at, block.iter().copied());
+    let old_folder = parent(t);
+    if s.tracks.iter().map(|track| track.id).eq(new_order.iter().copied()) && old_folder == folder {
+        return Ok(json!({"moved": false, "index": at, "folder": folder.map(|f| f.0)}));
     }
-    Ok(json!({}))
+    let old_bus = old_folder.and_then(|f| folder_bus(s, f));
+    let new_bus = folder.and_then(|f| folder_bus(s, f));
+    let s = e.session_mut();
+    crate::folders::apply_order(s, &new_order);
+    if old_folder != folder
+        && let Some(moved) = s.track_mut(t)
+    {
+        moved.folder = folder;
+        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
+            moved.mixer.output = new_bus.unwrap_or(Route::Main);
+        } else if let Some(bus) = new_bus
+            && moved.mixer.output == Route::Main
+        {
+            moved.mixer.output = bus;
+        }
+    }
+    Ok(json!({"moved": true, "index": at, "folder": folder.map(|f| f.0)}))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
