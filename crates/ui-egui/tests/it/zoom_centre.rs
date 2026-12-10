@@ -32,7 +32,8 @@ fn zoom_keys_centre_an_on_screen_insertion_point_on_the_timeline() {
         h.key_press_modifiers(Modifiers::COMMAND, key);
         h.run_steps(1);
         let z = h.state().engine.session().edit.zoom;
-        assert_eq!(z.samples_per_px < before, zoom_in, "{key:?} zooms");
+        let zoomed = if zoom_in { z.samples_per_px < before } else { z.samples_per_px > before };
+        assert!(zoomed, "{key:?} zooms {}", if zoom_in { "in" } else { "out" });
         let x = (at - z.scroll) as f64 / z.samples_per_px;
         let middle = f64::from(x1 - x0) / 2.0;
         assert!((x - middle).abs() < 2.0, "{key:?}: insertion point at {x}px, timeline middle at {middle}px");
@@ -80,7 +81,8 @@ fn zoom_tool_click_holds_the_clicked_spot_not_the_insertion_point() {
         }
         frame(&ctx, &mut app, Modifiers::NONE, vec![]);
         let z = app.engine.session().edit.zoom;
-        assert_eq!(z.samples_per_px < spp, zoom_in, "{modifiers:?} zooms");
+        let zoomed = if zoom_in { z.samples_per_px < spp } else { z.samples_per_px > spp };
+        assert!(zoomed, "{modifiers:?} zooms {}", if zoom_in { "in" } else { "out" });
         let drift = (sample_at(&app, at.x) - before).abs() / z.samples_per_px;
         assert!(drift < 1.0, "{modifiers:?}: the clicked spot moved {drift}px");
     }
