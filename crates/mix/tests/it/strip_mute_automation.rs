@@ -60,7 +60,7 @@ fn existing_held_mute_curve_and_threshold_are_preserved() {
     gated(&rendered(&s, 512), &reference, 200, LEN);
 }
 #[test]
-fn pre_and_post_fader_send_audio_share_the_track_mute_gate() {
+fn mute_automation_gates_post_fader_sends_and_leaves_pre_fader_sends_sounding() {
     for pre in [false, true] {
         let (mut s, t) = fixture();
         let bus = s.add_bus("Send", ChannelFormat::Stereo);
@@ -77,7 +77,11 @@ fn pre_and_post_fader_send_audio_share_the_track_mute_gate() {
         let reference = rendered(&s, 512);
         mute(&mut s, t, 101, 200);
         for block in [63, 512] {
-            gated(&rendered(&s, block), &reference, 101, 200);
+            if pre {
+                assert_eq!(rendered(&s, block), reference, "block {block}");
+            } else {
+                gated(&rendered(&s, block), &reference, 101, 200);
+            }
         }
     }
 }
