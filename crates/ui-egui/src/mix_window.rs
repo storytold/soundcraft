@@ -890,7 +890,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.
-    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &track.name));
+    nresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &track.name));
     // Built only while assistive technology is listening, from the folders `content` already found.
     let session = app.engine.session();
     let _ = ui.ctx().accesskit_node_builder(nresp.id, |node| {
