@@ -58,6 +58,9 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     let mut out: Vec<Vst3Descriptor> = Vec::new();
     for path in paths::find_bundles(dirs) {
+        // Before the plugin's own code runs (its first load, or its factory again on a rescan):
+        // if that brings the process down, this is the last line of the log and names the culprit.
+        log::info!("scanning VST3 plugin '{}'", path.display());
         match load_bundle(&path) {
             Ok(ds) => {
                 for d in ds {

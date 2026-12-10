@@ -54,6 +54,9 @@ pub fn load_bundle(path: &Path) -> Result<Vec<ClapDescriptor>, ClapError> {
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
     let mut out: Vec<ClapDescriptor> = Vec::new();
     for path in paths::find_bundles(dirs) {
+        // Before the plugin's own code runs (its first load, or its factory again on a rescan):
+        // if that brings the process down, this is the last line of the log and names the culprit.
+        log::info!("scanning CLAP plugin '{}'", path.display());
         match load_bundle(&path) {
             Ok(ds) => {
                 for d in ds {
