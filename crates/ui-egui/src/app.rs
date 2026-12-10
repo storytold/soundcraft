@@ -243,7 +243,9 @@ impl SoundApp {
             if !self.wants_keyboard
                 && self.touched.is_empty()
                 && self.touched_sends.is_empty()
-                && !crate::mix_window::gesture_holds_merge(&self.engine)
+                // A gesture in the separate Mix window has a pointer of its own; once that window
+                // is gone, nothing else will end its merge.
+                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
             {
                 self.engine.end_merge();
             }
@@ -302,9 +304,13 @@ impl SoundApp {
         let roots = self.agent_input_roots.clone();
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
-            // After every insert slot is drawn: the mouse bypass gesture's path and release.
-            let _language = crate::localization::enter(self.ui.language);
-            crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
+            // After every insert slot is drawn: the mouse bypass gesture's path and release. A
+            // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
+            // input hook to cancel it, so its release is not taken for a click.
+            if !self.cancel_synthetic_pointer {
+                let _language = crate::localization::enter(self.ui.language);
+                crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
+            }
         });
         self.release_agent_input();
     }
