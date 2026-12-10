@@ -1,12 +1,20 @@
-use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
+use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format.
+/// Bypass and removal and the plugins by category and format. On an instrument track it also
+/// offers the instruments, in a group of their own: picking one loads it as the track's
+/// instrument, as the Instrument section does.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
+    let hosts_instrument = app.engine.session().track(id).is_some_and(|t| t.kind == TrackKind::Instrument);
     let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
     if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &search, false) {
-            pick_insert(app, ui, id, slot, &plugin);
+        let kinds: &[bool] = if hosts_instrument { &[false, true] } else { &[false] };
+        if let Some(plugin) = plugin_search(ui, &search, kinds) {
+            if plugin_info(&plugin).is_some_and(|p| p.is_instrument) {
+                pick_instrument(app, ui, id, &plugin);
+            } else {
+                pick_insert(app, ui, id, slot, &plugin);
+            }
         }
         return;
     }
@@ -37,6 +45,14 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     if let Some(plugin) = hosted_menus(ui, false) {
         pick_insert(app, ui, id, slot, &plugin);
     }
+    if hosts_instrument {
+        ui.separator();
+        let mut picked = None;
+        ui.menu_button(crate::localization::text("Instruments"), |ui| picked = instrument_list(ui));
+        if let Some(plugin) = picked {
+            pick_instrument(app, ui, id, &plugin);
+        }
+    }
 }
 
 /// The instrument picker of an instrument track: a search field that takes typing at once, then
@@ -46,7 +62,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let search = MenuSearch::show(ui, egui::Id::unique(("instrument-search", id.0)), crate::localization::text("Search instruments…"));
     if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &search, true) {
+        if let Some(plugin) = plugin_search(ui, &search, &[true]) {
             run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
         }
         return;
@@ -79,6 +95,13 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         ui.separator();
     }
+    if let Some(plugin) = instrument_list(ui) {
+        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    }
+}
+
+/// The built-in, CLAP, VST3 and Audio Units instruments, as submenus; returns the id picked.
+fn instrument_list(ui: &mut Ui) -> Option<String> {
     let mut picked = None;
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
         for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument) {
@@ -90,9 +113,18 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     if let Some(p) = hosted_menus(ui, true) {
         picked = Some(p);
     }
-    if let Some(plugin) = picked {
-        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    picked
+}
+
+/// Loads the instrument picked in an insert's menu as the track's instrument (the command the
+/// Instrument section runs) and shows the Instrument section, where it now lives.
+fn pick_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
+    match app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
+        Ok(_) if !app.ui.mix_views.iter().any(|v| v == "instruments") => app.ui.mix_views.push("instruments".into()),
+        Ok(_) => {}
+        Err(e) => app.ui.status = e,
     }
+    ui.close();
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
@@ -115,30 +147,37 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
 /// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
-/// button to scan each of the others. Returns the id picked.
-fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<String> {
+/// button to scan each of the others. `kinds` holds which to list (`is_instrument` values); when
+/// it mixes effects and instruments, the instruments come last in each group and say so. Returns
+/// the id picked.
+fn plugin_search(ui: &mut Ui, search: &MenuSearch, kinds: &[bool]) -> Option<String> {
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
-    built_in.sort_by_cached_key(|p| p.name.to_lowercase());
+        soundcraft_dsp::plugins().iter().copied().filter(|p| kinds.contains(&p.is_instrument) && search.matches(p.name)).collect();
+    built_in.sort_by_cached_key(|p| (p.is_instrument, p.name.to_lowercase()));
     let (clap, vst3) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached());
-    let mut hosted: Vec<(MenuPlugin, &str)> = Vec::new();
-    for d in clap.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP"));
+    let mut hosted: Vec<(MenuPlugin, &str, bool)> = Vec::new();
+    for d in clap.iter().flatten().filter(|d| kinds.contains(&d.is_instrument)) {
+        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP", d.is_instrument));
     }
-    for d in vst3.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3"));
+    for d in vst3.iter().flatten().filter(|d| kinds.contains(&d.is_instrument)) {
+        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3", d.is_instrument));
     }
-    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU"));
+    for d in soundcraft_au_host::scan().into_iter().filter(|d| kinds.contains(&d.is_instrument)) {
+        hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU", d.is_instrument));
     }
-    hosted.retain(|(p, _)| search.matches(&p.name) || search.matches(&p.vendor));
-    hosted.sort_by_cached_key(|(p, format)| (p.name.to_lowercase(), *format));
+    hosted.retain(|(p, ..)| search.matches(&p.name) || search.matches(&p.vendor));
+    hosted.sort_by_cached_key(|(p, format, inst)| (*inst, p.name.to_lowercase(), *format));
+    // Marked only where the list mixes both kinds.
+    let mark = |name: &str, inst: bool| {
+        if inst && kinds.len() > 1 { format!("{name} — {}", crate::localization::text("Instrument")) } else { name.to_string() }
+    };
     let n = built_in.len() + hosted.len();
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match built_in.get(i) {
-        Some(p) => menu_row(ui, highlighted, p.name),
+        Some(p) => menu_row(ui, highlighted, &mark(p.name, p.is_instrument)),
         None => {
-            let (p, format) = &hosted[i - built_in.len()];
-            let label = if p.vendor.is_empty() { format!("{} ({format})", p.name) } else { format!("{} — {} ({format})", p.name, p.vendor) };
+            let (p, format, inst) = &hosted[i - built_in.len()];
+            let name = mark(&p.name, *inst);
+            let label = if p.vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {} ({format})", p.vendor) };
             menu_row(ui, highlighted, &label)
         }
     });
