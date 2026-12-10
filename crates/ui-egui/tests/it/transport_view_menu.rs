@@ -1,4 +1,4 @@
-//! The two Transport menus and View > Transport share the same saved view flags.
+//! Both Transport window menus and View > Transport show the sections the window actually renders.
 
 use egui::accesskit::{Role, Toggled};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
@@ -9,12 +9,7 @@ use egui_kittest::{
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
-const VIEWS: [(&str, &str); 4] = [
-    ("Counters", "view.transport.counters"),
-    ("MIDI Controls", "view.transport.midi_controls"),
-    ("Output Meters", "view.transport.output_meters"),
-    ("Expanded", "view.transport.expanded"),
-];
+const VIEWS: [&str; 4] = ["Counters", "MIDI Controls", "Output Meters", "Expanded"];
 
 fn click(h: &mut Harness<'_, SoundApp>, pos: Pos2, button: PointerButton) {
     h.hover_at(pos);
@@ -38,27 +33,35 @@ fn background_menu(h: &mut Harness<'_, SoundApp>) {
     click(h, pos2(show.left() - 25.0, show.center().y), PointerButton::Secondary);
 }
 
-fn assert_view_flags(h: &Harness<'_, SoundApp>, expected: [bool; 4]) {
-    let flags = &h.state().engine.session().edit.flags;
-    for ((label, flag), on) in VIEWS.into_iter().zip(expected) {
-        assert_eq!(flags.contains(flag), on, "{label} flag");
-    }
-}
-
-fn assert_local_menu(h: &Harness<'_, SoundApp>, expected: [bool; 4]) {
-    assert_view_flags(h, expected);
-    for ((label, _), on) in VIEWS.into_iter().zip(expected) {
+fn assert_local_menu(h: &Harness<'_, SoundApp>, expected: [bool; 4], forced: &[&str]) {
+    for (label, on) in VIEWS.into_iter().zip(expected) {
         let item = h.get_by_role_and_label(Role::CheckBox, label).accesskit_node();
         assert_eq!(item.toggled(), Some(if on { Toggled::True } else { Toggled::False }), "{label} menu state");
-        assert!(!item.is_disabled(), "{label} is available");
+        assert_eq!(item.is_disabled(), forced.contains(&label), "{label} availability");
     }
     assert!(h.query_by_label("Synchronization").is_none());
     assert!(h.query_by_label("Tempo Sync").is_none());
 }
 
+fn assert_sections(h: &Harness<'_, SoundApp>, counters: bool, midi: bool) {
+    let session = h.state().engine.session();
+    let position = session.format_position(h.state().position(), session.edit.main_counter);
+    let show = h.get_by_role_and_label(Role::Button, "Show").rect();
+    // The main counter is the large label below the Transport controls, distinct from the
+    // toolbar counter and the smaller Start/End values in the Expanded grid.
+    let counter = h.query_all_by_label(&position).any(|node| {
+        let rect = node.rect();
+        rect.top() > show.bottom() && rect.top() < show.bottom() + 90.0 && rect.height() > 16.0
+    });
+    assert_eq!(counter, counters, "Transport counter visibility");
+    assert_eq!(h.query_by_label("Pre/Post").is_some(), midi, "Transport MIDI controls visibility");
+}
+
 #[test]
 fn transport_view_menus_and_global_view_share_checked_actions() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.session_mut().edit.flags.clear();
+    let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.transport", json!({})).unwrap();
     let mut h = Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
@@ -72,34 +75,50 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
             app,
         );
     h.run_steps(5);
-    assert_view_flags(&h, [false; 4]);
-    assert!(h.query_by_label("Pre/Post").is_none());
+    assert!(h.state().engine.session().edit.flags.is_empty(), "exercise the legacy layout");
+    assert_sections(&h, true, false);
 
     show_menu(&mut h);
-    assert_local_menu(&h, [false; 4]);
-    choose(&mut h, "Counters", Role::CheckBox);
-    background_menu(&mut h);
-    assert_local_menu(&h, [true, false, false, false]);
+    assert_local_menu(&h, [true, false, false, false], &[]);
     choose(&mut h, "MIDI Controls", Role::CheckBox);
-    show_menu(&mut h);
-    assert_local_menu(&h, [true, true, false, false]);
-    choose(&mut h, "Output Meters", Role::CheckBox);
+    assert_sections(&h, true, true);
+
     background_menu(&mut h);
-    assert_local_menu(&h, [true, true, true, false]);
+    assert_local_menu(&h, [true, true, false, false], &[]);
+    choose(&mut h, "Counters", Role::CheckBox);
+    assert_sections(&h, false, true);
+
+    show_menu(&mut h);
+    assert_local_menu(&h, [false, true, false, false], &[]);
+    choose(&mut h, "MIDI Controls", Role::CheckBox);
+    assert_sections(&h, false, false);
+
+    show_menu(&mut h);
+    assert_local_menu(&h, [false, false, false, false], &[]);
     choose(&mut h, "Expanded", Role::CheckBox);
-    assert_view_flags(&h, [true; 4]);
+    assert_sections(&h, true, true);
+
+    background_menu(&mut h);
+    assert_local_menu(&h, [true, true, false, true], &["Counters", "MIDI Controls"]);
+    choose(&mut h, "Output Meters", Role::CheckBox);
+    assert_sections(&h, true, true);
 
     choose(&mut h, "View", Role::Button);
     choose(&mut h, "Transport", Role::Button);
-    for (label, _) in VIEWS {
-        assert!(h.query_by_role_and_label(Role::Button, &format!("✔ {label}")).is_some(), "{label} checked in View");
+    for label in VIEWS {
+        let item = h.get_by_role_and_label(Role::Button, &format!("✔ {label}")).accesskit_node();
+        assert_eq!(item.is_disabled(), matches!(label, "Counters" | "MIDI Controls"));
     }
-    choose(&mut h, "✔ Counters", Role::Button);
-    assert_view_flags(&h, [false, true, true, true]);
-    h.key_press(Key::Escape);
-    h.run_steps(3);
+    choose(&mut h, "✔ Expanded", Role::Button);
+    assert_sections(&h, false, false);
+
     show_menu(&mut h);
-    assert_local_menu(&h, [false, true, true, true]);
+    assert_local_menu(&h, [false, false, true, false], &[]);
+    choose(&mut h, "MIDI Controls", Role::CheckBox);
+    assert_sections(&h, false, true);
+
+    show_menu(&mut h);
+    assert_local_menu(&h, [false, true, true, false], &[]);
     h.key_press(Key::Escape);
     h.run_steps(3);
 
@@ -107,7 +126,7 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
     let at = h.get_by_label("Pre/Post").rect().center();
     click(&mut h, at, PointerButton::Primary);
     assert_ne!(h.state().engine.session().edit.pre_post_roll, pre_post);
-    assert_view_flags(&h, [false, true, true, true]);
+    assert_sections(&h, false, true);
     assert!(!h.state().is_playing());
     assert!(!h.state().engine.transport.recording);
 }

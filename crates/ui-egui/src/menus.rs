@@ -6,7 +6,7 @@
 
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_engine::catalog;
+use soundcraft_engine::{catalog, cmd::TransportSection};
 
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
@@ -420,16 +420,16 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
     catalog::implemented_by(path, extra).or_else(|| MENU_WINDOWS.iter().find(|(p, _)| *p == path).map(|(_, w)| w.to_string()))
 }
 
-const TRANSPORT_VIEW_FLAGS: [(&str, &str); 4] = [
-    ("View > Transport > Counters", "view.transport.counters"),
-    ("View > Transport > MIDI Controls", "view.transport.midi_controls"),
-    ("View > Transport > Output Meters", "view.transport.output_meters"),
-    ("View > Transport > Expanded", "view.transport.expanded"),
+const TRANSPORT_VIEWS: [(&str, TransportSection); 4] = [
+    ("View > Transport > Counters", TransportSection::Counters),
+    ("View > Transport > MIDI Controls", TransportSection::MidiControls),
+    ("View > Transport > Output Meters", TransportSection::OutputMeters),
+    ("View > Transport > Expanded", TransportSection::Expanded),
 ];
 
 /// Only the View actions that have a corresponding section in the Transport window.
 pub(crate) fn transport_view_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    for (path, _) in TRANSPORT_VIEW_FLAGS {
+    for (path, _) in TRANSPORT_VIEWS {
         let label = path.rsplit(" > ").next().unwrap_or(path);
         let command = command_for_path(path, &[]);
         let (enabled, mut checked) = item_state(app, path, command.as_deref());
@@ -461,10 +461,10 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
             None => false,
         }
     };
-    let checked = TRANSPORT_VIEW_FLAGS
+    let checked = TRANSPORT_VIEWS
         .iter()
         .find(|(item, _)| *item == path)
-        .map_or_else(|| checked_state(app, path, id), |(_, flag)| app.engine.session().edit.flags.contains(*flag));
+        .map_or_else(|| checked_state(app, path, id), |(_, section)| section.visible(&app.engine.session().edit));
     (enabled, checked)
 }
 
