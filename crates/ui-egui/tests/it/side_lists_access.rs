@@ -19,14 +19,20 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     let snare = Clip::audio(session.new_clip_id(), "Silver Snare", SourceId(1), 0, 100, 100);
     session.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([kick, snare]);
     let app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(420.0, 300.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let _language = localization::enter(localization::Language::French);
-            let _ = ui.button("Before clips");
-            panels::clip_list(app, ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            soundcraft_ui_egui::framework::install_headless(ctx);
+            soundcraft_ui_egui::fonts::install(ctx, false);
+        })
+        .with_size(vec2(420.0, 300.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let _language = localization::enter(localization::Language::French);
+                let _ = ui.button("Before clips");
+                panels::clip_list(app, ui);
+            },
+            app,
+        );
     h.run_steps(3);
     let paints = |h: &Harness<'_, SoundApp>, label: &str| {
         h.output().shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == label))
