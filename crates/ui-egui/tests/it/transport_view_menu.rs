@@ -106,7 +106,8 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
     choose(&mut h, "View", Role::Button);
     choose(&mut h, "Transport", Role::Button);
     for label in VIEWS {
-        let item = h.get_by_role_and_label(Role::Button, &format!("✔ {label}")).accesskit_node();
+        let checked_label = format!("✔ {label}");
+        let item = h.get_by_role_and_label(Role::Button, &checked_label).accesskit_node();
         assert_eq!(item.is_disabled(), matches!(label, "Counters" | "MIDI Controls"));
     }
     choose(&mut h, "✔ Expanded", Role::Button);
