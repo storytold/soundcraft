@@ -62,29 +62,39 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
     None
 }
 
-/// Check once for a weak fundamental beneath a strong overtone.
+/// Check for a weak fundamental beneath a strong low-order harmonic.
 fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
-    // Above the previous 1600 Hz search ceiling, YIN can lock to a strong second harmonic
-    // earlier than it finds the fundamental. Leave estimates in the old range unchanged.
+    // Above the old 1600 Hz ceiling, YIN can accept a strong harmonic before finding
+    // the fundamental. Leave estimates in the old range unchanged.
     if hz <= 1600.0 {
         return hz;
     }
     let n = frame.len() as f32;
     let mean = frame.iter().sum::<f32>() / n;
-    let (mut re, mut im, mut energy) = (0.0, 0.0, 0.0);
-    for (i, &sample) in frame.iter().enumerate() {
-        let x = sample - mean;
-        let phase = std::f32::consts::TAU * i as f32;
-        let window = 0.5 - 0.5 * (phase / (n - 1.0)).cos();
-        let (s, c) = (phase * (0.5 * hz / sr)).sin_cos();
-        re += window * x * c;
-        im += window * x * s;
-        energy += x * x;
+    let energy = frame.iter().map(|&sample| (sample - mean).powi(2)).sum::<f32>();
+    let minimum_amplitude = 0.1 * (energy / n).sqrt();
+
+    // Test a bounded set of low-order harmonics. A mere period multiple is not
+    // enough: there must be a measurable spectral component at the lower frequency.
+    // Start low so a measurable middle harmonic cannot hide the fundamental.
+    for harmonic in [5.0, 4.0, 3.0, 2.0] {
+        let candidate = hz / harmonic;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &sample) in frame.iter().enumerate() {
+            let phase = std::f32::consts::TAU * i as f32;
+            let window = 0.5 - 0.5 * (phase / (n - 1.0)).cos();
+            let (s, c) = (phase * (candidate / sr)).sin_cos();
+            re += window * (sample - mean) * c;
+            im += window * (sample - mean) * s;
+        }
+        // Hann coherent gain is 1/2: the single-sided amplitude is ~4 |X| / n.
+        if 4.0 * re.hypot(im) / n > minimum_amplitude {
+            // Refine at the longer period: a small lag error at the harmonic
+            // can move the divided estimate into the neighboring MIDI note.
+            return yin(frame, sr, candidate * 0.9, candidate * 1.1, 0.15).unwrap_or(candidate);
+        }
     }
-    // Hann coherent gain is 1/2, so the single-sided amplitude is ~4 |X| / n.
-    // Compare with whole-frame AC RMS, not a possibly absent spectral line.
-    let amplitude = 4.0 * re.hypot(im) / n;
-    if amplitude > 0.1 * (energy / n).sqrt() { 0.5 * hz } else { hz }
+    hz
 }
 
 /// Convert mono audio to notes: frames of `hop` samples, pitch per frame, then runs of the same
@@ -210,6 +220,23 @@ mod tests {
                 let n = audio_to_notes(&harmonic_tone(f, ratio), sr);
                 let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
                 assert_eq!(pitches, vec![p], "{sr} Hz, {f} Hz x{ratio}: {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strong_higher_harmonics_preserve_the_fundamental_note() {
+        for sr in [44_100.0, 48_000.0] {
+            // Synthesized monophonic tones with a weak fundamental and a dominant harmonic.
+            for (fundamental, harmonic, second_amplitude, pitch) in [(1200.0, 3.0, 0.0, 86), (1000.0, 4.0, 0.1, 83), (800.0, 5.0, 0.0, 79)] {
+                let audio: Vec<_> = (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = i as f32 * fundamental * std::f32::consts::TAU / sr;
+                        0.1 * phase.sin() + second_amplitude * (2.0 * phase).sin() + 0.4 * (harmonic * phase).sin()
+                    })
+                    .collect();
+                let notes = audio_to_notes(&audio, sr);
+                assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [pitch], "{sr} Hz, {fundamental} Hz x{harmonic}: {notes:?}");
             }
         }
     }
