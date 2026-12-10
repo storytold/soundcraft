@@ -9,6 +9,8 @@ use serde_json::json;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
+/// The least content width of Preferences in a window of its own.
+const PREFERENCES_TABS_WIDTH: f32 = 760.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
@@ -829,6 +831,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
         // ownership before drawing so Enter in Search cannot also apply and close the window.
         let typing = crate::framework::widget_has_keyboard(&keys);
+        // Wide enough for every tab in English; a window that takes its content's size would otherwise be narrower.
+        ui.set_min_width(PREFERENCES_TABS_WIDTH);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
@@ -1014,21 +1018,25 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 /// page follows them when `agents` is set.
 fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
     let t = Tokens::current();
-    egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                let hit = page_matches(candidate, search);
-                let text = if !search.is_empty() && hit {
-                    RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
-                } else {
-                    RichText::new(crate::localization::text(candidate.label()))
-                };
-                if ui.selectable_label(*page == candidate, text).clicked() {
-                    *page = candidate;
+    // Tabs wider than the window scroll; the faded edges show it, a scroll bar would cover the page below.
+    egui::ScrollArea::horizontal().id_salt("preferences_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
+                    let hit = page_matches(candidate, search);
+                    let text = if !search.is_empty() && hit {
+                        RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
+                    } else {
+                        RichText::new(crate::localization::text(candidate.label()))
+                    };
+                    if ui.selectable_label(*page == candidate, text).clicked() {
+                        *page = candidate;
+                    }
                 }
-            }
-        });
-    });
+            });
+        },
+    );
 }
 
 /// Draws one page using its standard two-column section layout.
