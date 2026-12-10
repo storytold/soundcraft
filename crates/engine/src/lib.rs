@@ -585,7 +585,7 @@ impl Engine {
         let key = self.merge_hold.clone().unwrap_or_else(|| key.to_string());
         let continuing = self.merge_key.as_ref() == Some(&key);
         // Continue only into the gesture's own step. A gesture that started with a no-op owns
-        // none yet, and the newest step then belongs to an unrelated edit.
+        // none yet, and after Undo or Redo the newest step belongs to an unrelated edit.
         let owns_step = continuing && !self.undo.is_empty() && self.merge_step == Some(self.undo_pushes);
         let before_len = self.undo.len();
         let pushes = self.undo_pushes;
