@@ -94,6 +94,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let auto_view = AutoParam::parse(&track.view);
     let sorted = track.clips().is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(track.clips());
+    // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
+    // selected colours.
+    if let Some((x0, x1)) = selection_span(&s, track, tl, lane) {
+        painter.rect_filled(Rect::from_x_y_ranges(x0.max(lane.min.x)..=x1.min(lane.max.x), lane.y_range()), 0.0, t.selection_veil);
+    }
     for clip in track.clips() {
         if !clip.range().overlaps(&view) {
             continue;
@@ -112,14 +117,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let p = auto_view.clone().unwrap_or(AutoParam::Volume);
         draw_automation(&painter, &s, track, &p, tl, lane);
     }
-    // Selection highlight on this track.
-    let sel = s.edit.selection;
-    if selected && !sel.is_empty() {
-        let x0 = x_of(&s, tl, sel.start).max(lane.min.x);
-        let x1 = x_of(&s, tl, sel.end).min(lane.max.x);
-        if x1 > x0 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
-        }
+    // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
+    if let Some(span) = selection_span(&s, track, tl, lane) {
+        draw_selection_edge(&painter, &t, lane, span);
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
     if let Some((_, ranges)) = strip.iter().find(|(t, _)| *t == id) {
@@ -128,6 +128,40 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     lane_interaction(app, ui, track, lane, tl);
     if track.view == "playlists" {
         playlist_lanes(app, ui, track, row, main_h, tl);
+    }
+}
+
+/// Where the time selection lies on `track`'s lane, as unclipped x positions: `None` unless the
+/// track is selected and the selection is not empty and shows on the lane.
+pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
+    let sel = s.edit.selection;
+    if sel.is_empty() || !s.edit.selected_tracks.contains(&track.id) {
+        return None;
+    }
+    let (x0, x1) = (x_of(s, tl, sel.start), x_of(s, tl, sel.end));
+    (x1.min(lane.max.x) > x0.max(lane.min.x)).then_some((x0, x1))
+}
+
+/// A 1 px edge around the selection on one lane, and a 1 px line of the opposite tone just inside
+/// it, so it reads against the lane and against the brightest clip body alike. A side scrolled out
+/// of view is left open.
+fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
+    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    for (inset, color) in [(0.5, t.selection_edge), (1.5, t.selection_edge_inner)] {
+        let stroke = Stroke::new(1.0, color);
+        let (top, bottom) = (lane.min.y + inset, lane.max.y - inset);
+        let (left, right) = (x0 + inset, x1 - inset);
+        let (ha, hb) = (if x0 >= lane.min.x { left } else { a }, if x1 <= lane.max.x { right } else { b });
+        if hb > ha {
+            painter.hline(ha..=hb, top, stroke);
+            painter.hline(ha..=hb, bottom, stroke);
+        }
+        if x0 >= lane.min.x && right > left {
+            painter.vline(left, top..=bottom, stroke);
+        }
+        if x1 <= lane.max.x && right > left {
+            painter.vline(right, top..=bottom, stroke);
+        }
     }
 }
 

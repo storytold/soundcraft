@@ -394,7 +394,7 @@ fn painted_rows(h: &Harness<SoundApp>, y_of: impl Fn(&Shape) -> Option<f32>) -> 
 
 fn highlighted_rows(h: &Harness<SoundApp>) -> Vec<usize> {
     painted_rows(h, |shape| match shape {
-        Shape::Rect(r) if r.fill == Tokens::current().selection => Some(r.rect.center().y),
+        Shape::Rect(r) if r.fill == Tokens::current().selection_veil => Some(r.rect.center().y),
         _ => None,
     })
 }
@@ -2289,6 +2289,89 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     };
     let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// A selected clip shows its own colour with a dark waveform that reads on it, even for a track
+/// colour too dark for that waveform as it is.
+#[test]
+fn a_selected_clips_waveform_reads_on_its_body_for_every_colour() {
+    let dark = [[0, 0, 0], [20, 20, 60], [60, 10, 10], [40, 40, 44]];
+    for c in soundcraft_model::TRACK_COLORS.iter().chain(&dark) {
+        let (body, _, wave) = clip_colors(*c, true);
+        let ratio = contrast(body, wave);
+        assert!(ratio >= 4.5, "{c:?}: selected waveform {wave:?} on {body:?} is only {ratio:.2}:1");
+    }
+}
+
+/// The selection's edge reads against the lane and against every selected clip body: one of its
+/// two lines does wherever the other cannot.
+#[test]
+fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        for lane in [t.playlist_bg, t.playlist_alt] {
+            let ratio = contrast(t.selection_edge, lane);
+            assert!(ratio >= 3.0, "{name}: edge on lane {lane:?} is only {ratio:.2}:1");
+        }
+        for c in soundcraft_model::TRACK_COLORS {
+            let (body, _, _) = clip_colors(c, true);
+            let best = contrast(t.selection_edge, body).max(contrast(t.selection_edge_inner, body));
+            assert!(best >= 3.0, "{name}: neither edge line reads on {body:?} ({best:.2}:1)");
+        }
+    }
+}
+
+/// A selection that runs part-way into a clip: no veil or wash lies over the clip, the covered
+/// part is painted again in other colours inside the range only, and the edge marks the range.
+#[test]
+fn a_time_selection_paints_covered_clip_parts_and_an_edge_instead_of_a_wash() {
+    let mut h = smart_demo();
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 200.0);
+    let tid = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    let (start, end) = (clip.start.saturating_sub(1_000), clip.start + clip.length / 2);
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": start, "end": end})).unwrap();
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
+    let (sx0, sx1) = (x_of(s, tl, start), x_of(s, tl, end));
+    let t = Tokens::current();
+    let shapes = &h.output().shapes;
+    let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
+    // The clip's body: drawn once whole, then again clipped to the selected part.
+    let bodies: Vec<(usize, Color32, Rect)> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Rect(b) if b.fill.a() > 0 && near(b.rect, r) => Some((i, b.fill, c.clip_rect)),
+            _ => None,
+        })
+        .collect();
+    let (first, whole, _) = *bodies.first().expect("the clip's body is painted");
+    let part = bodies.iter().find(|(_, fill, _)| *fill != whole).expect("the covered part is painted in its selected colours");
+    assert!(part.2.min.x >= sx0.max(r.min.x) - 1.0 && part.2.max.x <= sx1 + 1.0, "the selected colours stay inside the range: {:?}", part.2);
+    // Nothing translucent the height of the lane lies over the clip once its body is down.
+    for c in &shapes[first..] {
+        if let Shape::Rect(b) = &c.shape
+            && b.fill.a() > 0
+            && b.fill.a() < 255
+            && b.rect.height() >= r.height() - 1.0
+            && b.rect.intersect(r).width() > 1.0
+        {
+            panic!("a wash {:?} is painted over the clip {r:?}", b.fill);
+        }
+    }
+    // The range's edge: a vertical line where it starts, in the edge colour.
+    let edge_at = |x: f32| {
+        shapes.iter().any(|c| match &c.shape {
+            Shape::LineSegment { points, stroke } => {
+                stroke.color == t.selection_edge
+                    && (points[0].x - x).abs() < 1.5
+                    && (points[0].x - points[1].x).abs() < 0.1
+                    && lane.contains(points[0])
+            }
+            _ => false,
+        })
+    };
+    assert!(edge_at(sx0) && edge_at(sx1), "the selection's edge is drawn at both ends");
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes

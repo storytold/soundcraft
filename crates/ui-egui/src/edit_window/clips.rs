@@ -195,28 +195,22 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let ClipLane { app, painter, s, track, tl, lane, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    let selected = s.edit.selected_clips.contains(&clip.id)
-        || (s.edit.selected_tracks.contains(&track.id)
-            && !s.edit.selection.is_empty()
-            && s.edit.selection.start <= clip.start
-            && s.edit.selection.end >= clip.end());
+    // The time selection counts on a selected track only.
+    let range = (s.edit.selected_tracks.contains(&track.id) && !s.edit.selection.is_empty()).then_some(s.edit.selection);
+    let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
+    let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or(track.color);
-    let (mut body, _, mut wave) = clip_colors(color, selected);
-    if clip.muted || dim {
-        body = body.gamma_multiply(0.45);
-        wave = Color32::from_rgb(70, 70, 70);
-    }
-    let body = if s.edit.flag("view.clip.transparency") { body.gamma_multiply(0.55) } else { body };
-    let corners = cut.corners();
-    let outline = Stroke::new(1.0, CLIP_OUTLINE);
-    if cut.right {
-        // The cut's single line is drawn by the next clip: stroke past our right edge and clip it away.
-        painter.rect_filled(r, corners, body);
-        let past = Rect::from_min_max(r.min, pos2(r.max.x + 2.0, r.max.y));
-        painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
-    } else {
-        painter.rect(r, corners, body, outline, StrokeKind::Inside);
-    }
+    let paint = |selected: bool| {
+        let (mut body, _, mut wave) = clip_colors(color, selected);
+        if greyed {
+            body = body.gamma_multiply(0.45);
+            wave = Color32::from_rgb(70, 70, 70);
+        }
+        let body = if s.edit.flag("view.clip.transparency") { body.gamma_multiply(0.55) } else { body };
+        (body, wave)
+    };
+    let (body, wave) = paint(selected);
+    draw_clip_body(painter, r, cut, body);
     // The body is the whole clip: the name is a small pill drawn over it (see `draw_clip_pills`).
     let body_r = r;
     let vis = body_r.intersect(lane);
@@ -225,10 +219,40 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let prev = crossfade_partner(track, clip);
     let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
     draw_clip_content(cl, clip, &g);
+    // A clip the selection covers only in part: the covered part again, in the selected colours.
+    // Muted and dimmed clips keep their grey look; the selection's edge marks them.
+    if !selected
+        && !greyed
+        && let Some(sel) = range.filter(|sel| sel.overlaps(&clip.range()))
+    {
+        let part = Rect::from_x_y_ranges(x_of(s, tl, sel.start).max(x0)..=x_of(s, tl, sel.end).min(x1), r.y_range()).intersect(vis);
+        if part.width() > 0.0 {
+            let (body, wave) = paint(true);
+            let clipped = painter.with_clip_rect(painter.clip_rect().intersect(part));
+            draw_clip_body(&clipped, r, cut, body);
+            let cl = ClipLane { painter: &clipped, ..*cl };
+            draw_clip_content(&cl, clip, &ClipGeom { vis: part, body, wave, selected: true, ..g });
+        }
+    }
     draw_crossfade_tail(cl, &g);
     draw_gain_line(cl, clip, &g);
     draw_fades(cl, clip, &g);
     draw_clip_overlays(cl, clip, &g);
+}
+
+/// The clip's filled body and outline. With a cut on the right, the single line between the two
+/// clips is drawn by the next one.
+fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32) {
+    let corners = cut.corners();
+    let outline = Stroke::new(1.0, CLIP_OUTLINE);
+    if cut.right {
+        // Stroke past our right edge and clip it away.
+        painter.rect_filled(r, corners, body);
+        let past = Rect::from_min_max(r.min, pos2(r.max.x + 2.0, r.max.y));
+        painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
+    } else {
+        painter.rect(r, corners, body, outline, StrokeKind::Inside);
+    }
 }
 
 /// The clip body: waveform, MIDI notes or the offline notice.

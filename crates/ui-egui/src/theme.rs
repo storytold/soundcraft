@@ -141,7 +141,13 @@ pub struct Tokens {
     pub playlist_alt: Color32,
     pub grid_line: Color32,
     pub bar_line: Color32,
-    pub selection: Color32,
+    /// The neutral veil over empty lane inside a time selection on a selected track.
+    pub selection_veil: Color32,
+    /// The 1 px edge around a time selection on a selected track; it contrasts with the lane.
+    pub selection_edge: Color32,
+    /// The 1 px line just inside `selection_edge`, contrasting with bright clip bodies where the
+    /// edge itself would not.
+    pub selection_edge_inner: Color32,
     pub playhead: Color32,
     pub insertion: Color32,
     /// The playback line while the transport runs without recording: a mid grey, set well apart
@@ -261,7 +267,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(40, 40, 41),
         grid_line: Color32::from_rgb(52, 52, 54),
         bar_line: Color32::from_rgb(66, 66, 70),
-        selection: Color32::from_rgba_premultiplied(40, 70, 110, 110),
+        selection_veil: Color32::from_rgba_premultiplied(20, 20, 20, 20),
+        selection_edge: Color32::from_rgb(236, 236, 238),
+        selection_edge_inner: Color32::from_rgb(16, 16, 18),
         playhead: Color32::from_rgb(232, 60, 50),
         insertion: Color32::from_rgb(230, 230, 230),
         playback: Color32::from_rgb(140, 140, 142),
@@ -352,7 +360,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(202, 204, 208),
         grid_line: Color32::from_rgb(188, 191, 196),
         bar_line: Color32::from_rgb(162, 166, 172),
-        selection: Color32::from_rgba_premultiplied(100, 145, 205, 90),
+        selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
+        selection_edge: Color32::from_rgb(28, 29, 33),
+        selection_edge_inner: Color32::from_rgb(250, 250, 252),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
         playback: Color32::from_rgb(110, 113, 119),
@@ -453,7 +463,10 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
     (header, lane)
 }
 
-/// Track colours tinted for clip bodies.
+/// Track colours tinted for clip bodies: (body, bar, waveform).
+///
+/// Unselected clips are muted; selected ones show the clip's own colour at full strength with a
+/// dark waveform, in both themes. A colour too dark for that waveform to read on is lifted first.
 pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) {
     let [r, g, b] = rgb;
     let shade = |k: f32| Color32::from_rgb((f32::from(r) * k) as u8, (f32::from(g) * k) as u8, (f32::from(b) * k) as u8);
@@ -462,12 +475,49 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
         Color32::from_rgb(t(r), t(g), t(b))
     };
     let bar = shade(0.9);
+    if selected {
+        return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE), bar, SELECTED_WAVE);
+    }
     if is_light() {
         // A paler body and a waveform in a deep shade of the clip's own colour.
-        return if selected { (tint(0.2), bar, shade(0.22)) } else { (tint(0.45), bar, shade(0.32)) };
+        return (tint(0.45), bar, shade(0.32));
     }
-    // A dark body and a light waveform in the clip's own colour; selection inverts them.
-    if selected { (shade(0.7), bar, Color32::from_rgb(16, 16, 18)) } else { (shade(0.34), bar, tint(0.35)) }
+    // A dark body and a light waveform in the clip's own colour.
+    (shade(0.34), bar, tint(0.35))
+}
+
+/// The waveform of a selected clip: near black, on the clip's full colour.
+const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
+
+/// The least relative luminance a selected clip body has, so `SELECTED_WAVE` keeps 4.5:1 on it.
+const SELECTED_BODY_LUMINANCE: f32 = 0.2;
+
+/// WCAG relative luminance of an sRGB colour (0 black, 1 white).
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// `rgb`, mixed toward white just enough to reach `floor` relative luminance; brighter colours are kept.
+fn lift_to_luminance(rgb: [u8; 3], floor: f32) -> Color32 {
+    let base = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    if relative_luminance(base) >= floor {
+        return base;
+    }
+    let mix = |k: f32| {
+        let t = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * k).round() as u8;
+        Color32::from_rgb(t(rgb[0]), t(rgb[1]), t(rgb[2]))
+    };
+    // Luminance rises with the mix: halve toward the least mix that reaches the floor.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if relative_luminance(mix(mid)) >= floor { hi = mid } else { lo = mid }
+    }
+    mix(hi)
 }
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
