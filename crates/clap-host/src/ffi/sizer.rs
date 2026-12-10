@@ -118,6 +118,11 @@ impl GuiSizer {
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
     }
 
+    /// Whether this thread is inside a call into the plugin negotiating a user resize.
+    pub(super) fn negotiating_here(&self) -> bool {
+        *self.holder() == Some(std::thread::current().id())
+    }
+
     #[cfg(any(windows, test))]
     pub fn resizable(&self) -> bool {
         self.resizable.load(Ordering::Relaxed)
