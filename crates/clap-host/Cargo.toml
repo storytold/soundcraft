@@ -20,9 +20,10 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSGraphics"] }
 
-# The editor test inspects the host window (NSApp's window list, the plugin's view).
+# The editor test inspects the host window (NSApp's window list, the plugin's view) and runs the
+# run loop.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSEnumerator", "NSRunLoop"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSScreen"] }
 
 # The Windows host window for embedded editors (a top-level HWND the plugin parents its GUI in).

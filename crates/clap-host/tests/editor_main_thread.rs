@@ -122,6 +122,14 @@ fn host_window() -> Option<(objc2::rc::Retained<objc2_app_kit::NSWindow>, (f64, 
     Some((w, (c.width, c.height), (v.width, v.height)))
 }
 
+/// Whether any window of the embedded fixture is on screen, with or without the plugin's view
+/// (an empty host window left behind counts).
+#[cfg(target_os = "macos")]
+fn fixture_window_shown() -> bool {
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter().any(|w| w.isVisible() && w.title().to_string() == "Fixture Embedded")
+}
+
 /// Real windows can be opened: not opted out, and (macOS) a screen to put them on.
 fn gui_available() -> bool {
     let skipped = std::env::var_os("SOUNDCRAFT_SKIP_GUI_TESTS").is_some_and(|v| !v.is_empty() && v != "0");
@@ -178,7 +186,7 @@ fn embedded() {
             w.performClose(None);
             assert!(!ed.is_open());
             assert!(ed.idle().is_empty());
-            assert!(host_window().is_none());
+            assert!(!fixture_window_shown(), "a closed editor's window is still on screen");
             // Closed by the user and reopened before the next idle: a fresh editor, not the
             // closed window brought back (and then freed by idle).
             ed.open().expect("reopen");
@@ -199,8 +207,23 @@ fn embedded() {
         drop(p);
         assert!(!ed.is_open());
         #[cfg(target_os = "macos")]
-        assert!(host_window().is_none(), "the host window closed with the instance");
+        assert!(!fixture_window_shown(), "the host window closed with the instance");
         assert!(ed.open().is_err());
+        // Dropped off the main thread with the editor open (an audio callback dropped by the
+        // device's thread): the GUI is left (clap.gui is main-thread only), but the host window
+        // is handed to the main thread, which closes it. (Windows: a unit test in `ffi/gui.rs`.)
+        #[cfg(target_os = "macos")]
+        {
+            let mut p = soundcraft_clap_host::create(EMBEDDED).expect("embedded fixture");
+            p.prepare(48_000.0, 64, 2);
+            let mut ed = p.editor().expect("editor handle");
+            ed.open().expect("embedded editor opens");
+            std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
+            assert!(!ed.is_open());
+            // The main queue runs when the run loop does.
+            objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
+            assert!(!fixture_window_shown(), "the host window outlived an instance dropped off the main thread");
+        }
     });
 }
 
