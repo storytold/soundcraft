@@ -1431,3 +1431,13 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download	请重新启用提供方，再保存此已关联或有待处理操作的项目。要下载到本机，请使用“保存副本”
+	Finish or cancel the pending provider operation before replacing the project	请先完成或取消提供方的待处理操作，再替换项目
+	Finish the pending provider save before starting another close operation	请先完成提供方的待保存操作，再尝试关闭
+	Provider delivery/save failed. Your project and changes are still open.	提供方传输或保存失败。项目仍处于打开状态，所做更改仍然保留。
+	Save changes and finish pending work before opening a provider session	请保存更改并完成待处理操作，再从提供方打开会话
+	Recent — {label}	最近使用 — {label}
+	No recent provider files.	提供方没有最近使用的文件。
+	Recent on this device	此设备上最近使用的文件
+file_providers	Finish or cancel the pending provider operation before replacing the session	请先完成或取消提供方的待处理操作，再替换会话
+file_providers	Finish or cancel the pending provider operation first	请先完成或取消提供方的待处理操作
