@@ -24,6 +24,11 @@ impl SoundApp {
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }
+                if matches!(id, "edit.undo" | "edit.redo") {
+                    // Note indices name the notes as they were: an undone duplicate would leave
+                    // them naming other notes, which the next cut or delete would take.
+                    self.midi.selected.clear();
+                }
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }

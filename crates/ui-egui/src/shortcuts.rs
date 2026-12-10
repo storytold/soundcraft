@@ -213,6 +213,27 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("edit.clear", json!({}));
             true
         }
+        // With notes selected in the MIDI editor, its own copy, cut, duplicate, split and join run
+        // instead of the clip ones; paste does so while the pointer is over the editor.
+        Key::C | Key::X | Key::D | Key::H
+            if mods_match(Modifiers::COMMAND, m, mac)
+                && midi_editor_drawn(app)
+                && !app.midi.selected.is_empty()
+                && crate::panels::midi_editor::target_clip(app).is_some() =>
+        {
+            true
+        }
+        // Split cuts at the pointer, so it is the editor's only with the pointer on the roll.
+        Key::E if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
+        Key::V
+            if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && roll_has_pointer(app) && !app.engine.note_clipboard.is_empty() =>
+        {
+            true
+        }
+        // +/- nudge the notes selected in the MIDI editor, not the clips.
+        Key::Plus | Key::Equals | Key::Minus if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() => true,
+        // I and O set the range's ends while the pointer is over the piano roll.
+        Key::I | Key::O if plain && midi_editor_drawn(app) && roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
             let step = if key == Key::Minus { -1 } else { 1 };
@@ -531,6 +552,15 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
     app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
+}
+
+/// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.
+fn roll_has_pointer(app: &SoundApp) -> bool {
+    piano_roll_has_pointer(app)
+        && app.docking_context.as_ref().is_some_and(|c| {
+            let roll = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-roll")));
+            c.pointer_hover_pos().zip(roll).is_some_and(|(p, r)| r.contains(p))
+        })
 }
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.

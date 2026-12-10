@@ -11,6 +11,11 @@ const KEY_W: f32 = 48.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
 
+mod clip_edges;
+mod note_actions;
+mod properties;
+mod range;
+
 #[derive(Debug, Clone, Default)]
 pub struct MidiEditorState {
     pub selected: Vec<usize>,
@@ -19,6 +24,14 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// Where the roll was last right-clicked: what "here" means in its menu.
+    pub menu_at: Option<egui::Pos2>,
+    /// The keyboard asked for that menu.
+    pub open_menu: bool,
+    /// A clip end being dragged: whether it is the start, and the note tick it would move to.
+    pub edge_drag: Option<(bool, i64)>,
+    /// The Note Properties window, while open.
+    pub properties: Option<properties::NoteProperties>,
 }
 
 impl MidiEditorState {
@@ -29,6 +42,10 @@ impl MidiEditorState {
             self.selected.clear();
             self.drag = None;
             self.band = None;
+            self.menu_at = None;
+            self.open_menu = false;
+            self.edge_drag = None;
+            self.properties = None;
         }
         self.clip = Some(id);
     }
@@ -249,14 +266,31 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     draw_roll_background(&painter, &g);
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
+    range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
+    let revision = app.engine.revision;
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
-    note_keys(app, ui, &g, cid);
+    // A gesture committed this frame re-sorts the notes and remaps the selection; the keys would
+    // read the new indices against this frame's copy of the notes, so a key pressed in that same
+    // frame is left out rather than applied to the wrong notes.
+    if app.engine.revision == revision {
+        note_keys(app, ui, &g, cid);
+        // The same holds between the two handlers: an arrow key that moved notes leaves an action
+        // key of this frame (duplicate, cut) out, rather than working from the notes before the move.
+        if app.engine.revision == revision {
+            note_actions::keys(app, ui, &g, cid);
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
+    clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    properties::window(app, ui.ctx(), cid);
 }
 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
 fn empty_state(app: &mut SoundApp, ui: &mut Ui, full: Rect, header: Rect) {
+    // With no roll on screen, its shortcuts go back to the Edit window.
+    ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("soundcraft-midi-roll")));
     let t = Tokens::current();
     let track = {
         let s = app.engine.session();
@@ -415,6 +449,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    note_actions::menu(app, &resp, g, cid);
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
     // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
     if resp.drag_started()
@@ -518,6 +553,12 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
+/// A held drag names its note by index, which an edit from the keyboard would make stale. The
+/// roll starts drags with any button, so any held button counts.
+fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
+    app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
+}
+
 /// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
 /// cursor and a bracket marks the end being trimmed. The bracket's shape, not only its colour, says
 /// which end it is.
@@ -551,7 +592,7 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {
+    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
