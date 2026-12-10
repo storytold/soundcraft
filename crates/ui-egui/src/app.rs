@@ -153,6 +153,12 @@ impl SoundApp {
         self.player.as_ref()
     }
 
+    /// The open audio player, to change its fields. Replacing it goes through
+    /// [`Self::set_player`], which keeps the engine's live plugins in step.
+    pub fn player_mut(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
     /// Replace the audio player. The previous live source is cleared before the old player is
     /// dropped, and the new source is installed before the new player is stored. `None` leaves
     /// the engine with no live source.
