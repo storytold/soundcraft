@@ -4,7 +4,7 @@
 use super::{CommandSpec, always, str_param};
 
 use super::more_util::{exclusive_flag, set_flags, toggle_flag};
-use crate::{Engine, Result, cmd};
+use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::EditState;
 
@@ -53,7 +53,9 @@ impl TransportSection {
         }
     }
 
-    fn toggle(self, engine: &mut Engine, params: &Value) -> Result<Value> {
+    fn toggle(self, engine: &mut Engine, params: &Value, id: &str) -> Result<Value> {
+        // The dispatcher can defer availability checks to the command when a request names targets.
+        self.available(engine).map_err(|reason| EngineError::Disabled(id.to_owned(), reason))?;
         let edit = &engine.session().edit;
         let visible = self.visible(edit);
         let on = params.get("value").and_then(Value::as_bool).unwrap_or(!visible);
@@ -75,7 +77,7 @@ macro_rules! transport_view {
         cmd!(
             noundo $id, $label, ["View", "Transport"], None, "{value?: bool} (toggles when omitted)",
             |e| TransportSection::$section.available(e),
-            |e, p| TransportSection::$section.toggle(e, p)
+            |e, p| TransportSection::$section.toggle(e, p, $id)
         )
     };
 }
@@ -325,6 +327,38 @@ mod tests {
         assert!(!TransportSection::Counters.visible(&reopened.session().edit));
         assert!(!TransportSection::MidiControls.visible(&reopened.session().edit));
         assert!(!reopened.can_undo());
+    }
+
+    #[test]
+    fn expanded_transport_rejects_targeted_toggles_and_keeps_compact_preferences() {
+        let mut e = Engine::default();
+        e.session_mut().edit.flags.clear();
+        let sections = [
+            (TransportSection::Counters, "view.transport_counters", json!({"track": 0})),
+            (TransportSection::MidiControls, "view.transport_midi_controls", json!({"tracks": [], "value": false})),
+        ];
+        for (_, id, _) in &sections {
+            e.execute(id, &json!({"value": true})).unwrap();
+        }
+
+        e.execute("view.transport_expanded", &json!({})).unwrap();
+        let expanded_flags = e.session().edit.flags.clone();
+        for (section, id, params) in &sections {
+            assert!(
+                matches!(e.execute(id, params), Err(EngineError::Disabled(command, _)) if command == *id),
+                "{id} should remain unavailable with target fields"
+            );
+            assert_eq!(e.session().edit.flags, expanded_flags);
+            assert!(section.visible(&e.session().edit));
+        }
+
+        e.execute("view.transport_expanded", &json!({})).unwrap();
+        for (section, id, _) in &sections {
+            assert!(section.visible(&e.session().edit), "{id} should retain its Compact preference");
+            let hidden = e.execute(id, &json!({})).unwrap();
+            assert_eq!(hidden["value"], false);
+            assert!(!section.visible(&e.session().edit));
+        }
     }
 
     #[test]
