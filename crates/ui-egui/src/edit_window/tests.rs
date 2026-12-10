@@ -2727,39 +2727,6 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
-/// A harness with two new tracks, a marker ruler, Track Lane on and sample counters.
-fn track_lane_harness(setup: impl FnOnce(&mut soundcraft_engine::Engine, &[TrackId])) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
-    engine.execute("track.new", &json!({"count": 2})).unwrap();
-    engine.session_mut().edit.rulers = vec!["markers".into()];
-    engine.session_mut().edit.main_counter = TimeFormat::Samples;
-    engine.execute("view.marker_track_lane", &json!({"value": true})).unwrap();
-    let ids: Vec<_> = engine.session().tracks.iter().map(|t| t.id).collect();
-    setup(&mut engine, &ids);
-    let mut h = harness_with(engine);
-    h.run_steps(2);
-    h
-}
-
-/// Track `i`'s marker lane in the last frame.
-fn marker_lane_rect(h: &Harness<SoundApp>, i: usize) -> Rect {
-    let r = row(h, i);
-    let main_h = h.state().engine.session().track(row_ids(h)[i]).unwrap().height.points();
-    Rect::from_min_max(pos2(timeline(h).min.x, r.min.y + main_h), pos2(timeline(h).max.x, r.min.y + main_h + track_markers::MARKER_LANE_H))
-}
-
-/// Where text `name` was drawn in the last frame, with its width.
-fn drawn_text(h: &Harness<SoundApp>, name: &str) -> Vec<(Pos2, f32)> {
-    h.output()
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            Shape::Text(t) if t.galley.text() == name => Some((t.pos, t.galley.size().x)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
 /// 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`. A 96_000 long butts B.
 fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
@@ -2817,422 +2784,6 @@ fn clip_bodies(h: &Harness<SoundApp>, x0: f32) -> Vec<(usize, Rect)> {
             _ => None,
         })
         .collect()
-}
-
-fn marker_named(h: &Harness<SoundApp>, name: &str) -> Option<soundcraft_model::MemoryLocation> {
-    h.state().engine.session().markers.iter().find(|m| m.name == name).cloned()
-}
-
-/// #2200: with Track Lane on, a track gets a marker lane under its main playlist; a double-click
-/// there adds a marker on that track, which draws in the lane and not on the marker ruler and is
-/// described by the lane's graphic.
-#[test]
-fn track_lane_adds_and_shows_track_markers() {
-    use egui_kittest::kittest::NodeT;
-    let mut engine = soundcraft_engine::Engine::default();
-    engine.execute("track.new", &json!({"count": 2})).unwrap();
-    engine.session_mut().edit.rulers = vec!["markers".into()];
-    engine.session_mut().edit.main_counter = TimeFormat::Samples;
-    let mut h = harness_with(engine);
-    let tl = timeline(&h);
-    let ids = row_ids(&h);
-    let name = h.state().engine.session().track(ids[0]).unwrap().name.clone();
-    let label = format!("{name} markers");
-    let off_h = row(&h, 0).height();
-    assert!(h.query_by_role_and_label(Role::Image, &label).is_none(), "no lane while Track Lane is off");
-
-    h.state_mut().run("view.marker_track_lane", json!({"value": true})).unwrap();
-    h.run_steps(2);
-    assert!(row(&h, 0).height() > off_h, "the row grows by its marker lane");
-    let lane = marker_lane_rect(&h, 0);
-    let a11y = h.get_by_role_and_label(Role::Image, &label);
-    assert_eq!(a11y.accesskit_node().description().as_deref(), Some("No markers on this track."));
-
-    let at = pos2(tl.min.x + 200.0, lane.center().y);
-    click(&mut h, at);
-    click(&mut h, at);
-    h.run_steps(2);
-    let s = h.state().engine.session_arc();
-    let added: Vec<_> = s.markers.iter().filter(|m| m.track == Some(ids[0])).collect();
-    assert_eq!(added.len(), 1, "a double-click in the lane adds one marker on that track");
-    let m = added[0].clone();
-    assert!((x_of(&s, tl, m.start) - at.x).abs() < 1.0, "at the clicked time");
-
-    let drawn = drawn_text(&h, &m.name);
-    assert!(
-        !drawn.is_empty() && drawn.iter().all(|(p, _)| lane.contains(*p + vec2(0.0, 1.0))),
-        "drawn in the lane only, not on the ruler: {drawn:?}"
-    );
-    let at_text = s.format_position(m.start, TimeFormat::Samples);
-    let a11y = h.get_by_role_and_label(Role::Image, &label);
-    assert_eq!(a11y.accesskit_node().description().as_deref(), Some(format!("{} at {at_text}.", m.name).as_str()));
-}
-
-/// The whole band up to the next marker belongs to its marker: it lies inside its own track's lane,
-/// ends where the next marker starts, and a click anywhere in it recalls the marker and a
-/// double-click edits it; a double-click before the first marker adds one. Names stay inside their
-/// band, and a band scrolled in from the left still shows its name.
-#[test]
-fn a_track_marker_band_is_drawn_and_picked_up_to_the_next_marker() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Verse with a name far too long for its band"})).unwrap();
-        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "Chorus"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-    });
-    let tl = timeline(&h);
-    let lane = marker_lane_rect(&h, 0);
-    let s = h.state().engine.session_arc();
-    let verse = marker_named(&h, "Verse with a name far too long for its band").unwrap();
-    let (x0, x1) = (x_of(&s, tl, verse.start), x_of(&s, tl, marker_named(&h, "Chorus").unwrap().start));
-
-    let band = h.output().shapes.iter().find_map(|c| match &c.shape {
-        Shape::Rect(r) if (r.rect.min.x - x0).abs() < 1.0 && r.rect.height() < track_markers::MARKER_LANE_H && r.rect.min.y > lane.min.y - 1.0 => {
-            Some(r.rect)
-        }
-        _ => None,
-    });
-    let band = band.expect("Verse's band is drawn");
-    assert!(band.min.y >= lane.min.y && band.max.y <= lane.max.y, "inside its own lane: {band:?} in {lane:?}");
-    assert!((band.max.x - x1).abs() < 1.0, "and ends where the next marker starts: {band:?}, next at {x1}");
-    let label = h
-        .output()
-        .shapes
-        .iter()
-        .find_map(|c| match &c.shape {
-            Shape::Text(t) if t.galley.text().starts_with("Verse") && lane.contains(t.pos + vec2(0.0, 1.0)) => {
-                Some((t.pos.x, t.galley.size().x, t.galley.elided))
-            }
-            _ => None,
-        })
-        .expect("Verse's name is drawn in the lane");
-    assert!(label.0 + label.1 <= x1, "the name stays inside its band: {label:?}, band ends at {x1}");
-    assert!(label.2, "and is cut short with an ellipsis: {label:?}");
-
-    h.state_mut().engine.session_mut().edit.selection = Range::point(0);
-    h.run_steps(30);
-    // Well past Chorus's short name, in the band that runs on to the lane's end.
-    let chorus = marker_named(&h, "Chorus").unwrap();
-    let mid = pos2(x1 + 200.0, lane.center().y);
-    click(&mut h, mid);
-    assert_eq!(h.state().engine.session().edit.selection.start, chorus.start, "a click mid-band recalls the band's marker");
-
-    let before = h.state().engine.session().markers.len();
-    h.run_steps(30);
-    click(&mut h, pos2(tl.min.x + 20.0, lane.center().y));
-    click(&mut h, pos2(tl.min.x + 20.0, lane.center().y));
-    h.run_steps(2);
-    assert_eq!(h.state().engine.session().markers.len(), before + 1, "a double-click before the first marker adds one");
-
-    h.run_steps(30);
-    let count = h.state().engine.session().markers.len();
-    click(&mut h, mid);
-    click(&mut h, mid);
-    h.run_steps(2);
-    assert_eq!(h.state().engine.session().markers.len(), count, "a double-click mid-band adds nothing");
-    let editing = match &h.state().dialogs.open {
-        Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
-        _ => None,
-    };
-    assert_eq!(editing, Some(chorus.id), "it edits the band's marker, Chorus");
-}
-
-/// Each band ends exactly where the next marker starts: an Alt-click just left of the next marker
-/// deletes the band's own marker, and a Shift double-click inside a band adds a marker there
-/// without recalling the band's marker.
-#[test]
-fn a_track_marker_band_ends_exactly_at_the_next_marker() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 40_000, "track": ids[0].0, "name": "Verse"})).unwrap();
-        e.execute("markers.add", &json!({"at": 80_000, "track": ids[0].0, "name": "Chorus"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-    });
-    let lane = marker_lane_rect(&h, 0);
-    let s = h.state().engine.session_arc();
-    let tl = timeline(&h);
-    let chorus_x = x_of(&s, tl, 80_000);
-
-    h.state_mut().engine.session_mut().edit.selection = Range::point(0);
-    let inside = pos2(chorus_x - 40.0, lane.center().y);
-    let before = h.state().engine.session().markers.len();
-    click_with(&mut h, inside, egui::Modifiers::SHIFT);
-    click_with(&mut h, inside, egui::Modifiers::SHIFT);
-    h.run_steps(2);
-    assert_eq!(h.state().engine.session().markers.len(), before + 1, "a Shift double-click inside a band adds a marker");
-    assert_eq!(h.state().engine.session().edit.selection.start, 0, "and recalls nothing");
-    let added = h.state().engine.session().markers.iter().find(|m| m.name != "Verse" && m.name != "Chorus").unwrap().number;
-    h.state_mut().run("markers.delete", json!({"number": added})).unwrap();
-
-    h.run_steps(30);
-    click_with(&mut h, pos2(chorus_x - 2.0, lane.center().y), egui::Modifiers::ALT);
-    h.run_steps(2);
-    assert!(marker_named(&h, "Verse").is_none(), "an Alt-click 2 px left of Chorus deletes Verse");
-    assert!(marker_named(&h, "Chorus").is_some(), "and not Chorus");
-}
-
-/// A band whose marker starts left of the view still shows the marker's name at the lane's edge.
-#[test]
-fn a_track_marker_band_scrolled_in_from_the_left_keeps_its_name() {
-    let h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Bridge"})).unwrap();
-        e.execute("markers.add", &json!({"at": 480_000, "track": ids[0].0, "name": "Outro"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-        e.session_mut().edit.zoom.scroll = 96_000;
-    });
-    let lane = marker_lane_rect(&h, 0);
-    let drawn = drawn_text(&h, "Bridge");
-    assert!(
-        drawn.iter().any(|(p, _)| lane.contains(*p + vec2(0.0, 1.0)) && p.x < lane.min.x + 10.0),
-        "Bridge's name sits at the lane's left edge: {drawn:?}"
-    );
-}
-
-/// Two markers at one spot share a band, which shows both, and a click there offers each of them.
-#[test]
-fn track_markers_at_one_spot_can_each_be_reached() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "One with a name far longer than its band"})).unwrap();
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Two"})).unwrap();
-        e.execute("markers.add", &json!({"at": 72_000, "track": ids[0].0, "name": "Next"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-    });
-    let lane = marker_lane_rect(&h, 0);
-    let s = h.state().engine.session_arc();
-    let (x, next) = (x_of(&s, timeline(&h), 48_000), x_of(&s, timeline(&h), 72_000));
-    let count = drawn_text(&h, "+1");
-    assert!(
-        count.iter().any(|(p, w)| lane.contains(*p + vec2(0.0, 1.0)) && p.x > x && p.x + w <= next),
-        "the band counts the second marker, inside the band however long the name: {count:?}"
-    );
-
-    let two = marker_named(&h, "Two").unwrap();
-    let one = marker_named(&h, "One with a name far longer than its band").unwrap().number;
-    let label = format!("Delete #{} Two", two.number);
-    assert!(h.query_by_label(&label).is_none());
-    click(&mut h, pos2(x + 10.0, lane.center().y));
-    h.run_steps(2);
-    assert!(h.query_by_label(&format!("Delete #{one} One with a name far longer than its band")).is_some(), "a click offers both markers");
-    h.get_by_label(&label).click();
-    h.run_steps(2);
-    assert!(
-        marker_named(&h, "One with a name far longer than its band").is_some() && marker_named(&h, "Two").is_none(),
-        "the second one is reachable"
-    );
-    h.run_steps(2);
-    assert!(h.query_by_label(&format!("Delete #{one} One with a name far longer than its band")).is_none(), "the menu closes after a pick");
-}
-
-/// A hidden track's markers show in no other lane and not on the marker ruler, and a click on the
-/// marker ruler over a track marker is the ruler's own.
-#[test]
-fn track_markers_stay_off_other_lanes_and_the_ruler() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Mine"})).unwrap();
-        e.execute("markers.add", &json!({"at": 96_000, "track": ids[1].0, "name": "Hidden"})).unwrap();
-        e.execute("track.hide", &json!({"tracks": [ids[1].0], "hidden": true})).unwrap();
-    });
-    assert!(drawn_text(&h, "Hidden").is_empty(), "a hidden track's marker is drawn nowhere");
-
-    let s = h.state().engine.session_arc();
-    let tl = timeline(&h);
-    let on_ruler = pos2(x_of(&s, tl, 48_000) + 1.0, tl.min.y - 11.5);
-    let before = s.markers.len();
-    click(&mut h, on_ruler);
-    click(&mut h, on_ruler);
-    h.run_steps(2);
-    assert_eq!(h.state().engine.session().markers.len(), before, "nothing is added before the dialog's OK");
-    let new_location = matches!(&h.state().dialogs.open, Some(crate::dialogs::Dialog::MemoryLocation(d)) if d.id.is_none());
-    assert!(new_location, "the ruler offers a new location of its own, not the track marker");
-    h.key_press(egui::Key::Enter);
-    h.run_steps(3);
-    let s = h.state().engine.session_arc();
-    assert_eq!(s.markers.len(), before + 1, "OK adds the ruler's marker");
-    assert!(s.markers.iter().filter(|m| m.track.is_none()).count() == 1, "on the ruler, not a track");
-}
-
-/// The lane follows every change to a track marker made through the engine, including undo and redo.
-#[test]
-fn the_marker_lane_follows_edits_undo_and_redo() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Cue"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-    });
-    let ids = row_ids(&h);
-    let in_lane = |h: &Harness<SoundApp>, i: usize, name: &str| {
-        let lane = marker_lane_rect(h, i);
-        drawn_text(h, name).into_iter().filter(|(p, _)| lane.contains(*p + vec2(0.0, 1.0))).map(|(p, _)| p.x).next()
-    };
-    let x0 = in_lane(&h, 0, "Cue").expect("Cue is drawn in its lane");
-    let step = |h: &mut Harness<SoundApp>, id: &str, params: serde_json::Value| {
-        h.state_mut().run(id, params).unwrap();
-        h.run_steps(2);
-    };
-    let n = marker_named(&h, "Cue").unwrap().number;
-    step(&mut h, "markers.edit", json!({"number": n, "name": "Renamed"}));
-    assert!(in_lane(&h, 0, "Cue").is_none() && in_lane(&h, 0, "Renamed").is_some(), "a rename shows");
-    step(&mut h, "markers.edit", json!({"number": n, "at": 96_000}));
-    assert!(in_lane(&h, 0, "Renamed").unwrap() > x0 + 50.0, "a move in time shows");
-    let fills = |h: &Harness<SoundApp>| {
-        let lane = marker_lane_rect(h, 0);
-        h.output()
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                Shape::Rect(r) if r.rect.height() < track_markers::MARKER_LANE_H && lane.contains(r.rect.center()) => Some(r.fill),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let before = fills(&h);
-    step(&mut h, "markers.edit", json!({"number": n, "color": [10, 200, 30]}));
-    assert_ne!(fills(&h), before, "a new colour shows");
-    step(&mut h, "markers.edit", json!({"number": n, "track": ids[1].0}));
-    assert!(in_lane(&h, 0, "Renamed").is_none() && in_lane(&h, 1, "Renamed").is_some(), "a move to another track shows");
-    step(&mut h, "markers.delete", json!({"number": n}));
-    assert!(in_lane(&h, 1, "Renamed").is_none(), "a delete shows");
-    step(&mut h, "edit.undo", json!({}));
-    assert!(in_lane(&h, 1, "Renamed").is_some(), "undo shows");
-    step(&mut h, "edit.redo", json!({}));
-    assert!(in_lane(&h, 1, "Renamed").is_none(), "redo shows");
-}
-
-/// Memory Locations, the keyboard route to track markers, names each track marker's track.
-#[test]
-fn memory_locations_name_a_track_markers_track() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Cue"})).unwrap();
-        e.execute("markers.add", &json!({"at": 96_000, "name": "Song"})).unwrap();
-    });
-    let track = h.state().engine.session().tracks[0].name.clone();
-    let (cue, song) = (marker_named(&h, "Cue").unwrap().number, marker_named(&h, "Song").unwrap().number);
-    let headers = h.query_all_by_label("Track").count();
-    h.state_mut().ui.show_memory_locations = true;
-    h.run_steps(3);
-    assert!(h.query_all_by_label("Track").count() > headers, "Memory Locations has a Track column");
-    assert!(h.query_by_label(&format!("{cue} Cue, {track}")).is_some(), "a track marker's row names its track");
-    assert!(h.query_by_label(&format!("{song} Song")).is_some(), "a ruler marker's row names no track");
-    assert!(h.query_by_label(&format!("Delete marker #{cue} Cue")).is_some(), "each Delete button names its marker");
-}
-
-/// Memory Locations is the keyboard route to the full memory-location dialog: Tab reaches the
-/// second track marker's Edit, and Enter opens the dialog for that marker, not the first.
-#[test]
-fn the_memory_location_dialog_opens_for_a_track_marker_from_the_keyboard() {
-    use egui_kittest::kittest::NodeT;
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "One"})).unwrap();
-        e.execute("markers.add", &json!({"at": 96_000, "track": ids[1].0, "name": "Two"})).unwrap();
-    });
-    let two = marker_named(&h, "Two").unwrap();
-    let label = format!("Edit #{} Two", two.number);
-    h.state_mut().ui.show_memory_locations = true;
-    h.run_steps(3);
-    let focused = |h: &Harness<SoundApp>| h.get_by_label(&label).accesskit_node().is_focused();
-    for _ in 0..300 {
-        if focused(&h) {
-            break;
-        }
-        h.key_press(egui::Key::Tab);
-        h.run_steps(2);
-    }
-    assert!(focused(&h), "Tab reaches the second row's Edit");
-    assert!(h.state().dialogs.open.is_none());
-    h.key_press(egui::Key::Enter);
-    h.run_steps(2);
-    let editing = match &h.state().dialogs.open {
-        Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
-        _ => None,
-    };
-    assert_eq!(editing, Some(two.id), "Enter opens the memory-location dialog for Two");
-}
-
-/// Open the menu for the band of markers at `at` on track 0.
-fn open_marker_picker(h: &mut Harness<SoundApp>, at: i64) {
-    let lane = marker_lane_rect(h, 0);
-    let x = x_of(&h.state().engine.session_arc(), timeline(h), at);
-    click(h, pos2(x + 10.0, lane.center().y));
-    h.run_steps(2);
-}
-
-fn marker_number(h: &Harness<SoundApp>, id: u64) -> u32 {
-    h.state().engine.session().markers.iter().find(|m| m.id.0 == id).unwrap().number
-}
-
-/// The menu closes when one of its markers moves away from its band, rather than offering what is
-/// left at a spot that no longer holds them.
-#[test]
-fn the_marker_picker_closes_when_a_marker_moves_away() {
-    let mut h = track_lane_harness(|e, ids| {
-        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "A"})).unwrap();
-        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "B"})).unwrap();
-        e.session_mut().edit.zoom.samples_per_px = 400.0;
-    });
-    open_marker_picker(&mut h, 96_000);
-    let (a, b) = (marker_named(&h, "A").unwrap().number, marker_named(&h, "B").unwrap().number);
-    assert!(h.query_by_label(&format!("Delete #{b} B")).is_some(), "the menu is open");
-    h.state_mut().run("markers.edit", json!({"number": a, "at": 48_000})).unwrap();
-    h.run_steps(3);
-    assert!(h.query_by_label(&format!("Delete #{b} B")).is_none(), "it closes once A moves away");
-    assert!(h.query_by_label(&format!("Delete #{a} A")).is_none());
-}
-
-/// More markers at one spot than the menu's height holds: the menu scrolls, and the last one can
-/// be scrolled to and deleted.
-#[test]
-fn the_marker_picker_scrolls_to_its_last_marker() {
-    let mut ids_added = Vec::new();
-    let mut h = track_lane_harness(|e, ids| {
-        for i in 0..30 {
-            ids_added.push(
-                e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": format!("Take {i}")})).unwrap()["id"].as_u64().unwrap(),
-            );
-        }
-    });
-    open_marker_picker(&mut h, 96_000);
-    let last = marker_number(&h, *ids_added.last().unwrap());
-    let label = format!("Delete #{last} Take 29");
-    let first = h.get_by_label(&format!("Delete #{} Take 0", marker_number(&h, ids_added[0]))).rect();
-    assert!(h.get_by_label(&label).rect().min.y - first.min.y > 240.0, "the last row starts past the menu's height");
-    h.get_by_label(&label).scroll_to_me();
-    h.run_steps(3);
-    h.get_by_label(&label).click();
-    h.run_steps(2);
-    assert!(marker_named(&h, "Take 29").is_none() && marker_named(&h, "Take 28").is_some(), "the last one is deleted, and only it");
-}
-
-/// The marker lane takes clicks but is no Tab stop: from the keyboard it could do nothing,
-/// and its named Image node already describes it.
-#[test]
-fn the_marker_lane_is_clickable_but_not_a_tab_stop() {
-    let h = track_lane_harness(|_, _| {});
-    let lane = marker_lane_rect(&h, 0);
-    let covering: Vec<egui::Sense> = h.ctx.viewport(|vp| {
-        vp.prev_pass
-            .widgets
-            .layers()
-            .flat_map(|(_, ws)| ws.iter())
-            .filter(|w| w.rect.contains_rect(lane.shrink(1.0)) && lane.contains_rect(w.rect.shrink(1.0)))
-            .map(|w| w.sense)
-            .collect()
-    });
-    assert!(covering.iter().any(|s| s.senses_click()), "the lane still takes clicks");
-    assert!(!covering.iter().any(|s| s.is_focusable()), "the lane is not in the Tab order");
-}
-
-/// Two markers at one spot with the same name: each Delete in the menu deletes its own.
-#[test]
-fn the_marker_picker_tells_same_named_markers_apart() {
-    let mut added = Vec::new();
-    let mut h = track_lane_harness(|e, ids| {
-        for _ in 0..2 {
-            added.push(e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "Verse"})).unwrap()["id"].as_u64().unwrap());
-        }
-    });
-    open_marker_picker(&mut h, 96_000);
-    let second = marker_number(&h, added[1]);
-    h.get_by_label(&format!("Delete #{second} Verse")).click();
-    h.run_steps(2);
-    let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
-    assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
 }
 
 #[test]
@@ -3424,4 +2975,456 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// A harness with two new tracks, a marker ruler, Track Lane on and sample counters.
+fn track_lane_harness(setup: impl FnOnce(&mut soundcraft_engine::Engine, &[TrackId])) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 2})).unwrap();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.main_counter = TimeFormat::Samples;
+    engine.execute("view.marker_track_lane", &json!({"value": true})).unwrap();
+    let ids: Vec<_> = engine.session().tracks.iter().map(|t| t.id).collect();
+    setup(&mut engine, &ids);
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    h
+}
+
+/// Track `i`'s marker lane in the last frame.
+fn marker_lane_rect(h: &Harness<SoundApp>, i: usize) -> Rect {
+    let r = row(h, i);
+    let main_h = h.state().engine.session().track(row_ids(h)[i]).unwrap().height.points();
+    Rect::from_min_max(pos2(timeline(h).min.x, r.min.y + main_h), pos2(timeline(h).max.x, r.min.y + main_h + track_markers::MARKER_LANE_H))
+}
+
+/// Where text `name` was drawn in the last frame, with its width.
+fn drawn_text(h: &Harness<SoundApp>, name: &str) -> Vec<(Pos2, f32)> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == name => Some((t.pos, t.galley.size().x)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn marker_named(h: &Harness<SoundApp>, name: &str) -> Option<soundcraft_model::MemoryLocation> {
+    h.state().engine.session().markers.iter().find(|m| m.name == name).cloned()
+}
+
+/// #2200: with Track Lane on, a track gets a marker lane under its main playlist; a double-click
+/// there adds a marker on that track, which draws in the lane and not on the marker ruler and is
+/// described by the lane's graphic.
+#[test]
+fn track_lane_adds_and_shows_track_markers() {
+    use egui_kittest::kittest::NodeT;
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 2})).unwrap();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.session_mut().edit.main_counter = TimeFormat::Samples;
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let ids = row_ids(&h);
+    let name = h.state().engine.session().track(ids[0]).unwrap().name.clone();
+    let label = format!("{name} markers");
+    let off_h = row(&h, 0).height();
+    assert!(h.query_by_role_and_label(Role::Image, &label).is_none(), "no lane while Track Lane is off");
+
+    h.state_mut().run("view.marker_track_lane", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    assert!(row(&h, 0).height() > off_h, "the row grows by its marker lane");
+    let lane = marker_lane_rect(&h, 0);
+    let a11y = h.get_by_role_and_label(Role::Image, &label);
+    assert_eq!(a11y.accesskit_node().description().as_deref(), Some("No markers on this track."));
+
+    let at = pos2(tl.min.x + 200.0, lane.center().y);
+    click(&mut h, at);
+    click(&mut h, at);
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let added: Vec<_> = s.markers.iter().filter(|m| m.track == Some(ids[0])).collect();
+    assert_eq!(added.len(), 1, "a double-click in the lane adds one marker on that track");
+    let m = added[0].clone();
+    assert!((x_of(&s, tl, m.start) - at.x).abs() < 1.0, "at the clicked time");
+
+    let drawn = drawn_text(&h, &m.name);
+    assert!(
+        !drawn.is_empty() && drawn.iter().all(|(p, _)| lane.contains(*p + vec2(0.0, 1.0))),
+        "drawn in the lane only, not on the ruler: {drawn:?}"
+    );
+    let at_text = s.format_position(m.start, TimeFormat::Samples);
+    let a11y = h.get_by_role_and_label(Role::Image, &label);
+    assert_eq!(a11y.accesskit_node().description().as_deref(), Some(format!("{} at {at_text}.", m.name).as_str()));
+}
+
+/// The whole band up to the next marker belongs to its marker: it lies inside its own track's lane,
+/// ends where the next marker starts, and a click anywhere in it recalls the marker and a
+/// double-click edits it; a double-click before the first marker adds one. Names stay inside their
+/// band, and a band scrolled in from the left still shows its name.
+#[test]
+fn a_track_marker_band_is_drawn_and_picked_up_to_the_next_marker() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Verse with a name far too long for its band"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "Chorus"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    let tl = timeline(&h);
+    let lane = marker_lane_rect(&h, 0);
+    let s = h.state().engine.session_arc();
+    let verse = marker_named(&h, "Verse with a name far too long for its band").unwrap();
+    let (x0, x1) = (x_of(&s, tl, verse.start), x_of(&s, tl, marker_named(&h, "Chorus").unwrap().start));
+
+    let band = h.output().shapes.iter().find_map(|c| match &c.shape {
+        Shape::Rect(r) if (r.rect.min.x - x0).abs() < 1.0 && r.rect.height() < track_markers::MARKER_LANE_H && r.rect.min.y > lane.min.y - 1.0 => {
+            Some(r.rect)
+        }
+        _ => None,
+    });
+    let band = band.expect("Verse's band is drawn");
+    assert!(band.min.y >= lane.min.y && band.max.y <= lane.max.y, "inside its own lane: {band:?} in {lane:?}");
+    assert!((band.max.x - x1).abs() < 1.0, "and ends where the next marker starts: {band:?}, next at {x1}");
+    let label = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text().starts_with("Verse") && lane.contains(t.pos + vec2(0.0, 1.0)) => {
+                Some((t.pos.x, t.galley.size().x, t.galley.elided))
+            }
+            _ => None,
+        })
+        .expect("Verse's name is drawn in the lane");
+    assert!(label.0 + label.1 <= x1, "the name stays inside its band: {label:?}, band ends at {x1}");
+    assert!(label.2, "and is cut short with an ellipsis: {label:?}");
+
+    h.state_mut().engine.session_mut().edit.selection = Range::point(0);
+    h.run_steps(30);
+    // Well past Chorus's short name, in the band that runs on to the lane's end.
+    let chorus = marker_named(&h, "Chorus").unwrap();
+    let mid = pos2(x1 + 200.0, lane.center().y);
+    click(&mut h, mid);
+    assert_eq!(h.state().engine.session().edit.selection.start, chorus.start, "a click mid-band recalls the band's marker");
+
+    let before = h.state().engine.session().markers.len();
+    h.run_steps(30);
+    click(&mut h, pos2(tl.min.x + 20.0, lane.center().y));
+    click(&mut h, pos2(tl.min.x + 20.0, lane.center().y));
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().markers.len(), before + 1, "a double-click before the first marker adds one");
+
+    h.run_steps(30);
+    h.state_mut().run("view.ruler_markers2", json!({"visible": true})).unwrap();
+    h.run_steps(2);
+    let mid = pos2(mid.x, marker_lane_rect(&h, 0).center().y);
+    let count = h.state().engine.session().markers.len();
+    click(&mut h, mid);
+    click(&mut h, mid);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().markers.len(), count, "a double-click mid-band adds nothing");
+    let editing = match &h.state().dialogs.open {
+        Some(crate::dialogs::Dialog::MemoryLocation(location)) => location.id,
+        _ => None,
+    };
+    assert_eq!(editing, Some(chorus.id), "it edits the band's marker, Chorus");
+    assert!(h.query_by_label("Ruler").is_none(), "a track-owned location cannot choose a global ruler");
+}
+
+/// Each band ends exactly where the next marker starts: an Alt-click just left of the next marker
+/// deletes the band's own marker, and a Shift double-click inside a band adds a marker there
+/// without recalling the band's marker.
+#[test]
+fn a_track_marker_band_ends_exactly_at_the_next_marker() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 40_000, "track": ids[0].0, "name": "Verse"})).unwrap();
+        e.execute("markers.add", &json!({"at": 80_000, "track": ids[0].0, "name": "Chorus"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    let lane = marker_lane_rect(&h, 0);
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let chorus_x = x_of(&s, tl, 80_000);
+
+    h.state_mut().engine.session_mut().edit.selection = Range::point(0);
+    let inside = pos2(chorus_x - 40.0, lane.center().y);
+    let before = h.state().engine.session().markers.len();
+    click_with(&mut h, inside, egui::Modifiers::SHIFT);
+    click_with(&mut h, inside, egui::Modifiers::SHIFT);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().markers.len(), before + 1, "a Shift double-click inside a band adds a marker");
+    assert_eq!(h.state().engine.session().edit.selection.start, 0, "and recalls nothing");
+    let added = h.state().engine.session().markers.iter().find(|m| m.name != "Verse" && m.name != "Chorus").unwrap().number;
+    h.state_mut().run("markers.delete", json!({"number": added})).unwrap();
+
+    h.run_steps(30);
+    click_with(&mut h, pos2(chorus_x - 2.0, lane.center().y), egui::Modifiers::ALT);
+    h.run_steps(2);
+    assert!(marker_named(&h, "Verse").is_none(), "an Alt-click 2 px left of Chorus deletes Verse");
+    assert!(marker_named(&h, "Chorus").is_some(), "and not Chorus");
+}
+
+/// A band whose marker starts left of the view still shows the marker's name at the lane's edge.
+#[test]
+fn a_track_marker_band_scrolled_in_from_the_left_keeps_its_name() {
+    let h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Bridge"})).unwrap();
+        e.execute("markers.add", &json!({"at": 480_000, "track": ids[0].0, "name": "Outro"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+        e.session_mut().edit.zoom.scroll = 96_000;
+    });
+    let lane = marker_lane_rect(&h, 0);
+    let drawn = drawn_text(&h, "Bridge");
+    assert!(
+        drawn.iter().any(|(p, _)| lane.contains(*p + vec2(0.0, 1.0)) && p.x < lane.min.x + 10.0),
+        "Bridge's name sits at the lane's left edge: {drawn:?}"
+    );
+}
+
+/// Two markers at one spot share a band, which shows both, and a click there offers each of them.
+#[test]
+fn track_markers_at_one_spot_can_each_be_reached() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "One with a name far longer than its band"})).unwrap();
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Two"})).unwrap();
+        e.execute("markers.add", &json!({"at": 72_000, "track": ids[0].0, "name": "Next"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    let lane = marker_lane_rect(&h, 0);
+    let s = h.state().engine.session_arc();
+    let (x, next) = (x_of(&s, timeline(&h), 48_000), x_of(&s, timeline(&h), 72_000));
+    let count = drawn_text(&h, "+1");
+    assert!(
+        count.iter().any(|(p, w)| lane.contains(*p + vec2(0.0, 1.0)) && p.x > x && p.x + w <= next),
+        "the band counts the second marker, inside the band however long the name: {count:?}"
+    );
+
+    let two = marker_named(&h, "Two").unwrap();
+    let one = marker_named(&h, "One with a name far longer than its band").unwrap().number;
+    let label = format!("Delete #{} Two", two.number);
+    assert!(h.query_by_label(&label).is_none());
+    click(&mut h, pos2(x + 10.0, lane.center().y));
+    h.run_steps(2);
+    assert!(h.query_by_label(&format!("Delete #{one} One with a name far longer than its band")).is_some(), "a click offers both markers");
+    h.get_by_label(&label).click();
+    h.run_steps(2);
+    assert!(
+        marker_named(&h, "One with a name far longer than its band").is_some() && marker_named(&h, "Two").is_none(),
+        "the second one is reachable"
+    );
+    h.run_steps(2);
+    assert!(h.query_by_label(&format!("Delete #{one} One with a name far longer than its band")).is_none(), "the menu closes after a pick");
+}
+
+/// A hidden track's markers show in no other lane and not on the marker ruler, and a click on the
+/// marker ruler over a track marker is the ruler's own.
+#[test]
+fn track_markers_stay_off_other_lanes_and_the_ruler() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Mine"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[1].0, "name": "Hidden"})).unwrap();
+        e.execute("track.hide", &json!({"tracks": [ids[1].0], "hidden": true})).unwrap();
+    });
+    assert!(drawn_text(&h, "Hidden").is_empty(), "a hidden track's marker is drawn nowhere");
+
+    let s = h.state().engine.session_arc();
+    let tl = timeline(&h);
+    let on_ruler = pos2(x_of(&s, tl, 48_000) + 1.0, tl.min.y - 11.5);
+    let before = s.markers.len();
+    click(&mut h, on_ruler);
+    click(&mut h, on_ruler);
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "the track marker is not edited from the ruler");
+    assert_eq!(h.state().engine.session().markers.len(), before, "opening the dialog does not add a marker");
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    assert_eq!(s.markers.len(), before + 1, "accepting adds the ruler's own marker");
+    assert!(s.markers.iter().filter(|m| m.track.is_none()).count() == 1, "on the ruler, not a track");
+}
+
+/// The lane follows every change to a track marker made through the engine, including undo and redo.
+#[test]
+fn the_marker_lane_follows_edits_undo_and_redo() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Cue"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    let ids = row_ids(&h);
+    let in_lane = |h: &Harness<SoundApp>, i: usize, name: &str| {
+        let lane = marker_lane_rect(h, i);
+        drawn_text(h, name).into_iter().filter(|(p, _)| lane.contains(*p + vec2(0.0, 1.0))).map(|(p, _)| p.x).next()
+    };
+    let x0 = in_lane(&h, 0, "Cue").expect("Cue is drawn in its lane");
+    let step = |h: &mut Harness<SoundApp>, id: &str, params: serde_json::Value| {
+        h.state_mut().run(id, params).unwrap();
+        h.run_steps(2);
+    };
+    let n = marker_named(&h, "Cue").unwrap().number;
+    step(&mut h, "markers.edit", json!({"number": n, "name": "Renamed"}));
+    assert!(in_lane(&h, 0, "Cue").is_none() && in_lane(&h, 0, "Renamed").is_some(), "a rename shows");
+    step(&mut h, "markers.edit", json!({"number": n, "at": 96_000}));
+    assert!(in_lane(&h, 0, "Renamed").unwrap() > x0 + 50.0, "a move in time shows");
+    let fills = |h: &Harness<SoundApp>| {
+        let lane = marker_lane_rect(h, 0);
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Rect(r) if r.rect.height() < track_markers::MARKER_LANE_H && lane.contains(r.rect.center()) => Some(r.fill),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = fills(&h);
+    step(&mut h, "markers.edit", json!({"number": n, "color": [10, 200, 30]}));
+    assert_ne!(fills(&h), before, "a new colour shows");
+    step(&mut h, "markers.edit", json!({"number": n, "track": ids[1].0}));
+    assert!(in_lane(&h, 0, "Renamed").is_none() && in_lane(&h, 1, "Renamed").is_some(), "a move to another track shows");
+    step(&mut h, "markers.delete", json!({"number": n}));
+    assert!(in_lane(&h, 1, "Renamed").is_none(), "a delete shows");
+    step(&mut h, "edit.undo", json!({}));
+    assert!(in_lane(&h, 1, "Renamed").is_some(), "undo shows");
+    step(&mut h, "edit.redo", json!({}));
+    assert!(in_lane(&h, 1, "Renamed").is_none(), "redo shows");
+}
+
+/// Memory Locations, the keyboard route to track markers, names each track marker's track.
+#[test]
+fn memory_locations_name_a_track_markers_track() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Cue"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "name": "Song"})).unwrap();
+    });
+    let track = h.state().engine.session().tracks[0].name.clone();
+    let (cue, song) = (marker_named(&h, "Cue").unwrap().number, marker_named(&h, "Song").unwrap().number);
+    let headers = h.query_all_by_label("Track").count();
+    h.state_mut().ui.show_memory_locations = true;
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Track").count() > headers, "Memory Locations has a Track column");
+    assert!(h.query_by_label(&format!("{cue} Cue, {track}")).is_some(), "a track marker's row names its track");
+    assert!(h.query_by_label(&format!("{song} Song")).is_some(), "a ruler marker's row names no track");
+    assert!(h.query_by_label(&format!("Delete marker #{cue} Cue")).is_some(), "each Delete button names its marker");
+}
+
+/// Memory Locations is the keyboard route to the full memory-location dialog: Tab reaches the
+/// second track marker's Edit, and Enter opens the dialog for that marker, not the first.
+#[test]
+fn the_memory_location_dialog_opens_for_a_track_marker_from_the_keyboard() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "One"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[1].0, "name": "Two"})).unwrap();
+    });
+    let two = marker_named(&h, "Two").unwrap();
+    let label = format!("Edit #{} Two", two.number);
+    h.state_mut().ui.show_memory_locations = true;
+    h.run_steps(3);
+    let focused = |h: &Harness<SoundApp>| h.get_by_label(&label).accesskit_node().is_focused();
+    for _ in 0..300 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(focused(&h), "Tab reaches the second row's Edit");
+    assert!(h.state().dialogs.open.is_none());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    let editing = match &h.state().dialogs.open {
+        Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
+        _ => None,
+    };
+    assert_eq!(editing, Some(two.id), "Enter opens the memory-location dialog for Two");
+}
+
+/// Open the menu for the band of markers at `at` on track 0.
+fn open_marker_picker(h: &mut Harness<SoundApp>, at: i64) {
+    let lane = marker_lane_rect(h, 0);
+    let x = x_of(&h.state().engine.session_arc(), timeline(h), at);
+    click(h, pos2(x + 10.0, lane.center().y));
+    h.run_steps(2);
+}
+
+fn marker_number(h: &Harness<SoundApp>, id: u64) -> u32 {
+    h.state().engine.session().markers.iter().find(|m| m.id.0 == id).unwrap().number
+}
+
+/// The menu closes when one of its markers moves away from its band, rather than offering what is
+/// left at a spot that no longer holds them.
+#[test]
+fn the_marker_picker_closes_when_a_marker_moves_away() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "A"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "B"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 400.0;
+    });
+    open_marker_picker(&mut h, 96_000);
+    let (a, b) = (marker_named(&h, "A").unwrap().number, marker_named(&h, "B").unwrap().number);
+    assert!(h.query_by_label(&format!("Delete #{b} B")).is_some(), "the menu is open");
+    h.state_mut().run("markers.edit", json!({"number": a, "at": 48_000})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(&format!("Delete #{b} B")).is_none(), "it closes once A moves away");
+    assert!(h.query_by_label(&format!("Delete #{a} A")).is_none());
+}
+
+/// More markers at one spot than the menu's height holds: the menu scrolls, and the last one can
+/// be scrolled to and deleted.
+#[test]
+fn the_marker_picker_scrolls_to_its_last_marker() {
+    let mut ids_added = Vec::new();
+    let mut h = track_lane_harness(|e, ids| {
+        for i in 0..30 {
+            ids_added.push(
+                e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": format!("Take {i}")})).unwrap()["id"].as_u64().unwrap(),
+            );
+        }
+    });
+    open_marker_picker(&mut h, 96_000);
+    let last = marker_number(&h, *ids_added.last().unwrap());
+    let label = format!("Delete #{last} Take 29");
+    let first = h.get_by_label(&format!("Delete #{} Take 0", marker_number(&h, ids_added[0]))).rect();
+    assert!(h.get_by_label(&label).rect().min.y - first.min.y > 240.0, "the last row starts past the menu's height");
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).click();
+    h.run_steps(2);
+    assert!(marker_named(&h, "Take 29").is_none() && marker_named(&h, "Take 28").is_some(), "the last one is deleted, and only it");
+}
+
+/// The marker lane takes clicks but is no Tab stop: from the keyboard it could do nothing,
+/// and its named Image node already describes it.
+#[test]
+fn the_marker_lane_is_clickable_but_not_a_tab_stop() {
+    let h = track_lane_harness(|_, _| {});
+    let lane = marker_lane_rect(&h, 0);
+    let covering: Vec<egui::Sense> = h.ctx.viewport(|vp| {
+        vp.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, ws)| ws.iter())
+            .filter(|w| w.rect.contains_rect(lane.shrink(1.0)) && lane.contains_rect(w.rect.shrink(1.0)))
+            .map(|w| w.sense)
+            .collect()
+    });
+    assert!(covering.iter().any(|s| s.senses_click()), "the lane still takes clicks");
+    assert!(!covering.iter().any(|s| s.is_focusable()), "the lane is not in the Tab order");
+}
+
+/// Two markers at one spot with the same name: each Delete in the menu deletes its own.
+#[test]
+fn the_marker_picker_tells_same_named_markers_apart() {
+    let mut added = Vec::new();
+    let mut h = track_lane_harness(|e, ids| {
+        for _ in 0..2 {
+            added.push(e.execute("markers.add", &json!({"at": 96_000, "track": ids[0].0, "name": "Verse"})).unwrap()["id"].as_u64().unwrap());
+        }
+    });
+    open_marker_picker(&mut h, 96_000);
+    let second = marker_number(&h, added[1]);
+    h.get_by_label(&format!("Delete #{second} Verse")).click();
+    h.run_steps(2);
+    let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
+    assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
 }

@@ -397,10 +397,10 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let end = position_param(e, cmd, p, "end")?;
     let color = color_param(p, cmd)?;
     let kind = kind_param(p, cmd)?;
-    let track = marker_track(e, cmd, p)?;
     let Some(mut m) = e.session().markers.get(i).cloned() else { return Err(bad(cmd, "gone")) };
     let was_point = m.end == m.start;
     let number = number_param(e, p, "renumber", cmd, Some(m.id))?;
+    let track = marker_track(e, cmd, p)?;
     if let Some(c) = color {
         m.color = c;
     }
