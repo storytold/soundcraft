@@ -165,6 +165,29 @@ pub struct Recorder {
     seen: (u64, Instant),
 }
 
+/// One input callback's samples (`data`, interleaved, in the device's sample type): converted to
+/// f32 in `scratch` (allocated with the stream, so nothing allocates here), fed to the monitor, and
+/// captured while armed.
+fn receive_input<T>(data: &[T], scratch: &mut [f32], mon: &InputRing, sh: &Shared, owed: &mut usize)
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    use cpal::Sample;
+    for part in data.chunks(scratch.len().max(1)) {
+        let Some(s) = scratch.get_mut(..part.len()) else { return };
+        for (o, x) in s.iter_mut().zip(part) {
+            *o = f32::from_sample(*x);
+        }
+        mon.push(s);
+        if sh.armed.load(Ordering::Acquire) {
+            sh.capture(s, owed);
+        } else {
+            *owed = 0;
+        }
+    }
+}
+
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
 #[cfg(not(target_os = "freebsd"))]
@@ -178,31 +201,16 @@ where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    use cpal::Sample;
     use cpal::traits::DeviceTrait;
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
-    let chunk = scratch.len();
     let mut owed = 0;
     device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
-            sh.guarded(|| {
-                for part in data.chunks(chunk) {
-                    let Some(s) = scratch.get_mut(..part.len()) else { return };
-                    for (o, x) in s.iter_mut().zip(part) {
-                        *o = f32::from_sample(*x);
-                    }
-                    mon.push(s);
-                    if sh.armed.load(Ordering::Acquire) {
-                        sh.capture(s, &mut owed);
-                    } else {
-                        owed = 0;
-                    }
-                }
-            });
+            sh.guarded(|| receive_input(data, &mut scratch, &mon, &sh, &mut owed));
         },
         move |e: cpal::Error| {
             // Possibly the audio thread (see `crate::mark_audio_thread`).
@@ -637,6 +645,26 @@ mod tests {
         let c = pick_input_config(&configs, 48_000).unwrap();
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32), "more channels win in the same format");
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
+    }
+
+    /// An interface that sends packed 24-bit samples (the TASCAM Model 12 under ASIO): the
+    /// callback hears them at full scale on the monitor and in the take, across more samples than
+    /// its scratch buffer holds.
+    #[test]
+    fn packed_24_bit_input_reaches_the_monitor_and_the_take_at_full_scale() {
+        let i24 = |v: i32| cpal::I24::new(v).unwrap();
+        let data = [i24(-8_388_608), i24(4_194_304), i24(8_388_607), i24(0), i24(-4_194_304)];
+        let expected = [-1.0, 0.5, 8_388_607.0 / 8_388_608.0, 0.0, -0.5];
+        let shared = Shared::new(CaptureRing::new(16));
+        shared.armed.store(true, Ordering::Release);
+        let monitor = InputRing::new(1, 48_000);
+        let (mut scratch, mut owed, mut take) = (vec![0.0; 2], 0, Vec::new());
+        receive_input(&data, &mut scratch, &monitor, &shared, &mut owed);
+        shared.ring.pop_all(&mut take);
+        assert_eq!(take, expected);
+        let mut heard = [vec![0.0; 4]];
+        monitor.pop_into(&mut heard, 4, 48_000);
+        assert_eq!(heard[0], expected[..4]);
     }
 
     #[test]
