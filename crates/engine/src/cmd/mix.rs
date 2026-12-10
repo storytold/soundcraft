@@ -544,6 +544,15 @@ impl<'a> ParameterValueResolver<'a> {
         if text_too_long(text) {
             return Err(self.invalid_text(param, text, false));
         }
+        // CLAP and VST3 parse text on the main thread only. Anywhere else the parser can only say
+        // "no value", which would read as a typo in the user's text (rule 15).
+        if soundcraft_mix::is_third_party(&self.insert.plugin) && !soundcraft_mix::param_text_on_this_thread(&self.insert.plugin) {
+            let (shown, id, plugin) = (shown_text(text), param.id, &self.insert.plugin);
+            return Err(bad(
+                self.cmd,
+                format!("`{shown}` for `{id}` needs `{plugin}` to parse it, which it does only on the main thread; pass a number instead"),
+            ));
+        }
         // The plugin's parser is not a guarantee: some units report success and return 0 for
         // any string. Keep the value only when the plugin's own text for it agrees with what
         // was typed, and refuse a number outside the displayed range instead of clamping it.

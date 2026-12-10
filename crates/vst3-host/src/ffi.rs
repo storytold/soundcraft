@@ -143,6 +143,9 @@ mod window;
 #[path = "ffi/window/other.rs"]
 mod window;
 
+/// Whether this is the thread the controller's text calls are allowed on (see [`window`]).
+pub(crate) use window::on_main_thread;
+
 #[cfg(test)]
 mod tests {
     use super::*;

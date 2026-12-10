@@ -1,6 +1,6 @@
 //! The process-wide VST3 registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
+use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam, on_main_thread};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
@@ -19,6 +19,10 @@ struct Registry {
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     infos: HashMap<String, &'static PluginInfo>,
+    /// Ids in `infos` built off the main thread with choice parameters: the controller's text is
+    /// main-thread only, so their labels are step numbers. The next lookup on the main thread
+    /// builds the info again and replaces it.
+    provisional: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame).
     failed: HashSet<String>,
 }
@@ -181,7 +185,8 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     }
 }
 
-/// Builds and leaks the `PluginInfo` for one plugin type. Called at most once per id (cached).
+/// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
+/// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
     let params: Vec<ParamInfo> =
         inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
@@ -212,9 +217,14 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     match made {
         Ok(inst) => {
             let info = match r.infos.get(id) {
-                Some(i) => *i,
-                None => {
+                Some(i) if !(r.provisional.contains(id) && on_main_thread()) => *i,
+                _ => {
                     let i = build_info(&desc, &inst);
+                    if !on_main_thread() && i.params.iter().any(|p| p.unit == Unit::Choice) {
+                        r.provisional.insert(id.to_string());
+                    } else {
+                        r.provisional.remove(id);
+                    }
                     r.infos.insert(id.to_string(), i);
                     i
                 }
@@ -243,7 +253,9 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = r.infos.get(id) {
+        if let Some(i) = r.infos.get(id)
+            && !(r.provisional.contains(id) && on_main_thread())
+        {
             return Some(*i);
         }
         if r.failed.contains(id) {
