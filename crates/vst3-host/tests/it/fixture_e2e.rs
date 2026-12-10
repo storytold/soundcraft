@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -194,6 +194,29 @@ fn reset_after_all_notes_off_still_releases_held_voices() {
     p.reset();
     p.process(&mut io, 64);
     assert!(io[0].iter().all(|x| x.abs() < 1e-6), "voice still sounding after reset: {}", io[0][63]);
+}
+
+/// A reset (stop, locate, play) drops what an effect still holds from before it (#2011): the
+/// next block starts from silence, not from the old tail.
+#[test]
+fn reset_drops_what_an_effect_still_holds() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Echo")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][0] > 0.1, "the fixture carries its input into the next block");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    p.reset();
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|x| x.abs() < 1e-6), "the old tail after a reset: {}", io[0][0]);
+    // And it plays on as before once reset.
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][1] > 0.1);
 }
 
 #[test]

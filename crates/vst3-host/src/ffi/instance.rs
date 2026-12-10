@@ -407,6 +407,21 @@ impl Instance {
         }
     }
 
+    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
+    /// enters it again. The API allows this on the audio thread and means it for what a host
+    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
+    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    pub fn stop_processing(&mut self) {
+        if !self.processing {
+            return;
+        }
+        if let Some(p) = self.processor() {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+        }
+        self.processing = false;
+    }
+
     /// Runs one `process` call over `frames` frames: `params` become one point each at offset 0,
     /// `controls` (time, id, value) one point at their time when it falls in this call (the last
     /// one wins per parameter), and `notes` (sorted by time) have their times made relative to
