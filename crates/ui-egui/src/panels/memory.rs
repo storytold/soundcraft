@@ -1,12 +1,12 @@
 use super::{SoundApp, Ui, json, mono};
 
-/// Number, name, location, length, kind and track of one memory location.
-type Row = (u32, String, String, String, String, String);
+/// Id, number, name, location, length, kind and track of one memory location.
+type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, String);
 
 /// One recallable memory-location row: number button, editable name, time, length, kind, the
-/// track a track marker belongs to, and delete.
+/// track a track marker belongs to, then Edit (the full memory-location dialog) and delete.
 fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
-    let (n, name, loc, len, kind, track) = (row.0, row.1.as_str(), row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str());
+    let (id, n, name, loc, len, kind, track) = (row.0, row.1, row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str(), row.6.as_str());
     // The recall button's name says which memory location it is, and the track a track marker is on.
     let recall = ui.button(n.to_string());
     let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
@@ -28,12 +28,22 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     ui.label(egui::RichText::new(len).font(mono(11.0)));
     ui.label(crate::localization::text(kind));
     ui.label(track);
-    let delete = crate::widgets::close_button(ui, "Delete marker");
-    let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
-    delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
-    if delete.clicked() {
-        let _ = app.run("markers.delete", json!({"number": n}));
-    }
+    ui.horizontal(|ui| {
+        // Every field of the location, track markers included, from the keyboard.
+        let label = crate::localization::text("Edit");
+        let edit = ui.button(label);
+        let a11y = format!("{label} #{n} {name}");
+        edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+        if edit.clicked() {
+            let _ = app.dialogs.open_edit_marker(&app.engine, id);
+        }
+        let delete = crate::widgets::close_button(ui, "Delete marker");
+        let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
+        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+        if delete.clicked() {
+            let _ = app.run("markers.delete", json!({"number": n}));
+        }
+    });
     ui.end_row();
 }
 
@@ -60,7 +70,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
                 };
                 let len = if m.kind == soundcraft_model::MarkerKind::Selection { f(m.end - m.start) } else { String::new() };
                 let track = m.track.and_then(|t| s.track(t)).map_or_else(String::new, |t| t.name.clone());
-                (m.number, m.name.clone(), f(m.start), len, kind.to_string(), track)
+                (m.id, m.number, m.name.clone(), f(m.start), len, kind.to_string(), track)
             })
             .collect()
     };

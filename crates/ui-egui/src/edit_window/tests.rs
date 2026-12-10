@@ -3113,6 +3113,38 @@ fn memory_locations_name_a_track_markers_track() {
     assert!(h.query_by_label(&format!("Delete marker #{cue} Cue")).is_some(), "each Delete button names its marker");
 }
 
+/// Memory Locations is the keyboard route to the full memory-location dialog: Tab reaches the
+/// second track marker's Edit, and Enter opens the dialog for that marker, not the first.
+#[test]
+fn the_memory_location_dialog_opens_for_a_track_marker_from_the_keyboard() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "One"})).unwrap();
+        e.execute("markers.add", &json!({"at": 96_000, "track": ids[1].0, "name": "Two"})).unwrap();
+    });
+    let two = marker_named(&h, "Two").unwrap();
+    let label = format!("Edit #{} Two", two.number);
+    h.state_mut().ui.show_memory_locations = true;
+    h.run_steps(3);
+    let focused = |h: &Harness<SoundApp>| h.get_by_label(&label).accesskit_node().is_focused();
+    for _ in 0..300 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(focused(&h), "Tab reaches the second row's Edit");
+    assert!(h.state().dialogs.open.is_none());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    let editing = match &h.state().dialogs.open {
+        Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
+        _ => None,
+    };
+    assert_eq!(editing, Some(two.id), "Enter opens the memory-location dialog for Two");
+}
+
 /// Open the menu for the band of markers at `at` on track 0.
 fn open_marker_picker(h: &mut Harness<SoundApp>, at: i64) {
     let lane = marker_lane_rect(h, 0);
