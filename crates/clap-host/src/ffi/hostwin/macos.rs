@@ -205,13 +205,9 @@ impl HostWindow {
         self.get().is_some_and(|w| if self.delegate.is_null() { w.isVisible() } else { !self.closed.load(Ordering::Relaxed) })
     }
 
-    /// Closes the window from any thread: the main queue closes it (releasing both retains) on
-    /// the main thread. For an instance dropped off the main thread with its editor open.
-    pub fn close_later(self) {
-        let context = Box::into_raw(Box::new(self)).cast::<c_void>();
-        // SAFETY: the main queue is a static of libSystem; `close_boxed` takes the box back
-        // exactly once, on the main thread.
-        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, close_boxed) };
+    /// Reaches the main thread from any thread.
+    pub fn poster(&self) -> Option<Poster> {
+        Some(Poster)
     }
 
     pub fn close(self) {
@@ -239,6 +235,24 @@ impl HostWindow {
     }
 }
 
+/// Work for the main thread, from [`Poster::post`].
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Runs work on the main thread, from any thread: for an instance dropped elsewhere with its
+/// editor open.
+pub struct Poster;
+
+impl Poster {
+    /// Queues `job` on the main queue, which runs it on the main thread from the run loop.
+    pub fn post(self, job: MainJob) -> Result<(), MainJob> {
+        let context = Box::into_raw(Box::new(job)).cast::<c_void>();
+        // SAFETY: the main queue is a static of libSystem; `run_boxed` takes the box back
+        // exactly once, on the main thread.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_boxed) };
+        Ok(())
+    }
+}
+
 // libdispatch (part of libSystem): the main queue runs its work on the main thread, from the app's
 // run loop.
 #[repr(C)]
@@ -252,11 +266,12 @@ unsafe extern "C" {
     fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
 }
 
-/// Runs on the main queue: closes the window `close_later` boxed.
-unsafe extern "C" fn close_boxed(context: *mut c_void) {
-    // SAFETY: `context` is the `Box<HostWindow>` `close_later` leaked for exactly this call.
-    let window = unsafe { Box::from_raw(context.cast::<HostWindow>()) };
-    window.close();
+/// Runs on the main queue: the job `Poster::post` boxed, in its own autorelease pool (what it
+/// closes is autoreleased).
+unsafe extern "C" fn run_boxed(context: *mut c_void) {
+    // SAFETY: `context` is the `Box<MainJob>` `Poster::post` leaked for exactly this call.
+    let job = unsafe { Box::from_raw(context.cast::<MainJob>()) };
+    objc2::rc::autoreleasepool(|_| job());
 }
 
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.

@@ -93,14 +93,15 @@ fn main() {
     assert!(ed.idle().is_empty());
     ed.close();
     // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
-    // by the device's thread) does not destroy the editor there, clap.gui being main-thread only:
-    // it warns and leaves it.
+    // by the device's thread) does not destroy the editor there, clap.gui being main-thread only,
+    // nor the plugin under it (the fixture aborts if it is): with no host window to reach the main
+    // thread through (a floating editor), it warns and leaks both.
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     p.prepare(48_000.0, 64, 2);
     let mut ed = p.editor().expect("editor handle");
     ed.open().expect("open on the main thread");
     std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
-    let left = "clap: editor still open while its plugin is destroyed off the main thread";
+    let left = "clap: editor still open while its plugin is dropped off the main thread; leaking the plugin rather than destroying it under its GUI";
     assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
     assert!(!ed.is_open());
     assert!(ed.open().is_err());
@@ -210,8 +211,9 @@ fn embedded() {
         assert!(!fixture_window_shown(), "the host window closed with the instance");
         assert!(ed.open().is_err());
         // Dropped off the main thread with the editor open (an audio callback dropped by the
-        // device's thread): the GUI is left (clap.gui is main-thread only), but the host window
-        // is handed to the main thread, which closes it. (Windows: a unit test in `ffi/gui.rs`.)
+        // device's thread): nothing is torn down there (clap.gui is main-thread only); the main
+        // thread destroys the GUI, closes the window, then destroys the plugin (the fixture aborts
+        // if the plugin goes first). (Windows: unit tests in `ffi/instance.rs`.)
         #[cfg(target_os = "macos")]
         {
             let mut p = soundcraft_clap_host::create(EMBEDDED).expect("embedded fixture");

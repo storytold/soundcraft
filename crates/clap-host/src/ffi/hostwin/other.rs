@@ -24,8 +24,23 @@ impl HostWindow {
     pub fn is_visible(&self) -> bool {
         false
     }
-    pub fn close_later(self) {}
+    /// The main thread can't be reached from another thread here.
+    pub fn poster(&self) -> Option<Poster> {
+        None
+    }
     pub fn close(self) {}
 }
 
 pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
+
+/// Work for the main thread (never posted here).
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Never made here: see [`HostWindow::poster`].
+pub enum Poster {}
+
+impl Poster {
+    pub fn post(self, _job: MainJob) -> Result<(), MainJob> {
+        match self {}
+    }
+}

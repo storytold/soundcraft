@@ -67,6 +67,18 @@ pub(super) struct GuiInner {
 /// Every such call happens under this lock, and the instance clears `alive` (destroying any GUI)
 /// under the same lock before it destroys the plugin, so a handle can never call into a destroyed
 /// plugin.
+/// What an instance's drop leaves for later when `kill` cannot destroy the GUI at once: the rest
+/// of its teardown (GUI, then plugin), which runs
+pub(super) enum Defer {
+    /// on this (main) thread, once the resize negotiation it is inside returns;
+    Negotiation(Arc<GuiSizer>),
+    /// on the main thread, which owns the GUI (the instance was dropped on another thread);
+    MainThread(hostwin::Poster),
+    /// never: the main thread can't be reached (X11, or a floating GUI with no host window), so
+    /// the plugin is leaked with its GUI rather than destroyed under it.
+    Leak,
+}
+
 pub(crate) struct GuiLink {
     pub(super) inner: Mutex<GuiInner>,
     pub(super) host: Arc<HostState>,
@@ -100,7 +112,7 @@ impl Default for GuiLink {
 unsafe impl Send for GuiInner {}
 
 impl GuiLink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -124,6 +136,9 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        if !g.alive {
+            return Err("the plugin instance is gone".into());
+        }
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -322,7 +337,11 @@ impl GuiLink {
         if !on_main_thread() {
             return;
         }
-        GuiLink::close_gui(&mut self.lock());
+        let mut g = self.lock();
+        // Once the instance is gone its GUI is the teardown's to destroy (see `kill`).
+        if g.alive {
+            GuiLink::close_gui(&mut g);
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -407,7 +426,7 @@ impl GuiLink {
     /// inside a call into the plugin negotiating a user resize (the instance dropped from a nested
     /// event loop the plugin pumps in `adjust_size`): nothing may be destroyed until that call
     /// returns, so the instance hands its teardown to the sizer, which calls `finish_kill` first.
-    pub(super) fn kill(&self) -> Option<Arc<GuiSizer>> {
+    pub(super) fn kill(&self) -> Option<Defer> {
         let mut g = self.lock();
         if g.created
             && on_main_thread()
@@ -417,24 +436,20 @@ impl GuiLink {
             s.set_target(None, false);
             g.visible = false;
             g.alive = false;
-            return Some(s);
+            return Some(Defer::Negotiation(s));
+        }
+        if g.created && !on_main_thread() {
+            // `clap.gui` is main-thread only and the plugin must outlive its GUI, so the whole
+            // teardown goes to the main thread (or nowhere). Handles refuse from here. Nothing
+            // here waits for the sizer's lock: the main thread may hold it inside `adjust_size`
+            // and then wait for this one.
+            g.visible = false;
+            g.alive = false;
+            let poster = g.window.as_ref().and_then(hostwin::HostWindow::poster);
+            return Some(poster.map_or(Defer::Leak, Defer::MainThread));
         }
         if g.created {
-            if on_main_thread() {
-                GuiLink::destroy(&mut g);
-            } else {
-                log::warn!("clap: editor still open while its plugin is destroyed off the main thread");
-                g.created = false;
-                // Window calls are main-thread only: hand the host window to the main thread to
-                // close (Windows, macOS; X11 leaves it), and cut its resize handling off from the
-                // plugin.
-                if let Some(w) = g.window.take() {
-                    w.close_later();
-                }
-                if let Some(s) = g.sizer.take() {
-                    s.set_target(None, false);
-                }
-            }
+            GuiLink::destroy(&mut g);
         }
         g.alive = false;
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -443,7 +458,7 @@ impl GuiLink {
     }
 
     /// The rest of a `kill` that had to wait (see there): destroys the GUI, then its window.
-    /// Main thread, plugin still alive (the instance destroys it right after).
+    /// Main thread, plugin still alive (the instance's remains destroy it right after).
     pub(super) fn finish_kill(&self) {
         let mut g = self.lock();
         // `vt` reads the plugin only while `alive`: the plugin is, until the caller destroys it.
@@ -560,125 +575,6 @@ mod tests {
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
                 link.idle();
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
-            })
-            .expect("spawn")
-            .join()
-            .expect("test thread");
-    }
-
-    /// What the second fake plugin saw, in order: "gui destroyed", "plugin destroyed", and
-    /// "adjust_size returned".
-    static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    /// The editor link whose instance the second fake plugin drops from inside `adjust_size`.
-    static DROPPED: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
-
-    fn event(e: &'static str) {
-        EVENTS.lock().unwrap_or_else(PoisonError::into_inner).push(e);
-    }
-
-    /// A plugin that pumps a nested event loop in `adjust_size`, in which its instance is dropped
-    /// (what `Instance::drop` does with the link: `kill`, then the plugin's destroy).
-    unsafe extern "C" fn dropping_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
-        if let Some(link) = DROPPED.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            match link.kill() {
-                Some(sizer) => {
-                    assert!(!link.is_open(), "a dropped instance's editor still reads as open");
-                    let l = link.clone();
-                    sizer.after_negotiation(Box::new(move || {
-                        l.finish_kill();
-                        event("plugin destroyed");
-                    }));
-                }
-                None => event("plugin destroyed"),
-            }
-        }
-        event("adjust_size returned");
-        true
-    }
-
-    unsafe extern "C" fn record_destroy(_p: *const clap_plugin) {
-        event("gui destroyed");
-    }
-
-    static DROPPING_GUI: clap_plugin_gui = clap_plugin_gui {
-        is_api_supported: None,
-        get_preferred_api: None,
-        create: None,
-        destroy: Some(record_destroy),
-        set_scale: None,
-        get_size: None,
-        can_resize: None,
-        get_resize_hints: None,
-        adjust_size: Some(dropping_adjust),
-        set_size: Some(accept_size),
-        set_parent: None,
-        set_transient: None,
-        suggest_title: None,
-        show: None,
-        hide: None,
-    };
-
-    #[test]
-    fn an_instance_dropped_during_adjust_size_goes_after_it_returns() {
-        std::thread::Builder::new()
-            .name("main".into())
-            .spawn(|| {
-                let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
-                let link = Arc::new(GuiLink::default());
-                let sizer = Arc::new(GuiSizer::new(400, 300));
-                let target = SizeTarget { plugin, adjust_size: DROPPING_GUI.adjust_size, set_size: DROPPING_GUI.set_size };
-                sizer.set_target(Some(target), true);
-                {
-                    let mut g = link.lock();
-                    g.plugin = plugin;
-                    g.gui = &DROPPING_GUI;
-                    g.alive = true;
-                    g.created = true;
-                    g.visible = true;
-                    g.sizer = Some(sizer.clone());
-                }
-                *DROPPED.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
-                sizer.user_resized(500.0, 350.0, |_, _| {});
-                let events = EVENTS.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                assert_eq!(events, ["adjust_size returned", "gui destroyed", "plugin destroyed"], "torn down under adjust_size");
-                assert!(!link.is_open());
-                assert!(link.open("Editor").is_err(), "a dropped instance's editor reopened");
-            })
-            .expect("spawn")
-            .join()
-            .expect("test thread");
-    }
-
-    /// An instance dropped off the main thread with its embedded editor open hands the host
-    /// window to the main thread, which destroys it, rather than leaving it on screen.
-    #[cfg(windows)]
-    #[test]
-    fn a_kill_off_the_main_thread_hands_the_window_to_the_main_thread() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW};
-        std::thread::Builder::new()
-            .name("main".into())
-            .spawn(|| {
-                let link = Arc::new(GuiLink::default());
-                let win = hostwin::HostWindow::new("Editor", 200.0, 100.0).expect("window");
-                let h = win.raw();
-                {
-                    let mut g = link.lock();
-                    g.alive = true;
-                    g.created = true;
-                    g.visible = true;
-                    g.window = Some(win);
-                }
-                let l = link.clone();
-                std::thread::Builder::new().name("audio".into()).spawn(move || l.kill()).expect("spawn").join().expect("no panic");
-                // SAFETY: a zeroed `MSG` is a valid out-parameter.
-                let mut msg: MSG = unsafe { std::mem::zeroed() };
-                // SAFETY: reads and dispatches this thread's queued messages into a local.
-                while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                    // SAFETY: a message just read for this thread.
-                    unsafe { DispatchMessageW(&msg) };
-                }
-                // SAFETY: `IsWindow` accepts any value.
-                assert_eq!(unsafe { IsWindow(h) }, 0, "the host window outlived its instance");
             })
             .expect("spawn")
             .join()
