@@ -100,7 +100,9 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     let session = e.session();
     let mut export = build(session, only).map_err(bad)?;
     if export.clips == 0 && export.markers == 0 {
-        return Err(bad("nothing to export: no audio clips or markers on the chosen tracks"));
+        // Say why: every clip may have been left out (muted, offline, inactive track).
+        let why = if export.notes.is_empty() { String::new() } else { format!(" ({})", export.notes.join("; ")) };
+        return Err(bad(format!("nothing to export: no audio clips or markers on the chosen tracks{why}")));
     }
     let bits = bits_param(session, p, &mut export.notes)?;
     for source in &mut export.document.sources {

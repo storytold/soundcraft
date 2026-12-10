@@ -234,8 +234,16 @@ impl<'a> Builder<'a> {
         if (head > 0 && wanted_in > 0) || (tail > 0 && wanted_out > 0) {
             self.notes.add("Fades cut by the file's end or the timeline start were shortened and now reach silence", &clip.name);
         }
-        let fade_in = wanted_in.min(length);
-        let fade_out = wanted_out.min(length - fade_in);
+        // A clip in AAF cannot have its fades overlap. When they would, the clip is shared between
+        // them in proportion to their lengths, so neither fade is cut away for the other.
+        let (fade_in, fade_out) = match wanted_in.checked_add(wanted_out) {
+            Some(both) if both <= length => (wanted_in, wanted_out),
+            _ => {
+                let share = i128::from(wanted_in) * i128::from(length) / (i128::from(wanted_in) + i128::from(wanted_out));
+                let fade_in = i64::try_from(share).unwrap_or(length).clamp(0, length);
+                (fade_in, length - fade_in)
+            }
+        };
         if fade_in != wanted_in || fade_out != wanted_out {
             self.notes.add("Fades longer than their clip were shortened", &clip.name);
         }
@@ -390,7 +398,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn markers(&mut self) -> Vec<CMarker> {
+    fn markers(&mut self, only: Option<&[TrackId]>) -> Vec<CMarker> {
         let session = self.session;
         let mut markers = Vec::new();
         for m in &session.markers {
@@ -404,6 +412,13 @@ impl<'a> Builder<'a> {
             };
             if m.color.is_some() {
                 self.notes.add("Marker colours were left out", &m.name);
+            }
+            // A track marker belongs to its track: it goes out only with it.
+            if let Some(track) = m.track
+                && only.is_some_and(|ids| !ids.contains(&track))
+            {
+                self.notes.add("Track markers of tracks not exported were left out", &m.name);
+                continue;
             }
             if m.track.is_some() {
                 self.notes.add("Track markers were moved to the timeline", &m.name);
@@ -471,7 +486,7 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Result<Export, Stri
             TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
         }
     }
-    let markers = b.markers();
+    let markers = b.markers(only);
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
     if b.too_far.get() {
