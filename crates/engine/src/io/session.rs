@@ -473,6 +473,7 @@ mod save_tests {
     fn offline_edits_leave_the_session_intact_on_a_stream_read_failure() {
         let dir = Scratch::new("stream-offline-edits");
         let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let end = 4 * soundcraft_mix::STREAM_BLOCK as i64;
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = reopen(&path);
         let track = &e.session().tracks[0];
@@ -486,6 +487,10 @@ mod save_tests {
             ("clip.gain_render", json!({"clips": [clip_id]})),
             ("audiosuite.process", json!({"process": "duplicate", "clips": [clip_id]})),
             ("track.commit", json!({"tracks": [track_id]})),
+            // Unreadable audio must not be scanned as silence or as no transients.
+            ("edit.strip_silence", json!({"tracks": [track_id], "start": 0, "end": end})),
+            ("edit.separate_at_transients", json!({"tracks": [track_id], "start": 0, "end": end})),
+            ("edit.copy_audio_as_midi", json!({"track": track_id, "start": 0, "end": end})),
         ] {
             let err = e.execute(command, &params).unwrap_err();
             assert!(err.to_string().contains("could not be read"), "{command}: {err}");
