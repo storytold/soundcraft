@@ -396,7 +396,10 @@ mod tests {
         submit(&ctx, &mut app, &dir);
         settle(&ctx, &mut app);
         assert!(dir.join("Renamed.wav").exists(), "a prior failure held the job slot or the client's roots");
-        assert_eq!(app.engine.journal.iter().cloned().collect::<Vec<_>>(), [("clip.rename".to_owned(), rename), (COMMAND.to_owned(), json!({"dir": dir}))]);
+        assert_eq!(
+            app.engine.journal.iter().cloned().collect::<Vec<_>>(),
+            [("clip.rename".to_owned(), rename), (COMMAND.to_owned(), json!({"dir": dir}))]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
