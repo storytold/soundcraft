@@ -94,24 +94,33 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
 
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(rx) = &app.clip_export.running else { return };
-    match rx.try_recv() {
-        Ok(Ok(finished)) => {
+    // This runs before the close callback. Let it hold any queued root close while the export is still busy.
+    if ctx.viewport_id() == egui::ViewportId::ROOT && ctx.input(|input| input.viewport().close_requested()) {
+        ctx.request_repaint();
+        return;
+    }
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err(EngineError::Internal(COMMAND.into(), "worker stopped unexpectedly".into())),
+    };
+    app.clip_export.running = None;
+    match result {
+        Ok(finished) => {
             let (written, dir) = finished.finish(&mut app.engine);
             app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", written, dir);
+            if app.clip_export.close_after_export {
+                // Recheck the approval at the resumed close callback, after any intervening edits.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        Ok(Err(e)) => {
-            app.report_command_error(COMMAND, &e);
-        }
-        Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => {
-            let error = EngineError::Internal(COMMAND.into(), "worker stopped unexpectedly".into());
+        Err(error) => {
+            if std::mem::take(&mut app.clip_export.close_after_export) {
+                app.quit_requested = false;
+            }
+            app.clip_export.quit_approval = None;
             app.report_command_error(COMMAND, &error);
         }
-    }
-    app.clip_export.running = None;
-    if app.clip_export.close_after_export {
-        // Recheck the approval at the resumed close callback, after any intervening edits.
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
 
@@ -604,6 +613,66 @@ mod tests {
         assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
         assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn failed_or_disconnected_export_cancels_deferred_quit() {
+        for (disconnect, message) in [(false, "write authority is absent"), (true, "worker stopped unexpectedly")] {
+            let (ctx, mut app, selected, _) = test_app();
+            crate::framework::install_headless(&ctx);
+            let root = scratch(&format!("quit-failed-{disconnect}"));
+            let dir = root.join("export");
+            let (release, gate) = mpsc::channel();
+            app.clip_export.worker_gate = Some(gate);
+            if disconnect {
+                submit(&ctx, &mut app, &dir);
+            } else {
+                file_access::confine(Some(&file_access::AutomationRoots::none()), || submit(&ctx, &mut app, &dir));
+            }
+            assert!(app.clip_export.busy());
+
+            assert!(!app.engine.is_dirty());
+            crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+            assert!(app.clip_export.quit_approval.is_some());
+            app.run("clip.rename", json!({"clip": selected.0, "name": "Edited after Quit"})).unwrap();
+            assert!(app.engine.is_dirty());
+            let out = frame_with_close(&ctx, &mut app, None, true);
+            assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+            assert!(app.dialogs.open.is_none());
+
+            if disconnect {
+                drop(release);
+            } else {
+                release.send(()).unwrap();
+            }
+            let out = frame_with_close(&ctx, &mut app, None, true);
+            assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+            assert_close_command(&out, egui::ViewportCommand::Close, false);
+            assert!(app.clip_export.busy());
+            assert!(app.dialogs.open.is_none());
+
+            let out = settle(&ctx, &mut app);
+            assert_close_command(&out, egui::ViewportCommand::Close, false);
+            assert!(app.ui.status.contains(message), "{}", app.ui.status);
+            assert!(!app.clip_export.needs_quit_snapshot());
+            assert!(app.clip_export.quit_approval.is_none());
+            assert!(!app.quit_requested);
+            assert!(app.engine.is_dirty());
+            assert!(!dir.exists());
+            assert_eq!(export_journal(&app).count(), 0);
+            assert!(app.dialogs.open.is_none());
+
+            let out = frame_with_close(&ctx, &mut app, None, true);
+            assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
+            assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+            let out = frame_with_close(&ctx, &mut app, Some(Key::Escape), false);
+            assert_close_command(&out, egui::ViewportCommand::Close, false);
+            assert!(app.dialogs.open.is_none());
+            assert!(app.engine.is_dirty());
+            assert_eq!(app.engine.session().find_clip(selected).unwrap().1.name, "Edited after Quit");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
