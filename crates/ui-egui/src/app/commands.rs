@@ -40,6 +40,8 @@ impl SoundApp {
                     let direct = self.direct_monitoring_device();
                     if let Some(device) = &direct {
                         self.ui.status = super::audio::low_latency_monitoring_note(device);
+                    } else if let Some(r) = &self.recorder {
+                        super::audio::clear_low_latency_monitoring_note(&mut self.ui.status, &r.device_name);
                     }
                     let mut v = v;
                     if let Some(o) = v.as_object_mut() {

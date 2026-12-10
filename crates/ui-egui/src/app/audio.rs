@@ -227,6 +227,14 @@ pub(super) fn low_latency_monitoring_note(device: &str) -> String {
     )
 }
 
+/// Low Latency Monitoring went off: SoundCraft plays the monitored inputs on `device` again, so
+/// the note that said it no longer does is cleared, if it is still the one showing.
+pub(super) fn clear_low_latency_monitoring_note(status: &mut String, device: &str) {
+    if *status == low_latency_monitoring_note(device) {
+        status.clear();
+    }
+}
+
 #[cfg(test)]
 mod audio_input_tests {
     use super::{input_failure_status, wants_audio_input};
@@ -245,6 +253,18 @@ mod audio_input_tests {
         assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
     }
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Turning Low Latency Monitoring off clears its note, which would now be false, but leaves
+    /// any later status line alone.
+    #[test]
+    fn turning_low_latency_monitoring_off_clears_its_note() {
+        let mut status = super::low_latency_monitoring_note("Model 12");
+        super::clear_low_latency_monitoring_note(&mut status, "Model 12");
+        assert!(status.is_empty(), "{status}");
+        let mut other = "Recording stopped".to_string();
+        super::clear_low_latency_monitoring_note(&mut other, "Model 12");
+        assert_eq!(other, "Recording stopped");
+    }
 
     /// Low Latency Monitoring says what it does (rule 15): the status names the device and that an
     /// interface without its own monitor mix plays the inputs nowhere, and the command result says
