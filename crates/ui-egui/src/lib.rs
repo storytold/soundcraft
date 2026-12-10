@@ -313,13 +313,7 @@ pub enum Gesture {
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
         hold: Option<soundcraft_time::Range>,
     },
-    MoveClips {
-        clips: Vec<soundcraft_model::ClipId>,
-        grab_at: Samples,
-        delta: Samples,
-        from_track: TrackId,
-        to_track: TrackId,
-    },
+    MoveClips(edit_window::ClipDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
