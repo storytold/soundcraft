@@ -425,15 +425,25 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         }
         let field = at(30.0 + inset, 75.0, 92.0 - inset, 17.0);
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
-            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
-            ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            let disabled = track.kind == TrackKind::Instrument && (track.inactive || !ui.is_enabled());
+            let sense = if disabled { Sense::hover() } else { Sense::click() };
+            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), sense);
+            ui.painter().rect_filled(field, 2.0, shade(head_bg, if !disabled && resp.hovered() { -0.02 } else { -0.1 }));
             if track.kind == TrackKind::Instrument {
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, !disabled, crate::localized_format!("Instrument for {}", track.name))
+                });
                 let name = track
                     .instrument
                     .as_ref()
                     .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
                     .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
+                let color = if disabled { t.text_dim } else { t.text };
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                if disabled {
+                    egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+                    return;
+                }
                 egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));

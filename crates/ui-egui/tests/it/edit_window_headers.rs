@@ -144,6 +144,70 @@ fn inactive_tracks_disable_mixer_buttons_and_slots_until_reactivated() {
     assert!(!kick(&h).mixer.mute);
 }
 
+#[test]
+fn inactive_edit_instrument_field_closes_and_cannot_reopen_the_picker() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    let field = "Instrument for Keys";
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    let active = h.get_by_label(field);
+    assert!(!active.accesskit_node().is_disabled());
+    let at = active.rect().center();
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_none());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    assert!(!h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+}
+
+#[test]
+fn track_menu_offers_instrument_actions_only_for_active_tracks() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    let open_picker = |h: &mut Harness<'_, SoundApp>| {
+        let track_menu = h.get_by_label("Track").rect().center();
+        click(h, track_menu);
+        let instrument_menu = h.get_by_label("Instrument").rect().center();
+        h.state_mut().synthetic.push(Event::PointerMoved(instrument_menu));
+        for _ in 0..10 {
+            step(h);
+        }
+    };
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    assert!(h.query_by_label("Built-in").is_none());
+    assert!(h.query_by_label("Edit Parameters…").is_none());
+    assert!(h.state().ui.plugin_windows.is_empty());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+    click(&mut h, pos2(800.0, 990.0));
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    let built_in = h.get_by_label("Built-in").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(built_in));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument && p.id != before).unwrap();
+    let pick = h.get_by_label(plugin.name).rect().center();
+    click(&mut h, pick);
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, plugin.id);
+}
+
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or
 /// removes it through the menu and an empty slot adds a plugin.
 #[test]
