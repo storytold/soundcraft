@@ -246,7 +246,7 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 
 #[cfg(test)]
 mod record_tests {
-    use super::super::plan_takes;
+    use super::super::{plan_takes, plan_takes_in};
     use super::*;
     use serde_json::json;
 
@@ -287,6 +287,22 @@ mod record_tests {
         assert_eq!((src.name.as_str(), src.path.as_str(), src.unsaved, src.frames), ("Vox_02", "Audio Files/Vox_02.wav", false, 4_800));
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1133: a saved session whose folder can't hold an `Audio Files` records into the folder
+    /// it is given instead — `plan_takes` keeps preferring the session's own.
+    #[test]
+    fn plan_takes_in_names_the_given_folder_for_a_saved_session() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-takes-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        let other = dir.join("elsewhere");
+        assert_eq!(plan_takes_in(&e, &other, 2), vec![(vox, vec![0], other.join("Audio Files/Vox_01.wav"))]);
+        assert_eq!(plan_takes(&e, &other, 2)[0].2, dir.join("Audio Files/Vox_01.wav"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

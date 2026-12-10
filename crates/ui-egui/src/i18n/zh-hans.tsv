@@ -1321,6 +1321,7 @@ automation	trim	微调
 	Autosave failed: {e}	自动保存失败：{e}
 	Couldn't recover “{name}”: {e}	无法恢复“{name}”：{e}
 	Cannot record: {err}	无法录音：{err}
+	The session's folder can't hold recordings: takes are recorded to {dir}	会话文件夹无法容纳录音文件：录音将保存到 {dir}
 	Loop-recorded {} take(s)	循环录制的 {} 个版本
 	Recorded {} clip(s)	已录制 {} 个片段
 	{} contributors · {} commits	{} 位贡献者 · {} 次提交
@@ -1431,3 +1432,11 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+	From {start} to {end}.	从 {start} 到 {end}。
+	{name} clip preview	{name} 片段预览
+	{} folder	{} 文件夹
+	{} folder: {}	{} 文件夹：{}
+	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
