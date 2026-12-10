@@ -42,6 +42,8 @@ pub enum Dialog {
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
+    // Track › Delete: the tracks `track.delete` takes, and the question that names them.
+    DeleteTracks { tracks: Vec<TrackId>, message: String },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -103,6 +105,7 @@ impl Dialogs {
             Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
+            Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -143,6 +146,7 @@ impl Dialogs {
                     | Dialog::MemoryLocation(_)
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
+                    | Dialog::DeleteTracks { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
@@ -190,6 +194,13 @@ impl Dialogs {
         true
     }
 
+    /// Track › Delete: confirm before tracks leave the session. False when none of `tracks` is in it.
+    pub fn open_delete_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
+        let Some(message) = delete_tracks_message(e.session(), &tracks) else { return false };
+        self.set(Dialog::DeleteTracks { tracks, message });
+        true
+    }
+
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
     pub(crate) fn set(&mut self, d: Dialog) {
@@ -223,6 +234,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
@@ -304,6 +316,30 @@ impl Dialogs {
         self.set(d);
         true
     }
+}
+
+/// The Delete Track question: the track's name, or how many tracks and the first few names. None when none of
+/// `tracks` is in the session.
+fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
+    const NAMED: usize = 5;
+    let names: Vec<&str> = tracks.iter().filter_map(|id| s.track(*id)).map(|t| t.name.as_str()).collect();
+    let mut text = match names.as_slice() {
+        [] => return None,
+        [name] => crate::localized_format!("Delete the track \"{name}\"?", name = name),
+        many => {
+            let quoted: Vec<String> = many.iter().take(NAMED).map(|n| format!("\"{n}\"")).collect();
+            let mut listed = quoted.join(", ");
+            if many.len() > NAMED {
+                listed = crate::localized_format!("{names} and {n} more", names = listed, n = many.len() - NAMED);
+            }
+            crate::localized_format!("Delete {n} tracks ({names})?", n = many.len(), names = listed)
+        }
+    };
+    // `track.delete` moves a deleted folder's other tracks out of it rather than deleting them.
+    if s.tracks.iter().any(|t| !tracks.contains(&t.id) && t.folder.is_some_and(|f| tracks.contains(&f))) {
+        text += crate::localization::text(" The tracks inside the folder stay in the session.");
+    }
+    Some(text)
 }
 
 fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<String> {
@@ -540,6 +576,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
+        Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
+        Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(_) => "Spot",
@@ -648,6 +686,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(message.as_str());
                     if buttons(ui, "Remove", enter) {
                         action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
+                    }
+                }
+                Dialog::DeleteTracks { tracks, message } => {
+                    ui.set_max_width(340.0);
+                    ui.label(message.as_str());
+                    // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
+                    if buttons_focused(ui, "Delete", enter, first_frame) {
+                        action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
                     }
                 }
                 Dialog::Unloop { clips } => {
@@ -940,6 +986,15 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
 
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
+    dialog_buttons(ui, ok, enter, ready, false)
+}
+
+/// `buttons`, with the keyboard focus moved onto OK when `focus` is set (a dialog's first frame).
+fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> bool {
+    dialog_buttons(ui, ok, enter, true, focus)
+}
+
+fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
     ui.separator();
@@ -949,7 +1004,11 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
         let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
-        if ui.add_enabled(ready, b).clicked() {
+        let r = ui.add_enabled(ready, b);
+        if focus {
+            r.request_focus();
+        }
+        if r.clicked() {
             pressed = true;
         }
     });
@@ -1546,5 +1605,80 @@ mod tests {
         assert_eq!(send(LoopBy::Length, "soon"), None);
         assert_eq!(send(LoopBy::Fill, "soon"), Some(json!({"fill": true})));
         assert!(soundcraft_engine::command_specs().iter().any(|c| c.id == "clip.loop"));
+    }
+
+    /// Track › Delete asks first: the question names the track, the keyboard focus moves into it, Escape keeps the
+    /// track, and Delete removes it as one undoable step. A programmatic `track.delete` still asks nothing.
+    #[test]
+    fn track_delete_from_the_menu_asks_first_and_escape_keeps_the_track() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        let tracks = app.engine.session().tracks.len();
+        app.engine.execute("edit.select", &json!({"tracks": [kick.0]})).unwrap();
+        let open_dialog = |ctx: &egui::Context, app: &mut SoundApp| {
+            crate::menus::invoke_menu(app, "track.delete", "Track > Delete");
+            assert_eq!(app.dialogs.open_name(), Some("delete_tracks"));
+            assert!(app.engine.session().track(kick).is_some(), "the menu must not delete before the answer");
+            dialog_frame(ctx, app, vec![]);
+            assert!(crate::framework::widget_has_keyboard(ctx), "the dialog must take the keyboard focus");
+        };
+        assert!(!crate::framework::widget_has_keyboard(&ctx));
+        open_dialog(&ctx, &mut app);
+        match &app.dialogs.open {
+            Some(Dialog::DeleteTracks { message, .. }) => assert!(message.contains("\"Kick\""), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(app.engine.session().tracks.len(), tracks, "Escape must keep the track");
+
+        open_dialog(&ctx, &mut app);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert!(app.engine.session().track(kick).is_none());
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().track(kick).is_some(), "undo must bring the track back");
+
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("track.delete", json!({"tracks": [snare.0]})).unwrap();
+        assert!(app.dialogs.open.is_none(), "a programmatic call opens no dialog");
+        assert!(app.engine.session().track(snare).is_none());
+    }
+
+    #[test]
+    fn delete_tracks_question_names_the_tracks_and_the_folder_tracks_that_stay() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        let message = |d: &Dialogs| match &d.open {
+            Some(Dialog::DeleteTracks { message, .. }) => message.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut d = Dialogs::default();
+        assert!(!d.open_delete_tracks(&e, vec![TrackId(u64::MAX)]), "nothing to delete opens nothing");
+        assert!(d.open_delete_tracks(&e, ids[..2].to_vec()));
+        let two = message(&d);
+        for t in &ids[..2] {
+            assert!(two.contains(&e.session().track(*t).unwrap().name), "{two}");
+        }
+        // A long list names a few tracks and counts the rest, so the question stays short.
+        let mut many = ids.clone();
+        while many.len() < 12 {
+            e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+            many = e.session().tracks.iter().map(|t| t.id).collect();
+        }
+        assert!(d.open_delete_tracks(&e, many.clone()));
+        let long = message(&d);
+        let last = &e.session().track(*many.last().unwrap()).unwrap().name;
+        assert!(!long.contains(&format!("\"{last}\"")) && long.contains(&many.len().to_string()), "{long}");
+        // Deleting a folder keeps the tracks inside it, and the question says so.
+        e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap();
+        let folder = e.session().track(ids[0]).and_then(|t| t.folder).unwrap();
+        assert!(d.open_delete_tracks(&e, vec![ids[1]]));
+        let plain = message(&d);
+        assert!(d.open_delete_tracks(&e, vec![folder]));
+        let with_folder = message(&d);
+        assert!(with_folder.len() > plain.len() && with_folder.contains("stay"), "{with_folder}");
     }
 }
