@@ -804,6 +804,8 @@ impl IAudioProcessorTrait for Echo {
         if n_in != 1 || n_out != 1 {
             return kResultFalse;
         }
+        // SAFETY: the host passes arrays of `n_in` input and `n_out` output arrangements, valid
+        // for this call; both counts are 1 here, so the first entry of each exists.
         let (i, o) = unsafe { (*inputs, *outputs) };
         if i == o && (i == SpeakerArr::kStereo || i == SpeakerArr::kMono) { kResultTrue } else { kResultFalse }
     }
@@ -826,11 +828,15 @@ impl IAudioProcessorTrait for Echo {
         kResultOk
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        // SAFETY: the host passes a valid `ProcessData` that outlives this call.
         let d = unsafe { &*data };
         if d.numInputs != 1 || d.numOutputs != 1 {
             return kResultOk;
         }
         let frames = d.numSamples.max(0) as usize;
+        // SAFETY: with one input and one output bus, `inputs` and `outputs` each point at one
+        // `AudioBusBuffers` whose channel tables hold `numChannels` buffers of at least
+        // `numSamples` floats, valid for this call; the host keeps inputs and outputs apart.
         let (ins, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.outputs, frames)) };
         for ((i, o), held) in ins.iter().zip(outs).zip(&self.held) {
             let mut last = f32::from_bits(held.load(Ordering::Relaxed));
