@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod aaf_export;
+pub(crate) use aaf_export::export_aaf;
 mod bundle;
 mod import;
 mod midi;
@@ -232,6 +234,23 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+/// [`make_dir`] for an export's own folder: whether it was created just now (so a failed export
+/// can take it away again) and whether it already held anything.
+pub(crate) fn make_export_dir(dir: &str) -> Result<(bool, bool)> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok((false, false));
+    }
+    let existed = Path::new(dir).is_dir();
+    make_dir(dir)?;
+    let occupied = existed && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    Ok((!existed, occupied))
+}
+
+/// Best-effort removal of a folder this process has just created, only while it is empty.
+fn remove_empty_dir(dir: &str) {
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// `path` with its links followed, inside the automation read root when there is one. The root is
@@ -657,24 +676,36 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
             write_file(&path.to_string_lossy(), &bytes)?;
             continue;
         }
-        // The name is taken by creating the file, so whatever entry already has it (a link
-        // to elsewhere included) is left alone rather than written through. An occupied name is
-        // taken whatever it is (a link whose target is outside the write root too): it is only
-        // looked at, never resolved, so the root check does not stop the search for a free name.
-        // The folder itself was checked above.
-        let (mut file, path) = loop {
-            let path = clip_file(dir, &stem, &mut names, |p| std::fs::symlink_metadata(p).is_ok())?;
-            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => break (f, path),
-                // taken since it was looked at: `names` has it now, so the next name is tried
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
-            }
-        };
+        let (mut file, path) = create_clip_file(dir, &stem, &mut names)?;
         std::io::Write::write_all(&mut file, &bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     }
     Ok(names.taken.len())
+}
+
+/// Best-effort removal of files this process has just created, after a failed export.
+fn remove_created(files: &[PathBuf]) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Create the next free `<stem>.wav` in `dir`.
+fn create_clip_file(dir: &str, stem: &str, names: &mut ClipNames) -> Result<(std::fs::File, PathBuf)> {
+    // The name is taken by creating the file, so whatever entry already has it (a link
+    // to elsewhere included) is left alone rather than written through. An occupied name is
+    // taken whatever it is (a link whose target is outside the write root too): it is only
+    // looked at, never resolved, so the root check does not stop the search for a free name.
+    // The folder itself was checked above.
+    loop {
+        let path = clip_file(dir, stem, names, |p| std::fs::symlink_metadata(p).is_ok())?;
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            // taken since it was looked at: `names` has it now, so the next name is tried
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        }
+    }
 }
 
 /// The files an export has named so far, and for each name the suffix to try next, so a run of
@@ -939,7 +970,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         "session.save" | "session.save_as" | "session.save_copy" => {
             file.exists() && !e.path.as_deref().is_some_and(|own| same_path(Path::new(own), file))
         }
-        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" => file.exists(),
+        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" | "file.export_aaf" => file.exists(),
         _ => false,
     }
 }
@@ -999,6 +1030,39 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
+/// The file [`write_file`] writes for `path`: an existing symlink is followed, and a dangling
+/// link is refused even without automation roots.
+pub(crate) fn written_path(path: &str) -> Result<PathBuf> {
+    let named = Path::new(path);
+    match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}"))),
+        Ok(_) => Ok(named.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(named.to_path_buf()),
+        Err(err) => Err(EngineError::Io(format!("{path}: {err}"))),
+    }
+}
+
+/// Writes `bytes` to `path` only while nothing is there, so a file that appeared after the
+/// caller checked is never replaced. The browser has no files to protect: it delivers a download.
+pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{path}: {err}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(err)?;
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err(error));
+    }
+    Ok(())
+}
+
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
@@ -1008,14 +1072,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return deliver(name, bytes).map_err(EngineError::Io);
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    // Follow existing symlinks, and refuse dangling links even without automation roots.
-    let named = Path::new(path);
-    let path = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
-        Ok(_) => named.to_path_buf(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => named.to_path_buf(),
-        Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
-    };
+    let path = written_path(path)?;
     crate::file_access::check_write(&path).map_err(EngineError::Io)?;
     let metadata = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => Some(m),
