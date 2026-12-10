@@ -2,7 +2,8 @@
 //! while a long file loads (issue #597). When the audio is ready it is handed to the engine
 //! (`Engine::offer_import`) and `file.import_audio` runs as before, now only placing the clip:
 //! undo, the journal, the CLI, MCP and the control channel see the same command, and calls from
-//! the control channel still run synchronously.
+//! the control channel still run synchronously. Import Video goes the same way (issue #2252): the movie is read and
+//! its soundtrack decoded on the worker (`prepare_movie`, `Engine::offer_movie`), and `file.import_video` places.
 
 use crate::SoundApp;
 use serde_json::Value;
@@ -11,18 +12,49 @@ use std::collections::VecDeque;
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
 pub struct Imports {
-    queue: VecDeque<Value>,
+    queue: VecDeque<(Kind, Value)>,
+    /// The document (`SoundApp::doc_epoch`) each waiting movie was chosen for, by its place in `queue` among the
+    /// movies: a movie is not placed in a session opened after it was chosen.
+    movie_docs: VecDeque<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
 }
 
+/// What a queued file is imported as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `file.import_audio`.
+    Audio,
+    /// `file.import_video`: the picture and the soundtrack.
+    Movie,
+}
+
+impl Kind {
+    fn command(self) -> &'static str {
+        match self {
+            Kind::Audio => "file.import_audio",
+            Kind::Movie => "file.import_video",
+        }
+    }
+}
+
+/// What the worker made of a file.
+#[cfg(not(target_arch = "wasm32"))]
+enum Ready {
+    Audio(Box<soundcraft_engine::io::DecodedImport>),
+    Movie(Box<soundcraft_engine::io::PreparedMovie>),
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct Running {
+    kind: Kind,
+    /// The document a movie was chosen for; `None` for audio, which goes to the session that is open.
+    doc: Option<u64>,
     params: Value,
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
-    rx: std::sync::mpsc::Receiver<Result<soundcraft_engine::io::DecodedImport, String>>,
+    rx: std::sync::mpsc::Receiver<Result<Ready, String>>,
 }
 
 impl Imports {
@@ -53,7 +85,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
         && params.get("path").is_none()
         && let Some(paths) = params.get("paths").and_then(Value::as_array)
     {
-        let singles: Vec<Value> = paths
+        let singles: Vec<(Kind, Value)> = paths
             .iter()
             .filter_map(Value::as_str)
             .map(|p| {
@@ -62,7 +94,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
                     o.remove("paths");
                     o.insert("path".into(), Value::from(p));
                 }
-                one
+                (Kind::Audio, one)
             })
             .collect();
         if !singles.is_empty() {
@@ -70,11 +102,25 @@ pub fn start(app: &mut SoundApp, params: Value) {
             return;
         }
     }
+    queue(app, Kind::Audio, params);
+}
+
+/// Imports the movie `params["path"]` names (the `file.import_video` params) in the background, in the same queue
+/// as audio files: its picture on the Video track and its soundtrack on a new audio track. Without a path, or in
+/// the browser, the command runs now.
+pub fn start_video(app: &mut SoundApp, params: Value) {
+    queue(app, Kind::Movie, params);
+}
+
+fn queue(app: &mut SoundApp, kind: Kind, params: Value) {
     if cfg!(target_arch = "wasm32") || params.get("path").and_then(Value::as_str).is_none() {
-        run_now(app, params);
+        run_now(app, kind, params);
         return;
     }
-    app.imports.queue.push_back(params);
+    if kind == Kind::Movie {
+        app.imports.movie_docs.push_back(app.doc_epoch);
+    }
+    app.imports.queue.push_back((kind, params));
 }
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
@@ -83,38 +129,46 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     {
         finish(app);
         if app.imports.running.is_none()
-            && let Some(params) = app.imports.queue.pop_front()
+            && let Some((kind, params)) = app.imports.queue.pop_front()
         {
-            spawn(app, params, ctx);
+            let doc = if kind == Kind::Movie { app.imports.movie_docs.pop_front() } else { None };
+            // A movie chosen in a session that is no longer open is not read at all.
+            if doc.is_none_or(|doc| doc == app.doc_epoch) {
+                spawn(app, kind, doc, params, ctx);
+            }
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        while let Some(params) = app.imports.queue.pop_front() {
-            run_now(app, params);
+        app.imports.movie_docs.clear();
+        while let Some((kind, params)) = app.imports.queue.pop_front() {
+            run_now(app, kind, params);
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
+fn spawn(app: &mut SoundApp, kind: Kind, doc: Option<u64>, params: Value, ctx: &egui::Context) {
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
     let rate = app.engine.session().sample_rate.hz();
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     let work = move || {
-        let r = soundcraft_engine::io::decode_import(&path, rate).map_err(|e| e.to_string());
-        let _ = tx.send(r);
+        let r = match kind {
+            Kind::Audio => soundcraft_engine::io::decode_import(&path, rate).map(|d| Ready::Audio(Box::new(d))),
+            Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate).map(|m| Ready::Movie(Box::new(m))),
+        };
+        let _ = tx.send(r.map_err(|e| e.to_string()));
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { params, name, rate, rx }),
+        Ok(_) => app.imports.running = Some(Running { kind, doc, params, name, rate, rx }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
-            run_now(app, params);
+            run_now(app, kind, params);
         }
     }
 }
@@ -127,16 +181,26 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { params, name, rate, .. }) = app.imports.running.take() else { return };
+    let Some(Running { kind, doc, params, name, rate, .. }) = app.imports.running.take() else { return };
+    // A movie chosen for a session that is no longer open is not placed in the one that is.
+    if doc.is_some_and(|doc| doc != app.doc_epoch) {
+        return;
+    }
     // The session changed rate meanwhile (another session was opened): decode again for it.
     if rate != app.engine.session().sample_rate.hz() {
-        app.imports.queue.push_front(params);
+        if let Some(doc) = doc {
+            app.imports.movie_docs.push_front(doc);
+        }
+        app.imports.queue.push_front((kind, params));
         return;
     }
     match done {
-        Ok(decoded) => {
-            app.engine.offer_import(decoded);
-            if run_now(app, params) {
+        Ok(ready) => {
+            match ready {
+                Ready::Audio(decoded) => app.engine.offer_import(*decoded),
+                Ready::Movie(movie) => app.engine.offer_movie(*movie),
+            }
+            if run_now(app, kind, params) {
                 app.ui.status = crate::localized_format!("Imported {name}", name = name);
             }
             app.engine.drop_offered_imports();
@@ -145,9 +209,9 @@ fn finish(app: &mut SoundApp) {
     }
 }
 
-/// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
-fn run_now(app: &mut SoundApp, params: Value) -> bool {
-    match app.run("file.import_audio", params) {
+/// Runs the import command on this thread; the status line shows a failure. True on success.
+fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> bool {
+    match app.run(kind.command(), params) {
         Ok(_) => true,
         Err(e) => {
             app.ui.status = e;
@@ -267,5 +331,76 @@ mod tests {
         assert!(app.imports.label().is_some_and(|(name, _)| name == "next-status.wav"), "the second import never started");
         assert!(!app.ui.status.is_empty() && !app.ui.status.starts_with("Importing"), "the failure was overwritten: {}", app.ui.status);
         settle(&mut app, &ctx);
+    }
+
+    fn movie(name: &str, bytes: Vec<u8>) -> String {
+        let dir = std::env::temp_dir().join(format!("sc-ui-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Issue #2252: a movie is read off the UI thread too. Starting the import returns at once, the picture lands
+    /// at the position given, as one undo step, and the movie waits its turn behind an audio file.
+    #[test]
+    fn a_movie_imports_in_the_background_and_places_one_undoable_picture() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mp4 = movie("bg.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
+        start(&mut app, json!({"path": tone_wav("before-movie.wav")}));
+        start_video(&mut app, json!({"path": mp4, "at": 4_800}));
+        assert!(app.imports.busy());
+        assert!(app.engine.session().tracks.is_empty(), "nothing is placed before the files are read");
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.label().map(|l| l.1), Some(1), "the movie waits for the audio file");
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        let video = s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Video).expect("a Video track");
+        assert_eq!(video.clips()[0].start, 4_800);
+        assert_eq!(s.videos.len(), 1);
+        assert!(app.ui.status.starts_with("Imported bg.mp4"), "{}", app.ui.status);
+        let tracks = s.tracks.len();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.engine.session().tracks.len(), tracks - 1, "one undo step takes the movie away");
+        assert!(app.engine.session().videos.is_empty());
+    }
+
+    /// A movie is chosen for the session that was open: opened meanwhile, another session does not get it, whether
+    /// the movie was still waiting or already being read. An audio file queued with it still imports.
+    #[test]
+    fn a_movie_is_not_placed_in_a_session_opened_after_it_was_chosen() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mp4 = movie("other-session.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
+        start_video(&mut app, json!({"path": mp4.clone()}));
+        step(&mut app, &ctx);
+        assert!(app.imports.label().is_some(), "the first movie is being read");
+        start_video(&mut app, json!({"path": mp4}));
+        start(&mut app, json!({"path": tone_wav("after-other-session.wav")}));
+        app.document_replaced();
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        assert!(s.videos.is_empty(), "no movie was placed");
+        assert_eq!(s.tracks.len(), 1, "the audio file still imports");
+    }
+
+    #[test]
+    fn a_file_that_is_no_movie_reports_and_the_next_import_still_runs() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start_video(&mut app, json!({"path": movie("junk.mov", b"not a movie at all".to_vec())}));
+        start(&mut app, json!({"path": tone_wav("after-junk-movie.wav")}));
+        for _ in 0..2_000 {
+            step(&mut app, &ctx);
+            if app.imports.label().is_some_and(|(name, _)| name == "after-junk-movie.wav") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ui.status.contains("junk.mov"), "the failure names the file: {}", app.ui.status);
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 1, "the audio file still imports");
+        assert!(app.engine.session().videos.is_empty());
     }
 }
