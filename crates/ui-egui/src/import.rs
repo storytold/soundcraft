@@ -7,17 +7,35 @@
 
 use crate::SoundApp;
 use serde_json::Value;
+use soundcraft_engine::file_access::{self, AutomationRoots};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
 pub struct Imports {
-    queue: VecDeque<(Kind, Value)>,
-    /// The document (`SoundApp::doc_epoch`) each waiting movie was chosen for, by its place in `queue` among the
-    /// movies: a movie is not placed in a session opened after it was chosen.
-    movie_docs: VecDeque<u64>,
+    queue: VecDeque<Queued>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
+}
+
+/// A file waiting to be imported.
+struct Queued {
+    kind: Kind,
+    params: Value,
+    /// The document (`SoundApp::doc_epoch`) a movie was chosen for: it is not placed in a session opened after
+    /// that. `None` for audio, which goes to the session that is open.
+    doc: Option<u64>,
+    /// The folders the caller was held to when it asked (an agent's; `None` for the person at the keyboard). The
+    /// file is read on another thread and placed in a later frame, where the caller's limits are no longer in
+    /// force by themselves, so they are put back for both.
+    roots: Option<Arc<AutomationRoots>>,
+}
+
+impl Queued {
+    fn new(app: &SoundApp, kind: Kind, params: Value) -> Self {
+        Queued { kind, params, doc: (kind == Kind::Movie).then_some(app.doc_epoch), roots: file_access::current() }
+    }
 }
 
 /// What a queued file is imported as.
@@ -51,6 +69,8 @@ struct Running {
     /// The document a movie was chosen for; `None` for audio, which goes to the session that is open.
     doc: Option<u64>,
     params: Value,
+    /// The caller's folders ([`Queued::roots`]).
+    roots: Option<Arc<AutomationRoots>>,
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
@@ -85,7 +105,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
         && params.get("path").is_none()
         && let Some(paths) = params.get("paths").and_then(Value::as_array)
     {
-        let singles: Vec<(Kind, Value)> = paths
+        let singles: Vec<Queued> = paths
             .iter()
             .filter_map(Value::as_str)
             .map(|p| {
@@ -94,7 +114,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
                     o.remove("paths");
                     o.insert("path".into(), Value::from(p));
                 }
-                (Kind::Audio, one)
+                Queued::new(app, Kind::Audio, one)
             })
             .collect();
         if !singles.is_empty() {
@@ -117,10 +137,8 @@ fn queue(app: &mut SoundApp, kind: Kind, params: Value) {
         run_now(app, kind, params);
         return;
     }
-    if kind == Kind::Movie {
-        app.imports.movie_docs.push_back(app.doc_epoch);
-    }
-    app.imports.queue.push_back((kind, params));
+    let queued = Queued::new(app, kind, params);
+    app.imports.queue.push_back(queued);
 }
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
@@ -129,46 +147,52 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     {
         finish(app);
         if app.imports.running.is_none()
-            && let Some((kind, params)) = app.imports.queue.pop_front()
+            && let Some(queued) = app.imports.queue.pop_front()
         {
-            let doc = if kind == Kind::Movie { app.imports.movie_docs.pop_front() } else { None };
             // A movie chosen in a session that is no longer open is not read at all.
-            if doc.is_none_or(|doc| doc == app.doc_epoch) {
-                spawn(app, kind, doc, params, ctx);
+            if queued.doc.is_none_or(|doc| doc == app.doc_epoch) {
+                spawn(app, queued, ctx);
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        app.imports.movie_docs.clear();
-        while let Some((kind, params)) = app.imports.queue.pop_front() {
-            run_now(app, kind, params);
+        while let Some(Queued { kind, params, roots, .. }) = app.imports.queue.pop_front() {
+            file_access::confine(roots.as_ref(), || run_now(app, kind, params));
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn(app: &mut SoundApp, kind: Kind, doc: Option<u64>, params: Value, ctx: &egui::Context) {
+fn spawn(app: &mut SoundApp, queued: Queued, ctx: &egui::Context) {
+    let Queued { kind, params, doc, roots } = queued;
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
     let rate = app.engine.session().sample_rate.hz();
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
+    let worker_roots = roots.clone();
     let work = move || {
-        let r = match kind {
-            Kind::Audio => soundcraft_engine::io::decode_import(&path, rate).map(|d| Ready::Audio(Box::new(d))),
-            Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate).map(|m| Ready::Movie(Box::new(m))),
-        };
-        let _ = tx.send(r.map_err(|e| e.to_string()));
+        // The caller's folders are a matter of the thread it called from: put them in force here, and ask before
+        // the file is opened, as the command does when it reads the file itself.
+        let r = file_access::confine(worker_roots.as_ref(), || {
+            file_access::check_read(&path)?;
+            match kind {
+                Kind::Audio => soundcraft_engine::io::decode_import(&path, rate).map(|d| Ready::Audio(Box::new(d))),
+                Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate).map(|m| Ready::Movie(Box::new(m))),
+            }
+            .map_err(|e| e.to_string())
+        });
+        let _ = tx.send(r);
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { kind, doc, params, name, rate, rx }),
+        Ok(_) => app.imports.running = Some(Running { kind, doc, params, roots, name, rate, rx }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
-            run_now(app, kind, params);
+            file_access::confine(roots.as_ref(), || run_now(app, kind, params));
         }
     }
 }
@@ -181,17 +205,14 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { kind, doc, params, name, rate, .. }) = app.imports.running.take() else { return };
+    let Some(Running { kind, doc, params, roots, name, rate, .. }) = app.imports.running.take() else { return };
     // A movie chosen for a session that is no longer open is not placed in the one that is.
     if doc.is_some_and(|doc| doc != app.doc_epoch) {
         return;
     }
     // The session changed rate meanwhile (another session was opened): decode again for it.
     if rate != app.engine.session().sample_rate.hz() {
-        if let Some(doc) = doc {
-            app.imports.movie_docs.push_front(doc);
-        }
-        app.imports.queue.push_front((kind, params));
+        app.imports.queue.push_front(Queued { kind, params, doc, roots });
         return;
     }
     match done {
@@ -200,7 +221,8 @@ fn finish(app: &mut SoundApp) {
                 Ready::Audio(decoded) => app.engine.offer_import(*decoded),
                 Ready::Movie(movie) => app.engine.offer_movie(*movie),
             }
-            if run_now(app, kind, params) {
+            // Placed under the caller's folders too: the command checks the path again.
+            if file_access::confine(roots.as_ref(), || run_now(app, kind, params)) {
                 app.ui.status = crate::localized_format!("Imported {name}", name = name);
             }
             app.engine.drop_offered_imports();
@@ -383,6 +405,49 @@ mod tests {
         let s = app.engine.session();
         assert!(s.videos.is_empty(), "no movie was placed");
         assert_eq!(s.tracks.len(), 1, "the audio file still imports");
+    }
+
+    /// An agent is held to its folders on the thread its command runs on. A queued import is read on a worker
+    /// and placed in a later frame: the folders in force when it was asked for still decide, for a movie and for
+    /// an audio file, and a file inside them imports as ever.
+    #[test]
+    fn a_queued_import_is_held_to_the_folders_its_caller_was_held_to() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let allowed = std::env::temp_dir().join(format!("sc-ui-import-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&allowed).unwrap();
+        let roots = AutomationRoots::new(&[allowed.as_path()], &[]).unwrap().unwrap();
+        // Outside the agent's folder.
+        let secret_movie = movie("outside-roots.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
+        let secret_wav = tone_wav("outside-roots.wav");
+        file_access::confine(Some(&roots), || {
+            start_video(&mut app, json!({"path": secret_movie}));
+            start(&mut app, json!({"path": secret_wav}));
+        });
+        // The frames that read and place them run with no folders in force, like the app's own.
+        for _ in 0..2_000 {
+            step(&mut app, &ctx);
+            if app.imports.label().is_some_and(|(name, _)| name == "outside-roots.wav") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ui.status.contains("outside-roots.mp4") && !app.ui.status.starts_with("Imported"), "{}", app.ui.status);
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.contains("outside-roots.wav") && !app.ui.status.starts_with("Imported"), "{}", app.ui.status);
+        let s = app.engine.session();
+        assert!(s.tracks.is_empty() && s.videos.is_empty() && s.sources.is_empty(), "nothing outside the folder was imported");
+
+        let inside = allowed.join("inside-roots.wav");
+        std::fs::copy(&secret_wav, &inside).unwrap();
+        file_access::confine(Some(&roots), || start(&mut app, json!({"path": inside.to_string_lossy()})));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 1, "{}", app.ui.status);
+        // The person at the keyboard is held to nothing.
+        start(&mut app, json!({"path": secret_wav}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2, "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&allowed);
     }
 
     #[test]
