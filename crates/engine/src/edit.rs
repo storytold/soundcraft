@@ -919,17 +919,14 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
     Some(c)
 }
 
-/// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
-/// before release. None for a missing or edit-locked clip.
-pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
-    let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
+fn trim_timeline_bounds(s: &Session, track: TrackId, old: &Clip, shuffle: bool) -> (Samples, Samples) {
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
         let room = shuffle_room(s, track, old.end()).max(0);
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != old.id);
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
@@ -938,6 +935,21 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         }
         lo = lo.max(0);
     }
+    (lo, hi)
+}
+
+/// How far the Trim tool can extend either edge of an unlocked clip.
+pub fn trim_extension_bounds(s: &Session, id: ClipId, shuffle: bool) -> Option<(Samples, Samples)> {
+    let (track, clip) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
+    let (lo, hi) = trim_timeline_bounds(s, track, clip, shuffle);
+    Some(trim_source_bounds(s, clip).map_or((lo, hi), |(start, end)| (lo.max(start), hi.min(end))))
+}
+
+/// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
+/// before release. None for a missing or edit-locked clip.
+pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
+    let (lo, hi) = trim_timeline_bounds(s, track, old, shuffle);
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     if let Some(at) = start {

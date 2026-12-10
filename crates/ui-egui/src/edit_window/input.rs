@@ -212,9 +212,9 @@ fn trim_cursor(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> egui::CursorIcon {
 
     if let Some(clip) = hits.hit.as_ref().filter(|clip| !clip.edit_locked)
         && let Some(at_start) = near_edge(inp, clip)
-        && let Some((start, end)) = ops::trim_source_bounds(inp.s, clip)
+        && let Some((start, end)) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)
     {
-        // At a source boundary only an inward trim is possible.
+        // At a source or timeline boundary only an inward trim is possible.
         match at_start {
             true if clip.start == start => return CursorIcon::ResizeEast,
             false if clip.end() == end => return CursorIcon::ResizeWest,
