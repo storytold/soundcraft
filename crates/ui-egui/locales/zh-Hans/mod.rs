@@ -473,6 +473,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Importing {name}{more}" => "正在导入 {name}{more}",
         "In 1-{}" => "输入 1-{}",
         "In {}" => "输入 {}",
+        "In {}-{}" => "输入 {}-{}",
         "Includes alternate takes and muted clips. Refresh after editing." => "包含备用版本与静音片段。编辑后请刷新。",
         "Increase Track Height" => "增大轨道高度",
         "Input" => "输入",

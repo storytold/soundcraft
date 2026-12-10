@@ -513,6 +513,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Importing {name}{more}" => "Importation de {name}{more}",
         "in" => "en",
         "In {}" => "Entrée {}",
+        "In {}-{}" => "Entrées {}-{}",
         "Includes alternate takes and muted clips. Refresh after editing." => {
             "Inclut les prises alternatives et les clips muets. Actualisez après modification."
         }
