@@ -1,0 +1,156 @@
+//! The Color Palette window (Window › Color Palette): the swatches of `soundcraft_model::palette_color`, three rows of
+//! 23 hues, applied to the selected tracks, or with Shift to the selected clips.
+//!
+//! The swatches are a grid: Tab reaches it, the arrow keys move between swatches (Home and End to the ends of a
+//! row), and Space or Enter applies the focused one.
+
+use crate::SoundApp;
+use crate::theme::{Tokens, rgb};
+use egui::{Color32, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+use serde_json::json;
+use soundcraft_model::{PALETTE_COLUMNS, PALETTE_ROWS, palette_color};
+
+/// Width and height of a swatch, in points. With the gap between them each takes 24 points, the smallest
+/// comfortable pointer target.
+const SWATCH: f32 = 22.0;
+const GAP: f32 = 2.0;
+
+pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_color_palette;
+    super::windows::win(ctx, &mut open, "Color Palette", vec2(580.0, 150.0), |ui| {
+        ui.label(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
+        swatches(app, ui);
+        ui.separator();
+        ui.add(
+            egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
+        );
+    });
+    app.ui.show_color_palette = open;
+}
+
+/// The focus id of the swatch in `row` and `column`.
+pub(crate) fn swatch_id(row: usize, column: usize) -> egui::Id {
+    egui::Id::unique(("color-palette-swatch", row, column))
+}
+
+/// The outline every swatch gets, so the darkest row still stands out from the window.
+pub(crate) fn swatch_outline(t: &Tokens) -> Color32 {
+    t.text_dim
+}
+
+fn swatches(app: &mut SoundApp, ui: &mut Ui) {
+    let s = app.engine.session();
+    // The colour the first selected track has now, marked in the grid.
+    let current = s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color);
+    let mut focused = None;
+    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+    for row in 0..PALETTE_ROWS {
+        ui.horizontal(|ui| {
+            for column in 0..PALETTE_COLUMNS {
+                let Some(color) = palette_color(row, column) else { continue };
+                let resp = swatch(ui, row, column, color, current == Some(color));
+                if resp.has_focus() {
+                    focused = Some((row, column));
+                }
+                if resp.clicked() {
+                    if ui.input(|i| i.modifiers.shift) {
+                        let _ = app.run("clip.color", json!({"color": color}));
+                    } else {
+                        let _ = app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column}));
+                    }
+                }
+            }
+        });
+    }
+    if let Some((row, column)) = focused
+        && let Some((row, column)) = arrow_target(ui, row, column)
+    {
+        ui.memory_mut(|m| {
+            m.request_focus(swatch_id(row, column));
+            // egui would otherwise move the focus by the same key to whatever lies that way, past the grid's edge too.
+            m.move_focus(egui::FocusDirection::None);
+        });
+    }
+}
+
+/// Where an arrow, Home or End key pressed now takes the focus from the swatch at `row`, `column`. The focus stops
+/// at the grid's edges.
+fn arrow_target(ui: &Ui, row: usize, column: usize) -> Option<(usize, usize)> {
+    ui.input_mut(|i| {
+        let mut take = |key| i.consume_key(Modifiers::NONE, key);
+        if take(Key::ArrowLeft) {
+            Some((row, column.saturating_sub(1)))
+        } else if take(Key::ArrowRight) {
+            Some((row, (column + 1).min(PALETTE_COLUMNS - 1)))
+        } else if take(Key::ArrowUp) {
+            Some((row.saturating_sub(1), column))
+        } else if take(Key::ArrowDown) {
+            Some(((row + 1).min(PALETTE_ROWS - 1), column))
+        } else if take(Key::Home) {
+            Some((row, 0))
+        } else if take(Key::End) {
+            Some((row, PALETTE_COLUMNS - 1))
+        } else {
+            None
+        }
+    })
+}
+
+fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], on: bool) -> egui::Response {
+    let t = Tokens::current();
+    let (_, r) = ui.allocate_space(vec2(SWATCH, SWATCH));
+    let resp = ui.interact(r, swatch_id(row, column), Sense::click());
+    let name = crate::localized_format!("Color {column}, row {row}", column = column + 1, row = row + 1);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
+    let p = ui.painter();
+    p.rect_filled(r, 3.0, rgb(color));
+    p.rect_stroke(r, 3.0, Stroke::new(1.0, swatch_outline(&t)), StrokeKind::Inside);
+    if on {
+        mark_chosen(p, r, color, &t);
+    }
+    if resp.has_focus() {
+        // In the gap round the swatch, where no neighbour paints over it.
+        p.rect_stroke(r.expand(GAP), 4.0, Stroke::new(GAP, t.text), StrokeKind::Inside);
+    }
+    resp.on_hover_text(name)
+}
+
+/// The swatch that is the selected track's colour gets a heavier frame and a tick, so it doesn't rest on colour
+/// alone.
+fn mark_chosen(p: &egui::Painter, r: Rect, color: [u8; 3], t: &Tokens) {
+    p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
+    // The tick in black or white, whichever stands out from the swatch.
+    let light = u32::from(color[0]) * 299 + u32::from(color[1]) * 587 + u32::from(color[2]) * 114 > 140_000;
+    let ink = if light { Color32::BLACK } else { Color32::WHITE };
+    let c = r.center();
+    p.line_segment([c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5)], Stroke::new(2.0, ink));
+    p.line_segment([c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], Stroke::new(2.0, ink));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The outline is what shows a dark swatch's edge on a dark window, and a pale one's on a light window.
+    #[test]
+    fn swatch_outlines_stand_out_from_the_window_in_both_themes() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let ratio = contrast(swatch_outline(&t), t.panel_bg2);
+            assert!(ratio >= 3.0, "{name}: swatch outline contrast {ratio:.2} is below 3:1");
+            let ring = contrast(t.text, t.panel_bg2);
+            assert!(ring >= 3.0, "{name}: focus ring and chosen frame contrast {ring:.2} is below 3:1");
+        }
+    }
+}
