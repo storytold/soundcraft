@@ -921,6 +921,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
         "Delete" => "Eliminar",
+        "{name} clip light" => "Indicador de pico de {name}",
+        "Clipped: click to clear the clip lights" => "Saturado: haz clic para borrar los indicadores de pico",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",
         "Delete Notes" => "Eliminar notas",

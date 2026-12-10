@@ -803,6 +803,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     } else {
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
     }
+    if crate::widgets::clip_light(ui, mr, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
     }

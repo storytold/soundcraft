@@ -315,6 +315,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay Compensation" => "延迟补偿",
         "Delay compensation" => "延迟补偿",
         "Delete" => "删除",
+        "{name} clip light" => "{name} 削波指示灯",
+        "Clipped: click to clear the clip lights" => "已削波：点击清除削波指示灯",
         "Delete Group" => "删除编组",
         "Delete Memory Location" => "删除记忆位置",
         "Delete Notes" => "删除音符",

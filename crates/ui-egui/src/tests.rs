@@ -216,6 +216,37 @@ fn clear_all_clip_indicators_clears_every_meter() {
     assert!(!app.meters[&kick].clip && !app.main_meter.clip);
 }
 
+/// A lit clip light is a button: pressing it clears the clip lights, as Clear All Clip Indicators does. Screen readers
+/// hear which meter it belongs to and whether it is lit; an unlit light can't be pressed.
+#[test]
+fn clicking_a_lit_clip_light_clears_the_clip_lights() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    assert!(h.get_by_label("Kick clip light").accesskit_node().is_disabled(), "an unlit light takes no press");
+    for t in [kick, snare] {
+        h.state_mut().meters.entry(t).or_default().clip = true;
+    }
+    h.run_steps(2);
+    let light = h.get_by_label("Kick clip light");
+    assert!(!light.accesskit_node().is_disabled());
+    assert_eq!(light.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the light says it is lit");
+    light.click();
+    h.run_steps(2);
+    assert!(!h.state().meters[&kick].clip && !h.state().meters[&snare].clip, "the press clears every clip light");
+    assert_ne!(h.get_by_label("Kick clip light").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
 #[test]
 fn automation_first_pass_after_start_is_due_without_overflow() {
     // `last_write_at` starts (and resets) at `i64::MIN`: the previous

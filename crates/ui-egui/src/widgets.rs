@@ -434,6 +434,22 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     }
 }
 
+/// The clip light along the top of the meter (or row of meters) drawn in `r`, as a control: while it is lit, a click or
+/// the keyboard clears it. Returns true when it was pressed. `name` names the meter for screen readers, which also hear
+/// whether the light is lit; an unlit light takes no clicks and no keyboard focus.
+pub fn clip_light(ui: &mut Ui, r: Rect, id: egui::Id, clip: bool, name: &str) -> bool {
+    // Taller than the 3-point light itself, so it is easy to hit.
+    let band = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 6.0));
+    let resp = ui.interact(band, id, if clip { Sense::click() } else { Sense::hover() });
+    let label = crate::localized_format!("{name} clip light", name = name);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, clip, clip, &label));
+    let pressed = resp.clicked();
+    if clip {
+        resp.on_hover_text(crate::localization::text("Clipped: click to clear the clip lights"));
+    }
+    pressed
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
