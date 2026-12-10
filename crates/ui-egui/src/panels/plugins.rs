@@ -152,6 +152,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if open {
             keep.push((tid, slot));
+        } else {
+            // A Load Sample answer that arrives after the window closed is for no window
+            app.services.discard(&format!("sample{}", tid.0));
         }
     }
     app.ui.plugin_windows = keep;
