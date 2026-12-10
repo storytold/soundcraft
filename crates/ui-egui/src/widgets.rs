@@ -1272,6 +1272,8 @@ mod selector_visual_regressions {
     /// against every surface around a clip light, in both themes.
     #[test]
     fn a_focused_clip_light_draws_a_focus_outline_that_stands_out() {
+        // The rendering below reads the process-wide palette, which the appearance tests switch.
+        let _palette = crate::theme::lock_test_palette();
         fn lum(c: Color32) -> f64 {
             let lin = |v: u8| {
                 let v = f64::from(v) / 255.0;
