@@ -999,6 +999,13 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
+/// Delete the file at `path`, which must be inside the automation write root when there is one.
+/// Errors name the file.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
