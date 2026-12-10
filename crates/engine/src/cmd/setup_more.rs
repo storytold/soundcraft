@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0}",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master",
             always,
             io_setup
         ),
@@ -323,6 +323,20 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
         None => ChannelFormat::Stereo,
     };
+    // The name a bus or output takes. Routing reads a built-in route word as that route, never
+    // as this bus or output, so such a name is refused; only the first output path, which is
+    // the main output, may take a name routing reads as the main output.
+    let taken = match action {
+        "create_bus" | "create_output" => Some(name.as_str()),
+        "rename_bus" | "rename_output" => new_name.as_deref(),
+        _ => None,
+    };
+    if let Some((word, route)) = taken.and_then(|n| super::track::built_in_route(n).map(|r| (n, r))) {
+        let main_path = action == "rename_output" && e.session().outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name));
+        if !(main_path && route == Route::Main) {
+            return Err(bad(id, format!("`{word}` is reserved for a built-in route; choose another name")));
+        }
+    }
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -629,6 +643,37 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    #[test]
+    fn io_refuses_names_routing_reads_as_built_in_routes() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Out 3-4", "first_channel": 2})).unwrap();
+        let before = serde_json::to_value(e.session()).unwrap();
+        for word in ["None", "NO INPUT", "no output", "Main", "MAIN", "out 1-2", "Master"] {
+            for p in [
+                json!({"action": "create_bus", "name": word}),
+                json!({"action": "rename_bus", "name": "Verb", "new_name": word}),
+                json!({"action": "create_output", "name": word}),
+                json!({"action": "rename_output", "name": "Out 3-4", "new_name": word}),
+            ] {
+                let err = e.execute("setup.io", &p).unwrap_err().to_string();
+                assert!(err.contains(word) && err.contains("reserved"), "{p}: {err}");
+            }
+        }
+        assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
+        // The main output path may take back a name routing reads as the main output.
+        let main = e.session().outputs[0].name.clone();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": main, "new_name": "Monitors"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Monitors", "new_name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "rename_output", "name": "Main", "new_name": "None"})).is_err());
+        // A name that only starts with a route word still routes to the bus or output.
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Main 2"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Out 3-4", "new_name": "Master Out"})).unwrap();
+        let s = e.session();
+        let bus = s.bus_by_name("Main 2").unwrap().id;
+        assert_eq!(super::super::track::parse_route(s, "Main 2"), Route::Bus(bus));
+        assert_eq!(super::super::track::parse_route(s, "Master Out"), Route::Hardware("Master Out".into()));
     }
 
     #[test]
