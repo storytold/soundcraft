@@ -45,37 +45,37 @@ pub(crate) fn schedule_notes(
     let offset = midi_offset(s, t);
     let pos = pos.saturating_sub(offset);
     let end = pos.saturating_add(frames as i64);
-    for clip in t.clips() {
-        if clip.muted {
-            continue;
-        }
-        let ClipContent::Midi { sequence } = &clip.content else { continue };
-        // A note-off clamped to the clip end falls on the first sample after the
-        // clip, so a block starting exactly there still releases its notes.
-        if !clip.range().overlaps(&Range { start: pos, end }) && clip.end() != pos {
-            continue;
-        }
-        let base = s.tempo.samples_to_ticks(clip.start, sr);
-        // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
-        let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
-        let (dv, dp, dur, delay) = if s.edit.values.is_empty() {
-            (0i64, 0i64, 1.0f64, 0i64)
-        } else {
-            (
-                rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
-                rtp("delay", 0.0).clamp(-1e7, 1e7) as i64,
-            )
-        };
-        // The block in clip ticks, one tick wider on each side so rounding never drops an event.
-        let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
-            ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
-        // Three passes on one sample: note-offs, then controllers and Program Change, then
-        // note-ons. An instrument reads a controller when a note starts, so it must come first;
-        // before a note-off it would be applied to the note it is about to release (a pedal
-        // down would sustain it).
-        for pass in 0..3 {
+    // Three passes over all the clips on one sample, so overlapping clips keep the order too:
+    // note-offs, then controllers and Program Change, then note-ons. An instrument reads a controller when a note starts, so it must come first;
+    // before a note-off it would be applied to the note it is about to release (a pedal
+    // down would sustain it).
+    for pass in 0..3 {
+        for clip in t.clips() {
+            if clip.muted {
+                continue;
+            }
+            let ClipContent::Midi { sequence } = &clip.content else { continue };
+            // A note-off clamped to the clip end falls on the first sample after the
+            // clip, so a block starting exactly there still releases its notes.
+            if !clip.range().overlaps(&Range { start: pos, end }) && clip.end() != pos {
+                continue;
+            }
+            let base = s.tempo.samples_to_ticks(clip.start, sr);
+            // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
+            let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
+            let (dv, dp, dur, delay) = if s.edit.values.is_empty() {
+                (0i64, 0i64, 1.0f64, 0i64)
+            } else {
+                (
+                    rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
+                    rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
+                    rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
+                    rtp("delay", 0.0).clamp(-1e7, 1e7) as i64,
+                )
+            };
+            // The block in clip ticks, one tick wider on each side so rounding never drops an event.
+            let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
+                ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
             if pass == 1 {
                 // Events before tick 0 are what a start trim hid: they don't play.
                 for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
