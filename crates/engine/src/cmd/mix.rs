@@ -1117,6 +1117,21 @@ fn resolve_automation_lanes(
     Ok(out)
 }
 
+/// An instrument lane (`plugin:instrument:<id>`) needs an instrument on every track. The resolver
+/// lets an empty slot through, so without this the lane would be written and silently drive
+/// nothing (rule 15). An unknown parameter is refused by [`resolve_automation_lanes`].
+fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    if !matches!(param, AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, .. }) {
+        return Ok(());
+    }
+    for t in tracks {
+        if e.session().track(*t).is_none_or(|tr| tr.instrument.is_none()) {
+            return Err(bad(cmd, format!("track {} has no instrument", t.0)));
+        }
+    }
+    Ok(())
+}
+
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "automation.set_point";
@@ -1126,6 +1141,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let from = position_param(e, cmd, p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
     // Resolve every track before writing, so one unknown name leaves the others untouched.
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd, false)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
@@ -1146,6 +1162,7 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let parsed = parsed_lane(p, cmd)?;
     let r = range_param(e, cmd, p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd, false)?;
     let s = e.session_mut();
     for (t, param) in &lanes {
