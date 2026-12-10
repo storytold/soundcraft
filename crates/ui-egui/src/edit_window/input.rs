@@ -311,7 +311,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
-            Tool::Selector | Tool::Smart => Some(select_gesture(s, track.id, snap(s, at_origin), mods.shift)),
+            Tool::Selector | Tool::Smart => {
+                // A Shift-press may have moved the selection earlier in this pass, so read it now, not from `s`.
+                let live = app.engine.session_arc();
+                Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
+            }
             Tool::Grabber => hit.as_ref().map(|c| {
                 let clips = if s.edit.selected_clips.contains(&c.id) { s.edit.selected_clips.clone() } else { vec![c.id] };
                 Gesture::MoveClips { clips, grab_at: at_origin, delta: 0, from_track: track.id, to_track: track.id }
