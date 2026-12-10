@@ -163,8 +163,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let before=state.path.clone();
                 let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).changed();
                 if edited { state.path_edited(&before); }
-                if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
-                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
+                // Through `ask`, as a sheet on macOS: a blocking picker there crashes on resize
+                if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked() {
+                    app.services.ask("import_aaf", crate::services::Pick::Open("file.import_aaf".into()));
+                }
+                if let Some(path)=app.services.take("import_aaf") {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
                 if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx); }
@@ -206,8 +209,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Media Options").strong());
                         ui.label("Locate source WAV files in:");
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
-                        if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
-                            && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
+                        if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked() {
+                            app.services.ask("import_aaf_media", crate::services::Pick::Folder(state.media_dir.clone().into()));
+                        }
+                        if let Some(dir)=app.services.take("import_aaf_media") {
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
                         ui.label("Copy full sources when saving");
@@ -271,6 +276,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
         if !open {
             state.open = false;
+        }
+        if !state.open {
+            app.services.discard("import_aaf");
+            app.services.discard("import_aaf_media");
         }
     }
     if let Some(report) = &state.report {
