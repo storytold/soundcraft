@@ -13,8 +13,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // A backend that draws every window inside the main one (the web build) has no window to give the picture and
     // none to make full screen. Settings saying otherwise (made elsewhere, or before the first frame) are put right
     // here, so that what the app reports is what is on screen.
-    app.video_window.embedded = ctx.embed_viewports();
-    if app.video_window.embedded && (app.ui.video_separate || app.ui.video_fullscreen) {
+    let embedded = ctx.embed_viewports();
+    app.video_window.embedded = Some(embedded);
+    if embedded && (app.ui.video_separate || app.ui.video_fullscreen) {
         app.ui.video_separate = false;
         app.ui.video_fullscreen = false;
     }
@@ -83,14 +84,21 @@ pub struct SeparateState {
     pub(crate) focus: bool,
     /// Full screen as the OS last reported it, to tell its own change (the green button) from ours.
     seen_fullscreen: Option<bool>,
-    /// This backend draws every window inside the main one (as of the last frame): the picture cannot have an OS
-    /// window of its own.
-    embedded: bool,
+    /// This backend draws every window inside the main one, as the last frame found it: the picture cannot have an
+    /// OS window of its own. `None` before the first frame.
+    embedded: Option<bool>,
 }
+
+/// What to take the backend for before the first frame has asked it. The browser build is the one that draws every
+/// window inside the main one, and a command can arrive before its first frame.
+const EMBEDDED_UNTIL_ASKED: bool = cfg!(target_arch = "wasm32");
 
 /// Why the picture cannot have its own window or go full screen here, or `None` where it can.
 pub fn separate_unsupported(app: &SoundApp) -> Option<&'static str> {
-    app.video_window.embedded.then_some("not supported here: this build draws the Video window inside the main window and cannot open one of its own")
+    app.video_window
+        .embedded
+        .unwrap_or(EMBEDDED_UNTIL_ASKED)
+        .then_some("not supported here: this build draws the Video window inside the main window and cannot open one of its own")
 }
 
 /// The picture at the playhead, with what drawing it needs.

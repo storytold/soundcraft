@@ -256,3 +256,14 @@ fn a_secondary_click_on_the_picture_opens_its_menu() {
     assert!(MENU.get(), "a secondary click on the picture opens its menu");
     assert!(app.ui.video_fullscreen, "and changes nothing by itself");
 }
+
+/// Before the first frame the app has not asked its backend. A desktop build takes the request then (the browser
+/// build, which has no windows to give, refuses it from the start).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_desktop_build_takes_the_request_before_its_first_frame() {
+    let (ctx, mut app) = native();
+    app.run("window.video", json!({})).unwrap();
+    assert_eq!(app.run("window.video_separate", json!({"value": true})).unwrap(), json!({"value": true}));
+    assert!(frames(&ctx, &mut app, Vec::new()).is_some(), "the first frame opens the OS window that was asked for");
+}
