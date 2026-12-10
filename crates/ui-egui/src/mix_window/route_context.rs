@@ -300,6 +300,71 @@ mod tests {
         assert_eq!(h.state().engine.session().outputs[0].name, "Monitor", "the confirmed name was applied");
     }
 
+    /// Opens the Rename dialog from `selector` by the keyboard: Shift+F10, then Enter on Rename….
+    fn open_rename_by_keyboard(h: &mut Harness<'_, SoundApp>, selector: &str) {
+        h.get_by_role_and_label(Role::ComboBox, selector).focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+        h.run_steps(3);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), Some("rename_path"), "{selector}");
+        assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "{selector}: the dialog opens in Name");
+    }
+
+    /// Presses Tab until `button` has the focus, then runs a few more frames: Name must not take it back.
+    fn tab_to(h: &mut Harness<'_, SoundApp>, button: &str) {
+        for _ in 0..4 {
+            if h.get_by_role_and_label(Role::Button, button).is_focused() {
+                break;
+            }
+            h.key_press(Key::Tab);
+            h.run_steps(2);
+        }
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Button, button).is_focused(), "Tab reaches {button} and keeps it there");
+    }
+
+    /// In Rename Bus and Rename Output, Tab reaches Cancel and OK and Name does not take the focus
+    /// back. Enter on Cancel and Escape from Cancel leave the name; Enter on OK renames.
+    #[test]
+    fn tab_reaches_cancel_and_ok_in_the_rename_bus_and_rename_output_dialogs() {
+        let (mut h, _) = harness(MainWindow::Edit);
+        // Kick's output is the bus Drums; Vox's is the main output.
+        let exists = |h: &Harness<'_, SoundApp>, name: &str| {
+            let s = h.state().engine.session();
+            s.bus_by_name(name).is_some() || s.outputs.iter().any(|o| o.name == name)
+        };
+        for (selector, new) in [("Output for Kick", "Kit"), ("Output for Vox", "Monitor")] {
+            let old = h.get_by_role_and_label(Role::ComboBox, selector).value().expect("the selector shows its path");
+            assert!(exists(&h, &old), "{selector}: {old}");
+
+            open_rename_by_keyboard(&mut h, selector);
+            tab_to(&mut h, "Cancel");
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), None, "{selector}: Enter on Cancel closes the dialog");
+            assert!(exists(&h, &old) && !exists(&h, new), "{selector}: Cancel renames nothing");
+
+            open_rename_by_keyboard(&mut h, selector);
+            tab_to(&mut h, "Cancel");
+            h.key_press(Key::Escape);
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), None, "{selector}: Escape closes the dialog");
+            assert!(exists(&h, &old) && !exists(&h, new), "{selector}: Escape renames nothing");
+
+            // OK is enabled once the name differs; typing replaces the selected old name.
+            open_rename_by_keyboard(&mut h, selector);
+            h.event(egui::Event::Text(new.into()));
+            h.run_steps(2);
+            tab_to(&mut h, "OK");
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), None, "{selector}: Enter on OK closes the dialog");
+            assert!(exists(&h, new) && !exists(&h, &old), "{selector}: renamed to {new}");
+        }
+    }
+
     /// When the only tracks not using the path sit in a closed folder whose row is hidden, Show
     /// only is still enabled, since it hides them (so they stay out of view when the folder
     /// opens), as the command does.
