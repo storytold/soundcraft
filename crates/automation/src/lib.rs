@@ -418,13 +418,15 @@ mod tests {
         assert!(h.call("nope", json!({})).is_err());
     }
 
-    /// A window command (#2242's `window.plugin`) says it needs the window, not that it is unknown.
+    /// A window command (#2242's `window.plugin`) says it needs the window, not that it is unknown; a
+    /// mistyped `window.*` id is still unknown.
     #[test]
     fn headless_window_commands_say_they_need_the_window() {
         let mut h = Headless::new(Engine::default());
         let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
         assert!(e.contains("needs the open SoundCraft window"), "{e}");
-        let e = h.call("engine.execute", json!({"command": "nosuch.cmd"})).unwrap_err();
+        // A typo is not a window command: it stays an unknown command.
+        let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
         assert!(e.contains("unknown command"), "{e}");
     }
 

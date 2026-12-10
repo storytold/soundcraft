@@ -1,6 +1,20 @@
 use super::{Color32, Sense, SoundApp, Stroke, Tokens, Ui, json, mono, pos2, vec2};
 use std::io::Write as _;
 
+/// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
+/// can be large and which the window never reads, so drawing doesn't copy it every frame.
+fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
+    soundcraft_model::Insert {
+        plugin: ins.plugin.clone(),
+        params: ins.params.clone(),
+        bypass: ins.bypass,
+        active: ins.active,
+        preset: ins.preset.clone(),
+        state: None,
+        sample: ins.sample,
+    }
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
@@ -9,20 +23,20 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ui.plugin_windows.is_empty() {
         return;
     }
-    let wins = app.ui.plugin_windows.clone();
     let reusable = app.reusable_plugin_window();
     let mut gone = Vec::new();
     let mut closed = Vec::new();
-    for (tid, slot) in wins {
-        let at = (tid, slot);
+    // By index: a window's controls may open another window, which joins the end of the list.
+    let mut i = 0;
+    while let Some(&at) = app.ui.plugin_windows.get(i) {
+        i += 1;
+        let (tid, slot) = at;
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
-        let Some(ins) = app
-            .engine
-            .session()
-            .track(tid)
-            .and_then(|t| if instrument { t.instrument.clone() } else { t.mixer.inserts.get(slot).cloned().flatten() })
-        else {
+        let Some(ins) = app.engine.session().track(tid).and_then(|t| {
+            let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            ins.map(window_view)
+        }) else {
             gone.push(at);
             continue;
         };

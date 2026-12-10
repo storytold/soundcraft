@@ -77,6 +77,8 @@ impl SoundApp {
         let focus = &mut self.ui.plugin_window_focus;
         focus.into = Some(at);
         focus.back = None;
+        // An announcement spoke of the roles before this change.
+        focus.announce = None;
         if let Some((slot, id)) = focus.menu_slot.take()
             && slot == at
             && !focus.openers.iter().any(|(s, _)| *s == at)
@@ -129,6 +131,7 @@ impl SoundApp {
         }
         if open {
             let focus = &mut self.ui.plugin_window_focus;
+            focus.announce = None;
             focus.back = focus.openers.iter().find(|(s, _)| *s == at).map(|(_, id)| *id).or(focus.back);
             if focus.into == Some(at) {
                 focus.into = None;
@@ -138,10 +141,28 @@ impl SoundApp {
         open
     }
 
+    /// Closes every plugin window and the plugins' own editors with them (Hide All Floating
+    /// Windows, Close Window). Focus goes back to the slot the window that had it was opened from.
+    pub fn close_all_plugin_windows(&mut self) {
+        let windows = std::mem::take(&mut self.ui.plugin_windows);
+        let focus = &mut self.ui.plugin_window_focus;
+        let had_focus = focus.into.or(self.ui.reusable_plugin_window);
+        focus.back = had_focus.and_then(|w| focus.openers.iter().find(|(s, _)| *s == w)).map(|(_, id)| *id).or(focus.back);
+        focus.into = None;
+        focus.replaced = None;
+        focus.announce = None;
+        self.ui.reusable_plugin_window = None;
+        for at in windows {
+            self.slot_left_window(at);
+        }
+    }
+
     /// Makes `at`'s open window kept, or the reusable one (the reusable window before it becomes
     /// kept, which is announced from `at`'s window). `None` when no window is open for `at`.
     pub fn set_plugin_window_kept(&mut self, at: Slot, kept: bool) -> Option<Role> {
         self.plugin_window_role(at)?;
+        // Only the change just made is announced: an older announcement no longer holds.
+        self.ui.plugin_window_focus.announce = None;
         if kept {
             if self.ui.reusable_plugin_window == Some(at) {
                 self.ui.reusable_plugin_window = None;
@@ -248,8 +269,10 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
                 None | Some(Value::Null) => false,
                 Some(v) => v.as_bool().ok_or_else(|| format!("{id}: `keep` must be true or false"))?,
             };
-            if !slot_used(app, at) {
-                return Err(format!("{id}: no plugin in that slot"));
+            let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
+            // A window shows the plugin's parameters: without the plugin there is nothing to show.
+            if crate::mix_window::plugin_info(&plugin).is_none() {
+                return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
             }
             let (role, replaced) = app.show_plugin_window(at, keep);
             let mut v = reply(app, at, Some(role));
@@ -300,9 +323,9 @@ fn slot_arg(app: &SoundApp, id: &str, p: &Value) -> Result<Slot, String> {
     Ok((track, slot))
 }
 
-/// Whether `at` holds a plugin.
-fn slot_used(app: &SoundApp, at: Slot) -> bool {
-    app.engine.session().track(at.0).is_some_and(|t| {
-        if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.is_some() } else { t.mixer.inserts.get(at.1).is_some_and(Option::is_some) }
-    })
+/// The plugin `at` holds, if any.
+fn slot_plugin(app: &SoundApp, at: Slot) -> Option<String> {
+    let t = app.engine.session().track(at.0)?;
+    let ins = if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() };
+    ins.map(|i| i.plugin.clone())
 }

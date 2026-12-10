@@ -178,11 +178,14 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
 }
 
-/// Whether `id` is one of the desktop window's own commands (`window.*`, such as
-/// `window.plugin`), which the open app runs and this registry doesn't have. A caller without the
-/// window (the CLI, headless MCP) says so instead of calling it an unknown command.
+/// Commands only the open desktop window runs, as it is their subject: this registry doesn't
+/// have them. The UI crate checks that it registers each one.
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+
+/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
+/// says so instead of calling it an unknown command; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    id.starts_with("window.") && find_command(id).is_none()
+    WINDOW_ONLY.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------

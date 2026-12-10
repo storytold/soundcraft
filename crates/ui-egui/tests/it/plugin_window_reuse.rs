@@ -109,6 +109,9 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     assert!(now.height() > first.height(), "at the new plugin's own size: {first:?} → {now:?}");
     let t = title(&h, "Gtr · Insert A").expect("the title names the track and slot");
     assert!(t.contains("reusable"), "{t}");
+    click(&mut h, "Insert B for Gtr", Modifiers::NONE);
+    let small = window_rect(&h, gtr, 1);
+    assert!(small.height() < now.height(), "and a smaller plugin's window is smaller again: {now:?} → {small:?}");
 }
 
 /// Clicking the insert the reusable window shows closes it, and focus is back on that insert.
@@ -228,12 +231,12 @@ fn a_plugins_own_editor_closes_with_its_window() {
     let mut h = harness();
     let vox = track(&h, "Vox");
     let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
-    let open: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
-    for (slot, flag) in open.iter().enumerate() {
+    let flags: Vec<_> = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+    for (slot, flag) in flags.iter().enumerate() {
         player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
     }
     h.state_mut().player = Some(player);
-    let is_open = |slot: usize| open[slot].load(std::sync::atomic::Ordering::Relaxed);
+    let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
@@ -241,6 +244,14 @@ fn a_plugins_own_editor_closes_with_its_window() {
     h.state().player.as_ref().unwrap().open_editor(vox, 1).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(1), "B's editor closed with its window");
+    // Hide All Floating Windows closes the windows and the editors that belong to them.
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state_mut().run("window.hide_floating", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(open(&h).is_empty());
+    assert!(!is_open(0), "A's editor closed with the hidden windows");
+    assert!(h.get_by_label("Insert A for Vox").is_focused(), "focus went back to the insert");
 }
 
 /// A built-in instrument's slot opens its window on a click and closes it on the next, as an
@@ -326,4 +337,33 @@ fn the_window_that_loses_reuse_is_announced() {
     h.run_steps(4);
     let said = h.get_by_label_contains("Vox · Insert A is now a kept window");
     assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite);
+    // Gtr keeps itself, then Vox becomes reusable again: the old words no longer hold.
+    h.get_by_label("Keep this window, Gtr · Insert A").click();
+    h.run_steps(4);
+    h.get_by_label("Keep this window, Vox · Insert A").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("is now a kept window").is_none(), "no announcement outlives the roles it spoke of");
+}
+
+/// A slot whose plugin isn't installed has no window to show: the command says so, and the
+/// reusable window keeps showing what it showed.
+#[test]
+fn a_missing_plugin_is_refused_and_the_window_stays() {
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    h.state_mut().engine.session_mut().track_mut(vox).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:not.installed"));
+    let e = h.state_mut().run("window.plugin", json!({"track": "Vox", "slot": 1})).unwrap_err();
+    assert!(e.contains("not installed"), "{e}");
+    h.run_steps(3);
+    assert_eq!(open(&h), vec![(vox, 0)], "the working window is still shown");
+}
+
+/// The commands only the open window runs are the UI's own, so the CLI and headless MCP can say
+/// they need it.
+#[test]
+fn the_window_only_commands_are_ui_commands() {
+    for id in soundcraft_engine::cmd::WINDOW_ONLY {
+        assert!(soundcraft_ui_egui::menus::UI_COMMANDS.iter().any(|(c, ..)| c == id), "{id}");
+    }
 }
