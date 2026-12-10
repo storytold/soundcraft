@@ -70,6 +70,12 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
+            // The editor is closed from now on, though the link tears it down only at its next
+            // `idle`: no resize reaches the view meanwhile (deferred when this close runs inside
+            // a call into the view).
+            if let Some(s) = window_sizer(hwnd) {
+                drop(s.take_view());
+            }
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;

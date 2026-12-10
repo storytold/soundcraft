@@ -623,6 +623,40 @@ mod tests {
             .expect("test thread");
     }
 
+    /// The user closing the window (Windows only hides it until the link's next `idle`) takes the
+    /// view away from resizes at once: a plugin `resizeView`, even one whose window resize ran
+    /// that close, gets no `onSize` for the closed editor.
+    #[cfg(windows)]
+    #[test]
+    fn a_user_closed_window_takes_the_view_away() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        // Windows are created on the app's UI thread, named "main" here.
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let fake = ComWrapper::new(SizedView::new());
+                let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+                let mut win = super::super::window::HostWindow::new("close test", 320.0, 240.0).expect("host window");
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                win.set_sizer(&sizer);
+                let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
+                let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+                sizer.set_view(Some(view.clone()), true);
+                // SAFETY: a live window of this thread.
+                unsafe { SendMessageW(win.raw().cast(), WM_CLOSE, 0, 0) };
+                assert!(!win.is_visible(), "the close hid the window");
+                assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
+                let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+                // SAFETY: our own frame, called with the view and a valid rect.
+                assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+                assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached the closed editor");
+                win.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
+    }
+
     /// A refused nested `resizeView` must leave the outer one's guard in place: every further
     /// request from inside the same `onSize` is refused too, not just the first.
     #[test]
