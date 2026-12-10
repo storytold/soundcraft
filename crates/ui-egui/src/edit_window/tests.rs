@@ -672,6 +672,67 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
 }
 
+/// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
+fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
+    let s = h.state().engine.session();
+    let at = match &h.state().gesture {
+        Some(Gesture::MoveClips { delta, .. }) => clip.start + delta,
+        Some(Gesture::TrimStart { to, .. } | Gesture::TrimEnd { to, .. }) => *to,
+        g => panic!("unexpected gesture {g:?}"),
+    };
+    (at, s.snap_to_grid_excluding(at, &[clip.id]) == at)
+}
+
+/// #2036, #2037: holding Command during a clip move or trim swaps free placement and grid snapping until it is released.
+#[test]
+fn holding_command_mid_drag_swaps_grid_and_slip_until_released() {
+    for (mode, trim) in [("slip", false), ("grid", false), ("slip", true), ("grid", true)] {
+        let mut h = smart_demo();
+        h.state_mut().engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": if trim { "trim" } else { "grabber" }})).unwrap();
+        h.step();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 160.0 && xs > tl.min.x + 60.0 && xe < tl.max.x - 200.0);
+        let s = h.state().engine.session();
+        let grab =
+            pos2(if trim { x_of(s, tl, clip.end()) - 4.0 } else { (x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) / 2.0 }, lane.center().y);
+        let grid = mode == "grid";
+        // A trim shortens the clip, so its file never stops the edge.
+        let dir = if trim { -1.0 } else { 1.0 };
+        start_drag(&mut h, grab);
+        // Try a few offsets so a free position that happens to sit on a grid line can't pass for snapping.
+        let mut off_grid = false;
+        for dx in [37.0, 53.0, 71.0, 89.0] {
+            h.hover_at(grab + vec2(dir * dx, 0.0));
+            h.step();
+            let (_, on) = gesture_edge(&h, &clip);
+            assert!(!grid || on, "{mode} trim={trim}: no snap without Command");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+            h.step();
+            let (_, held) = gesture_edge(&h, &clip);
+            assert!(grid || held, "{mode} trim={trim}: holding Command did not snap to the grid");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.step();
+            let (_, released) = gesture_edge(&h, &clip);
+            assert_eq!(released, on, "{mode} trim={trim}: releasing Command did not return to the edit mode");
+            if grid && !held || !grid && !on {
+                off_grid = true;
+            }
+        }
+        assert!(off_grid, "{mode} trim={trim}: free placement never left the grid");
+        // The edit lands where the gesture showed it while Command is held at release.
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        h.step();
+        let (want, _) = gesture_edge(&h, &clip);
+        h.drop_at(grab + vec2(dir * 89.0, 0.0));
+        h.step();
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+        assert_eq!(if trim { after.end() } else { after.start }, want, "{mode} trim={trim}: the edit did not land where it was shown");
+    }
+}
+
 #[test]
 fn fade_drag_ranges_handle_empty_short_and_saturated_clips() {
     let mut c = Clip::audio(ClipId(1), "test", soundcraft_model::SourceId(1), 0, 100, 1);
