@@ -240,7 +240,7 @@ pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui
     let kind = match &clip.content {
         ClipContent::Audio { .. } => text("Audio"),
         ClipContent::Midi { .. } => text("MIDI"),
-        ClipContent::Video { .. } => return,
+        ClipContent::Video { .. } => text("Video"),
     };
     let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
     let ctx = ui.ctx();

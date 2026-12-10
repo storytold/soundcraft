@@ -67,6 +67,95 @@ fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
 }
 
 #[test]
+fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
+    use egui_kittest::kittest::NodeT;
+    use soundcraft_model::{ChannelFormat, SourceId, VideoSource};
+
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let (track, video, audio) = {
+        let s = engine.session_mut();
+        s.edit.main_counter = TimeFormat::Samples;
+        let audio = s.track_by_name("Kick").unwrap().clips()[0].clone();
+        let track = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some("Picture"));
+        let index = s.tracks.iter().position(|row| row.id == track).unwrap();
+        s.tracks[..=index].rotate_right(1);
+        let source = SourceId(s.alloc());
+        // Synthetic clip metadata only. The offline track does not request thumbnails.
+        s.videos.push(VideoSource {
+            id: source,
+            name: "synthetic.mov".into(),
+            path: "synthetic.mov".into(),
+            width: 64,
+            height: 48,
+            frame_rate: 24.0,
+            duration: 60.0,
+            codec: "h264".into(),
+            offline: None,
+        });
+        let video = Clip::video(s.new_clip_id(), "Visible picture clip", source, 0, 24_000, 960_000);
+        let offscreen = Clip::video(s.new_clip_id(), "Offscreen picture clip", source, 0, 100_000_000, 24_000);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([video.clone(), offscreen]);
+        s.edit.selected_clips.clear();
+        s.edit.selected_tracks.clear();
+        s.edit.selection = Range::new(0, 0);
+        (track, video, audio)
+    };
+    engine.execute("video.online", &json!({"value": false})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400})).unwrap();
+    engine.execute("view.scroll", &json!({"to": 0})).unwrap();
+    let mut h = harness_with(engine);
+
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let video_row = row(&h, row_ids(&h).iter().position(|id| *id == track).unwrap());
+    let lane = lane_rect(s.track(track).unwrap(), video_row, tl);
+    let painted = super::clips::clip_rect(s, tl, lane, &video);
+    assert!(painted.right() > tl.right(), "the video fixture must cross the viewport edge");
+    let label = expected_timeline_clip_label(s, &video, "Video");
+    let audio_label = expected_timeline_clip_label(s, &audio, "Audio");
+    let node = h.query_by_role_and_label(Role::ListItem, &label).unwrap();
+    let list = node.parent().unwrap().accesskit_node();
+    let neighbor = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap();
+    assert_eq!(list.role(), Role::List);
+    assert_ne!(list.id(), neighbor.parent().unwrap().accesskit_node().id());
+    assert_eq!(node.rect(), painted.intersect(tl));
+    assert_eq!(h.query_all_by_label_contains("Visible picture clip").count(), 1);
+    assert!(h.query_all_by_label_contains("Offscreen picture clip").next().is_none());
+    let node = node.accesskit_node();
+    assert!(node.is_read_only() && !node.is_focused());
+    assert_eq!(node.is_selected(), Some(false));
+    let node_id = node.id();
+
+    h.state_mut().run("edit.select", json!({"clips": [video.id.0]})).unwrap();
+    h.run_steps(2);
+    let selected = h.query_by_role_and_label(Role::ListItem, &label).unwrap().accesskit_node();
+    assert_eq!((selected.id(), selected.is_selected()), (node_id, Some(true)));
+
+    // The trim preview has the same clip ID but must not announce unsettled bounds or length.
+    let from = pos2(painted.left() + 2.0, painted.center().y);
+    let to = from + vec2(60.0, 0.0);
+    hold_drag(&mut h, from, to);
+    let s = h.state().engine.session();
+    let preview = super::clips::trim_drag_preview(s, &video, h.state().gesture.as_ref()).expect("video trim must produce a preview");
+    assert!(preview.start > video.start);
+    assert_eq!(s.find_clip(video.id).unwrap().1, &video);
+    assert!(h.query_all_by_label_contains("Visible picture clip").next().is_none());
+
+    h.drop_at(to);
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    let settled = s.find_clip(video.id).unwrap().1;
+    assert_eq!(settled, &preview);
+    let new_label = expected_timeline_clip_label(s, settled, "Video");
+    let node = h.query_by_role_and_label(Role::ListItem, &new_label).unwrap();
+    assert_eq!(node.accesskit_node().id(), node_id);
+    assert_eq!(node.rect(), super::clips::clip_rect(s, tl, lane, settled).intersect(tl));
+    assert_eq!(h.query_all_by_label_contains("Visible picture clip").count(), 1);
+}
+
+#[test]
 fn alternate_playlist_clips_stay_in_their_own_accessible_lane() {
     use egui_kittest::kittest::NodeT;
 
