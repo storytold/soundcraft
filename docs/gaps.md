@@ -62,6 +62,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   The assignment survives save and reopen. With a 2-channel output device, I/O Setup marks the
   path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
   there must fit within it.
+  A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) takes the main
+  path as its source, as Pro Tools' Bounce Mix with an output path source (Reference Guide
+  p. 1647–1648): tracks and sends on other paths are left out, even a path that shares the main
+  path's channels. **Missing:** a named output path or a physical output as the bounce source
+  (Pro Tools' `Bounce <path>` and Physical Output source).
 - **Done (2026-11-25):** Track input selectors use the selected device's usable recording width.
   Track output selectors list the output paths in I/O Setup and no others, as in Pro Tools; an
   interface pair's default name (`Out 9-10`) with no path is an unknown name in `track.output`.

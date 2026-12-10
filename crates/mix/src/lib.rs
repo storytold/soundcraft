@@ -5,7 +5,10 @@
 //! mute (with automation) → pan → post-fader sends → busses → aux inputs → main → master faders.
 //! During playback it also mixes the session's named output paths into their hardware channels
 //! ([`MixEngine::hardware_output`]).
-//! The same code drives realtime playback and offline bounces, so what you hear is what you get.
+//! The same code drives realtime playback and offline bounces, so what you hear on the main path
+//! is what a bounce of the main mix gets. Like Pro Tools' Bounce Mix with an output path as its
+//! source (Reference Guide p. 1647–1648), that bounce leaves out what is routed to other output
+//! paths, even one sharing the main path's channels.
 //! Steady-state rendering does not allocate.
 //!
 //! ## Surround
@@ -821,7 +824,7 @@ fn is_live(t: &Track) -> bool {
 /// signal age (which bus send automation reads by): the main mix (also for the main path by name),
 /// a bus, or a named output path's hardware channels. `None` when there is nowhere to play it: no
 /// route, a missing bus or path, a path that does not fit the device, or offline rendering (no
-/// hardware channels).
+/// hardware channels: a bounce of the main mix takes only what is routed to the main path).
 fn destination<'a>(
     s: &Session,
     route: &Route,

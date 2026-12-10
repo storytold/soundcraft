@@ -2546,3 +2546,35 @@ fn a_send_to_an_output_path_sums_into_its_hardware_channels() {
     mix.render(&s, 0, 512, &mut out);
     assert!(mix.hardware_output().iter().all(|channel| channel[100].abs() < 1e-6));
 }
+
+/// A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) takes the main path
+/// as its source, as Pro Tools' Bounce Mix with an Output source does (Reference Guide, Mixdown,
+/// printed p. 1641 "Audible Tracks" and p. 1647–1648 "Mix Source": "only audio routed to the selected
+/// output bus path"). What is routed to another output path is left out, even a path that shares
+/// the main path's channels; Pro Tools reaches that sum only with a Physical Output source.
+#[test]
+fn a_main_mix_bounce_leaves_out_what_is_routed_to_other_output_paths() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    if s.outputs.is_empty() {
+        s.outputs.push(soundcraft_model::OutputPath { name: "Out 1-2".into(), first_channel: 0, format: ChannelFormat::Stereo });
+    }
+    let main_name = s.outputs[0].name.clone();
+    s.outputs.push(soundcraft_model::OutputPath { name: "Speakers".into(), first_channel: 0, format: ChannelFormat::Stereo });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    let peak = |s: &Session| render_range(s, Range::new(0, 4800), 512).iter().flat_map(|c| c.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+    for main in [Route::Main, Route::Hardware(main_name)] {
+        s.track_mut(t).unwrap().mixer.output = main.clone();
+        assert!(peak(&s) > 0.3, "a track on the main path ({main:?}) is in the bounce");
+    }
+    for other in ["Speakers", "Phones"] {
+        s.track_mut(t).unwrap().mixer.output = Route::Hardware(other.into());
+        assert!(peak(&s) < 1e-6, "a track on {other} is not in the main mix bounce");
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.output = Route::None;
+        let mut send = soundcraft_model::SendSlot::new(Route::Hardware(other.into()));
+        send.level_db = 0.0;
+        tr.mixer.sends[0] = Some(send);
+        assert!(peak(&s) < 1e-6, "a send to {other} is not in the main mix bounce");
+        s.track_mut(t).unwrap().mixer.sends[0] = None;
+    }
+}
