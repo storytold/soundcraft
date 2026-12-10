@@ -1,36 +1,29 @@
 use super::{SoundApp, TrackId, json, mix_window};
+use soundcraft_playback::{EditorEdit, EditorStates, PluginInstance};
 
-/// The plugins whose state the session takes this frame, out of those changed in their editors
-/// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
-/// gesture lasts while its editor reports a change every frame, and its state is read on the first
-/// frame its editor reports none, or as soon as the editor is closed. A slot stays pending until
-/// its state is stored. One plugin's ongoing gesture or failed read does not hold back the others.
-pub(crate) fn editor_states_due(
-    pending: &mut Vec<(TrackId, usize)>,
-    edits: &[soundcraft_playback::EditorEdit],
+/// Keep each reported editor instance pending until its state is stored. Read it when its
+/// gesture ends or its editor closes, without holding back other instances.
+pub(crate) fn editor_changes(
+    pending: &mut Vec<PluginInstance>,
+    mut edits: Vec<EditorEdit>,
     changed: Vec<(TrackId, usize)>,
+    instance_at: impl Fn(TrackId, usize) -> Option<PluginInstance>,
     closed: impl Fn((TrackId, usize)) -> bool,
-) -> Vec<(TrackId, usize)> {
+    capture: impl FnOnce(&[PluginInstance]) -> EditorStates,
+) -> (Vec<EditorEdit>, EditorStates) {
+    edits.retain(|&(track, slot, _, _)| instance_at(track, slot).is_some());
     let instruments = edits.iter().filter(|e| e.1 == soundcraft_mix::INSTRUMENT_SLOT).map(|e| (e.0, e.1));
-    let reported: Vec<(TrackId, usize)> = instruments.chain(changed).collect();
-    for k in &reported {
-        if !pending.contains(k) {
-            pending.push(*k);
+    let reported: Vec<_> = instruments.chain(changed).filter_map(|(track, slot)| instance_at(track, slot)).collect();
+    for &instance in &reported {
+        if !pending.contains(&instance) {
+            pending.push(instance);
         }
     }
-    pending.iter().copied().filter(|&k| !reported.contains(&k) || closed(k)).collect()
-}
-
-/// Collect one admitted editor poll. Both native hosting and the lifecycle test fixture use
-/// this same gesture scheduler/state-capture route.
-pub(crate) fn editor_changes(
-    pending: &mut Vec<(TrackId, usize)>,
-    edits: Vec<soundcraft_playback::EditorEdit>,
-    changed: Vec<(TrackId, usize)>,
-    closed: impl Fn((TrackId, usize)) -> bool,
-    capture: impl FnOnce(&[(TrackId, usize)]) -> soundcraft_playback::PluginStates,
-) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates) {
-    let due = editor_states_due(pending, &edits, changed, closed);
+    let due: Vec<_> = pending
+        .iter()
+        .copied()
+        .filter(|instance| !reported.contains(instance) || closed((instance.track, instance.slot)))
+        .collect();
     let states = if due.is_empty() { Vec::new() } else { capture(&due) };
     (edits, states)
 }
@@ -40,7 +33,8 @@ impl SoundApp {
     /// (`mix.insert_state`), so saves and bounces include it.
     pub fn capture_plugin_states(&mut self) {
         let Some(p) = &self.player else { return };
-        let states = p.capture_states();
+        let mut states = p.capture_states();
+        states.retain(|&(track, slot, _)| p.plugin_instance(self.engine.session(), track, slot).is_some());
         self.store_plugin_states(states);
     }
 
@@ -70,7 +64,7 @@ impl SoundApp {
     /// Leave unreadable or unstorable slots pending so they still require a save decision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture_pending_editor_states(&mut self) {
-        self.prune_removed_editor_targets();
+        self.prune_retired_editor_instances();
         if self.editor_states.is_empty() {
             return;
         }
@@ -78,29 +72,47 @@ impl SoundApp {
         self.store_pending_editor_states(states);
     }
 
-    fn prune_removed_editor_targets(&mut self) {
-        let session = self.engine.session();
-        self.editor_states.retain(|&(track, slot)| {
-            session.track(track).is_some_and(|track| {
-                if slot == soundcraft_mix::INSTRUMENT_SLOT {
-                    track.instrument.is_some()
-                } else {
-                    track.mixer.inserts.get(slot).is_some_and(Option::is_some)
-                }
-            })
-        });
+    fn prune_retired_editor_instances(&mut self) {
+        let mut pending = std::mem::take(&mut self.editor_states);
+        pending.retain(|&instance| self.current_editor_instance(instance.track, instance.slot) == Some(instance));
+        self.editor_states = pending;
     }
 
-    fn store_pending_editor_states(&mut self, states: soundcraft_playback::PluginStates) {
-        for (track, slot, data) in states {
-            if self.editor_states.contains(&(track, slot)) && self.store_plugin_state(track, slot, &data) {
-                self.editor_states.retain(|&pending| pending != (track, slot));
+    fn current_editor_instance(&self, track: TrackId, slot: usize) -> Option<PluginInstance> {
+        if let Some(p) = &self.player {
+            return p.plugin_instance(self.engine.session(), track, slot);
+        }
+        #[cfg(test)]
+        {
+            let target = self.engine.session().track(track)?;
+            if slot == soundcraft_mix::INSTRUMENT_SLOT {
+                target.instrument.as_ref()?;
+            } else {
+                target.mixer.inserts.get(slot)?.as_ref()?;
+            }
+            // Device-free fixtures use a stable instance unless they model host replacement.
+            return match &self.editor_instance_fixture {
+                Some(instance_at) => instance_at(track, slot),
+                None => Some(PluginInstance { track, slot, generation: 0 }),
+            };
+        }
+        #[cfg(not(test))]
+        None
+    }
+
+    fn store_pending_editor_states(&mut self, states: EditorStates) {
+        for (instance, data) in states {
+            if self.editor_states.contains(&instance)
+                && self.current_editor_instance(instance.track, instance.slot) == Some(instance)
+                && self.store_plugin_state(instance.track, instance.slot, &data)
+            {
+                self.editor_states.retain(|&pending| pending != instance);
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_pending_editor_states(&self) -> soundcraft_playback::PluginStates {
+    fn read_pending_editor_states(&self) -> EditorStates {
         #[cfg(test)]
         if let Some(capture) = &self.pending_editor_capture_fixture {
             return capture(&self.editor_states);
@@ -137,12 +149,12 @@ impl SoundApp {
     /// Hosted instruments keep their parameters in their own state, which the session takes
     /// instead, as it does for plugins that said their state changed: either way the session is
     /// modified, so it is autosaved and asks to be saved. The state is read once per gesture (see
-    /// `editor_states_due`).
+    /// `editor_changes`).
     pub(super) fn apply_editor_edits(&mut self) {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
-        self.prune_removed_editor_targets();
+        self.prune_retired_editor_instances();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             let (edits, states) = poll(&mut self.editor_states);
@@ -156,13 +168,14 @@ impl SoundApp {
             &mut self.editor_states,
             p.idle(),
             p.changed_states(),
+            |track, slot| p.plugin_instance(self.engine.session(), track, slot),
             |(t, slot)| !p.editor_open(t, slot),
             |due| p.capture_states_of(due),
         );
         self.store_editor_changes(edits, states);
     }
 
-    pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+    pub(crate) fn store_editor_changes(&mut self, edits: Vec<EditorEdit>, states: EditorStates) {
         for (t, slot, param, value) in edits {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
@@ -170,7 +183,7 @@ impl SoundApp {
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.prune_removed_editor_targets();
+        self.prune_retired_editor_instances();
         self.store_pending_editor_states(states);
     }
 }

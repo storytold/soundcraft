@@ -86,9 +86,8 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
 use routing::{any_solo, processing_order, structure_fingerprint};
-use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
-};
+pub use strip::strip_channels;
+use strip::{Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_format};
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;

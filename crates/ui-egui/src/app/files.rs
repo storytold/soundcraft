@@ -18,7 +18,7 @@ impl SoundApp {
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
-    /// taken (see `editor_states_due`): both read the plugins' states before autosaving.
+    /// taken (see `editor_changes`): both read the plugins' states before autosaving.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
         self.engine.is_dirty() || !self.editor_states.is_empty()
     }

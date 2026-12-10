@@ -548,7 +548,8 @@ pub(crate) fn contain_failure(slot: &mut PluginSlot, buf: &mut [Vec<f32>], frame
     true
 }
 
-pub(crate) fn strip_channels(t: &Track, main_ch: usize) -> usize {
+/// Number of channels the mixer prepares for this track's strip.
+pub fn strip_channels(t: &Track, main_ch: usize) -> usize {
     match t.kind {
         TrackKind::Master => main_ch,
         TrackKind::Instrument => t.channels().clamp(2, MAX_CHANNELS),

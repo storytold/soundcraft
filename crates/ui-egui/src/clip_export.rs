@@ -396,6 +396,7 @@ mod tests {
         session.track_mut(track).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
         app.engine.mark_clean();
         let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let instance = soundcraft_playback::PluginInstance { track, slot, generation: 0 };
         let live = Rc::new(Cell::new(Some(1)));
         let reporting = Rc::new(Cell::new(true));
         let idle_reads = Rc::new(Cell::new(0));
@@ -409,18 +410,19 @@ mod tests {
                 pending,
                 edits,
                 Vec::new(),
+                |_, _| Some(instance),
                 |_| false,
                 |due| {
                     assert!(!active.get(), "the fixture gesture has not ended");
-                    assert_eq!(due, &[(track, slot)]);
+                    assert_eq!(due, &[instance]);
                     reads.set(reads.get() + 1);
-                    reader.get().into_iter().map(|value| (track, slot, vec![value])).collect()
+                    reader.get().into_iter().map(|value| (instance, vec![value])).collect()
                 },
             )
         }));
         app.pending_editor_capture_fixture = Some(Box::new(move |pending| {
-            assert_eq!(pending, &[(track, slot)]);
-            value.get().into_iter().map(|value| (track, slot, vec![value])).collect()
+            assert_eq!(pending, &[instance]);
+            value.get().into_iter().map(|value| (instance, vec![value])).collect()
         }));
         InstrumentEditorFixture { track, live, reporting, idle_reads }
     }
@@ -561,7 +563,8 @@ mod tests {
         let out = frame_with_close(&ctx, &mut app, None, true);
         assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
         assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
-        assert_eq!(app.editor_states, [(track, soundcraft_mix::INSTRUMENT_SLOT)]);
+        let pending = soundcraft_playback::PluginInstance { track, slot: soundcraft_mix::INSTRUMENT_SLOT, generation: 0 };
+        assert_eq!(app.editor_states, [pending]);
         assert!(!app.quit_requested);
 
         live.set(Some(9));
@@ -571,6 +574,73 @@ mod tests {
         assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
         assert!(app.engine.is_dirty());
         assert!(app.editor_states.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deferred_quit_drops_retired_instrument_state_but_stores_replacement_edits() {
+        use soundcraft_playback::PluginInstance;
+
+        let (ctx, mut app, _, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-replaced-instrument");
+        let InstrumentEditorFixture { track, live, reporting, idle_reads } = instrument_editor_fixture(&mut app);
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let old = PluginInstance { track, slot, generation: 0 };
+        let replacement = PluginInstance { track, slot, generation: 1 };
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &root.join("export"));
+
+        // Leave a failed read pending on the outgoing editor.
+        poll_active_editor(&ctx, &mut app);
+        live.set(None);
+        reporting.set(false);
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        frame(&ctx, &mut app, None);
+        assert_eq!(idle_reads.get(), 1);
+        assert_eq!(app.editor_states, [old]);
+
+        app.run("mix.instrument", json!({"track": track.0, "plugin": "drum_synth"})).unwrap();
+        app.editor_instance_fixture = Some(Box::new(move |t, s| ((t, s) == (track, slot)).then_some(replacement)));
+        app.capture_pending_editor_states();
+        assert!(app.editor_states.is_empty());
+        assert_eq!(instrument_bytes(&app.engine, track), None);
+
+        // Report a new gesture through the same editor scheduler, then deliver an old capture
+        // while the new instance is pending. Only the replacement's own state may fulfill it.
+        let mut reports_change = true;
+        app.editor_poll_fixture = Some(Box::new(move |pending| {
+            let changed = std::mem::take(&mut reports_change).then_some((track, slot)).into_iter().collect();
+            crate::app::editor_changes(
+                pending,
+                Vec::new(),
+                changed,
+                |_, _| Some(replacement),
+                |_| false,
+                |due| due.iter().map(|&instance| (instance, vec![9])).collect(),
+            )
+        }));
+        poll_active_editor(&ctx, &mut app);
+        app.store_editor_changes(Vec::new(), vec![(old, vec![4])]);
+        assert_eq!(app.editor_states, [replacement]);
+        assert_eq!(instrument_bytes(&app.engine, track), None);
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        frame(&ctx, &mut app, None);
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
+        assert!(app.editor_states.is_empty());
+
+        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected approval for the replacement edit") };
+        app.run(&then.0, then.1).unwrap();
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, true);
+        let out = frame_with_close(&ctx, &mut app, None, true);
+        assert_close_command(&out, egui::ViewportCommand::CancelClose, false);
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
         std::fs::remove_dir_all(root).unwrap();
     }
 

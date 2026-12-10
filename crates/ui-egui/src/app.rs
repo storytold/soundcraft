@@ -19,7 +19,7 @@ mod plugins;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
-pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
+pub(crate) use plugins::{editor_changes, failed_plugin_status};
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
@@ -129,6 +129,8 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            editor_instance_fixture: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             pending_editor_capture_fixture: None,
             frame_ms: 0.0,
