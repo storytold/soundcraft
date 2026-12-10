@@ -455,6 +455,11 @@ impl Engine {
                 track.height = now.height;
             }
         }
+        // A track the restored document lacks may get its id again; the kept memory must not
+        // size that new track when Zoom Toggle goes back.
+        if let Some(z) = &mut doc.edit.zoom_toggle {
+            z.heights.retain(|(id, _)| doc.tracks.iter().any(|t| t.id == *id));
+        }
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
