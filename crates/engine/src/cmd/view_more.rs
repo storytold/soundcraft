@@ -46,11 +46,7 @@ impl TransportSection {
     }
 
     fn available(self, engine: &Engine) -> std::result::Result<(), String> {
-        if self.forced(&engine.session().edit) {
-            Err("Expanded Transport keeps this section visible".into())
-        } else {
-            Ok(())
-        }
+        if self.forced(&engine.session().edit) { Err("Expanded Transport keeps this section visible".into()) } else { Ok(()) }
     }
 
     fn toggle(self, engine: &mut Engine, params: &Value, id: &str) -> Result<Value> {
