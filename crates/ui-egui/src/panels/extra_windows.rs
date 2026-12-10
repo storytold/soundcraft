@@ -165,7 +165,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let language = app.ui.language;
+    let language = app.effective_language();
     egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)

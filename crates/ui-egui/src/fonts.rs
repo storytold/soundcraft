@@ -110,15 +110,6 @@ fn is_sfnt(bytes: &[u8]) -> bool {
     matches!(bytes.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn required_sample(lang: Option<&str>) -> &'static str {
-    match lang {
-        Some("he") => HEBREW_REQUIRED_GLYPHS,
-        Some("ko") => "가한국어",
-        _ => "A",
-    }
-}
-
 /// Validates that `font` has a supported SFNT header, parses cleanly in `epaint`, and covers every
 /// glyph in `sample`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,21 +168,26 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
     if !system_fonts {
         return None;
     }
-    let sample = required_sample(lang);
+    let validate_hebrew = lang == Some("he");
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(font) = load_from_fontconfig(pattern, lang).filter(|f| is_valid_font(f, sample)) {
+    if let Some(font) = load_from_fontconfig(pattern, lang)
+        && (!validate_hebrew || is_valid_font(&font, HEBREW_REQUIRED_GLYPHS))
+    {
         return Some(font);
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let _ = (pattern, lang);
+    let _ = pattern;
     for (p, idx) in cands {
         if std::fs::metadata(p).is_ok_and(|m| m.len() > MAX_FONT_BYTES) {
             continue;
         }
         if let Ok(bytes) = std::fs::read(p) {
+            if !is_sfnt(&bytes) {
+                continue;
+            }
             let mut fd = FontData::from_owned(bytes);
             fd.index = *idx;
-            if is_valid_font(&fd, sample) {
+            if !validate_hebrew || is_valid_font(&fd, HEBREW_REQUIRED_GLYPHS) {
                 return Some(fd);
             }
         }

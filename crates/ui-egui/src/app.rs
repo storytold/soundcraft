@@ -33,6 +33,12 @@ impl SoundApp {
         self.system_fonts
     }
 
+    /// Language currently active in the UI; falls back to English when a persisted Hebrew choice
+    /// cannot draw because no Hebrew system font is available.
+    pub(crate) fn effective_language(&self) -> crate::localization::Language {
+        if self.ui.language.is_supported_with_system_fonts(self.system_fonts) { self.ui.language } else { crate::localization::Language::English }
+    }
+
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
@@ -120,6 +126,7 @@ impl SoundApp {
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
+            hebrew_font_notice_shown: false,
             theme_applied: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
@@ -189,10 +196,16 @@ impl SoundApp {
     /// Each host iteration starts with `raw_input_hook`; its editor-poll admission prevents an
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
-        if !self.ui.language.is_supported_with_system_fonts(self.system_fonts) {
-            self.ui.language = crate::localization::Language::English;
+        let active_language = self.effective_language();
+        if active_language != self.ui.language {
+            if !self.hebrew_font_notice_shown {
+                self.ui.status = "Hebrew interface is unavailable without a Hebrew system font; showing English".to_owned();
+                self.hebrew_font_notice_shown = true;
+            }
+        } else {
+            self.hebrew_font_notice_shown = false;
         }
-        let _language = crate::localization::enter(self.ui.language);
+        let _language = crate::localization::enter(active_language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
@@ -235,7 +248,7 @@ impl SoundApp {
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
-        let rtl = self.ui.language.direction() == craft_ui::runtime::env::Direction::Rtl;
+        let rtl = active_language.direction() == craft_ui::runtime::env::Direction::Rtl;
         if theme_changed || ctx.global_style().right_to_left != rtl {
             ctx.all_styles_mut(|s| s.right_to_left = rtl);
         }
@@ -314,7 +327,7 @@ impl SoundApp {
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
-        let _language = crate::localization::enter(self.ui.language);
+        let _language = crate::localization::enter(self.effective_language());
         let ctx = ui.ctx().clone();
         // egui just processed the scripted key events. A scripted release while the host still
         // physically holds the key would report it up; put the host-only state back before any

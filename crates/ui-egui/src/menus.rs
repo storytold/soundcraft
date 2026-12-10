@@ -691,10 +691,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     let r = match id {
         "ui.language" => {
             let Some(tag) = p.get("language").and_then(Value::as_str) else {
-                return Some(Ok(json!({"language": app.ui.language.id()})));
+                return Some(Ok(json!({"language": app.effective_language().id()})));
             };
             let Some(language) = crate::localization::Language::parse_any(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en, pt-BR, or he)")));
+                return Some(Err(format!("unknown language `{tag}` (en, pt-BR, fr, es, zh-Hans, or he)")));
             };
             if !language.is_supported_with_system_fonts(app.system_fonts()) {
                 return Some(Err(format!("language `{}` is unavailable without a Hebrew system font", language.id())));

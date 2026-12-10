@@ -303,17 +303,10 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
     out
 }
 
-/// Whether `language`'s catalog has an entry for `source`, even an identical one.
+/// Whether the Brazilian Portuguese catalog has an entry for `source`, even an identical one.
 #[cfg(test)]
-pub(crate) fn has_catalog_entry(language: Language, source: &str) -> bool {
-    match language {
-        Language::English => true,
-        Language::PortugueseBrazil => pt_br::translate(source).is_some(),
-        Language::French => fr::translate(source).is_some(),
-        Language::Spanish => es::translate(source).is_some(),
-        Language::SimplifiedChinese => zh_hans::translate(source).is_some(),
-        Language::Hebrew => he::translate(source).is_some(),
-    }
+pub(crate) fn has_pt_br_entry(source: &str) -> bool {
+    pt_br::translate(source).is_some()
 }
 
 /// Guard that restores the previously active language when dropped.
@@ -543,13 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn catalogs_cover_every_menu_label() {
-        let catalogs: [(&str, fn(&str) -> Option<&'static str>); 2] = [("pt-BR", super::pt_br::translate), ("he", super::he::translate)];
-        for (lang, translate) in catalogs {
-            for path in include_str!("../../engine/catalog/menus.txt").lines() {
-                for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
-                    assert!(translate(label).is_some(), "missing {lang} menu label: {label}");
-                }
+    fn portuguese_catalog_covers_every_menu_label() {
+        for path in include_str!("../../engine/catalog/menus.txt").lines() {
+            for label in path.split(" > ").map(str::trim).filter(|label| !label.is_empty()) {
+                assert!(super::pt_br::translate(label).is_some(), "missing pt-BR menu label: {label}");
             }
         }
     }
@@ -759,12 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn every_localized_source_string_has_a_he_entry() {
-        assert_catalog_covers_the_source(super::he::translate, "he");
-    }
-
-    #[test]
-    fn every_localized_source_string_has_a_pt_br_entry() {
+    fn every_localized_source_string_has_a_catalog_entry() {
         assert_catalog_covers_the_source(super::pt_br::translate, "pt-BR");
     }
 

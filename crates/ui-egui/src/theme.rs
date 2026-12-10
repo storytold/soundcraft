@@ -597,7 +597,8 @@ mod tests {
             assert_eq!(app.run("ui.language", json!({"language": "iw"})), Ok(json!({"language": "he"})));
             assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
         }
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        let xx_err = app.run("ui.language", json!({"language": "xx"})).expect_err("unknown language fails");
+        assert!(xx_err.contains("he"), "{xx_err}");
         let expected =
             if crate::fonts::has_hebrew_font(true) { crate::localization::Language::Hebrew } else { crate::localization::Language::PortugueseBrazil };
         assert_eq!(app.ui.language, expected);
@@ -615,11 +616,15 @@ mod tests {
         assert!(app.run("ui.set", json!({"language": "he"})).is_err());
         assert_eq!(app.ui.language, crate::localization::Language::English);
         assert!(app.run("ui.set", json!({"show_preferences": false})).is_ok());
-        // Simulate loading a persisted Hebrew preference when system fonts are disabled.
+        // Simulate loading a persisted Hebrew preference when system fonts are disabled: the saved
+        // preference is preserved while the active UI falls back to English with a status notice.
         app.ui.language = crate::localization::Language::Hebrew;
         let ctx = egui::Context::default();
         app.logic(&ctx);
-        assert_eq!(app.ui.language, crate::localization::Language::English);
+        assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
+        assert_eq!(app.effective_language(), crate::localization::Language::English);
+        assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
+        assert!(app.ui.status.contains("Hebrew"), "expected fallback notice in status, got {:?}", app.ui.status);
         assert!(!ctx.global_style().right_to_left);
     }
 

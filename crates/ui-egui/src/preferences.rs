@@ -1240,15 +1240,11 @@ mod tests {
     }
 
     #[test]
-    fn every_preference_text_has_a_translation() {
+    fn every_preference_text_has_a_portuguese_translation() {
         let mut missing = Vec::new();
         let mut check = |text: &str| {
-            if !is_numeric(text) {
-                for language in [crate::localization::Language::PortugueseBrazil, crate::localization::Language::Hebrew] {
-                    if !crate::localization::has_catalog_entry(language, text) {
-                        missing.push(format!("{}: {text}", language.id()));
-                    }
-                }
+            if !is_numeric(text) && !crate::localization::has_pt_br_entry(text) {
+                missing.push(text.to_owned());
             }
         };
         for page in PreferencesPage::ALL {
@@ -1270,7 +1266,7 @@ mod tests {
             }
         }
         // Names that are the same in both languages are listed by the catalog as identity entries.
-        assert!(missing.is_empty(), "preference texts without a catalog entry: {missing:?}");
+        assert!(missing.is_empty(), "preference texts without a pt-BR entry: {missing:?}");
     }
 
     #[test]

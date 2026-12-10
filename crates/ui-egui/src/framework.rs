@@ -109,8 +109,11 @@ impl SoundApp {
     fn frame_input(&mut self, _output: FrameOutput, mac: bool) -> FrameInput {
         let mode = if crate::theme::is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event.
-        let root =
-            RootEnv::new().mode(mode).scale(Scale::new(self.extra.applied_scale())).ctrl_wheel_pinch(false).direction(self.ui.language.direction());
+        let root = RootEnv::new()
+            .mode(mode)
+            .scale(Scale::new(self.extra.applied_scale()))
+            .ctrl_wheel_pinch(false)
+            .direction(self.effective_language().direction());
         let mut commands = CommandInput::new().overrides(command_overrides());
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
