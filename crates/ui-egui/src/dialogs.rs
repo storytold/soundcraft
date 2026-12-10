@@ -521,13 +521,11 @@ fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, pending_d
     let cancel_key = crate::framework::escape_pressed(ctx);
     let (cancel, apply) = egui::Modal::new(egui::Id::unique("clip_gain_dialog"))
         .show(ctx, |ui| {
-            ui.heading(crate::localization::text("Clip Gain"));
+            let title = crate::localization::text("Clip Gain");
+            ui.heading(title);
             ui.label(&clip.name);
-            let slider = crate::widgets::FineSlider::new(&mut db, -144.0..=36.0)
-                .text(crate::localization::text("Clip Gain (dB)"))
-                .suffix(" dB")
-                .default_value(0.0)
-                .show(ui);
+            let label = format!("{title} (dB)");
+            let slider = crate::widgets::FineSlider::new(&mut db, -144.0..=36.0).text(&label).suffix(" dB").default_value(0.0).show(ui);
             if first_frame {
                 slider.request_focus();
             }

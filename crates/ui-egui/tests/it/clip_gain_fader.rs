@@ -180,6 +180,22 @@ fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step
 }
 
 #[test]
+fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
+    use soundcraft_ui_egui::localization::Language;
+
+    let cases = [(Language::PortugueseBrazil, "Ganho do clipe (dB)"), (Language::SimplifiedChinese, "片段增益 (dB)")];
+    for (language, label) in cases {
+        let (mut h, [narrow, _], _control) = narrow_and_wide();
+        h.state_mut().ui.language = language;
+        h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+        soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
+        h.run_steps(3);
+        let slider = h.get_by_role_and_label(Role::Slider, label);
+        assert_eq!(slider.accesskit_node().numeric_value(), Some(0.0));
+    }
+}
+
+#[test]
 fn the_narrow_clip_context_menu_adjusts_its_clip_even_with_a_wide_neighbor_selected() {
     let (mut h, [narrow, wide], _control) = narrow_and_wide();
     h.state_mut().run("edit.select", json!({"clips": [wide.0]})).unwrap();
@@ -283,6 +299,9 @@ fn drag(h: &mut Harness<'_, SoundApp>, at: Pos2, to: Pos2) {
     h.step();
     h.event(button(at, true));
     h.step();
+    // The first motion starts the gesture. While still held, the second updates its destination.
+    h.hover_at(at.lerp(to, 2.0 / 3.0));
+    h.step();
     h.hover_at(to);
     h.step();
     h.event(button(to, false));
@@ -302,17 +321,37 @@ fn narrow_clip_trim_fade_and_grab_keep_their_timeline_hit_targets() {
     ];
     for (tool, at, delta) in cases {
         h.state_mut().run("edit.tool", json!({"tool": tool})).unwrap();
-        drag(&mut h, at, at + delta);
+        let before = clip(&h, narrow).clone();
+        let neighbor = clip(&h, wide).clone();
+        let history = h.state().engine.undo_history();
+        let to = at + delta;
+        let session = h.state().engine.session();
+        let from_sample = edit_window::sample_at(session, tl, at.x);
+        let to_sample = edit_window::sample_at(session, tl, to.x);
+        drag(&mut h, at, to);
         let target = clip(&h, narrow);
         match tool {
-            "trim" => assert!(target.length < 18_800),
-            "smart" => assert!(target.fade_in.len > 0),
-            "grabber" => assert!(target.start > 48_000),
+            "trim" => {
+                assert_eq!(target.start, before.start);
+                assert_eq!(target.end(), to_sample);
+            }
+            "smart" => {
+                assert_eq!(target.range(), before.range());
+                assert_eq!(target.fade_in.len, to_sample - before.start);
+            }
+            "grabber" => {
+                assert_eq!(target.start, before.start + to_sample - from_sample);
+                assert_eq!(target.length, before.length);
+            }
             _ => unreachable!(),
         }
-        assert_eq!(target.gain_db, 0.0);
-        assert_eq!(clip(&h, wide).start, 112_000);
+        assert_eq!(target.gain_db, before.gain_db);
+        assert_eq!(clip(&h, wide), &neighbor);
         assert!(h.state().dialogs.open_name().is_none());
+        assert_eq!(h.state().engine.undo_history().len(), history.len() + 1);
         h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().engine.undo_history(), history);
+        assert_eq!(clip(&h, narrow), &before);
+        assert_eq!(clip(&h, wide), &neighbor);
     }
 }
