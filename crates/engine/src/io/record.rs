@@ -181,8 +181,9 @@ fn place_take(
     punch: Option<Range>,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<String>) {
     let mut problems = Vec::new();
+    // A track deleted while it recorded gets nothing: none of its files is placed from.
     if s.track(tid).is_none() {
-        return (Vec::new(), Vec::new(), problems);
+        return (Vec::new(), files.into_iter().map(|f| f.path).collect(), problems);
     }
     let hz = s.sample_rate.hz();
     // The span of the take each file holds.
@@ -423,6 +424,51 @@ mod record_tests {
         e.execute("session.save", &json!({})).unwrap();
         assert!(finish_recording(&mut e, &plan(10_000, &kept), vec![(vox, kept.clone())]).is_empty());
         assert!(kept.exists(), "a file the session uses as a source stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take whose first file held only pre-roll loses that file but keeps its later part; once
+    /// the placement is undone, the next take must not reuse the name, as it couldn't go on into
+    /// the part that is still there.
+    #[test]
+    fn a_take_name_whose_later_part_survives_is_not_planned_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-part-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let first = plan_takes(&e, &dir, 2)[0].2.clone();
+        let part = take_part(&first, 2);
+        write_take(&first, 1_000);
+        write_take(&part, 1_000);
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(1_200, 1_800)),
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: first.clone(), channels: 1 }],
+        };
+        assert_eq!(finish_recording(&mut e, &plan, vec![(vox, first.clone()), (vox, part.clone())]).len(), 1);
+        assert!(!first.exists() && part.exists(), "only the pre-roll file goes");
+        e.execute("edit.undo", &json!({})).unwrap();
+        let next = plan_takes(&e, &dir, 2)[0].2.clone();
+        assert_ne!(next, first, "a name with a part left over is taken");
+        assert!(!next.exists() && !take_part(&next, 2).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Takes of a track deleted while it recorded are placed nowhere, so they are removed too.
+    #[test]
+    fn the_takes_of_a_track_deleted_while_recording_are_removed() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-track-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let take = plan_takes(&e, &dir, 2)[0].2.clone();
+        write_take(&take, 1_000);
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
+        assert!(!take.exists(), "the take of the deleted track is removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

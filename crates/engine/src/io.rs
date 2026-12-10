@@ -1127,6 +1127,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
+    let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
+        .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
     s.tracks
         .iter()
         .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
@@ -1143,10 +1146,26 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
                 (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
             };
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
+            // A name is free only when neither its first file nor any later part of a take by that
+            // name is there: an unused first file is deleted while a part kept as a clip's source
+            // stays, and the recorder can't go on into a part that exists.
+            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p)).unwrap_or_else(|| file(take_no));
             (t.id, inputs, path)
         })
         .collect()
+}
+
+/// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
+/// `Vox_02-3.wav`, …) of a take whose first file is `first`.
+fn has_take_parts(names: &[String], first: &Path) -> bool {
+    let Some(stem) = first.file_stem().and_then(OsStr::to_str) else { return false };
+    names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower
+            .strip_suffix(".wav")
+            .and_then(|n| n.strip_prefix(&format!("{}-", stem.to_ascii_lowercase())))
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Checks that `path` is a file directly inside the media folder `media_dir` once both are
