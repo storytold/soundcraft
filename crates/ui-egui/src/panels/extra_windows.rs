@@ -180,7 +180,8 @@ fn measured(db: f32) -> Option<f32> {
 }
 
 /// What `meters.loudness` answers: each value in LUFS (the true peak in dBTP), `null` until it
-/// has been measured. `available` is false when there is no audio engine to measure with.
+/// has been measured, and `measured_secs`, how much programme they cover (the seconds played since
+/// the last reset). `available` is false when there is no audio engine to measure with.
 fn loudness_json(l: Option<Loudness>) -> Value {
     let v = l.unwrap_or_default();
     json!({
@@ -190,6 +191,7 @@ fn loudness_json(l: Option<Loudness>) -> Value {
         "integrated_lufs": measured(v.integrated_lufs),
         "max_momentary_lufs": measured(v.max_momentary_lufs),
         "true_peak_db": measured(v.true_peak_db),
+        "measured_secs": v.measured_secs,
     })
 }
 
@@ -350,10 +352,17 @@ mod tests {
 
     #[test]
     fn loudness_answers_measured_values_and_null_for_the_rest() {
-        let l = Loudness { momentary_lufs: -23.5, short_term_lufs: -24.0, integrated_lufs: -22.25, max_momentary_lufs: -18.0, ..Loudness::default() };
+        let l = Loudness {
+            momentary_lufs: -23.5,
+            short_term_lufs: -24.0,
+            integrated_lufs: -22.25,
+            max_momentary_lufs: -18.0,
+            measured_secs: 12.5,
+            ..Loudness::default()
+        };
         assert_eq!(
             loudness_json(Some(l)),
-            json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "true_peak_db": null})
+            json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "true_peak_db": null, "measured_secs": 12.5})
         );
         assert_eq!(loudness_json(None)["available"], json!(false));
     }

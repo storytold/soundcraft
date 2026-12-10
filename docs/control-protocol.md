@@ -109,6 +109,17 @@ System to Dark, or on Linux to the desktop's portal setting when one is availabl
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown.
 
+`meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
+master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
+`max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
+readings cover. A value is `null` until it has been measured; `momentary_lufs` and `short_term_lufs` are
+also `null` while the transport is stopped. `available` is `false` when the app has no audio output to
+measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
+answers the cleared reading, so "reset, play the range, read" measures that range.
+`window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
+Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
+renders.
+
 ## Panel docking
 
 Tracks and Groups, Clips, MIDI Editor, Memory Locations, and Undo History use movable panels. Commands target the active Edit or Mix view; floating panels stay inside the current viewport. Edit and Mix retain separate arrangements; Clips and MIDI Editor belong to Edit. Transport, plug-in, and specialist utility windows retain their existing hosts. The document/session view is protected.

@@ -239,6 +239,11 @@ fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
     assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
     assert_eq!(ui.main.peak, [0.0; 2]);
     assert_eq!((ui.loudness.integrated_lufs, ui.loudness.true_peak_db), (l.integrated_lufs, l.true_peak_db));
+    assert_eq!((ui.loudness.max_momentary_lufs, ui.loudness.measured_secs), (l.max_momentary_lufs, l.measured_secs));
+    // Momentary and short-term say how loud it is now: with nothing playing, nothing is measured.
+    assert_eq!((ui.loudness.momentary_lufs, ui.loudness.short_term_lufs), (soundcraft_dsp::MIN_DB, soundcraft_dsp::MIN_DB));
+    // 94 blocks of 512 frames at 48 kHz.
+    assert!((l.measured_secs - 94.0 * 512.0 / 48_000.0).abs() < 1e-9, "{l:?}");
     // Playing on adds to the same measurement.
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     for _ in 0..47 {

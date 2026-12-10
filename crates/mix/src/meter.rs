@@ -65,7 +65,7 @@ impl StripMeter {
 }
 
 /// Programme loudness of the main mix (ITU-R BS.1770 / EBU R 128), as a realtime host measures it
-/// with [`MixEngine::measure_loudness`](crate::MixEngine::measure_loudness). Every value reads
+/// with [`MixEngine::measure_loudness`](crate::MixEngine::measure_loudness). Every level reads
 /// -144 until there is something to report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loudness {
@@ -79,12 +79,21 @@ pub struct Loudness {
     pub max_momentary_lufs: f32,
     /// Highest true peak since the last reset, dBTP.
     pub true_peak_db: f32,
+    /// How much programme the readings cover: the seconds measured since the last reset.
+    pub measured_secs: f64,
 }
 
 impl Default for Loudness {
     fn default() -> Self {
         let silent = soundcraft_dsp::MIN_DB;
-        Loudness { momentary_lufs: silent, short_term_lufs: silent, integrated_lufs: silent, max_momentary_lufs: silent, true_peak_db: silent }
+        Loudness {
+            momentary_lufs: silent,
+            short_term_lufs: silent,
+            integrated_lufs: silent,
+            max_momentary_lufs: silent,
+            true_peak_db: silent,
+            measured_secs: 0.0,
+        }
     }
 }
 
@@ -96,7 +105,15 @@ impl Loudness {
             integrated_lufs: m.integrated_lufs(),
             max_momentary_lufs: m.max_momentary_lufs(),
             true_peak_db: m.true_peak_db(),
+            measured_secs: m.measured_secs(),
         }
+    }
+
+    /// The reading to show while nothing plays. Momentary and short-term loudness say how loud the programme is
+    /// now, and now there is none; what was measured over the programme played so far stays.
+    pub fn while_stopped(self) -> Self {
+        let silent = soundcraft_dsp::MIN_DB;
+        Loudness { momentary_lufs: silent, short_term_lufs: silent, ..self }
     }
 }
 

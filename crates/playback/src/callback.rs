@@ -755,7 +755,8 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
-        self.unsent.loudness = self.mix.main_loudness;
+        // Monitoring an input with the transport stopped comes through here too.
+        self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
@@ -845,8 +846,9 @@ impl AudioState {
             self.unsent.silence();
             self.forget_meters();
             // Nothing is measured while stopped, but the mix may have started its measurement again (another
-            // main format, a session at another rate): what it holds now is what is shown.
-            self.unsent.loudness = self.mix.main_loudness;
+            // main format, a session at another rate): what it holds now is what is shown, less the readings
+            // of the moment.
+            self.unsent.loudness = self.mix.main_loudness.while_stopped();
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
                 m.loudness = self.unsent.loudness;
