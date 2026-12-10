@@ -13,6 +13,8 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        #[cfg(any(unix, windows))]
+        self.media.session_opened();
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't

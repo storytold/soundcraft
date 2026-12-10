@@ -221,12 +221,12 @@ impl Autosave {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
             if let Some(f) = &file
-                && (audio.is_none() || !src.unsaved && f.is_file())
+                && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
                 src.path = f.to_string_lossy().into_owned();
                 continue;
             }
-            let Some(audio) = audio else { continue };
+            let Some(audio) = audio.filter(|_| !crate::io::linked(src)) else { continue };
             let name = match self.copies.get(&src.id) {
                 Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
                 _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
@@ -338,6 +338,11 @@ fn saved_name(file: &Path) -> Option<String> {
 /// media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let mut r = Engine::default();
+    #[cfg(any(unix, windows))]
+    {
+        r.media_catalog = e.media_catalog.clone();
+        r.catalog_index = e.catalog_index.clone();
+    }
     let session = left.dir.join(SESSION);
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
     let mut missing = open_session_linked(&mut r, &session, links)?;
@@ -611,6 +616,25 @@ mod tests {
         let paths: Vec<_> = r.session().sources.iter().map(|s| (s.path.starts_with("Audio Files/"), s.unsaved)).collect();
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_audio_is_neither_copied_nor_lost() {
+        let dir = folder("autosave-linked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("linked.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        std::fs::write(&wav, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav, "link": true})).unwrap();
+        let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        assert!(!a.dir.join("Audio Files").exists());
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&dir.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(r.session().sources, e.session().sources);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

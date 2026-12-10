@@ -18,6 +18,8 @@ pub mod feature_names;
 pub mod file_access;
 pub mod inspect;
 pub mod io;
+#[cfg(any(unix, windows))]
+pub use io::managed;
 pub mod no_input;
 pub mod score;
 
@@ -207,6 +209,16 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
+    /// This computer's Media Folders, from its preferences.
+    #[cfg(any(unix, windows))]
+    pub media_catalog: managed::Settings,
+    /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
+    /// they are searched whenever they are needed.
+    #[cfg(any(unix, windows))]
+    pub catalog_index: Option<std::path::PathBuf>,
+    /// The Media Folders are being searched now: opening a session doesn't wait for it.
+    #[cfg(any(unix, windows))]
+    pub catalog_busy: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -237,6 +249,9 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
+    #[cfg(any(unix, windows))]
+    refreshed: Option<managed::Refreshed>,
 }
 
 impl Default for Engine {
@@ -260,6 +275,12 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut session);
         let doc = Arc::new(session);
         Engine {
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
+            #[cfg(any(unix, windows))]
+            catalog_index: None,
+            #[cfg(any(unix, windows))]
+            catalog_busy: false,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -278,6 +299,8 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            #[cfg(any(unix, windows))]
+            refreshed: None,
         }
     }
 
@@ -285,10 +308,22 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key);
+        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// Hands over a search of the Media Folders run off the UI thread: the next `media.refresh`
+    /// applies it instead of searching again.
+    #[cfg(any(unix, windows))]
+    pub fn offer_refresh(&mut self, found: managed::Refreshed) {
+        self.refreshed = Some(found);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn take_refresh(&mut self) -> Option<managed::Refreshed> {
+        self.refreshed.take()
     }
 
     /// Drops audio offered for imports that never ran (the command failed or was not sent).
@@ -296,11 +331,12 @@ impl Engine {
         self.imports.clear();
     }
 
-    /// The offered audio of the file at `path`, if it was decoded for the session's current rate.
-    pub(crate) fn take_import(&mut self, path: &std::path::Path) -> Option<io::DecodedImport> {
+    /// The offered audio of the file at `path`, if it was decoded for the session's current rate
+    /// and the same use (a copy in the session, or a `link`).
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
         Some(self.imports.remove(i))
     }
 
@@ -324,6 +360,24 @@ impl Engine {
     pub(crate) fn runtime_session_mut(&mut self) -> &mut Session {
         self.revision = self.revision.wrapping_add(1);
         Arc::make_mut(&mut self.doc)
+    }
+
+    /// Changes what media is online, in the session and in every version of it Undo, Redo and the
+    /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
+    /// lose it again.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn update_media(&mut self, mut change: impl FnMut(&mut Session)) {
+        let clean = Arc::ptr_eq(&self.saved, &self.doc);
+        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+            change(Arc::make_mut(&mut entry.doc));
+        }
+        change(Arc::make_mut(&mut self.doc));
+        if clean {
+            self.saved = Arc::clone(&self.doc);
+        } else {
+            change(Arc::make_mut(&mut self.saved));
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Like `session_mut`, for `edit.zoom` only and without bumping `revision`.

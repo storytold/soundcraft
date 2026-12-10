@@ -508,32 +508,28 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| x.0);
     needed.dedup();
     let sr = e.session().sample_rate.hz();
+    let mut reader = crate::io::SourceReader::new(e, sr);
     let s = e.session_mut();
-    let mut files = crate::io::DecodedFiles::new();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
-        match crate::io::stored_path(&src.path, Path::new(&path)) {
-            Ok(abs) => {
-                ns.path = abs.to_string_lossy().into_owned();
-                match crate::io::decode_file(&mut files, &abs, sr) {
-                    Ok(audio) => {
-                        ns.frames = audio.buffer.frames() as u64;
-                        ns.sample_rate = sr;
-                        ns.unsaved = true;
-                        s.pool.insert(ns.id, audio);
-                    }
-                    Err(_) => {
-                        ns.unsaved = false;
-                        missing.push(ns.path.clone());
-                    }
-                }
+        let read = reader.read(&mut ns, Path::new(&path));
+        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+            ns.path = abs.to_string_lossy().into_owned();
+        }
+        match read {
+            Ok(audio) => {
+                ns.frames = audio.buffer.frames() as u64;
+                ns.sample_rate = sr;
+                // A linked file stays linked; other audio is copied into this session on Save.
+                ns.unsaved = !crate::io::linked(&ns);
+                s.pool.insert(ns.id, audio);
             }
             Err(why) => {
                 ns.unsaved = false;
-                missing.push(format!("{}: {why}", ns.path));
+                missing.push(why);
             }
         }
         map.insert(src.id.0, ns.id);

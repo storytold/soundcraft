@@ -138,6 +138,8 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            #[cfg(any(unix, windows))]
+            media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -233,6 +235,8 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(any(unix, windows))]
+            crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {

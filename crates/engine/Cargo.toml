@@ -29,10 +29,17 @@ thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
 
+# Media Folders (`io::managed`) need a file system.
+[target.'cfg(any(unix, windows))'.dependencies]
+craft-media-catalog.workspace = true
+craft-media = { workspace = true, features = ["mxf"] }
+blake3 = "1"
+
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [dev-dependencies]
+tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true

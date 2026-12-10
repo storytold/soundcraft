@@ -3,7 +3,8 @@ use super::bundle::save_session_bundle;
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
-    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, SourceAudio, file_key, read_file, read_session_text, stored_path, write_session,
+    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
+    write_session,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -48,11 +49,9 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
-    let mut files = DecodedFiles::new();
-    for src in &s.sources {
-        let decoded =
-            stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path)).and_then(|p| decode_file(&mut files, &p, s.sample_rate.hz()));
-        match decoded {
+    let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    for src in &mut s.sources {
+        match reader.read(src, links) {
             Ok(audio) => s.pool.insert(src.id, audio),
             Err(err) => missing.push(err),
         }
@@ -76,12 +75,97 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
-pub(crate) type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
+/// Whether a session plays `src` from a file outside it, which saving leaves where it is.
+pub(crate) fn linked(src: &Source) -> bool {
+    src.reference.external || src.media_identity.is_some()
+}
+
+/// Reads the audio files a session names.
+pub(crate) struct SourceReader {
+    rate: u32,
+    files: DecodedFiles,
+    #[cfg(any(unix, windows))]
+    finder: super::managed::Finder,
+    /// The identified recordings read so far, by the path and digest saved for them.
+    #[cfg(any(unix, windows))]
+    recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
+}
+
+/// Where a source's file is, and its audio.
+type Found = std::result::Result<(PathBuf, Arc<SourceAudio>), String>;
+
+impl SourceReader {
+    /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
+    pub(crate) fn new(e: &Engine, rate: u32) -> Self {
+        let _ = e;
+        Self {
+            rate,
+            files: DecodedFiles::new(),
+            #[cfg(any(unix, windows))]
+            finder: super::managed::Finder::new(e),
+            #[cfg(any(unix, windows))]
+            recordings: Default::default(),
+        }
+    }
+
+    /// The audio of `src`, a source of the session file `links`. For a linked source, notes where
+    /// its file is or why it is offline.
+    pub(crate) fn read(&mut self, src: &mut Source, links: &Path) -> std::result::Result<Arc<SourceAudio>, String> {
+        let found = self.find(src, links);
+        if linked(src) {
+            src.reference.location = Some(found.as_ref().map(|(path, _)| path.clone()).map_err(Clone::clone));
+            return found.map(|(_, audio)| audio).map_err(|why| format!("{}: {why}", src.name));
+        }
+        found.map(|(_, audio)| audio)
+    }
+
+    fn find(&mut self, src: &Source, links: &Path) -> Found {
+        let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
+        #[cfg(any(unix, windows))]
+        if let Some(identity) = src.media_identity.clone() {
+            let key = (src.path.clone(), src.reference.digest);
+            let same = |x: &Source| {
+                x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
+            };
+            if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
+                return found.clone();
+            }
+            let found = self.find_recording(src, &identity, saved);
+            self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
+            return found;
+        }
+        let path = saved?;
+        let audio = decode_file(&mut self.files, &path, self.rate)?;
+        Ok((path, audio))
+    }
+
+    /// A recording is played from where it was saved while it is there, and from the Media Folders
+    /// when it isn't.
+    #[cfg(any(unix, windows))]
+    fn find_recording(&mut self, src: &Source, identity: &soundcraft_model::MediaIdentity, saved: std::result::Result<PathBuf, String>) -> Found {
+        use super::managed::load_source;
+        let why = match saved {
+            Ok(path) => match load_source(src, identity, &path, self.rate) {
+                Ok(loaded) => return Ok((path, loaded.audio)),
+                Err(err) => err.to_string(),
+            },
+            Err(why) => why,
+        };
+        if !self.finder.enabled() {
+            return Err(why);
+        }
+        let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = load_source(src, identity, &path, self.rate).map_err(|err| format!("{why}; {err}"))?;
+        Ok((path, loaded.audio))
+    }
+}
+
+type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
 
 /// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
 /// names the file.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
-pub(crate) fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
+fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
