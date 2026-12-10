@@ -27,6 +27,35 @@ fn mapped_program_changes_reach_the_instrument_at_each_event_offset() {
 }
 
 #[test]
+fn a_program_the_instrument_does_not_have_is_ignored() {
+    // Eight programs (0-7): Program Change 8 and 127 keep the current one, as a synth without
+    // those patches does, instead of picking the last.
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(10, [0xC0, 5, 0]);
+    p.midi(20, [0xC0, 8, 0]);
+    p.midi(30, [0xC0, 127, 0]);
+    p.midi(40, [0xC0, 7, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][10..40].iter().all(|&v| (v - 15.0).abs() < 1e-5), "program 5 stays through 8 and 127");
+    assert_ne!(io[0][40], 15.0, "program 7 replaced program 5");
+}
+
+#[test]
+fn a_bank_of_another_size_scales_program_changes_for_it() {
+    // The instrument loads a bank of 16 programs (step count 15): Program Change 12 is the 13th of
+    // 16, not out of range of the 8 it had when prepared.
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[15]));
+    p.midi(10, [0xC0, 12, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!((io[0][10] - 22.0).abs() < 1e-4, "program 12 of 16, got {}", io[0][10]);
+}
+
+#[test]
 fn mapped_program_and_cc7_both_play_in_one_sub_block() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
     p.prepare(48_000.0, 64, 2);
@@ -84,8 +113,8 @@ fn program_and_max_block_splits_advance_the_transport_from_the_block_start() {
         bar_start: 0.0,
         bar: 0,
     });
-    p.midi(10, [0xC0, 127, 0]);
-    p.midi(40, [0xC0, 127, 0]);
+    p.midi(10, [0xC0, 7, 0]);
+    p.midi(40, [0xC0, 7, 0]);
     let mut io = vec![vec![0.0f32; 64]; 2];
     p.process(&mut io, 64);
     for start in [10usize, 26, 40, 56] {

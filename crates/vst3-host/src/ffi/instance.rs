@@ -5,7 +5,7 @@ use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChange
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
     IPluginBaseTrait, MAP_STRIDE, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, MIDI_CHANNELS, Mutex, Ordering, PARAM_QUEUE_CAP,
-    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
+    PROGRAM_CHANGE, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -22,6 +22,49 @@ pub(crate) struct RawParam {
 }
 
 pub(crate) const PARAM_HIDDEN: i32 = sv::ParameterInfo_::ParameterFlags_::kIsHidden;
+
+/// What Program Change drives on each MIDI channel: the parameter `IMidiMapping` assigns it to and
+/// that parameter's step count (`None`: nothing assigned).
+pub(crate) type ProgramParams = [Option<(u32, i32)>; MIDI_CHANNELS];
+
+/// Every parameter of controller `c` (`getParameterInfo`). Main thread only.
+pub(super) fn params_of(c: &ComPtr<sv::IEditController>) -> Vec<RawParam> {
+    // SAFETY: valid controller.
+    let n = unsafe { c.getParameterCount() }.clamp(0, MAX_PARAMS);
+    let mut out = Vec::new();
+    for i in 0..n {
+        // SAFETY: `ParameterInfo` is plain data; all-zero is valid.
+        let mut info: sv::ParameterInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: index below the count; `info` is writable.
+        if !ok(unsafe { c.getParameterInfo(i, &mut info) }) {
+            continue;
+        }
+        let d = info.defaultNormalizedValue;
+        out.push(RawParam {
+            id: info.id,
+            title: read_c16(&info.title),
+            units: read_c16(&info.units),
+            step_count: info.stepCount.max(0),
+            default_normalized: if d.is_finite() { d.clamp(0.0, 1.0) } else { 0.0 },
+            flags: info.flags,
+        });
+    }
+    out
+}
+
+/// What Program Change drives on each channel of controller `c`, read again. Main thread only.
+pub(super) fn program_params_of(c: &ComPtr<sv::IEditController>) -> ProgramParams {
+    let Some(m) = c.cast::<sv::IMidiMapping>() else { return [None; MIDI_CHANNELS] };
+    let params = params_of(c);
+    let program = i16::try_from(PROGRAM_CHANGE).unwrap_or(i16::MAX);
+    std::array::from_fn(|channel| {
+        let mut id: sv::ParamID = 0;
+        let channel = i16::try_from(channel).unwrap_or(i16::MAX);
+        // SAFETY: valid mapping interface on the main thread; `id` is a local.
+        ok(unsafe { m.getMidiControllerAssignment(0, channel, program, &mut id) })
+            .then(|| (id, params.iter().find(|p| p.id == id).map_or(0, |p| p.step_count)))
+    })
+}
 
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
 
@@ -182,28 +225,13 @@ impl Instance {
     }
 
     pub fn params(&self) -> Vec<RawParam> {
-        let Some(c) = &self.controller else { return Vec::new() };
-        // SAFETY: valid controller.
-        let n = unsafe { c.getParameterCount() }.clamp(0, MAX_PARAMS);
-        let mut out = Vec::new();
-        for i in 0..n {
-            // SAFETY: `ParameterInfo` is plain data; all-zero is valid.
-            let mut info: sv::ParameterInfo = unsafe { std::mem::zeroed() };
-            // SAFETY: index below the count; `info` is writable.
-            if !ok(unsafe { c.getParameterInfo(i, &mut info) }) {
-                continue;
-            }
-            let d = info.defaultNormalizedValue;
-            out.push(RawParam {
-                id: info.id,
-                title: read_c16(&info.title),
-                units: read_c16(&info.units),
-                step_count: info.stepCount.max(0),
-                default_normalized: if d.is_finite() { d.clamp(0.0, 1.0) } else { 0.0 },
-                flags: info.flags,
-            });
-        }
-        out
+        self.controller.as_ref().map(params_of).unwrap_or_default()
+    }
+
+    /// What Program Change drives on each MIDI channel, and the parameter's step count. Main
+    /// thread only.
+    pub fn program_params(&self) -> ProgramParams {
+        self.controller.as_ref().map_or([None; MIDI_CHANNELS], program_params_of)
     }
 
     /// Normalized → plain (`None` without a controller or for a non-finite answer).

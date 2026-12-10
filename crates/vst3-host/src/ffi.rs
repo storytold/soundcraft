@@ -39,7 +39,7 @@ mod process;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
+pub(crate) use instance::{Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, ProgramParams, RawParam};
 #[cfg(test)]
 use instance::{apply_transport, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};
@@ -295,6 +295,20 @@ mod tests {
         let c: Vec<c_char> = b"Fx|EQ\0junk".iter().map(|&x| x as c_char).collect();
         assert_eq!(read_c8(&c), "Fx|EQ");
         write_c16("x", &mut []);
+    }
+
+    #[test]
+    fn restart_flags_that_touch_program_parameters_are_noted() {
+        let h = HostContext::default();
+        // SAFETY: a host object called as a plugin would, with plain flags.
+        assert_eq!(unsafe { h.restartComponent(sv::RestartFlags_::kLatencyChanged as i32) }, sb::kResultOk);
+        assert!(!h.program_params_changed.load(Ordering::Relaxed), "a latency change says nothing of the programs");
+        for flag in [sv::RestartFlags_::kMidiCCAssignmentChanged, sv::RestartFlags_::kParamTitlesChanged] {
+            h.program_params_changed.store(false, Ordering::Relaxed);
+            // SAFETY: as above.
+            assert_eq!(unsafe { h.restartComponent(flag as i32) }, sb::kResultOk);
+            assert!(h.program_params_changed.load(Ordering::Relaxed), "restart flag {flag:#x} rereads the program parameters");
+        }
     }
 
     #[test]

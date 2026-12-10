@@ -218,6 +218,17 @@ impl EditorLink {
         }
     }
 
+    /// What Program Change drives on each MIDI channel, read again from the controller. `None`
+    /// off the main thread and once the instance is gone.
+    pub fn program_params(&self) -> Option<super::instance::ProgramParams> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        // The instance clears the controller under this lock before it terminates.
+        g.controller.as_ref().map(super::instance::program_params_of)
+    }
+
     /// Normalized → plain through the controller (main thread).
     pub fn to_plain(&self, id: u32, n: f64) -> Option<f64> {
         let g = self.lock();

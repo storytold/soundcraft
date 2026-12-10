@@ -12,8 +12,10 @@
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too. On channel
 //!   1, Program Change (controller 130) maps to the hidden Program Change parameter 2000 with 8
-//!   programs: each sets the output to 10 + 7 × its normalized value, and the last one outputs the
-//!   project time instead (samples on the left channel, quarter notes on the right).
+//!   programs: each sets the output to 10 + its number, and the last one outputs the project time
+//!   instead (samples on the left channel, quarter notes on the right). Its state is one byte:
+//!   the number of programs less one (the parameter's step count, 7 by default); loading another
+//!   changes the bank size, as an instrument that loads another bank does.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -435,6 +437,8 @@ impl IEditControllerTrait for GainController {
 struct Synth {
     level: AtomicU32,
     context_output: AtomicBool,
+    /// The Program Change parameter's step count: the number of programs less one.
+    programs: AtomicI32,
     _live: Live,
 }
 
@@ -512,11 +516,21 @@ impl IComponentTrait for Synth {
     unsafe fn setActive(&self, _state: TBool) -> tresult {
         kResultOk
     }
-    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut byte = 0u8;
+        let mut n = 0;
+        // An empty state keeps the bank as it is.
+        if unsafe { s.read((&raw mut byte).cast(), 1, &mut n) } == kResultOk && n == 1 && byte > 0 {
+            self.programs.store(i32::from(byte), Ordering::Relaxed);
+        }
         kResultOk
     }
-    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
-        kResultOk
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut byte = u8::try_from(self.programs.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
+        let mut n = 0;
+        unsafe { s.write((&raw mut byte).cast(), 1, &mut n) }
     }
 }
 
@@ -595,7 +609,7 @@ impl IAudioProcessorTrait for Synth {
                 if id == PROGRAM_PARAM {
                     // The last test program exposes the process context on the stereo output.
                     context_output = value == 1.0;
-                    level = 10.0 + value as f32 * 7.0;
+                    level = 10.0 + (value * f64::from(self.programs.load(Ordering::Relaxed))).round() as f32;
                 } else {
                     level = value as f32;
                 }
@@ -636,7 +650,7 @@ impl IEditControllerTrait for Synth {
         let info = unsafe { &mut *info };
         info.id = PROGRAM_PARAM;
         copy_c16("Program", &mut info.title);
-        info.stepCount = 7;
+        info.stepCount = self.programs.load(Ordering::Relaxed);
         info.flags = ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsHidden;
         kResultOk
     }
@@ -821,7 +835,12 @@ impl IPluginFactoryTrait for Factory {
             })
             .to_com_ptr::<FUnknown>()
         } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), context_output: AtomicBool::new(false), _live: Live::new(&OBJECTS) })
+            ComWrapper::new(Synth {
+                level: AtomicU32::new(0),
+                context_output: AtomicBool::new(false),
+                programs: AtomicI32::new(7),
+                _live: Live::new(&OBJECTS),
+            })
                 .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()

@@ -12,6 +12,9 @@ use super::{
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     pub restart_requested: AtomicBool,
+    /// The plugin said the parameter Program Change drives, or its step count, may have changed
+    /// (`kMidiCCAssignmentChanged`, or `kParamTitlesChanged`, which covers step counts).
+    pub program_params_changed: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
@@ -21,6 +24,7 @@ impl Default for HostContext {
         HostContext {
             latency_changed: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
+            program_params_changed: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
     }
@@ -103,6 +107,10 @@ impl IComponentHandlerTrait for HostContext {
     unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
         if flags as u32 & sv::RestartFlags_::kLatencyChanged as u32 != 0 {
             self.latency_changed.store(true, Ordering::Relaxed);
+        }
+        let programs = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
+        if flags as u32 & programs != 0 {
+            self.program_params_changed.store(true, Ordering::Relaxed);
         }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
