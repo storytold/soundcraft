@@ -2,8 +2,9 @@ use super::{SoundApp, Value, bounce, menus};
 
 impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
-    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
@@ -44,6 +45,17 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    fn add_timeline_width(&self, id: &str, params: &mut Value) {
+        let [x0, _, x1, _] = self.edit_layout.timeline;
+        if matches!(id, "view.zoom_in" | "view.zoom_out")
+            && x1 > x0
+            && let Some(p) = params.as_object_mut()
+        {
+            p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
     }
 }
