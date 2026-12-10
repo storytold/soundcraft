@@ -344,12 +344,14 @@ mod tests {
 
     #[test]
     fn direction_gains_selects_nearest_elevation_layer() {
-        let layout = [SpeakerPos { az: 0.0, el: 0.0, lfe: false }, SpeakerPos { az: 0.0, el: 45.0, lfe: false }];
-        let mut out = [0.0; 2];
-        direction_gains(&layout, 0.0, 2.0, &mut out);
-        assert_eq!(out, [1.0, 0.0]);
-        direction_gains(&layout, 0.0, 40.0, &mut out);
-        assert_eq!(out, [0.0, 1.0]);
+        let layout = layout_714();
+        let mut out = [0.0; 12];
+        for elevation in [2.0, 22.0, 22.5] {
+            direction_gains(&layout, 0.0, elevation, &mut out);
+            assert!(out[..8].iter().any(|gain| *gain > 0.0) && out[8..].iter().all(|gain| *gain == 0.0), "{elevation}: {out:?}");
+        }
+        direction_gains(&layout, 0.0, 23.0, &mut out);
+        assert!(out[..8].iter().all(|gain| *gain == 0.0) && out[8..].iter().any(|gain| *gain > 0.0), "{out:?}");
     }
 
     #[test]
