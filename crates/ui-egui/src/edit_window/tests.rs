@@ -2817,3 +2817,37 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+/// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing, and its
+/// lines are never closer together than the spacing at which a Grid is drawn at all.
+#[test]
+fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
+    use soundcraft_time::{FeetFramesValue, TimecodeValue};
+    let width = 1600.0;
+    let grids = [
+        GridValue::default(),
+        GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: true },
+        GridValue::Seconds(0.001),
+        GridValue::Samples(1),
+        GridValue::Timecode(TimecodeValue::SubFrame),
+        GridValue::FeetFrames(FeetFramesValue::Frame),
+    ];
+    for grid in grids {
+        for spp in [10.0, 1_000.0, 100_000.0, 1_000_000.0] {
+            let mut s = Session::default();
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) = (grid, true, spp);
+            let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+            let lines = super::clips::visible_grid(&s, view, width as usize);
+            assert!(lines.len() >= 2, "{grid:?} at {spp} samples/pt: {} lines", lines.len());
+            for pair in lines.windows(2) {
+                let gap = (pair[1] - pair[0]) as f64 / spp;
+                assert!(gap >= super::clips::GRID_MIN_PX - 1.0, "{grid:?} at {spp} samples/pt: lines {gap} pt apart");
+            }
+            // Where the Grid itself is wide enough to draw, it is drawn unchanged.
+            let step = grid.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate) as f64 / spp;
+            if step > super::clips::GRID_MIN_PX {
+                assert_eq!(lines, s.grid_lines(view.start, view.end, width as usize), "{grid:?} at {spp}");
+            }
+        }
+    }
+}

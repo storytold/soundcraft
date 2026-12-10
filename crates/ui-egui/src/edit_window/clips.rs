@@ -5,6 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use soundcraft_time::GridScale;
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -47,11 +48,8 @@ impl GridLines {
             lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         if s.edit.grid_lines {
-            let step_px = s.edit.grid.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-            if s.edit.grid_clips_markers || step_px > 7.0 {
-                let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
-                lines.grid = s.grid_lines(view.start, view.end, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
-            }
+            let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
+            lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         lines
     }
@@ -66,6 +64,74 @@ impl GridLines {
             }
         }
     }
+}
+
+/// Narrowest spacing, in points, at which Grid lines are drawn.
+pub(super) const GRID_MIN_PX: f64 = 7.0;
+/// Spacings, in seconds, for a Grid still too dense at its largest value of its kind.
+const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
+
+/// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
+/// that is not, so a Grid stays visible at every zoom: larger values of the same kind, then every 2nd,
+/// 4th, 8th… bar for a musical Grid, or whole seconds otherwise.
+pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
+    let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
+    let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
+    let grid = s.edit.grid;
+    if s.edit.grid_clips_markers || wide(grid) {
+        return s.grid_lines(view.start, view.end, max);
+    }
+    // The Session's own Grid origin: Timecode lines count from the session's timecode start.
+    let origin = if grid.scale() == GridScale::Timecode { s.timecode_start } else { 0 };
+    let lines = |g: GridValue| match g {
+        GridValue::FeetFrames(v) => v.lines(view.start, view.end, sr, rate, s.feet_frames_start(), max),
+        _ => g
+            .lines(view.start.saturating_add(origin), view.end.saturating_add(origin), sr, map, rate, max)
+            .into_iter()
+            .map(|at| at.saturating_sub(origin))
+            .collect(),
+    };
+    let mut g = grid;
+    while g.stepped(true) != g {
+        g = g.stepped(true);
+        if wide(g) {
+            return lines(g);
+        }
+    }
+    if let GridValue::Note { .. } = grid {
+        return every_nth_bar(s, view, max);
+    }
+    COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).find(|g| wide(*g)).map_or_else(Vec::new, lines)
+}
+
+/// Bar lines across `view`, every `n`th bar counted from the session's first, with `n` the smallest
+/// power of two that spaces them wider than [`GRID_MIN_PX`].
+fn every_nth_bar(s: &Session, view: Range, max: usize) -> Vec<Samples> {
+    let (sr, map) = (s.sample_rate, &s.tempo);
+    let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
+    let bar_px = bar.step_samples(view.start, sr, map, s.frame_rate) as f64 / s.edit.zoom.samples_per_px.max(0.01);
+    let mut n: i64 = 2;
+    while (n as f64) * bar_px <= GRID_MIN_PX && n < 1 << 40 {
+        n *= 2;
+    }
+    let first = map.bar_beat_at_tick(0).bar;
+    let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
+    let mut b = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
+    let mut out = Vec::new();
+    while out.len() < max {
+        let at = map.tick_to_samples(map.bar_start_tick(b), sr);
+        if at >= view.end {
+            break;
+        }
+        if at >= view.start {
+            out.push(at);
+        }
+        match b.checked_add(n) {
+            Some(next) => b = next,
+            None => break,
+        }
+    }
+    out
 }
 
 /// Whether clips show their name (View › Clip › Name) in a lane tall enough to carry it.
