@@ -44,9 +44,59 @@ pub(crate) fn recovery_due(slow: bool, playing: bool, recording: bool, pending_t
     slow && !playing && !recording && !pending_transport && retry_at.is_none_or(|at| now >= at)
 }
 
+/// How many reopens in a row may come back slow before the idle recovery stops and leaves the
+/// device to the user (Reconnect, Apply or a device change, which open a new player).
+pub(crate) const SLOW_REOPEN_LIMIT: u8 = 3;
+
+/// Reopens further apart than this are not in a row: the device ran at its rate in between.
+pub(crate) const SLOW_REOPEN_WINDOW: Duration = Duration::from_secs(30);
+
+/// What the idle recovery does about an open stream that runs slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlowStream {
+    /// Reopen it.
+    Reopen,
+    /// Stop reopening and say so, once.
+    GiveUp,
+    /// Already given up: leave it to the user.
+    LeftToUser,
+}
+
+/// Counts the idle reopens that came back slow, so a driver that stays slow after a reopen is not
+/// closed and reopened every few seconds without end (as a reset is bounded by the UI's
+/// `AUTO_REOPEN_GAP`).
+#[derive(Default)]
+pub(crate) struct SlowReopens {
+    last: Option<Instant>,
+    in_a_row: u8,
+    given_up: bool,
+}
+
+impl SlowReopens {
+    /// What to do about the open stream found slow at `now`.
+    pub(crate) fn on_slow(&mut self, now: Instant) -> SlowStream {
+        if self.given_up {
+            return SlowStream::LeftToUser;
+        }
+        let recent = self.last.is_some_and(|t| now.saturating_duration_since(t) < SLOW_REOPEN_WINDOW);
+        if recent && self.in_a_row >= SLOW_REOPEN_LIMIT {
+            self.given_up = true;
+            return SlowStream::GiveUp;
+        }
+        SlowStream::Reopen
+    }
+
+    /// A reopen at `now` opened the stream.
+    pub(crate) fn reopened(&mut self, now: Instant) {
+        let recent = self.last.is_some_and(|t| now.saturating_duration_since(t) < SLOW_REOPEN_WINDOW);
+        self.in_a_row = if recent { self.in_a_row.saturating_add(1) } else { 1 };
+        self.last = Some(now);
+    }
+}
+
 #[cfg(all(windows, feature = "asio"))]
 pub(crate) mod native {
-    use super::{Cadence, Duration, Instant, buffer_attempts, recovery_due};
+    use super::{Cadence, Duration, Instant, SlowReopens, SlowStream, buffer_attempts, recovery_due};
     use crate::{Arc, AudioState, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::atomic::AtomicBool;
@@ -58,11 +108,20 @@ pub(crate) mod native {
         graph: Arc<Mutex<AudioState>>,
         slow: Arc<AtomicBool>,
         retry_at: Option<Instant>,
+        reopens: SlowReopens,
     }
 
     impl Recovery {
         pub(crate) fn new(device_id: cpal::DeviceId, config: cpal::StreamConfig, format: cpal::SampleFormat, state: AudioState) -> Self {
-            Self { device_id, config, format, graph: Arc::new(Mutex::new(state)), slow: Arc::default(), retry_at: None }
+            Self {
+                device_id,
+                config,
+                format,
+                graph: Arc::new(Mutex::new(state)),
+                slow: Arc::default(),
+                retry_at: None,
+                reopens: SlowReopens::default(),
+            }
         }
 
         pub(crate) fn build(&self, device: &cpal::Device, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<cpal::Stream, cpal::Error> {
@@ -134,6 +193,19 @@ pub(crate) mod native {
             if !recovery_due(slow, playing, recording, pending, recovery.retry_at, now) {
                 return IdleRecovery::None;
             }
+            // A stream that is open but slow: one this recovery reopened may come back slow only
+            // so many times in a row before it is left to the user (an absent device keeps being
+            // looked for, every 3 s, since nothing is open to close).
+            if self._stream.is_some() {
+                match recovery.reopens.on_slow(now) {
+                    SlowStream::Reopen => {}
+                    SlowStream::GiveUp => {
+                        log::warn!("Idle ASIO stream on {} stayed slow after reopening; leaving it to Reconnect", self.device_name);
+                        return IdleRecovery::GaveUp;
+                    }
+                    SlowStream::LeftToUser => return IdleRecovery::None,
+                }
+            }
             release_input();
             drop(self._stream.take());
             recovery.slow.store(false, Ordering::Relaxed);
@@ -141,6 +213,7 @@ pub(crate) mod native {
             let fault = Arc::new(Fault::default());
             match recovery.reopen(&fault, &self.shared) {
                 Ok((device, stream, config)) => {
+                    recovery.reopens.reopened(now);
                     self._stream = Some(stream);
                     // The buffer size it runs at now; a shared input opens with it.
                     self.device_buffer = match config.buffer_size {

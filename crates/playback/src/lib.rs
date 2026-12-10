@@ -177,6 +177,8 @@ pub enum IdleRecovery {
     Reopened,
     /// The device is not back yet; another attempt follows in a few seconds.
     Waiting,
+    /// The stream stayed slow after the reopens allowed in a row; it is left to the user.
+    GaveUp,
 }
 
 /// The transport and audio device.
