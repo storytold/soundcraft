@@ -87,10 +87,10 @@ impl SoundApp {
                 target.mixer.inserts.get(slot)?.as_ref()?;
             }
             // Device-free fixtures use a stable instance unless they model host replacement.
-            return match &self.editor_instance_fixture {
+            match &self.editor_instance_fixture {
                 Some(instance_at) => instance_at(track, slot),
                 None => Some(PluginInstance { track, slot, generation: 0 }),
-            };
+            }
         }
         #[cfg(not(test))]
         None
