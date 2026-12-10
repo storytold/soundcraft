@@ -62,9 +62,10 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
     None
 }
 
-/// Only the extended upper register can newly mistake a strong overtone for a
-/// high piano note. Check once for actual energy at half the YIN estimate.
+/// Check once for a weak fundamental beneath a strong overtone.
 fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
+    // Above the previous 1600 Hz search ceiling, YIN can lock to a strong second harmonic
+    // earlier than it finds the fundamental. Leave estimates in the old range unchanged.
     if hz <= 1600.0 {
         return hz;
     }
@@ -162,46 +163,68 @@ mod tests {
 
     #[test]
     fn high_piano_tones_are_not_octave_down() {
-        let sr = 48000.0;
-        for (f, p) in [(1046.5, 84), (2093.0, 96), (4186.01, 108)] {
-            let n = audio_to_notes(&tone(f, 0.4, sr), sr);
-            let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
-            assert_eq!(pitches, vec![p], "{f} {n:?}");
+        for sr in [44_100.0, 48_000.0] {
+            for (f, p) in [(1046.5, 84), (2093.0, 96), (4186.01, 108)] {
+                let n = audio_to_notes(&tone(f, 0.4, sr), sr);
+                let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+                assert_eq!(pitches, vec![p], "{sr} Hz, {f} Hz: {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_passed_noise_is_unvoiced_at_common_sample_rates() {
+        for sr in [44_100.0, 48_000.0] {
+            let mut rng = 0xD1B5_4A32_u32;
+            let mut previous = 0.0;
+            // Synthetic hiss: first-difference deterministic white noise to emphasize treble.
+            let noise: Vec<_> = (0..(0.4 * sr) as usize)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    let white = (rng >> 8) as f32 / (1_u32 << 23) as f32 - 1.0;
+                    let high_passed = (white - previous) * 0.25;
+                    previous = white;
+                    high_passed
+                })
+                .collect();
+            let notes = audio_to_notes(&noise, sr);
+            assert!(notes.is_empty(), "{sr} Hz: {notes:?}");
         }
     }
 
     #[test]
     fn strong_second_harmonic_is_not_octave_up() {
-        let sr = 48_000.0;
-        let harmonic_tone = |f: f32, ratio: f32| -> Vec<f32> {
-            (0..(0.4 * sr) as usize)
-                .map(|i| {
-                    let phase = i as f32 * f * std::f32::consts::TAU / sr;
-                    (phase.sin() + ratio * (2.0 * phase).sin()) * 0.5 / (1.0 + ratio)
-                })
-                .collect()
-        };
-        // The 1760 Hz case is a pure, unaccompanied tone: it must stay up.
-        for (f, ratio, p) in [(880.0, 4.0, 81), (1000.0, 5.0, 83), (1760.0, 0.0, 93)] {
-            let n = audio_to_notes(&harmonic_tone(f, ratio), sr);
-            let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
-            assert_eq!(pitches, vec![p], "{f} x{ratio} {n:?}");
+        for sr in [44_100.0, 48_000.0] {
+            let harmonic_tone = |f: f32, ratio: f32| -> Vec<f32> {
+                (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = i as f32 * f * std::f32::consts::TAU / sr;
+                        (phase.sin() + ratio * (2.0 * phase).sin()) * 0.5 / (1.0 + ratio)
+                    })
+                    .collect()
+            };
+            // The 1760 Hz case is a pure, unaccompanied tone: it must stay up.
+            for (f, ratio, p) in [(880.0, 4.0, 81), (1000.0, 5.0, 83), (1760.0, 0.0, 93)] {
+                let n = audio_to_notes(&harmonic_tone(f, ratio), sr);
+                let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+                assert_eq!(pitches, vec![p], "{sr} Hz, {f} Hz x{ratio}: {n:?}");
+            }
         }
     }
 
     #[test]
     fn a_dc_offset_or_absent_fundamental_is_not_evidence_for_a_lower_note() {
         let sr = 48_000.0;
-        for (cycles, dc, a, b, c, pitch) in [
-            (7.0, 0.5, 0.04, 0.0, 0.0, 51),
-            (41.0, 0.0, 0.0, 0.3, 0.3, 81),
-            (83.0, 0.0, 0.0, 0.3, 0.3, 93),
-        ] {
+        for (cycles, dc, a, b, c, pitch) in [(7.0, 0.5, 0.04, 0.0, 0.0, 51), (41.0, 0.0, 0.0, 0.3, 0.3, 81), (83.0, 0.0, 0.0, 0.3, 0.3, 93)] {
             let freq = cycles * sr / 2208.0;
-            let signal: Vec<_> = (0..19200).map(|i| {
-                let phase = std::f32::consts::TAU * freq * i as f32 / sr;
-                dc + a * phase.sin() + b * (2.0 * phase).sin() + c * (3.0 * phase).sin()
-            }).collect();
+            let signal: Vec<_> = (0..19200)
+                .map(|i| {
+                    let phase = std::f32::consts::TAU * freq * i as f32 / sr;
+                    dc + a * phase.sin() + b * (2.0 * phase).sin() + c * (3.0 * phase).sin()
+                })
+                .collect();
             let pitches: Vec<_> = audio_to_notes(&signal, sr).into_iter().map(|n| n.pitch).collect();
             assert_eq!(pitches, vec![pitch]);
         }
