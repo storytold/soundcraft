@@ -310,6 +310,8 @@ pub enum Gesture {
         tracks: Vec<TrackId>,
         /// Tracks a Shift-press drag keeps selected besides the rows it spans.
         kept: Vec<TrackId>,
+        /// A range a Shift-press inside the selection keeps: the drag only grows it.
+        hold: Option<soundcraft_time::Range>,
     },
     MoveClips {
         clips: Vec<soundcraft_model::ClipId>,

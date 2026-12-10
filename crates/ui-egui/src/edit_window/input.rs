@@ -524,14 +524,18 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
 }
 
 /// The selection drag a press starts. With Shift the press has already extended the selection to `at`, so the drag
-/// keeps extending it: it anchors at the selection's far end and keeps the tracks already selected.
+/// keeps extending it: it anchors at the selection's far end and keeps the tracks already selected. A press inside the
+/// selection (adding another track) is no end to anchor at, so the drag keeps the whole range and only grows it.
 fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Gesture {
-    let sel = s.edit.selection;
-    if extend && !s.edit.selected_tracks.is_empty() {
+    let (sel, kept) = (s.edit.selection, s.edit.selected_tracks.clone());
+    if extend && !kept.is_empty() {
+        if sel.start < at && at < sel.end {
+            return Gesture::Select { track, anchor: at, tracks: vec![track], kept, hold: Some(sel) };
+        }
         let anchor = if (at - sel.start).abs() >= (sel.end - at).abs() { sel.start } else { sel.end };
-        return Gesture::Select { track, anchor, tracks: vec![track], kept: s.edit.selected_tracks.clone() };
+        return Gesture::Select { track, anchor, tracks: vec![track], kept, hold: None };
     }
-    Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new() }
+    Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new(), hold: None }
 }
 
 fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {

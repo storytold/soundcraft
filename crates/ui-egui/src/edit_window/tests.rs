@@ -564,6 +564,27 @@ fn a_shift_press_drag_keeps_the_selected_tracks() {
     assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
 }
 
+/// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
+#[test]
+fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let (a, press) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    for (to, grows) in [(press + vec2(12.0, 0.0), false), (press - vec2(30.0, 0.0), false), (press + vec2(300.0, 0.0), true)] {
+        drag(&mut h, a, a + vec2(400.0, 0.0));
+        let sel = h.state().engine.session().edit.selection;
+        drag_with(&mut h, press, to, egui::Modifiers::SHIFT);
+        let s = h.state().engine.session();
+        assert_eq!(s.edit.selected_tracks, [ids[0], ids[2]]);
+        assert_eq!(s.edit.selection.start, sel.start, "the drag to {to:?} dropped the start");
+        if grows {
+            assert!(s.edit.selection.end > sel.end, "the drag past the end did not grow the selection");
+        } else {
+            assert_eq!(s.edit.selection.end, sel.end, "the small drag to {to:?} dropped the end");
+        }
+    }
+}
+
 #[test]
 fn shift_and_cmd_click_on_track_names_extend_the_selection() {
     let mut h = harness(5);
