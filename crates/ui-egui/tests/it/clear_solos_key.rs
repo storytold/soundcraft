@@ -44,7 +44,10 @@ fn the_counters_solo_key_shows_a_solo_and_clears_every_solo_from_the_keyboard() 
     assert!(h.get_by_role_and_label(Role::Button, NAME).is_focused(), "focus stays on the key");
 }
 
-/// In every interface language the key's name starts with the letter it shows.
+/// In every interface language the key's name starts with the letter it shows. The check reads the
+/// name from the accessibility tree, not from drawn text, so it runs without the operating system's
+/// fonts (a machine with no Han font has none for the Chinese interface): system fonts are left out
+/// on every platform, and a glyph no bundled font has draws as a box instead of failing the test.
 #[test]
 fn the_solo_keys_name_starts_with_its_letter_in_every_language() {
     for language in soundcraft_ui_egui::localization::Language::ALL {
@@ -52,8 +55,12 @@ fn the_solo_keys_name_starts_with_its_letter_in_every_language() {
         assert!(name.starts_with('S'), "{language:?}: {name}");
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.ui.language = language;
-        let mut h =
-            Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        app.set_system_fonts(false);
+        let mut h = Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .allow_missing_glyphs()
+            .with_size(vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
