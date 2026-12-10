@@ -222,6 +222,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clear All Clip Indicators" => "清除全部片段指示",
         "Clear All Mutes" => "取消全部静音",
         "Clear All Solos" => "取消全部独奏",
+        "S, Solo: Clear All Solos" => "S，独奏：取消全部独奏",
         "Clear Automation" => "清除自动化",
         "Clear Clips" => "清除片段",
         "Clear Recent" => "清除最近记录",

@@ -320,12 +320,17 @@ fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let t = Tokens::current();
     let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo);
     let tip = crate::localization::text("Clear All Solos");
-    let name = format!("{}: {}", crate::localization::text("Solo"), tip);
+    // The visible letter leads the name, in every language.
+    let name = crate::localization::text("S, Solo: Clear All Solos");
     let resp = ui.interact(r, ui.scope_id().with("clear_solos"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, name));
     let (fill, ink) = solo_key_colours(&t, lit, resp.hovered());
     key(ui.painter(), r, &resp, fill);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, "S", bold(11.0), ink);
+    ui.painter().text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "S", bold(11.0), ink);
+    // Not colour alone: a lit key also underlines its letter.
+    if let Some(bar) = solo_key_cue(r, lit) {
+        ui.painter().rect_filled(bar, 0.0, ink);
+    }
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
@@ -337,6 +342,11 @@ fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
 /// The solo key's face and letter: solo yellow while any track is soloed, else a plain key.
 fn solo_key_colours(t: &Tokens, lit: bool, hovered: bool) -> (Color32, Color32) {
     if lit { (t.solo, t.text_dark) } else { (if hovered { t.button_hi } else { t.button }, t.text) }
+}
+
+/// The bar under the solo key's letter, drawn only while any track is soloed.
+fn solo_key_cue(r: Rect, lit: bool) -> Option<Rect> {
+    lit.then(|| Rect::from_center_size(pos2(r.center().x, r.max.y - 4.0), vec2(10.0, 2.0)))
 }
 
 /// A counter's time-format menu: picking a format runs `command` (`view.main_counter` or
@@ -800,6 +810,10 @@ mod tests {
         }
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             assert_ne!(solo_key_colours(&t, true, false).0, solo_key_colours(&t, false, false).0, "{name}: lit and unlit look alike");
+            // The underline, in the letter's colour, marks the lit key without relying on colour.
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(SOLO_COLUMN - 6.0, 20.0));
+            assert!(solo_key_cue(r, true).is_some_and(|bar| r.contains_rect(bar)), "{name}: the lit key has its underline inside it");
+            assert!(solo_key_cue(r, false).is_none(), "{name}: an unlit key has no underline");
             for (lit, hovered) in [(true, false), (true, true), (false, false), (false, true)] {
                 let (fill, ink) = solo_key_colours(&t, lit, hovered);
                 let (a, b) = (lum(fill), lum(ink));
