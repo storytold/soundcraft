@@ -489,7 +489,10 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(a) => a,
         None if p.get("group").is_some() => {
             let g = find_group(e, p, CMD)?;
-            e.session().group(g).map(|g| g.attributes.clone()).unwrap_or_default()
+            let held = e.session().group(g).map(|g| g.attributes.clone()).unwrap_or_default();
+            // A group saved by a newer build can hold names this one can't link; a preset of them
+            // couldn't be loaded again, so refuse them as `attributes` would be refused.
+            super::mix::attributes_param(&json!({"attributes": held}), CMD)?.unwrap_or_default()
         }
         None => return Err(bad(CMD, "give `attributes` or `group`")),
     };
@@ -498,16 +501,21 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         str::to_string,
     );
     // Two names can make one file name ("Vox/Lead", "Vox_Lead"): never write over another preset,
-    // or a file that is no preset, unless asked to.
-    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false)
-        && let Ok(text) = crate::io::read_text(&path)
-    {
-        let held = serde_json::from_str::<Value>(&text)
+    // a preset of a version this build doesn't write, or a file that is no preset (or can't be
+    // read), unless asked to.
+    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::file_found(&path) {
+        let held = crate::io::read_text(&path)
             .ok()
-            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT))
-            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
-        if held.as_deref() != Some(name.as_str()) {
-            let what = held.map_or_else(|| "a file that is not this preset".to_string(), |n| format!("the preset `{n}`"));
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT));
+        let held_name = held.as_ref().and_then(|v| v.get("name").and_then(Value::as_str));
+        let held_version = held.as_ref().and_then(|v| v.get("version").and_then(Value::as_u64));
+        if held_name != Some(name.as_str()) || held_version != Some(ATTRIBUTE_PRESET_VERSION) {
+            let what = match (held_name, held_version) {
+                (Some(n), Some(ATTRIBUTE_PRESET_VERSION)) => format!("the preset `{n}`"),
+                (Some(n), _) => format!("the preset `{n}` in a version this SoundCraft doesn't write"),
+                _ => "a file that is not a preset this SoundCraft reads".to_string(),
+            };
             return Err(bad(CMD, format!("`{path}` already holds {what}: pass `replace: true` to write over it")));
         }
     }

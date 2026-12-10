@@ -867,5 +867,34 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     assert_eq!(loaded(&mut e)["attributes"], json!(["pan"]), "the same name updates its preset");
     save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
     assert_eq!((loaded(&mut e)["name"].as_str(), loaded(&mut e)["attributes"].clone()), (Some("Vox_Lead"), json!(["mute"])));
+
+    // A file the check can't read, or a preset of a version this build doesn't write, is kept too.
+    std::fs::write(dir.join("Vox_Lead.json"), [0xff, 0xfe, 0x00]).unwrap();
+    assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "an unreadable file is not written over");
+    assert_eq!(std::fs::read(dir.join("Vox_Lead.json")).unwrap(), [0xff, 0xfe, 0x00]);
+    let newer = r#"{"format":"soundcraft-group-attributes","version":2,"name":"Vox_Lead","attributes":["volume"]}"#;
+    std::fs::write(dir.join("Vox_Lead.json"), newer).unwrap();
+    assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "a newer version under the same name is kept");
+    assert_eq!(std::fs::read_to_string(dir.join("Vox_Lead.json")).unwrap(), newer);
+
+    // A group holding a name this build can't link (saved by a newer build) saves no preset it
+    // couldn't load again.
+    e.session_mut().groups[0].attributes.push("future_control".into());
+    let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("future_group.json"), "group": g})).unwrap_err().to_string();
+    assert!(err.contains("future_control"), "{err}");
+    assert!(!dir.join("future_group.json").exists(), "a refused preset writes nothing");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mix.pan` reports where each target ended. A target in the same group as an earlier one keeps
+/// its offset, so it doesn't end at the value asked for.
+#[test]
+fn pan_reports_each_targets_final_position() {
+    let mut e = linked_pair(&["pan"]);
+    let (a, b) = (e.session().track_by_name("A").unwrap().id.0, e.session().track_by_name("B").unwrap().id.0);
+    e.session_mut().track_mut(TrackId(b)).unwrap().mixer.pan[0] = -0.5;
+    let r = e.execute("mix.pan", &json!({"tracks": ["A", "B"], "pan": 0.5})).unwrap();
+    let held = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().mixer.pan[0];
+    assert_eq!(r["pans"], json!([{"track": a, "pan": held(&e, "A")}, {"track": b, "pan": held(&e, "B")}]));
+    assert!(held(&e, "B") < 0.5, "B kept its offset below A");
 }

@@ -464,7 +464,11 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"pan": v}))
+    // Each requested track where it ended: one in the same group as an earlier target keeps its
+    // offset, so it can end away from `pan`.
+    let pans: Vec<Value> =
+        tracks.iter().filter_map(|t| s.track(*t)).filter_map(|tr| tr.mixer.pan.get(idx).map(|p| json!({"track": tr.id.0, "pan": p}))).collect();
+    Ok(json!({"pan": v, "pans": pans}))
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
