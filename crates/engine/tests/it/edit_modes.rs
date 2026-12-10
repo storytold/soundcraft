@@ -515,6 +515,26 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
 }
 
 #[test]
+fn undo_and_redo_leave_the_view_alone() {
+    let (mut e, t, _) = engine("slip");
+    let before = e.session().edit.zoom;
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    run(&mut e, "view.zoom_in", json!({}));
+    run(&mut e, "view.scroll", json!({"by_px": 300}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone());
+    assert_ne!(view.0, before, "the view changed after the edit");
+    let cut = clips(&e, t);
+    for step in [Engine::undo, Engine::redo] {
+        assert!(step(&mut e));
+        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone()), view);
+    }
+    assert_eq!(clips(&e, t), cut, "redo brought the cut back");
+    assert!(e.undo());
+    assert_ne!(clips(&e, t), cut, "undo reverted the cut");
+}
+
+#[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": -5000, "end": 500}));

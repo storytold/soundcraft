@@ -393,11 +393,12 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode and live input flags.
+    /// Restore the previous document while retaining current edit mode, view and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
+        self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -405,11 +406,12 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode and live input flags.
+    /// Restore the next document while retaining current edit mode, view and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
+        self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -428,6 +430,17 @@ impl Engine {
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
             }
+        }
+    }
+
+    /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
+    /// they are now.
+    fn keep_view(&mut self, from: &Session) {
+        let ed = &self.doc.edit;
+        if ed.zoom != from.edit.zoom || ed.zoom_toggle != from.edit.zoom_toggle {
+            let ed = &mut Arc::make_mut(&mut self.doc).edit;
+            ed.zoom = from.edit.zoom;
+            ed.zoom_toggle = from.edit.zoom_toggle.clone();
         }
     }
 
