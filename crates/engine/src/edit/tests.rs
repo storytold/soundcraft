@@ -434,3 +434,51 @@ fn trim_clip_start_bound_scales_the_offset_by_stretch() {
     let c = trim_clip(&mut s, id, Some(0), None, false).unwrap();
     assert_eq!(c.start, 8000);
 }
+
+#[test]
+fn trimmed_clip_stops_where_trim_clip_does_and_changes_nothing() {
+    // The clip plays file samples 1000..5000 at 1000..5000, so the file spans 0..10_000 on the timeline.
+    let (mut s, t) = session_with_clip();
+    let a = s.track(t).unwrap().clips()[0].id;
+    let b = s.new_clip_id();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(b, "b", SourceId(500), 0, 8000, 1000));
+    // The preview has the expected edges, leaves the session alone, and is what the trim stores.
+    let check = |s: &Session, start: Option<Samples>, end: Option<Samples>, want: (Samples, Samples, Samples)| {
+        let before = s.clone();
+        let preview = trimmed_clip(s, a, start, end, false).unwrap();
+        assert_eq!((preview.start, preview.end(), preview.source_offset()), want, "{start:?}..{end:?}");
+        assert_eq!(s, &before, "a preview changes nothing");
+        let mut applied = before;
+        trim_clip(&mut applied, a, start, end, false);
+        assert_eq!(applied.find_clip(a).map(|(_, c)| c), Some(&preview), "the session holds what the preview showed");
+    };
+    // Past the neighbour at 8000, and before the file's first sample.
+    check(&s, None, Some(99_999), (1000, 8000, 1000));
+    check(&s, Some(-99_999), None, (0, 5000, 0));
+    // Inside the file and clear of neighbours, the edge lands where it was dragged.
+    check(&s, Some(1500), Some(4500), (1500, 4500, 1500));
+    // Past the file's end once the neighbour is gone.
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.retain(|c| c.id == a);
+    check(&s, None, Some(99_999), (1000, 10_000, 1000));
+    // An edit-locked clip has no preview, as it cannot be trimmed.
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips[0].edit_locked = true;
+    assert_eq!(trimmed_clip(&s, a, None, Some(4000), false), None);
+}
+
+#[test]
+fn trimmed_clip_scales_a_stretched_clips_offset() {
+    let (mut s, t) = session_with_clip();
+    let id = {
+        let c = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|p| p.clips.first_mut()).unwrap();
+        c.stretch = 2.0;
+        c.start = 10_000;
+        c.length = 1000;
+        if let ClipContent::Audio { offset, .. } = &mut c.content {
+            *offset = 1000;
+        }
+        c.id
+    };
+    // 1000 file samples before the clip span 2000 timeline samples at half speed.
+    let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
+    assert_eq!((c.start, c.source_offset()), (8000, 0));
+}
