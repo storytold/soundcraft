@@ -1,5 +1,5 @@
 use super::input::snap;
-use super::layout::{COLUMN_TITLES_H, COLUMNS, Column, HEADER_W, RULER_H, edit_columns, header_width, sample_at, x_of};
+use super::layout::{COLUMN_TITLES_H, COLUMNS, Column, RULER_H, edit_columns, sample_at, track_header_width, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
@@ -85,6 +85,52 @@ fn nice_step(spp: f64, sr: f64, min_px: f64) -> i64 {
     (3600.0 * sr) as i64
 }
 
+/// Selection markers are blue, or red while any track is record-armed.
+pub(super) fn selection_marker_colour(t: &Tokens, armed: bool) -> Color32 {
+    if armed { t.rec } else { t.accent }
+}
+
+/// How far a half of the selection arrow reaches out from its cut edge, in px.
+const ARROW_REACH: f32 = 10.0;
+
+/// Corner points of one half of the selection arrow, tip first: the whole arrow points down at
+/// `x`, a shaft on top and a head below with its tip at the foot of the ruler row, and is cut in
+/// two along its vertical axis. `outward` picks the half: -1 for the left one (a start), +1 for the
+/// right one (an end). Each half is a bar 4 px wide next to the cut and a wing 6 px further out from
+/// mid-height, whose slope runs back to the tip. Mirroring `outward` is the only difference between
+/// the halves, so they always fit together.
+pub(super) fn arrow_half(x: f32, row: Rect, outward: f32) -> [egui::Pos2; 5] {
+    let (top, bottom) = (row.min.y + 0.5, row.max.y - 0.5);
+    let (mid, bar, wing) = ((top + bottom) / 2.0, x + outward * 4.0, x + outward * ARROW_REACH);
+    [pos2(x, bottom), pos2(wing, mid), pos2(bar, mid), pos2(bar, top), pos2(x, top)]
+}
+
+/// The markers for a selection from `x0` to `x1`: the left half of the arrow at the start, the right
+/// half at the end, each filled and outlined. An empty selection (`x0 == x1`) joins them into the
+/// whole arrow on the insertion point, filled and outlined as one so no seam shows.
+pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outline: Color32) -> Vec<Shape> {
+    let (left, right) = (arrow_half(x0, row, -1.0), arrow_half(x1, row, 1.0));
+    let stroke = Stroke::new(1.0, outline);
+    // Each half is concave, so it is filled as the bar down to mid-height plus the wing's triangle.
+    if x0 == x1 {
+        vec![
+            Shape::convex_polygon(vec![left[3], right[3], right[2], left[2]], fill, Stroke::NONE),
+            Shape::convex_polygon(vec![left[1], right[1], left[0]], fill, Stroke::NONE),
+            Shape::closed_line(vec![right[0], right[1], right[2], right[3], left[3], left[2], left[1]], stroke),
+        ]
+    } else {
+        let mut shapes = Vec::new();
+        for half in [left, right] {
+            let [tip, wing, mid, top, cut] = half;
+            let seam = pos2(cut.x, mid.y);
+            shapes.push(Shape::convex_polygon(vec![cut, top, mid, seam], fill, Stroke::NONE));
+            shapes.push(Shape::convex_polygon(vec![wing, seam, tip], fill, Stroke::NONE));
+            shapes.push(Shape::closed_line(half.to_vec(), stroke));
+        }
+        shapes
+    }
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -92,11 +138,15 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().rect_filled(area, 0.0, t.ruler_bg);
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     let sr = s.sample_rate;
+    let head_w = track_header_width(&s);
+    // The selection is marked in the main timebase ruler, or in the top one when that is hidden.
+    let main = rulers.iter().position(|id| TimeFormat::from_id(id) == Some(s.edit.main_counter)).unwrap_or(0);
+    let marker = selection_marker_colour(&t, s.tracks.iter().any(|track| track.mixer.record_arm));
     let mut y0 = area.min.y + 3.0;
     for (i, id) in rulers.iter().enumerate() {
         let h = ruler_height(id);
         let row = Rect::from_min_max(pos2(tl.min.x, y0), pos2(tl.max.x, y0 + h));
-        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + HEADER_W, y0 + h));
+        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + head_w, y0 + h));
         y0 += h;
         let painter = ui.painter().with_clip_rect(row);
         ui.painter().text(
@@ -216,7 +266,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     ));
                     painter.text(pos2(x + 8.0, row.center().y), Align2::LEFT_CENTER, &m.name, bold(11.0), t.marker_text);
                 }
-                // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
+                // Click on the marker ruler: recall a marker; double-click edits it, or opens a new one there.
                 let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
                 if let Some(p) = resp.interact_pointer_pos() {
                     let hit = s
@@ -226,10 +276,15 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         .find(|m| (x_of(&s, tl, m.start) - p.x).abs() < 8.0);
                     if resp.double_clicked() {
                         match hit {
-                            Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
-                            None => {
-                                let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "ruler": lane}));
+                            Some(m) => {
+                                let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                             }
+                            None => app.dialogs.open_new_marker(
+                                &app.engine,
+                                soundcraft_model::MarkerKind::Marker,
+                                Some(sample_at(&s, tl, p.x).max(0)),
+                                lane,
+                            ),
                         }
                     } else if resp.clicked()
                         && let Some(m) = hit
@@ -252,6 +307,17 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     }
                 }
             }
+        }
+        if i == main {
+            let sel = s.edit.selection;
+            let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
+            // The start's left half reaches out to the left of the timeline when the start is at its
+            // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over
+            // the empty strip next to the ruler row only (never into the track headers below). A start
+            // scrolled out of view keeps the plain clip, so its half does not show in that strip.
+            let reach = if x0 >= tl.min.x { ARROW_REACH } else { 0.0 };
+            let markers = ui.painter().with_clip_rect(row.with_min_x(row.min.x - reach));
+            markers.extend(selection_markers(x0, x1, row, marker, t.text_dark));
         }
         if id == "min_secs" || id == "bars_beats" || id == "timecode" || id == "samples" || id == "feet_frames" {
             // Main timebase marker (blue tick like a selected ruler).
@@ -371,14 +437,14 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 }
 
 /// Captions over the header columns, boxed in their own row under the rulers.
-pub(super) fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
+pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column]) {
     if cols.is_empty() {
         return;
     }
     let t = Tokens::current();
     let line = Stroke::new(1.0, t.border);
-    let mut x = rulers.min.x + HEADER_W;
-    let end = rulers.min.x + header_width(cols);
+    let mut x = rulers.min.x + track_header_width(s);
+    let end = x + cols.iter().map(|c| c.3).sum::<f32>();
     let row = Rect::from_min_max(pos2(x, rulers.max.y - COLUMN_TITLES_H - 3.0), pos2(end, rulers.max.y));
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);
     ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
