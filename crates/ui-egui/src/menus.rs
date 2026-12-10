@@ -343,12 +343,13 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                         ui.close();
                                     }
                                     let mut separate = app.ui.video_separate;
-                                    if ui
-                                        .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
-                                        .on_hover_text(crate::localization::text(
-                                            "Show the picture in its own window, e.g. full screen on a second monitor",
-                                        ))
-                                        .changed()
+                                    if crate::video_window::separate_unsupported(app).is_none()
+                                        && ui
+                                            .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
+                                            .on_hover_text(crate::localization::text(
+                                                "Show the picture in its own window, e.g. full screen on a second monitor",
+                                            ))
+                                            .changed()
                                     {
                                         let _ = run_ui_command(app, "window.video_separate", &json!({"value": separate}));
                                         ui.close();
@@ -832,12 +833,18 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video_separate" => {
             let mut on = app.ui.video_separate;
             let v = toggle(&mut on);
+            if on && let Some(why) = crate::video_window::separate_unsupported(app) {
+                return Some(Err(format!("{id}: {why}")));
+            }
             crate::video_window::set_separate(app, on);
             v
         }
         "window.video_fullscreen" => {
             let mut on = app.ui.video_fullscreen;
             let v = toggle(&mut on);
+            if on && let Some(why) = crate::video_window::separate_unsupported(app) {
+                return Some(Err(format!("{id}: {why}")));
+            }
             if on {
                 crate::video_window::set_separate(app, true);
             }

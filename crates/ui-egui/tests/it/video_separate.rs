@@ -12,6 +12,8 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     /// What the app last asked of the OS for it.
     static ASKED: RefCell<Option<ViewportBuilder>> = const { RefCell::new(None) };
+    /// Whether a menu was open in the Video window when it was last drawn.
+    static MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn video_id() -> ViewportId {
@@ -35,7 +37,12 @@ fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
         events: EVENTS.take(),
         ..Default::default()
     };
-    ctx.run_ui(input, |ui| show(ui)).textures_delta.clear();
+    ctx.run_ui(input, |ui| {
+        show(ui);
+        MENU.set(egui::Popup::is_any_open(ui.ctx()));
+    })
+    .textures_delta
+    .clear();
 }
 
 fn frames(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> Option<ViewportBuilder> {
@@ -171,17 +178,19 @@ fn a_video_window_hidden_from_the_menu_reopens_where_it_was_moved_to() {
     assert_eq!((asked.position, asked.inner_size), (Some(pos2(2000.0, 80.0)), Some(vec2(800.0, 472.0))));
 }
 
-/// Where the backend cannot open a second OS window the picture is the floating panel in the main one: the main
-/// window's keys are handled once, as without it, and its place and full-screen state are not taken for the
-/// picture's.
+/// Where the backend cannot open a second OS window the picture stays the floating panel in the main one, and the
+/// app says so: the setting does not stay on, the commands answer "not supported", and the main window's keys,
+/// place and full-screen state are not taken for the picture's.
 #[test]
-fn an_embedded_separate_video_window_leaves_the_main_windows_input_and_place_alone() {
+fn a_backend_without_os_windows_keeps_the_picture_in_the_main_window_and_says_so() {
     let run = |video: bool| {
         let ctx = egui::Context::default();
         soundcraft_ui_egui::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         if video {
+            // Before the first frame nothing is known of the backend (and a settings file may say the same).
             app.run("window.video_separate", json!({"value": true})).unwrap();
+            app.ui.video_fullscreen = true;
         }
         let root = ViewportInfo {
             outer_rect: Some(Rect::from_min_size(pos2(40.0, 40.0), vec2(1600.0, 1028.0))),
@@ -208,11 +217,42 @@ fn an_embedded_separate_video_window_leaves_the_main_windows_input_and_place_alo
             .clear();
             playing.push(app.is_playing());
         }
-        (playing, app.ui.video_window_rect, app.ui.video_fullscreen, app.ui.show_video)
+        (playing, app)
     };
-    let (without, ..) = run(false);
-    let (with, rect, fullscreen, shown) = run(true);
+    let (without, _) = run(false);
+    let (with, mut app) = run(true);
     assert!(without.contains(&true), "Space starts playback: {without:?}");
     assert_eq!(with, without, "Space does with the picture embedded what it does without it");
-    assert!(shown && rect.is_none() && !fullscreen);
+    assert!(app.ui.show_video && app.ui.video_window_rect.is_none());
+    assert!(!app.ui.video_separate && !app.ui.video_fullscreen, "the settings say what is on screen");
+    for cmd in ["window.video_separate", "window.video_fullscreen"] {
+        let err = app.run(cmd, json!({"value": true})).unwrap_err().to_string();
+        assert!(err.contains("not supported here"), "{cmd}: {err}");
+        assert!(!app.ui.video_separate && !app.ui.video_fullscreen);
+        // Turning off what is off is no error.
+        assert_eq!(app.run(cmd, json!({"value": false})).unwrap(), json!({"value": false}));
+    }
+}
+
+/// The picture has a menu of its own (secondary click) with Full Screen on it, so that leaving full screen by mouse
+/// does not depend on knowing the double-click.
+#[test]
+fn a_secondary_click_on_the_picture_opens_its_menu() {
+    let (ctx, mut app) = native();
+    app.run("window.video_fullscreen", json!({})).unwrap();
+    place(Rect::from_min_size(pos2(1920.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(1920.0, 1080.0)), true);
+    frames(&ctx, &mut app, Vec::new());
+    assert!(app.ui.video_fullscreen);
+    assert!(!MENU.get());
+    let at = pos2(480.0, 300.0);
+    let mut click = vec![Event::PointerMoved(at)];
+    click.extend([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }));
+    frames(&ctx, &mut app, click);
+    assert!(MENU.get(), "a secondary click on the picture opens its menu");
+    assert!(app.ui.video_fullscreen, "and changes nothing by itself");
 }

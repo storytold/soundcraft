@@ -10,6 +10,14 @@ use soundcraft_model::{ClipContent, TrackKind};
 use soundcraft_time::TimeFormat;
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    // A backend that draws every window inside the main one (the web build) has no window to give the picture and
+    // none to make full screen. Settings saying otherwise (made elsewhere, or before the first frame) are put right
+    // here, so that what the app reports is what is on screen.
+    app.video_window.embedded = ctx.embed_viewports();
+    if app.video_window.embedded && (app.ui.video_separate || app.ui.video_fullscreen) {
+        app.ui.video_separate = false;
+        app.ui.video_fullscreen = false;
+    }
     if app.ui.show_video {
         if app.ui.video_separate {
             video_separate(app, ctx);
@@ -75,6 +83,14 @@ pub struct SeparateState {
     pub(crate) focus: bool,
     /// Full screen as the OS last reported it, to tell its own change (the green button) from ours.
     seen_fullscreen: Option<bool>,
+    /// This backend draws every window inside the main one (as of the last frame): the picture cannot have an OS
+    /// window of its own.
+    embedded: bool,
+}
+
+/// Why the picture cannot have its own window or go full screen here, or `None` where it can.
+pub fn separate_unsupported(app: &SoundApp) -> Option<&'static str> {
+    app.video_window.embedded.then_some("not supported here: this build draws the Video window inside the main window and cannot open one of its own")
 }
 
 /// The picture at the playhead, with what drawing it needs.
@@ -108,11 +124,14 @@ fn picture(app: &mut SoundApp, ctx: &egui::Context) -> Picture {
 fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
     ui.horizontal(|ui| {
         crate::widgets::checkbox(ui, &mut app.ui.video_burn_in, crate::localization::text("Timecode burn-in"));
-        let mut separate = app.ui.video_separate;
-        let own = crate::widgets::checkbox(ui, &mut separate, crate::localization::text("Video in Separate Window"))
-            .on_hover_text(crate::localization::text("Show the picture in its own window, e.g. full screen on a second monitor"));
-        if own.changed() {
-            set_separate(app, separate);
+        // Not offered where there is no window to move it to.
+        if separate_unsupported(app).is_none() {
+            let mut separate = app.ui.video_separate;
+            let own = crate::widgets::checkbox(ui, &mut separate, crate::localization::text("Video in Separate Window"))
+                .on_hover_text(crate::localization::text("Show the picture in its own window, e.g. full screen on a second monitor"));
+            if own.changed() {
+                set_separate(app, separate);
+            }
         }
         if app.ui.video_separate && ui.button(crate::localization::text("Full Screen")).clicked() {
             app.ui.video_fullscreen = true;
@@ -126,6 +145,8 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
 fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense) -> egui::Response {
     let avail = ui.available_rect_before_wrap();
     let (r, resp) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), sense);
+    // Drawn, not a widget: say what it is.
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, crate::localization::text("Video")));
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0.0, Color32::BLACK);
     let size = fit(r.size(), p.aspect);
@@ -161,7 +182,7 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
             surface(app, ui, &p, Sense::hover());
         });
     if !open {
-        app.ui.show_video = false;
+        set_shown(app, false);
     }
 }
 
@@ -198,8 +219,9 @@ const SEPARATE_WIDTH: f32 = 960.0;
 /// monitor and fill it. Double-click the picture for full screen, Esc to leave it. The window's place and size
 /// are remembered. Backends without multiple windows show it as a floating egui window instead.
 fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
-    // No OS window of its own on this backend: asked for a viewport, egui would put an egui window in the main one,
-    // whose input, place and full-screen state are the main window's. The panel is that window already.
+    // No OS window of its own on this backend (`show` has turned the setting off; this is the same answer should it
+    // be reached anyway): asked for a viewport, egui would put an egui window in the main one, whose input, place
+    // and full-screen state are the main window's. The panel is that window already.
     if ctx.embed_viewports() {
         video(app, ctx);
         return;
@@ -254,10 +276,19 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.set_min_width(ui.available_width());
                 });
             }
-            // Double-click only: not a Tab stop, so the picture never holds the keyboard away from the shortcuts.
-            if surface(app, ui, &p, Sense::CLICK).double_clicked() {
+            // Clicks only: not a Tab stop, so the picture never holds the keyboard away from the shortcuts.
+            let picture = surface(app, ui, &p, Sense::CLICK);
+            if picture.double_clicked() {
                 app.ui.video_fullscreen = !app.ui.video_fullscreen;
             }
+            // Full screen has no header, so the same choice is on the picture's own menu (secondary click).
+            let mut full = app.ui.video_fullscreen;
+            picture.context_menu(|ui| {
+                if crate::widgets::checkbox(ui, &mut full, crate::localization::text("Full Screen")).changed() {
+                    ui.close();
+                }
+            });
+            app.ui.video_fullscreen = full;
         });
         if close {
             separate_closed(app);
