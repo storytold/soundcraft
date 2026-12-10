@@ -72,10 +72,12 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
     use soundcraft_model::{ChannelFormat, SourceId, VideoSource};
 
     let mut engine = soundcraft_engine::demo::demo_engine();
-    let (track, video, audio) = {
+    let (track, video, audio_track, audio) = {
         let s = engine.session_mut();
         s.edit.main_counter = TimeFormat::Samples;
-        let audio = s.track_by_name("Kick").unwrap().clips()[0].clone();
+        // Hats starts at bar zero and is visible at the tight zoom used for the video clip.
+        let hats = s.track_by_name("Hats").unwrap();
+        let (audio_track, audio) = (hats.id, hats.clips()[0].clone());
         let track = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some("Picture"));
         let index = s.tracks.iter().position(|row| row.id == track).unwrap();
         s.tracks[..=index].rotate_right(1);
@@ -98,7 +100,7 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
         s.edit.selected_clips.clear();
         s.edit.selected_tracks.clear();
         s.edit.selection = Range::new(0, 0);
-        (track, video, audio)
+        (track, video, audio_track, audio)
     };
     engine.execute("video.online", &json!({"value": false})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
@@ -109,17 +111,21 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
 
     let tl = timeline(&h);
     let s = h.state().engine.session();
-    let video_row = row(&h, row_ids(&h).iter().position(|id| *id == track).unwrap());
-    let lane = lane_rect(s.track(track).unwrap(), video_row, tl);
+    let row_for = |id| row(&h, row_ids(&h).iter().position(|row_id| *row_id == id).unwrap());
+    let lane = lane_rect(s.track(track).unwrap(), row_for(track), tl);
+    let audio_lane = lane_rect(s.track(audio_track).unwrap(), row_for(audio_track), tl);
     let painted = super::clips::clip_rect(s, tl, lane, &video);
     assert!(painted.right() > tl.right(), "the video fixture must cross the viewport edge");
     let label = expected_timeline_clip_label(s, &video, "Video");
+    let audio_bounds = super::clips::clip_rect(s, tl, audio_lane, &audio).intersect(tl);
+    assert!(audio_bounds.is_positive(), "the audio control must overlap the viewport");
     let audio_label = expected_timeline_clip_label(s, &audio, "Audio");
     let node = h.query_by_role_and_label(Role::ListItem, &label).unwrap();
     let list = node.parent().unwrap().accesskit_node();
     let neighbor = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap();
     assert_eq!(list.role(), Role::List);
     assert_ne!(list.id(), neighbor.parent().unwrap().accesskit_node().id());
+    assert_eq!(neighbor.rect(), audio_bounds);
     assert_eq!(node.rect(), painted.intersect(tl));
     assert_eq!(h.query_all_by_label_contains("Visible picture clip").count(), 1);
     assert!(h.query_all_by_label_contains("Offscreen picture clip").next().is_none());
