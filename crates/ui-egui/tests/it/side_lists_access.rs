@@ -15,8 +15,8 @@ use soundcraft_ui_egui::{Services, SoundApp, localization, panels};
 fn the_focused_clip_filter_announces_its_name_and_search_text() {
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    let kick = Clip::audio(session.new_clip_id(), "Granite Kick", SourceId(1), 0, 100);
-    let snare = Clip::audio(session.new_clip_id(), "Silver Snare", SourceId(1), 100, 100);
+    let kick = Clip::audio(session.new_clip_id(), "Granite Kick", SourceId(1), 0, 0, 100);
+    let snare = Clip::audio(session.new_clip_id(), "Silver Snare", SourceId(1), 0, 100, 100);
     session.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([kick, snare]);
     let app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
     let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(420.0, 300.0)).build_ui_state(
