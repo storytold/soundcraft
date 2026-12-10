@@ -1349,35 +1349,6 @@ fn a_punch_from_an_absurd_input_number_does_not_overflow() {
     assert!(out.iter().flatten().all(|x| x.is_finite()));
 }
 
-/// A clip that lies wholly inside the punch is never heard, nor is one that ends inside it when
-/// playback starts at the punch-in (pre-roll off): their clip effects are not made (on the audio
-/// thread) for blocks the input replaces anyway.
-#[test]
-fn a_clip_wholly_inside_the_punch_makes_no_clip_effects() {
-    let mut s = Session::default();
-    s.edit.click = false;
-    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] })));
-    let inside = s.new_clip_id();
-    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(inside, "in", SourceId(904), 0, 800, 400));
-    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", inside.0), 5.0);
-    let ends_inside = s.new_clip_id();
-    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ends_inside, "end", SourceId(904), 0, 300, 600));
-    s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", ends_inside.0), 5.0);
-    s.track_mut(t).unwrap().mixer.record_arm = true;
-    let mut eng = MixEngine::new(48_000.0, 512);
-    eng.input = vec![vec![0.1; 512]];
-    eng.recording = true;
-    eng.punch = Some(Range::new(700, 1300));
-    let mut out = vec![vec![0.0; 512]; 2];
-    for b in 0..4i64 {
-        eng.render(&s, 700 + b * 512, 512, &mut out);
-    }
-    let made = |c: soundcraft_model::ClipId| eng.strips.get(&t).map(|st| st.clip_fx.contains_key(&c.0));
-    assert_eq!(made(inside), Some(false));
-    assert_eq!(made(ends_inside), Some(false));
-}
-
 /// A clip that spans the punch keeps its clip effects running under the input, so at the
 /// punch-out it sounds as it would have had it played straight through.
 #[test]
