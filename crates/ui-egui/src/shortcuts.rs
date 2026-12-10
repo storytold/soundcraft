@@ -190,6 +190,13 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.search", json!({}));
             true
         }
+        // ⌘, opens Preferences on macOS, as in every Mac app; elsewhere Ctrl+, stays Identify Sync Point.
+        Key::Comma if mac && m.command && !m.shift && !m.alt && !m.ctrl => {
+            if crate::menus::item_state(app, "", Some("setup.preferences")).0 {
+                let _ = app.run("setup.preferences", json!({"value": true}));
+            }
+            true
+        }
         Key::Equals if m.command && !(mac && m.ctrl) => {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true

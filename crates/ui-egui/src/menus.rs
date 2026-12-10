@@ -291,7 +291,11 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         if ui.button(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
                         }
-                        if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
+                        let mac = ui.ctx().os().is_mac();
+                        let key = shortcut_on("setup.preferences", mac).unwrap_or("");
+                        let preferences = egui::Button::new(crate::localization::text("Preferences..."))
+                            .shortcut_text(crate::shortcuts::display_shortcut(key, mac));
+                        if ui.add_enabled(preferences_enabled, preferences).clicked() {
                             let _ = app.run("setup.preferences", json!({"value": true}));
                         }
                         // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
@@ -403,8 +407,9 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
+    let mac = ui.ctx().os().is_mac();
+    let shortcut = id.as_deref().and_then(|id| shortcut_on(id, mac)).unwrap_or("");
+    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, mac));
     let response = ui.add_enabled(enabled, btn);
     let response =
         if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
@@ -583,6 +588,15 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
 ];
 
 /// The shortcut of an engine or window command.
+/// The shortcut a menu shows for `id` on this platform: on macOS ⌘, is Preferences, not Identify Sync Point.
+pub fn shortcut_on(id: &str, mac: bool) -> Option<&'static str> {
+    match id {
+        "setup.preferences" if mac => Some("Cmd+,"),
+        "clip.identify_sync_point" if mac => None,
+        _ => shortcut_for(id),
+    }
+}
+
 pub fn shortcut_for(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
