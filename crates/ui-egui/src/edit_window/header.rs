@@ -1,5 +1,5 @@
-use super::layout::STRIP_W;
-use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, track_context_menu, view_label, view_menu};
+use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
+use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu};
 use super::{
     Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
@@ -15,17 +15,26 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
     bg.context_menu(|ui| track_context_menu(app, ui, id));
-    color_strip(app, ui, id, head);
+    // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
+    let strip = strip_rect(app.engine.session(), track, head);
+    color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
-    strip_buttons(app, ui, track, head);
+    strip_buttons(app, ui, track, strip);
     name_plate(app, ui, track, head, selected);
     playlist_menu(app, ui, track, head, head_bg);
     toggle_keys(app, ui, track, head);
-    view_selector(app, ui, track, head);
-    voice_row(app, ui, track, head);
-    field_row(app, ui, track, head, head_bg);
+    // The controls that start just right of the strip move with it, keeping their right edges, so
+    // none of them covers the shifted strip or its automation-lane toggle.
+    let inset = strip.min.x - head.min.x;
+    view_selector(app, ui, track, head, inset);
+    voice_row(app, ui, track, head, inset);
+    field_row(app, ui, track, head, head_bg, inset);
     let md = app.meters.get(&id).copied().unwrap_or_default();
-    header_meter(ui, Rect::from_min_max(pos2(head.max.x - 8.0, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5)), &md, track.channels() >= 2);
+    let channels = meter_channels(app.engine.session(), track);
+    // Every track's meter starts where a stereo meter would; wider ones run on into the space the
+    // header widened by (`track_header_width`).
+    let x = head.min.x + HEADER_W - METER_W;
+    header_meter(ui, Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5)), &md, channels);
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -33,8 +42,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
 /// selection, so double-clicking one of several selected tracks colours them all. Registered after
 /// the header background, so it sits on top of it, and before the strip's own buttons and the
 /// resize edge, which stay on top of it.
-fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, head: Rect) {
-    let strip = Rect::from_min_size(head.min, vec2(STRIP_W, head.height()));
+fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     let resp = ui.interact(strip, ui.scope_id().with(("color_strip", id.0)), Sense::click());
     let mods = ui.input(|i| i.modifiers);
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
@@ -83,10 +91,10 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// The strip's round options/folder button and the automation-lane toggle.
-fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
-    let h = head.height();
-    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
+    let h = strip_r.height();
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(strip_r.min.x + x, strip_r.min.y + y), vec2(w, h));
     let strip = rgb(track.color);
     let ink = shade(strip, -0.8);
     let round = at(2.0, 2.0, 10.0, 10.0);
@@ -235,15 +243,29 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
         ];
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
-            if shown && header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied).clicked() {
-                let _ = app.run(cmd, json!({"track": id.0}));
+            if !shown {
+                continue;
+            }
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            if key == HeaderKey::Solo && m.solo_safe {
+                crate::solo_mute::mark_solo_safe(ui, &resp, lit);
+            }
+            if resp.clicked() {
+                let mods = ui.input(|i| i.modifiers);
+                match key {
+                    HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
+                    HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
+                    _ => {
+                        let _ = app.run(cmd, json!({"track": id.0}));
+                    }
+                }
             }
         }
     }
 }
 
 /// The track view selector.
-fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
     let t = Tokens::current();
     let id = track.id;
     let h = head.height();
@@ -254,7 +276,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= view_min_h {
         let vresp = header_selector(
             ui,
-            at(17.0, view_y, 105.0, 17.0),
+            at(17.0 + inset, view_y, 105.0 - inset, 17.0),
             ui.scope_id().with(("view", id.0)),
             crate::localization::text(&view_label(&track.view)),
             t.text,
@@ -275,7 +297,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
         let aresp = header_selector(
             ui,
-            at(17.0, 39.0, 105.0, 17.0),
+            at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
             ui.scope_id().with(("auto_mode", id.0)),
             crate::localization::text(mode.label()),
             col,
@@ -293,7 +315,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// Freeze, voice and automation mode.
-fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
+fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
     if track.kind == TrackKind::Master {
         return;
     }
@@ -304,7 +326,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let m = &track.mixer;
     if h >= 76.0 {
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Aux) {
-            let r = at(17.0, 57.0, 13.0, 17.0);
+            let r = at(17.0 + inset, 57.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
             raised_key(ui.painter(), r, if track.frozen { t.slot_bypassed } else { t.slot_face }, resp.hovered());
             for a in [0.0f32, 60.0, 120.0] {
@@ -320,7 +342,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             let voice_name = crate::localized_format!("Voice for {}", track.name);
             let resp = header_selector(
                 ui,
-                at(31.0, 57.0, 31.0, 17.0),
+                at(31.0 + inset, 57.0, 31.0 - inset, 17.0),
                 ui.scope_id().with(("voice", id.0)),
                 crate::localization::text(voice),
                 color,
@@ -364,14 +386,14 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
 }
 
 /// Timebase key and the instrument or elastic field.
-fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg: Color32) {
+fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg: Color32, inset: f32) {
     let t = Tokens::current();
     let id = track.id;
     let h = head.height();
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     if h >= 94.0 {
         if track.kind.has_playlist() {
-            let r = at(17.0, 75.0, 13.0, 17.0);
+            let r = at(17.0 + inset, 75.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
             raised_key(ui.painter(), r, t.slot_face, resp.hovered());
             let c = r.center();
@@ -397,7 +419,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 }
             });
         }
-        let field = at(30.0, 75.0, 92.0, 17.0);
+        let field = at(30.0 + inset, 75.0, 92.0 - inset, 17.0);
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
             let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
             ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
@@ -438,7 +460,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
 }
 
 /// A small menu arrow, pointing down, or right for a closed folder.
-fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
+pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
     let pts = if down {
         vec![c + vec2(-2.5, -1.75), c + vec2(2.5, -1.75), c + vec2(0.0, 1.75)]
     } else {
@@ -524,8 +546,9 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     resp.on_hover_text(label)
 }
 
-/// The header's level meter: black-rimmed bars, dim where unlit, with a clip light on top.
-fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
+/// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with
+/// one), dim where unlit, with a clip light on top.
+fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(r, 0.0, Color32::BLACK);
@@ -533,20 +556,20 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, stereo: bool) {
     let clip = inner.with_max_y(inner.min.y + 4.0);
     p.rect_filled(clip, 0.0, if md.clip { t.meter_red } else { t.meter_red.gamma_multiply(0.18) });
     let body = inner.with_min_y(clip.max.y + 1.0);
-    let n = if stereo { 2 } else { 1 };
-    let w = (body.width() - (n - 1) as f32) / n as f32;
+    let n = channels.clamp(1, md.level.len());
+    let w = ((body.width() - (n - 1) as f32) / n as f32).max(1.0);
     let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
     for ch in 0..n {
         let bar = Rect::from_min_size(pos2(body.min.x + ch as f32 * (w + 1.0), body.min.y), vec2(w, body.height()));
         let y = |f: f32| bar.max.y - bar.height() * f;
-        let lv = level_pos(md.level[ch]);
+        let lv = level_pos(md.level.get(ch).copied().unwrap_or(0.0));
         for (lo, hi, col) in [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)] {
             p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(hi)..=y(lo)), 0.0, col.gamma_multiply(0.18));
             if lv > lo {
                 p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(lv.min(hi))..=y(lo)), 0.0, col);
             }
         }
-        let hv = level_pos(md.hold[ch]);
+        let hv = level_pos(md.hold.get(ch).copied().unwrap_or(0.0));
         if hv > 0.01 {
             p.hline(bar.x_range(), y(hv), Stroke::new(1.0, if hv > red { t.meter_red } else { t.meter_yellow }));
         }
