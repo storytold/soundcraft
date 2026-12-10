@@ -145,3 +145,29 @@ fn escape_closes_the_send_window_after_menus_and_typing() {
     assert_eq!(h.state().ui.send_window, None);
     assert_eq!(level(&h, 0), -10.0);
 }
+
+/// #2017: on a used send, a click on the name opens the send's fader, and a click on the letter
+/// opens the menu to change or remove the send. Both are pointer clicks inside the slot, so the
+/// test holds whichever widget the slot is split into.
+#[test]
+fn a_sends_name_opens_its_fader_and_its_letter_its_menu() {
+    let (mut h, vox) = harness();
+    let slot = h.get_by_label("Send A for Vox").rect().union(h.get_by_label("Send A level for Vox").rect());
+    let (name, letter) = (slot.center(), egui::pos2(slot.min.x + 4.0, slot.center().y));
+    let click = |h: &mut Harness<SoundApp>, at: Pos2| {
+        h.hover_at(at);
+        press(h, at, true, Modifiers::NONE);
+        press(h, at, false, Modifiers::NONE);
+        h.run_steps(3);
+    };
+
+    click(&mut h, name);
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)), "the name opens send A's fader");
+    assert!(h.query_by_label("Remove send").is_none(), "and no menu");
+    click(&mut h, name);
+    assert_eq!(h.state().ui.send_window, None, "a second click closes it, as on the level icon");
+
+    click(&mut h, letter);
+    assert!(h.query_by_label("Remove send").is_some(), "the letter opens the change/remove menu");
+    assert_eq!(h.state().ui.send_window, None, "and not the fader");
+}

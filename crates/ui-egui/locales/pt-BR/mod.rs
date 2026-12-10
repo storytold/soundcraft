@@ -217,6 +217,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Refresh Report" => "Atualizar relatório",
         "Remove from Folder" => "Remover da pasta",
         "Remove send" => "Remover envio",
+        "Click to change or remove the send" => "Clique para alterar ou remover o envio",
         "Remove this row" => "Remover esta linha",
         "Rename bus…" => "Renomear bus…",
         "Rename..." => "Renomear...",

@@ -693,6 +693,7 @@
 	Refresh devices	刷新设备
 	Remove from Folder	从文件夹中移除
 	Remove send	移除发送
+	Click to change or remove the send	单击以更改或移除发送
 	Remove	移除
 	Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.	移除会删除循环迭代并保留源片段。展平会将每个循环迭代保留为单独的片段。
 	Flatten	展平

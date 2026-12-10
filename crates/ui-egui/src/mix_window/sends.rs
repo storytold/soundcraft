@@ -6,15 +6,21 @@ use super::{
     regular, text_toggle, vec2,
 };
 
-/// Draw one send slot: the route area picks a destination, while the level area opens or edits the send level.
+/// The width of a used send's letter, left of its slot's groove (see `used_slot`).
+const LETTER_WIDTH: f32 = 10.5;
+
+/// Draw one send slot: the letter picks a destination or removes the send, while the name and the
+/// level icon open or edit the send level.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
-    // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
-    // destination. A short track's square has no icon, so all of it is the level.
-    let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
+    // On a used send the letter opens the destination menu, and the name and the fader icon at
+    // the right open the send's fader. A short track's square has no name or icon, so all of it
+    // is the level.
+    let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
+    let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
     route_resp.widget_info(|| {
@@ -38,7 +44,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 )
             });
             if shown {
-                ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+                let mark_r = if compact { r } else { icon_r };
+                ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
             if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
@@ -69,6 +76,11 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    let route_resp = if snd.is_some() && !compact {
+        route_resp.on_hover_text(crate::localization::text("Click to change or remove the send"))
+    } else {
+        route_resp
+    };
     let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
     send_route_menu(app, ui, &route_resp, id, slot, current);
 }
