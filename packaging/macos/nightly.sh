@@ -27,7 +27,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 nightly_refuse_signing_env
 nightly_init macos "$ARCH" aarch64-apple-darwin
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in (as package.sh).
-export MACOSX_DEPLOYMENT_TARGET=11.0
+export MACOSX_DEPLOYMENT_TARGET=14.2
 OUTPUT="$DIST/soundcraft-$VERSION-macos-aarch64-nightly.zip"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || nightly_die 'refusing to replace an existing nightly archive'
 nightly_compile_gui

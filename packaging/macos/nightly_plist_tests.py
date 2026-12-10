@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
 import sys
 from unittest import mock
@@ -50,6 +51,14 @@ class NightlyMetadata(unittest.TestCase):
             self.assertEqual(rendered[key], stable[key])
         self.assertEqual(self.template.read_bytes(), prepared)
         self.assertEqual((HERE / "Info.plist.in").read_bytes(), self.original)
+
+    def test_deployment_target_matches_the_packaging_scripts(self):
+        floor = plistlib.loads(self.original)["LSMinimumSystemVersion"]
+        for script in ("package.sh", "nightly.sh"):
+            with self.subTest(script=script):
+                match = re.search(r"MACOSX_DEPLOYMENT_TARGET=([0-9.]+)", (HERE / script).read_text())
+                self.assertIsNotNone(match)
+                self.assertEqual(floor, match.group(1))
 
     def test_bad_identity_or_template_refuses_before_creating_output(self):
         for version, commit in (("0.23.1", COMMIT), (VERSION, "b" * 40), (VERSION, "not-a-commit"), (VERSION.replace("20261121", "20261399"), COMMIT)):
