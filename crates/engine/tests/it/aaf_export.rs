@@ -189,10 +189,23 @@ fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
 }
 
 #[test]
+fn nothing_to_export_says_why_the_clips_were_left_out() {
+    let dir = scratch("nothing");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    clips_of(&mut e)[0].muted = true;
+    let err = e.execute("file.export_aaf", &json!({"path": dir.join("n.aaf")})).unwrap_err().to_string();
+    assert!(err.contains("nothing to export") && err.contains("Muted clips were left out"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn markers_and_a_chosen_track_are_exported() {
     let dir = scratch("markers");
     let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
-    e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+    let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+    // A track marker goes out only with its track.
+    e.execute("markers.add", &json!({"name": "Other's cue", "at": 3_200})).unwrap();
+    e.session_mut().markers.last_mut().unwrap().track = Some(other);
     // 3200 samples is two frames of the session's 30 fps timecode; 2400 falls between frames.
     e.execute("markers.add", &json!({"name": "Verse", "at": 3_200})).unwrap();
     e.execute("markers.add", &json!({"name": "Drop", "at": 2_400})).unwrap();
@@ -201,6 +214,7 @@ fn markers_and_a_chosen_track_are_exported() {
     assert_eq!(composition.tracks.len(), 1, "{reply}");
     let at: Vec<(&str, i64)> = composition.markers.iter().map(|m| (m.name.as_str(), samples(m.start))).collect();
     assert!(at.contains(&("Verse", 3_200)), "{at:?}");
+    assert!(!at.iter().any(|(name, _)| *name == "Other's cue"), "{at:?}");
     assert!(notes(&reply).contains("rounded to the nearest timecode frame: Drop"), "{reply}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -278,6 +292,27 @@ fn a_clip_cut_at_the_timeline_start_keeps_its_audio_and_fade_in_place() {
     let value = (i32::from_le_bytes([0, first[0], first[1], first[2]]) >> 8) as f32 / 8_388_608.0;
     let (wanted, wrong) = (ramp(0)[250], ramp(0)[300]);
     assert!((value - wanted).abs() < (value - wrong).abs(), "{value} vs {wanted}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_fades_share_the_clip_instead_of_cutting_the_fade_out() {
+    let dir = scratch("overlap");
+    let mut e = engine(ChannelFormat::Mono, &[(1_000, 1_000, 0)]);
+    let clips = clips_of(&mut e);
+    clips[0].fade_in.len = 800;
+    clips[0].fade_out.len = 600;
+    let (reply, document) = export(&mut e, &dir.join("o.aaf"), json!({"audio": "embedded"}));
+    let fades: Vec<i64> = document.compositions[0].tracks[0]
+        .items
+        .iter()
+        .filter_map(|i| if let CItem::Transition(t) = i { Some(samples(t.len)) } else { None })
+        .collect();
+    let [fade_in, fade_out] = fades[..] else { panic!("one fade-in and one fade-out: {fades:?} {reply}") };
+    assert!(fade_in + fade_out <= 1_000, "the fades fit the clip: {fades:?}");
+    assert!(fade_out > 1_000 - 800, "the fade-out keeps more than what the whole fade-in leaves: {fades:?}");
+    assert!(fade_in > fade_out, "the longer fade stays the longer: {fades:?}");
+    assert!(reply.to_string().contains("Fades longer than their clip were shortened"), "{reply}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
