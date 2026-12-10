@@ -2772,6 +2772,25 @@ fn clip_menu_offers_split_and_join_by_selection() {
     select(&mut s, 6_000, 6_000);
     assert!(items(&s, d).contains(&"edit.heal"));
     assert!(!items(&s, c).contains(&"edit.consolidate"));
+    // Consolidate renders sound only, so a selected video track keeps it out of the menu even beside an audio track
+    // it would join.
+    let v = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
+    for (src, start) in [(4, 0), (5, 1_000)] {
+        let id = s.new_clip_id();
+        s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips.push(Clip::video(id, "v", SourceId(src), 0, start, 1_000));
+    }
+    select(&mut s, 0, 2_000);
+    s.edit.selected_tracks.push(v);
+    assert!(!items(&s, b).contains(&"edit.consolidate"));
+    // A selected clip the selection no longer reaches: clicking another track's name keeps the clip selected, and
+    // Separate would cut that track's clip instead.
+    let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let long = s.new_clip_id();
+    s.track_mut(t2).and_then(Track::playlist_mut).unwrap().clips.push(Clip::audio(long, "e", SourceId(6), 0, 0, 2_000));
+    select(&mut s, 0, 1_000);
+    s.edit.selected_clips = vec![a];
+    s.edit.selected_tracks = vec![t2];
+    assert!(items(&s, a).is_empty());
 }
 
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a

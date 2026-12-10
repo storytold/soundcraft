@@ -607,7 +607,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
     }
-    let delete_as_shortcut = in_selection && delete_matches_clear(app.engine.session(), c);
+    // Delete runs Clear, its shortcut, for a range selection. Selected clips it removes by id and deselects, while
+    // Clear clears their span, which can take other material, and leaves the removed clips selected.
+    let delete_as_shortcut = in_selection && app.engine.session().edit.selected_clips.is_empty();
     if menu_button(ui, "Delete", "edit.clear", delete_as_shortcut) {
         let s = app.engine.session();
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
@@ -642,18 +644,16 @@ fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> b
 
 /// The split and join commands the clip menu offers for a right-click on `clicked`: (label, command id). They act on
 /// the selected tracks and the selection range, so they are offered only when that selection reaches the clicked clip
-/// (an insertion point counts when it is inside the clip or on its edge), and each only when it would act there. Separate needs a cut point strictly inside a clip and no more
-/// than one clip in the selection on any track; Heal Separation needs a seam it would join; Consolidate needs a
-/// range that covers two or more clips on a track.
+/// (an insertion point counts when it is inside the clip or on its edge) and, when clips are selected, the clicked
+/// clip is one of them; each only when it would act there. Separate needs a cut point strictly inside a clip and no
+/// more than one clip in the selection on any track; Heal Separation needs a seam it would join; Consolidate needs a
+/// range that covers two or more clips on a track, and no video track selected.
 pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str, &'static str)> {
     let r = s.edit.selection;
-    let reached = if s.edit.selected_clips.is_empty() {
-        s.find_clip(clicked).is_some_and(|(t, c)| {
-            s.edit.selected_tracks.contains(&t) && if r.is_empty() { c.start <= r.start && r.start <= c.end() } else { c.range().overlaps(&r) }
-        })
-    } else {
-        s.edit.selected_clips.contains(&clicked)
-    };
+    // A selected clip is checked too: clicking a track name moves the track selection but keeps the clip selection.
+    let reached = s.find_clip(clicked).is_some_and(|(t, c)| {
+        s.edit.selected_tracks.contains(&t) && if r.is_empty() { c.start <= r.start && r.start <= c.end() } else { c.range().overlaps(&r) }
+    }) && (s.edit.selected_clips.is_empty() || s.edit.selected_clips.contains(&clicked));
     if !reached {
         return Vec::new();
     }
@@ -669,30 +669,13 @@ pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str
     if tracks.iter().any(|t| ops::can_heal(s, t.id, ops::heal_range(r))) {
         items.push(("Heal Separation", "edit.heal"));
     }
-    // Consolidate refuses a range that holds a locked clip on any selected track.
-    if !r.is_empty() && tracks.iter().any(|t| in_range(t) >= 2) && !tracks.iter().any(|t| ops::holds_locked(s, t.id, r)) {
+    // Consolidate refuses a range that holds a locked clip on any selected track. It renders sound only, so on a
+    // selected video track it would put a silent audio clip in place of the picture.
+    let unfit = |t: &&Track| t.kind == soundcraft_model::TrackKind::Video || ops::holds_locked(s, t.id, r);
+    if !r.is_empty() && tracks.iter().any(|t| in_range(t) >= 2) && !tracks.iter().any(unfit) {
         items.push(("Consolidate", "edit.consolidate"));
     }
     items
-}
-
-/// Whether Delete on `clicked`, a clip of the edit selection, does what its shortcut, Clear, does. Clear clears the
-/// selected range on the selected tracks; so does Delete for a range selection. Delete removes selected clips by id
-/// instead, which comes to the same only outside Shuffle, when `clicked` is the one selected clip, on a selected
-/// track, unlocked, and the range is its span with no other clip on a selected track inside it: Clear keeps locked
-/// clips, trims clips layered under the range and wipes unselected clips between selected ones. In Shuffle, Clear
-/// also closes the gap on every selected track, and keeps the automation under a clip that nothing follows, which
-/// Delete removes with the clip.
-fn delete_matches_clear(s: &Session, clicked: ClipId) -> bool {
-    let ed = &s.edit;
-    if ed.selected_clips.is_empty() {
-        return true;
-    }
-    let r = ed.selection;
-    ed.edit_mode != EditMode::Shuffle
-        && ed.selected_clips == [clicked]
-        && s.find_clip(clicked).is_some_and(|(t, c)| ed.selected_tracks.contains(&t) && !ops::locked(c) && c.range() == r)
-        && s.tracks.iter().filter(|t| ed.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).all(|c| c.id == clicked || !c.range().overlaps(&r))
 }
 
 /// Whether `c` is part of the edit selection: one of the selected clips or, when no clip is selected, a clip on a
