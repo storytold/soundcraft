@@ -397,9 +397,12 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
             let fade_in = edge(pos.0.checked_add(transition(i.checked_sub(1).and_then(|n| t.items.get(n)))))? - start;
             // An edit shortened to its source's end can end before a fade-out of no length would start.
             let fade_out = (start + len - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?).max(0);
-            if fade_in > len || fade_out > len {
+            // A transition as long as the edit spans all of its rounded timeline edges, however the
+            // edit was shortened.
+            if fade_in > stop - start || fade_out > len {
                 return Err(bad("transition exceeds clip duration"));
             }
+            let fade_in = fade_in.min(len);
             // The edit model has only pairwise crossfades: a clip's two fades may not overlap.
             if fade_in + fade_out > len {
                 return Err(bad("overlapping transitions on one clip"));

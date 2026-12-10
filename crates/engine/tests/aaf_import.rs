@@ -742,6 +742,41 @@ fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_
     }
 }
 
+/// A transition into the whole of an edit that ends a sample early, at its source's end (see
+/// [`a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_does_not`]), fades
+/// the whole clip in. A longer one is refused.
+#[test]
+fn a_fade_into_the_whole_of_a_shortened_frame_clocked_edit_imports() {
+    use craft_aaf::model::{CItem, CTransition, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let frames = |n| Tick::from_units(n, MARKER);
+    // Filler, a transition of `fade` frames, then two frames from the first of 3203 samples. The
+    // edit starts at the fifth frame, so its rounded timeline edges are 3204 samples apart.
+    let import = |fade: i64| {
+        let f = DocAaf::new();
+        let CItem::Clip(mut tail) = cut(0, 0, 0) else { unreachable!() };
+        tail.len = frames(2);
+        let transition = CTransition { len: frames(fade), cut: Tick::ZERO, effect: "constant_power".into() };
+        let items = vec![CItem::Filler(frames(4 + fade)), CItem::Transition(transition), CItem::Clip(tail)];
+        let mut c = sound_composition("NTSC", FrameRate::FPS_29_97, items);
+        c.sample_rate = MARKER as u32;
+        f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", 3203, true)], ..Default::default() });
+        f.clock_sound_slots_at_29_97(48000);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
+        result.map(|_| e.session().tracks[0].clips().to_vec()).map_err(|e| e.to_string())
+    };
+    for (fade, want) in [(1, 1602), (2, 3203)] {
+        let clips = import(fade).unwrap();
+        let [clip] = clips.as_slice() else { panic!("one clip: {clips:?}") };
+        assert_eq!((clip.start, clip.source_offset(), clip.length), (6406, 0, 3203));
+        assert_eq!((clip.fade_in.len, clip.fade_out.len), (want, 0), "{fade} frames");
+    }
+    let err = import(3).unwrap_err();
+    assert!(err.contains("transition exceeds clip duration"), "{err}");
+}
+
 /// Source offsets through nested compositions add up before they are rounded to samples, so a clip
 /// of frame-clocked nests starts where the exact sum does: rounding each 29.97 fps offset is a
 /// sample late at 48 kHz and a sample early at 44.1 kHz. A nested edit that ends where its slot
