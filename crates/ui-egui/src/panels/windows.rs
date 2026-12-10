@@ -948,6 +948,12 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_io_setup = open;
 }
 
+/// A low-pass corner as the list names it: whole corners without decimals, and one a command
+/// set between them with its own, so it does not read as the preset beside it.
+fn lfe_corner_label(hz: f32) -> String {
+    format!("{hz} Hz")
+}
+
 /// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
 /// it first. Shown when the main output has an LFE channel, or while the setting is on.
 fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
@@ -955,7 +961,7 @@ fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model
     if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
         return;
     }
-    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { format!("{hz:.0} Hz") };
+    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
     ui.horizontal(|ui| {
         let label = ui.label(crate::localization::text("LFE low-pass"));
         let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {

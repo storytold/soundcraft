@@ -684,12 +684,24 @@ impl MixEngine {
 
     /// Send, meter and pan a processed strip into the busses / main mix.
     fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
+        self.route_strip_feeds(t, strip, pos, frames);
+        strip.lfe.settle();
+    }
+
+    fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
         m.plugin_failures = strip.failures;
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
+        // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
+        // are gated at the same frames, or the low-pass would ring on into the mute.
+        let track_muted = strip::mute_automation_at(t);
+        let muted_at = |delay: usize| {
+            let from = pos.saturating_sub(i64::try_from(delay).unwrap_or(i64::MAX));
+            track_muted.as_ref().map(|muted| move |i: usize| muted(from.saturating_add(i64::try_from(i).unwrap_or(i64::MAX))))
+        };
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
             if strip.muted {
@@ -731,6 +743,9 @@ impl MixEngine {
             let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                 (Some(split), Some(feed)) => {
                     feed.filter(lfe_hz, sample_rate, src, 0..frames, &split.gains);
+                    if let Some(muted) = muted_at(if snd.pre_fader { strip.align_pre.len } else { strip.align.len }) {
+                        feed.gate(0..frames, muted);
+                    }
                     Some((&feed.buf, lfe::onto(split.channel)))
                 }
                 _ => None,
@@ -750,6 +765,10 @@ impl MixEngine {
                 apply_matrix(src, frames, &mut dst.buf, &m, gain);
             }
         }
+        let out_delay = match &t.mixer.output {
+            Route::Main | Route::Bus(_) => strip.out_extra.len,
+            _ => 0,
+        };
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
@@ -784,6 +803,9 @@ impl MixEngine {
                 Some(split) => {
                     apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
                     strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
+                    if let Some(muted) = muted_at(strip.align.len + out_delay) {
+                        strip.lfe.out.gate(start..end, muted);
+                    }
                     apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
                 }
                 None => {

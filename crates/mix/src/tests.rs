@@ -2563,6 +2563,77 @@ fn the_lfe_low_pass_filters_send_feeds_in_any_block_size() {
     assert!(apart < 1e-6, "block size changes the LFE by {apart}");
 }
 
+/// A feed that sat out some blocks (the low-pass switched off) starts clean when it comes back:
+/// nothing of the audio it filtered before rings on.
+#[test]
+fn the_lfe_low_pass_forgets_what_it_filtered_while_it_was_off() {
+    let (mut s, t) = surround_session_with_sine(60.0, 1_024);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let mut off = s.clone();
+    off.edit.values.remove(LFE_LOWPASS_KEY);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut block = |s: &Session, pos: i64| {
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(s, pos, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(block(&s, 0) > 0.1, "the tone reaches the LFE");
+    // The low-pass goes off for the clip's last block, and comes back after the clip has ended.
+    assert!(block(&off, 512) > 0.1);
+    assert_eq!(block(&s, 1_024), 0.0, "no tail of the first block");
+    // Left on, the filter does ring past the clip's end: that tail is the filter's own.
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut block = |pos: i64| {
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(&s, pos, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    block(0);
+    block(512);
+    assert!(block(1_024) > 1e-4, "the running filter rings out");
+}
+
+/// Mute automation silences the filtered LFE feed with the rest of the track, to the sample,
+/// on the output and on a send.
+#[test]
+fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
+    let build = |send: bool, mute: bool| {
+        let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+        let pan = SurroundPan { lfe_db: 0.0, ..SurroundPan::default() };
+        if send {
+            let bus = s.add_bus("Sub", ChannelFormat::Surround51);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let mut slot = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            slot.level_db = 0.0;
+            slot.surround = Some(pan);
+            s.track_mut(t).unwrap().mixer.sends[0] = Some(slot);
+        } else {
+            s.track_mut(t).unwrap().mixer.surround = Some(pan);
+        }
+        s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+        if mute {
+            let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Mute);
+            for (at, value) in [(0, 0.0), (999, 0.0), (1_000, 1.0), (1_999, 1.0), (2_000, 0.0)] {
+                lane.set_point(at, value);
+            }
+        }
+        s
+    };
+    for send in [false, true] {
+        let open = render_range(&build(send, false), Range::new(0, 4_800), 512);
+        for block in [64, 512] {
+            let gated = render_range(&build(send, true), Range::new(0, 4_800), block);
+            assert_eq!(gated[3][..1_000], open[3][..1_000], "send {send}, block {block}: before the mute");
+            let peak = |x: &[f32]| x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(peak(&open[3][1_000..2_000]) > 0.1, "send {send}: unmuted, the LFE plays: {}", peak(&open[3][1_000..2_000]));
+            assert!(gated[3][1_000..2_000].iter().all(|x| *x == 0.0), "send {send}, block {block}: silent while muted");
+            assert!(peak(&gated[3][2_000..]) > 0.1, "send {send}, block {block}: back after the mute");
+        }
+    }
+}
+
 /// A 5.1 track's own LFE channel goes to the LFE one for one: it is not a panner send, so the
 /// low-pass leaves it alone.
 #[test]

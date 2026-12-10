@@ -63,11 +63,18 @@ pub(crate) struct LfeFeed {
     set: (f32, f32),
     /// One channel: the filtered send, for the frames last given to [`LfeFeed::filter`].
     pub(crate) buf: Vec<Vec<f32>>,
+    /// Whether [`LfeFeed::filter`] ran since the last [`LfeFeed::settle`].
+    ran: bool,
 }
 
 impl LfeFeed {
     pub(crate) fn new() -> Self {
-        LfeFeed { stages: [Biquad::design(FilterType::LowPass, 120.0, BUTTERWORTH_4[0], 0.0, 48_000.0); 2], set: (0.0, 0.0), buf: vec![Vec::new()] }
+        LfeFeed {
+            stages: [Biquad::design(FilterType::LowPass, 120.0, BUTTERWORTH_4[0], 0.0, 48_000.0); 2],
+            set: (0.0, 0.0),
+            buf: vec![Vec::new()],
+            ran: false,
+        }
     }
 
     /// Room for blocks of `max_block` frames. Allocates the first time.
@@ -84,6 +91,25 @@ impl LfeFeed {
         self.stages.iter_mut().for_each(Biquad::reset);
     }
 
+    /// End a block: a feed the block left out (the low-pass off, a send muted, no LFE send)
+    /// forgets the audio that went through, so none of it rings on when the feed comes back.
+    pub(crate) fn settle(&mut self) {
+        if !std::mem::take(&mut self.ran) {
+            self.reset();
+        }
+    }
+
+    /// Silence the frames of `span` that `muted` names. The stages keep what went through.
+    pub(crate) fn gate(&mut self, span: std::ops::Range<usize>, muted: impl Fn(usize) -> bool) {
+        let first = span.start;
+        let Some(out) = self.buf.first_mut().and_then(|b| b.get_mut(span)) else { return };
+        for (i, x) in out.iter_mut().enumerate() {
+            if muted(first + i) {
+                *x = 0.0;
+            }
+        }
+    }
+
     /// Mix `src` with `gains` and low-pass it at `hz` into [`LfeFeed::buf`], for the frames of
     /// `span`. Never allocates.
     pub(crate) fn filter(&mut self, hz: f32, sample_rate: f32, src: &[Vec<f32>], span: std::ops::Range<usize>, gains: &[f32; MAX_CHANNELS]) {
@@ -93,6 +119,7 @@ impl LfeFeed {
             }
             self.set = (hz, sample_rate);
         }
+        self.ran = true;
         let Some(out) = self.buf.first_mut().and_then(|b| b.get_mut(span.clone())) else { return };
         out.fill(0.0);
         for (ch, g) in src.iter().zip(gains).filter(|(_, g)| **g != 0.0) {
@@ -124,6 +151,12 @@ impl LfeFeeds {
         }
         self.out.prepare(max_block);
         self.sends.iter_mut().for_each(|f| f.prepare(max_block));
+    }
+
+    /// End a block: see [`LfeFeed::settle`].
+    pub(crate) fn settle(&mut self) {
+        self.out.settle();
+        self.sends.iter_mut().for_each(LfeFeed::settle);
     }
 
     pub(crate) fn reset(&mut self) {
