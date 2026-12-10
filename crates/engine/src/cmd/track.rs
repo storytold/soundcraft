@@ -1135,6 +1135,29 @@ mod tests {
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
     }
 
+    fn assert_default_track_duplicate_and_undo(e: &mut Engine, before: &Session, pad: &Track) {
+        let undo = e.undo_history().len();
+        let default = e.execute("track.duplicate", &json!({"track": pad.id})).unwrap();
+        let id = TrackId(default["tracks"][0].as_u64().unwrap());
+        let default = e.session().track(id).unwrap();
+        assert_ne!(pad.id, default.id);
+        assert_eq!(default.name, "Pad.dup");
+        assert_eq!(default.active_playlist, pad.active_playlist);
+        assert_eq!(default.automation, pad.automation);
+        assert_eq!(default.mixer, pad.mixer);
+        for (original, copied) in pad.playlists.iter().zip(&default.playlists) {
+            assert_eq!(copied.name, original.name);
+            assert_eq!(copied.clips.len(), original.clips.len());
+            for (clip, copy) in original.clips.iter().zip(&copied.clips) {
+                assert_ne!(clip.id, copy.id);
+                assert_eq!(clip.content, copy.content);
+            }
+        }
+        assert_eq!(e.session().groups, before.groups);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+    }
+
     #[test]
     fn track_duplicate_options_keep_group_membership_opt_in_and_undo_together() {
         let mut e = crate::demo::demo_engine();
@@ -1155,25 +1178,7 @@ mod tests {
         assert!(keys.instrument.is_some() && pad.mixer.vca.is_some());
         let undo = e.undo_history().len();
 
-        let default = e.execute("track.duplicate", &json!({"track": pad.id})).unwrap();
-        let id = TrackId(default["tracks"][0].as_u64().unwrap());
-        let default = e.session().track(id).unwrap();
-        assert_ne!(pad.id, default.id);
-        assert_eq!(default.name, "Pad.dup");
-        assert_eq!(default.active_playlist, pad.active_playlist);
-        assert_eq!(default.automation, pad.automation);
-        assert_eq!(default.mixer, pad.mixer);
-        for (original, copied) in pad.playlists.iter().zip(&default.playlists) {
-            assert_eq!(copied.name, original.name);
-            assert_eq!(copied.clips.len(), original.clips.len());
-            for (clip, copy) in original.clips.iter().zip(&copied.clips) {
-                assert_ne!(clip.id, copy.id);
-                assert_eq!(clip.content, copy.content);
-            }
-        }
-        assert_eq!(e.session().groups, before.groups);
-        assert_eq!(e.undo_history().len(), undo + 1);
-        assert!(e.undo());
+        assert_default_track_duplicate_and_undo(&mut e, &before, pad);
 
         let result = e
             .execute(
