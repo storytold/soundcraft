@@ -269,6 +269,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
         if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
             picked = Some(p);
         }
+        vst3_scan_failures(ui);
     });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
@@ -280,6 +281,27 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
         });
     }
     picked
+}
+
+/// The `.vst3` files the scan found but could not load, so a plugin missing from the menu can
+/// be told apart from one that failed to load (#1155). The reason shows on hover; at most a
+/// few are listed — the count is always exact.
+fn vst3_scan_failures(ui: &mut Ui) {
+    let failures = soundcraft_vst3_host::scan_failures();
+    if failures.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 4;
+    ui.separator();
+    ui.weak(if failures.len() == 1 {
+        crate::localized_format!("1 plugin file failed to load")
+    } else {
+        crate::localized_format!("{n} plugin files failed to load", n = failures.len())
+    });
+    for f in failures.iter().take(SHOWN) {
+        let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.path.display().to_string());
+        ui.weak(name).on_hover_text(format!("{}\n{}", f.path.display(), f.error));
+    }
 }
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
