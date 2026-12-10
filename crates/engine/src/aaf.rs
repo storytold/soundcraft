@@ -94,10 +94,12 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
         }
     }
     let mut total_samples = 0u64;
+    let mut audio_use = crate::io::DecodedAudioUse::from_session(destination);
     for src in &incoming.sources {
         if !Path::new(&src.path).is_absolute() {
             return Err(bad("source paths must be absolute"));
         }
+        let decoded_so_far = total_samples;
         total_samples = total_samples
             .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
             .filter(|n| *n <= 1 << 27)
@@ -110,7 +112,10 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
         {
             return Err(bad(format!("media changed since analysis: {}", src.path)));
         }
-        let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+        let aaf_remaining = (1u64 << 27).saturating_sub(decoded_so_far);
+        let remaining = aaf_remaining.min(audio_use.remaining(crate::io::MAX_SESSION_AUDIO_SAMPLES));
+        let (_, buffer) = crate::io::decode_bounded(&bytes, Some("wav"), remaining).map_err(|e| bad(e.to_string()))?;
+        audio_use.charge_buffer(&buffer);
         incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
     }
     let mut target = destination.clone();

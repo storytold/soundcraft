@@ -85,9 +85,11 @@ fn decode_group_audio(
     audio_entries: &BTreeMap<u64, String>,
     dir: &Path,
     rate: u32,
+    session: &soundcraft_model::Session,
     cmd_id: &str,
 ) -> Result<(Vec<(String, craft_audio::AudioBuffer)>, BTreeMap<u64, usize>)> {
     let (mut decoded, mut index, mut file_of) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
+    let mut audio_use = crate::io::DecodedAudioUse::from_session(session);
     // The folder as the file system knows it, so a link among the group's files can't lead out.
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     let root = crate::io::canonical_path(dir)?;
@@ -109,9 +111,11 @@ fn decode_group_audio(
             Some(n) => *n,
             None => {
                 let bytes = crate::io::read_file_inside(&full, &root)?;
-                let (_, buf) = craft_audio::decode(&bytes, Some("wav")).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
-                let buf = crate::io::at_rate(buf, rate, crate::io::MAX_IMPORT_SAMPLES)
+                let cap = (crate::io::MAX_IMPORT_SAMPLES as u64).min(audio_use.remaining(crate::io::MAX_SESSION_AUDIO_SAMPLES));
+                let (_, buf) = crate::io::decode_bounded(&bytes, Some("wav"), cap).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
+                let buf = crate::io::at_rate(buf, rate, crate::io::usize_samples(cap))
                     .map_err(|r| EngineError::Io(format!("{rel}: {}", r.message("too large to import"))))?;
+                audio_use.charge_buffer(&buf);
                 decoded.push((rel.clone(), buf));
                 index.insert(key, decoded.len() - 1);
                 decoded.len() - 1
@@ -137,7 +141,7 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
-    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
+    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, e.session(), id)?;
     let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
     let ratio = f64::from(s.sample_rate.hz()) / src_rate;
