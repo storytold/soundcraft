@@ -563,10 +563,30 @@ fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
+/// An instrument lane (`plugin:instrument:<id>`) needs an instrument on every track, and a
+/// parameter of that id when the instrument's plugin is known here. Otherwise the lane would be
+/// written and silently drive nothing (rule 15). A plugin that is not installed here can still be
+/// automated: its parameters cannot be checked.
+fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
+    let AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param: name } = param else {
+        return Ok(());
+    };
+    for t in tracks {
+        let ins = e.session().track(*t).and_then(|tr| tr.instrument.as_ref()).ok_or_else(|| bad(cmd, format!("track {} has no instrument", t.0)))?;
+        if let Some(info) = super::clap::plugin_info(&ins.plugin)
+            && info.param(name).is_none()
+        {
+            return Err(bad(cmd, format!("`{}` has no parameter `{name}`", info.id)));
+        }
+    }
+    Ok(())
+}
+
 /// With `from` (a write pass's previous point), the points between `from` and `at` are removed first.
 fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.set_point", p)?;
     let param = lane_param(p, "automation.set_point")?;
+    check_instrument_lane(e, "automation.set_point", &tracks, &param)?;
     let at = position_param(e, "automation.set_point", p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, "automation.set_point", p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.set_point", "`value` required"))? as f32;
@@ -586,6 +606,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.write_range", p)?;
     let param = lane_param(p, "automation.write_range")?;
+    check_instrument_lane(e, "automation.write_range", &tracks, &param)?;
     let r = range_param(e, "automation.write_range", p)?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("automation.write_range", "`value` required"))? as f32;
     let s = e.session_mut();

@@ -607,6 +607,24 @@ fn instrument_automation_lanes_take_the_stored_value() {
 }
 
 #[test]
+fn an_instrument_lane_without_an_instrument_or_parameter_is_refused() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    e.execute("track.new", &json!({})).unwrap();
+    let (synth, audio) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    for cmd in ["automation.set_point", "automation.write_range"] {
+        let p = |t: TrackId, param: &str| json!({"tracks": [t.0], "param": param, "at": 0, "start": 0, "end": 48_000, "value": 300});
+        let err = e.execute(cmd, &p(audio, "plugin:instrument:cutoff")).unwrap_err();
+        assert!(err.to_string().contains("no instrument"), "{cmd}: {err}");
+        let err = e.execute(cmd, &p(synth, "plugin:instrument:no_such_param")).unwrap_err();
+        assert!(err.to_string().contains("no parameter `no_such_param`"), "{cmd}: {err}");
+        e.execute(cmd, &p(synth, "plugin:instrument:cutoff")).unwrap();
+    }
+    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    assert!(e.session().track(audio).and_then(|tr| tr.lane(&param)).is_none(), "a refused lane is not written");
+}
+
+#[test]
 fn toggles_and_choices_are_rounded_like_instrument_param() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
