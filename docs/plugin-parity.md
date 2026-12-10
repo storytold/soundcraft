@@ -58,7 +58,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-10 | trivial | The desktop app no longer loads a temporary plugin to read parameter text; text for a plugin not yet running in its slot is refused with a reason (CLI and headless MCP still load one) |
+| 2026-12-10 | trivial | The desktop app no longer loads a temporary plugin to read parameter text; text for a plugin not yet running in its slot (as right after an insert) is refused with a reason, also over an MCP connection to the app; the CLI and MCP without the app still load one |
 | 2026-11-09 | trivial | Modulation: Frequency Shifter (`freq_shifter`); 28 processors + 3 instruments |
 | 2026-11-02 | minor | Offline renders give hosted plugins main-thread time between blocks: CLAP callbacks and restarts, VST3 latency read again; a latency found on the first block restarts the render (#1287) |
 | 2026-10-27 | minor | Editors: VST3 and embedded CLAP editors on Linux/X11, with the host run loop (VST3 `IRunLoop`, CLAP timer and fd support) (#527) |

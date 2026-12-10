@@ -323,7 +323,8 @@ impl Engine {
     }
 
     /// Whether commands may load a temporary plugin instance to read parameter text a live
-    /// instance cannot answer. On by default (CLI, headless MCP). The desktop app turns it off:
+    /// instance cannot answer. On by default (CLI, MCP without the app). The desktop app turns it
+    /// off, which also covers MCP connected to the app:
     /// loading a large hosted plugin there would stall the window, so text for a plugin that is
     /// not running in its slot yet is refused with an error that says so.
     pub fn set_temporary_plugins(&mut self, allowed: bool) {
