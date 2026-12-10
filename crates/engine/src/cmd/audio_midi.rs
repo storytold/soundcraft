@@ -40,14 +40,16 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     seq.sort();
     let count = seq.notes.len();
     let clip = Clip::midi(ClipId(0), "Audio as MIDI", 0, r.len(), seq);
-    e.clipboard = Clipboard { tracks: vec![vec![clip]], automation: vec![Vec::new()], ..Clipboard::of_range(e.session(), r) };
+    let mut clipboard = Clipboard { automation: vec![Vec::new()], ..Clipboard::of_range(s, r) };
+    clipboard.push_clips(s, r.start, vec![clip]);
+    e.clipboard = clipboard;
     Ok(json!({"notes": count, "length": r.len()}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundcraft_model::{ChannelFormat, TrackKind};
 
     #[test]
@@ -59,7 +61,7 @@ mod tests {
         a.extend(tone(330.0));
         let frames = a.len() as i64;
         let s = e.session_mut();
-        let src = crate::io::add_source(s, "mel", AudioBuffer { sample_rate: 48_000, channels: vec![a] }, None, soundcraft_audio_io::FileFormat::Wav);
+        let src = crate::io::add_source(s, "mel", AudioBuffer { sample_rate: 48_000, channels: vec![a] }, None, soundcraft_model::FileFormat::Wav);
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let cid = s.new_clip_id();
         crate::edit::place_clip(s, t, Clip::audio(cid, "mel", src, 0, 0, frames));

@@ -1,0 +1,316 @@
+#[cfg(any(windows, test))]
+use super::clap_plugin;
+use super::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering, PoisonError};
+
+// ---- editor resizes --------------------------------------------------------------------------
+
+/// Negotiates user resizes of an embedded editor's host window with the plugin (CLAP: when
+/// `can_resize`, the host asks `adjust_size`, sizes the window to the answer, then `set_size`).
+///
+/// Shared by the editor link and the host window's procedure. Everything runs on the main thread;
+/// the lock only guards against the instance clearing the plugin from another thread while a
+/// resize calls into it. Loops are cut by `applying`: while the host applies a size (a plugin's
+/// `request_resize`, or a user resize being constrained and handed to `set_size`), the window
+/// notifications that this causes are ignored rather than negotiated again.
+///
+/// User resizes come from the Windows host window only; elsewhere only the plugin's own
+/// `request_resize` goes through here.
+pub(crate) struct GuiSizer {
+    target: Mutex<Option<SizeTarget>>,
+    /// The thread inside a call into the plugin under `target`'s lock (see `with_target`).
+    holder: Mutex<Option<std::thread::ThreadId>>,
+    /// A target change requested re-entrantly by the holder thread, applied when its call returns.
+    pending: Mutex<Option<Option<SizeTarget>>>,
+    /// The plugin said `can_resize`: user resizes are negotiated (the window has a sizing border).
+    resizable: AtomicBool,
+    /// Nesting depth of resizes being applied by the host.
+    applying: AtomicU32,
+    /// The size last given to the plugin (`width << 32 | height`), to skip repeated `set_size`.
+    last: AtomicU64,
+}
+
+/// The plugin and the two `clap.gui` calls a user resize needs (only where user resizes are
+/// negotiated: see [`GuiSizer`]).
+#[derive(Clone, Copy)]
+pub(super) struct SizeTarget {
+    #[cfg(any(windows, test))]
+    pub(super) plugin: *const clap_plugin,
+    #[cfg(any(windows, test))]
+    pub(super) adjust_size: Option<unsafe extern "C" fn(*const clap_plugin, *mut u32, *mut u32) -> bool>,
+    #[cfg(any(windows, test))]
+    pub(super) set_size: Option<unsafe extern "C" fn(*const clap_plugin, u32, u32) -> bool>,
+}
+
+// SAFETY: the plugin pointer is only called through on the main thread (the window procedure),
+// under the sizer's lock, and the editor link clears it under that lock (or, re-entrantly, right
+// after the call holding it) before the GUI goes.
+unsafe impl Send for SizeTarget {}
+
+/// Ends an "applying" section of a [`GuiSizer`] when dropped.
+pub(crate) struct Applying<'a>(&'a AtomicU32);
+
+impl Drop for Applying<'_> {
+    fn drop(&mut self) {
+        // Paired with the increment in `GuiSizer::applying`: never below zero.
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A host-window size in whole pixels (non-finite or out-of-range sizes are clamped).
+#[cfg(any(windows, test))]
+fn px(v: f64) -> u32 {
+    if v.is_finite() { v.round().clamp(1.0, 16_384.0) as u32 } else { 1 }
+}
+
+impl GuiSizer {
+    pub fn new(w: u32, h: u32) -> GuiSizer {
+        let s = GuiSizer {
+            target: Mutex::new(None),
+            holder: Mutex::new(None),
+            pending: Mutex::new(None),
+            resizable: AtomicBool::new(false),
+            applying: AtomicU32::new(0),
+            last: AtomicU64::new(0),
+        };
+        s.set_last(w, h);
+        s
+    }
+
+    fn holder(&self) -> std::sync::MutexGuard<'_, Option<std::thread::ThreadId>> {
+        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<Option<SizeTarget>>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` on the plugin under the target lock (`None` without one). A target change
+    /// requested from inside `f` on this thread (a plugin pumping a nested event loop that closes
+    /// the editor) is deferred until `f` returns instead of deadlocking on the lock.
+    #[cfg(any(windows, test))]
+    fn with_target<R>(&self, f: impl FnOnce(&SizeTarget) -> R) -> Option<R> {
+        let mut g = self.target.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.holder() = Some(std::thread::current().id());
+        let out = g.as_ref().map(f);
+        *self.holder() = None;
+        if let Some(t) = self.pending().take() {
+            *g = t;
+        }
+        out
+    }
+
+    /// Hands the plugin over once its GUI is parented and shown (`can_resize` decides whether
+    /// user resizes are negotiated); `None` takes it away again (before the GUI is destroyed).
+    pub(super) fn set_target(&self, target: Option<SizeTarget>, resizable: bool) {
+        self.resizable.store(resizable && target.is_some(), Ordering::Relaxed);
+        if *self.holder() == Some(std::thread::current().id()) {
+            *self.pending() = Some(target);
+            return;
+        }
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn resizable(&self) -> bool {
+        self.resizable.load(Ordering::Relaxed)
+    }
+
+    /// Marks a host-applied resize; window notifications are ignored until the guard drops.
+    pub fn applying(&self) -> Applying<'_> {
+        self.applying.fetch_add(1, Ordering::Relaxed);
+        Applying(&self.applying)
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_applying(&self) -> bool {
+        self.applying.load(Ordering::Relaxed) > 0
+    }
+
+    pub(super) fn set_last(&self, w: u32, h: u32) {
+        self.last.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+    }
+
+    #[cfg(any(windows, test))]
+    fn last(&self) -> (u32, u32) {
+        let v = self.last.load(Ordering::Relaxed);
+        ((v >> 32) as u32, v as u32)
+    }
+
+    /// The size the plugin accepts instead of `w`×`h` (`adjust_size`), or `None` when no resize
+    /// should be negotiated (it can't resize, is gone, or a resize is being applied).
+    #[cfg(any(windows, test))]
+    pub fn constrain(&self, w: f64, h: f64) -> Option<(f64, f64)> {
+        if !self.resizable() || self.is_applying() {
+            return None;
+        }
+        let _guard = self.applying();
+        let (w, h) = self.with_target(|t| adjust(t, px(w), px(h)))?;
+        Some((f64::from(w), f64::from(h)))
+    }
+
+    /// The window's client area was resized to `w`×`h` by the user (or the window manager):
+    /// settles on the plugin's adjusted size, makes the window follow it through `set_window`
+    /// when it differs, and tells the plugin with `set_size`. Ignored while the host applies a
+    /// resize itself.
+    #[cfg(any(windows, test))]
+    pub fn user_resized(&self, w: f64, h: f64, set_window: impl FnOnce(f64, f64)) {
+        if !self.resizable() || self.is_applying() {
+            return;
+        }
+        let _guard = self.applying();
+        self.with_target(|t| {
+            let (w, h) = (px(w), px(h));
+            let (aw, ah) = adjust(t, w, h);
+            let last = self.last();
+            let accepted = last == (aw, ah)
+                || match t.set_size {
+                    // SAFETY: live plugin with a created, parented GUI (the editor link takes the
+                    // target away before destroying it, deferred to here when that happens inside
+                    // this call); main thread.
+                    Some(f) => unsafe { f(t.plugin, aw, ah) },
+                    None => false,
+                };
+            if accepted {
+                self.set_last(aw, ah);
+                if (aw, ah) != (w, h) {
+                    set_window(f64::from(aw), f64::from(ah));
+                }
+            } else {
+                // The plugin refused the size: the window goes back to the last one it took.
+                set_window(f64::from(last.0), f64::from(last.1));
+            }
+        });
+    }
+}
+
+/// `adjust_size` for a proposed `w`×`h`; the proposal stands when the plugin can't adjust it.
+#[cfg(any(windows, test))]
+fn adjust(t: &SizeTarget, w: u32, h: u32) -> (u32, u32) {
+    let Some(f) = t.adjust_size else { return (w, h) };
+    let (mut aw, mut ah) = (w, h);
+    // SAFETY: live plugin with a created GUI (see `user_resized`); both out-pointers are locals.
+    if unsafe { f(t.plugin, &mut aw, &mut ah) } && aw > 0 && ah > 0 { (aw.min(16_384), ah.min(16_384)) } else { (w, h) }
+}
+
+/// The window rect while the user drags `edge` (a Windows `WMSZ_*` value): moves only the dragged
+/// edges so the outer size becomes `w`×`h`. Pure, so it's testable on every platform.
+#[cfg(any(windows, test))]
+pub(super) fn sizing_rect(edge: usize, (left, top, right, bottom): (i32, i32, i32, i32), (w, h): (i32, i32)) -> (i32, i32, i32, i32) {
+    // WMSZ_LEFT = 1, WMSZ_TOP = 3, WMSZ_TOPLEFT = 4, WMSZ_TOPRIGHT = 5, WMSZ_BOTTOMLEFT = 7.
+    let (l, r) = if matches!(edge, 1 | 4 | 7) { (right.saturating_sub(w), right) } else { (left, left.saturating_add(w)) };
+    let (t, b) = if matches!(edge, 3..=5) { (bottom.saturating_sub(h), bottom) } else { (top, top.saturating_add(h)) };
+    (l, t, r, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `set_size` calls of the fake plugin below (one test uses it).
+    static SET_SIZES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    /// When set, the fake `set_size` calls back into the sizer, the way a plugin resizing its
+    /// parent from `set_size` makes the window notify the host again.
+    static NESTED: Mutex<Option<Arc<GuiSizer>>> = Mutex::new(None);
+    /// When set, the fake `set_size` closes the editor from inside the call (takes the target
+    /// away), the way a plugin pumping a nested event loop can.
+    static CLOSE_INSIDE: Mutex<Option<Arc<GuiSizer>>> = Mutex::new(None);
+    /// The fake `set_size` refuses every size.
+    static REFUSE: AtomicBool = AtomicBool::new(false);
+
+    /// Accepts 200..=800 × 100..=600.
+    unsafe extern "C" fn fake_adjust(_p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w = (*w).clamp(200, 800);
+            *h = (*h).clamp(100, 600);
+        }
+        true
+    }
+
+    unsafe extern "C" fn fake_set_size(_p: *const clap_plugin, w: u32, h: u32) -> bool {
+        SET_SIZES.lock().unwrap().push((w, h));
+        if let Some(s) = NESTED.lock().unwrap().clone() {
+            s.user_resized(999.0, 999.0, |_, _| panic!("a nested notification is not negotiated"));
+        }
+        if let Some(s) = CLOSE_INSIDE.lock().unwrap().take() {
+            s.set_target(None, false);
+        }
+        !REFUSE.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn user_resizes_are_negotiated_with_the_plugin_without_loops() {
+        let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(fake_set_size) };
+        let sizes = || SET_SIZES.lock().unwrap().clone();
+        let sizer = Arc::new(GuiSizer::new(320, 240));
+        // `can_resize` false: nothing is negotiated.
+        sizer.set_target(Some(target), false);
+        assert_eq!(sizer.constrain(500.0, 400.0), None);
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("not resizable"));
+        assert!(sizes().is_empty());
+
+        sizer.set_target(Some(target), true);
+        assert_eq!(sizer.constrain(50.0, 5000.0), Some((200.0, 600.0)), "adjust_size shapes the drag");
+        let mut set = None;
+        sizer.user_resized(1000.0, 50.0, |w, h| set = Some((w, h)));
+        assert_eq!(set, Some((800.0, 100.0)), "the window follows the adjusted size");
+        assert_eq!(sizes(), vec![(800, 100)]);
+        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
+        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizes(), vec![(800, 100), (640, 480)], "the same size is not repeated");
+
+        // A plugin `request_resize` being applied: its window notifications are ignored.
+        {
+            let _applying = sizer.applying();
+            assert_eq!(sizer.constrain(300.0, 300.0), None);
+            sizer.user_resized(300.0, 300.0, |_, _| panic!("ignored while applying"));
+            sizer.set_last(300, 300);
+        }
+        sizer.user_resized(300.0, 300.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizes().len(), 2);
+
+        // A plugin that resizes its parent from `set_size` doesn't start a loop (or deadlock).
+        *NESTED.lock().unwrap() = Some(sizer.clone());
+        sizer.user_resized(400.0, 400.0, |_, _| panic!("accepted as is"));
+        *NESTED.lock().unwrap() = None;
+        assert_eq!(sizes(), vec![(800, 100), (640, 480), (400, 400)]);
+
+        // A plugin that refuses the size: the window goes back to the last accepted one.
+        REFUSE.store(true, Ordering::Relaxed);
+        let mut set = None;
+        sizer.user_resized(500.0, 500.0, |w, h| set = Some((w, h)));
+        REFUSE.store(false, Ordering::Relaxed);
+        assert_eq!(set, Some((400.0, 400.0)));
+        assert_eq!(sizer.last(), (400, 400));
+        SET_SIZES.lock().unwrap().pop();
+
+        // Closing the editor from inside `set_size` neither deadlocks nor leaves the plugin
+        // reachable: the removal is applied when the call returns.
+        *CLOSE_INSIDE.lock().unwrap() = Some(sizer.clone());
+        sizer.user_resized(450.0, 450.0, |_, _| panic!("accepted as is"));
+        assert!(!sizer.resizable());
+        assert!(sizer.target.lock().unwrap().is_none());
+        sizer.set_target(Some(target), true);
+
+        // A plugin without `adjust_size` gets the user's size as is.
+        sizer.set_target(Some(SizeTarget { adjust_size: None, ..target }), true);
+        assert_eq!(sizer.constrain(5000.0, 10.0), Some((5000.0, 10.0)));
+
+        // Once the GUI goes, nothing reaches the plugin any more.
+        sizer.set_target(None, true);
+        assert!(!sizer.resizable());
+        sizer.user_resized(500.0, 500.0, |_, _| panic!("no plugin"));
+        assert_eq!(sizes().len(), 4);
+    }
+
+    #[test]
+    fn sizing_moves_only_the_dragged_edges() {
+        let r = (100, 100, 500, 400);
+        assert_eq!(sizing_rect(8, r, (300, 200)), (100, 100, 400, 300), "bottom-right");
+        assert_eq!(sizing_rect(4, r, (300, 200)), (200, 200, 500, 400), "top-left");
+        assert_eq!(sizing_rect(5, r, (300, 200)), (100, 200, 400, 400), "top-right");
+        assert_eq!(sizing_rect(7, r, (300, 200)), (200, 100, 500, 300), "bottom-left");
+        assert_eq!(sizing_rect(2, (i32::MAX - 1, 0, i32::MAX, 10), (100, 10)), (i32::MAX - 1, 0, i32::MAX, 10), "saturates");
+    }
+}
