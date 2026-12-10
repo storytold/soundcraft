@@ -968,7 +968,6 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
     pressed && !canceled
 }
 
-/// A name field that takes the focus with its text selected, so typing replaces the old name.
 /// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
 /// disabled while the name is empty or unchanged, since the engine would refuse either.
 fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
@@ -979,6 +978,7 @@ fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String
     buttons_enabled(ui, "OK", enter, ready).then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
 }
 
+/// A name field that takes the focus with its text selected, so typing replaces the old name.
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
