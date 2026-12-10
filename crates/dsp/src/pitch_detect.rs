@@ -16,8 +16,8 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
         return None;
     }
     let max_tau = ((sample_rate / min_hz.max(20.0)) as usize).min(frame.len() / 2);
-    let min_tau = ((sample_rate / max_hz.max(min_hz + 1.0)) as usize).max(2);
-    if max_tau <= min_tau.saturating_add(2) {
+    let min_tau = ((sample_rate / max_hz.max(20.0)) as usize).max(2);
+    if max_tau < min_tau {
         return None;
     }
     let w = frame.len() - max_tau;
@@ -42,20 +42,24 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
         }
     }
     let mut tau = min_tau;
-    while tau < max_tau {
+    while tau <= max_tau {
         let c = cmnd.get(tau).copied().unwrap_or(1.0);
         if c < threshold {
             // Walk to the local minimum.
-            while tau + 1 < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
+            while tau < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
                 tau += 1;
             }
-            // Parabolic interpolation.
-            let (a, b, c) =
-                (cmnd.get(tau - 1).copied().unwrap_or(1.0), cmnd.get(tau).copied().unwrap_or(1.0), cmnd.get(tau + 1).copied().unwrap_or(1.0));
-            let denom = a - 2.0 * b + c;
-            let shift = if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 };
-            let t = tau as f32 + shift.clamp(-1.0, 1.0);
-            return (t > 0.0).then_some(sample_rate / t);
+            // Parabolic interpolation needs a measured neighbor on each side.
+            let shift = if let Some([a, b, c]) = cmnd.get(tau - 1..=tau + 1) {
+                let denom = a - 2.0 * b + c;
+                if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 }
+            } else {
+                0.0
+            };
+            let t = (tau as f32 + shift.clamp(-1.0, 1.0)).clamp(min_tau as f32, max_tau as f32);
+            let frequency = sample_rate / t;
+            // Do not turn an out-of-range first minimum into the same period at a lower octave.
+            return if frequency >= min_hz && frequency <= max_hz { Some(frequency) } else { None };
         }
         tau += 1;
     }
@@ -121,6 +125,43 @@ mod tests {
         let t = tone(440.0, 0.1, 48_000.0);
         let f = yin(&t[..2048], 48_000.0, 50.0, 1600.0, 0.15).unwrap();
         assert!((f - 440.0).abs() < 2.0, "{f}");
+    }
+
+    #[test]
+    fn yin_recognizes_a_sine_at_the_last_lag() {
+        let frame = tone(1_000.0, 64.0 / 8_000.0, 8_000.0);
+        for max_hz in [1_010.0, 2_000.0] {
+            let pitch = yin(&frame, 8_000.0, 1_000.0, max_hz, 0.15);
+            assert!(pitch.is_some_and(|hz| (hz - 1_000.0).abs() < 1.0), "max_hz={max_hz}, pitch={pitch:?}");
+        }
+    }
+
+    fn impulse_train(period: usize) -> Vec<f32> {
+        let mut frame = vec![0.0; 64];
+        for sample in frame.iter_mut().step_by(period) {
+            *sample = 1.0;
+        }
+        frame
+    }
+
+    #[test]
+    fn yin_detects_impulse_train_in_wide_range() {
+        let frame = impulse_train(8);
+        let f = yin(&frame, 8_000.0, 1_000.0, 2_000.0, 0.15).unwrap();
+        assert!((f - 1_000.0).abs() < 3.0, "{f}");
+    }
+
+    #[test]
+    fn yin_detects_impulse_train_in_narrow_range() {
+        let frame = impulse_train(8);
+        let f = yin(&frame, 8_000.0, 880.0, 1_100.0, 0.15).unwrap();
+        assert!((f - 1_000.0).abs() < 3.0, "{f}");
+    }
+
+    #[test]
+    fn yin_impulse_train_respects_frequency_range() {
+        let frame = impulse_train(5);
+        assert_eq!(yin(&frame, 8_000.0, 800.0, 1_500.0, 0.15), None);
     }
 
     #[test]
