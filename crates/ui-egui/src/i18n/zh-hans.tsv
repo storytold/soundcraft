@@ -1183,7 +1183,7 @@ automation	trim	微调
 	A bounce is already running	已有导出任务正在进行
 	BED	声床
 	Bounce cancelled	导出已取消
-	Bounced {name} (peak {peak} dBFS, {lufs} LUFS)	已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）
+	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)

@@ -95,6 +95,8 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     finish_bounce(&mut h);
     assert!(h.state().bounce.is_none());
     assert!(h.state().ui.status.starts_with("Bounced Mix.wav (peak"), "{}", h.state().ui.status);
+    // The true peak too, which a 0 dBFS sample peak can hide.
+    assert!(h.state().ui.status.contains("dBTP"), "{}", h.state().ui.status);
     let (_, file) = craft_audio::decode(&std::fs::read(dir.join("Mix.wav")).unwrap(), None).unwrap();
     assert_eq!(file.frames() as i64, frames);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
