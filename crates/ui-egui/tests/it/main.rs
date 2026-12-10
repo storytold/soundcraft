@@ -3,6 +3,7 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+mod aaf_export_dialog;
 mod appearance;
 mod audio_device;
 mod auto_rename;
