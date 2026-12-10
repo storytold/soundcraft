@@ -189,6 +189,16 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         });
         for (id, letter, name, active, color) in groups {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click());
+            // An active group's row is highlighted the way a selected track's row is; a click
+            // (or Space or Enter on the focused row) suspends the group and clears it, and the
+            // next one turns it back on. The row's check box state says the same to screen readers.
+            if active {
+                ui.painter().rect_filled(r, 0.0, t.row_selected);
+            }
+            // The focus ring is drawn in the text colour: the accent is too close to the highlight.
+            if resp.has_focus() {
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+            }
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, active, &name));
             if active {
                 ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 2.0), vec2(14.0, 13.0)), 1.0, rgb(color));

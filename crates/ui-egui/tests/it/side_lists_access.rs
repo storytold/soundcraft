@@ -53,3 +53,21 @@ fn groups_list_rows_are_named_and_report_whether_the_group_is_active() {
     assert!(h.state().engine.session().groups.iter().all(|g| !g.active));
     assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Rhythm").accesskit_node().toggled(), Some(Toggled::False));
 }
+
+#[test]
+fn a_focused_group_row_suspends_and_resumes_its_group_from_the_keyboard() {
+    let mut h = harness();
+    let active = |h: &Harness<'static, SoundApp>| h.state().engine.session().groups.iter().any(|g| g.active);
+    assert!(active(&h));
+    for (key, want) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+        h.get_by_role_and_label(Role::CheckBox, "Rhythm").focus();
+        h.run_steps(2);
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(active(&h), want, "{key:?}");
+        let row = h.get_by_role_and_label(Role::CheckBox, "Rhythm");
+        assert_eq!(row.accesskit_node().toggled(), Some(if want { Toggled::True } else { Toggled::False }), "{key:?}");
+        assert!(row.accesskit_node().is_focused(), "{key:?}: focus stays on the row");
+        assert!(!h.state().engine.transport.playing, "{key:?} on the row is for the row, not the transport");
+    }
+}
