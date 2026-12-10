@@ -601,12 +601,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 Some(m) => {
                     let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                 }
-                None => app.dialogs.open_new_marker(
-                    &app.engine,
-                    MarkerKind::Marker,
-                    Some(sample_at(s, tl, p.x).max(0)),
-                    lane,
-                ),
+                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(sample_at(s, tl, p.x).max(0)), lane),
             }
         } else if resp.clicked()
             && let Some(m) = hit
