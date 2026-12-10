@@ -91,7 +91,6 @@ where
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            #[cfg(not(target_arch = "wasm32"))]
             {
                 let took = started.elapsed();
                 meter.record(&mut window, took.as_secs_f64(), (data.len() / frame) as f64 / rate);

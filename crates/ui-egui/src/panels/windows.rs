@@ -195,18 +195,15 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add(bar);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
             ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
-            if ui.small_button(crate::localization::text("Reset")).clicked()
-                && let Some(p) = &app.player
-            {
-                p.reset_audio_load();
+            if ui.small_button(crate::localization::text("Reset")).clicked() {
+                let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
         } else {
             let why = unmeasured_why(app.player.as_ref().map(|p| p.silent), cfg!(target_arch = "wasm32"));
             ui.label(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let session = app.engine.session();
-        let plugins: usize = session.tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count() + usize::from(t.instrument.is_some())).sum();
+        let plugins: usize = app.engine.session().tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count()).sum();
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
