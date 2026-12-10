@@ -927,8 +927,8 @@ fn holding_a_zoom_chord_keeps_zooming() {
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
 }
 
-/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once and a held
-/// `fixed` key (Enter) still adds one marker.
+/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
+/// `fixed` key (Enter) opens the new-marker dialog once without its repeats pressing OK.
 #[test]
 fn holding_cmd_z_or_enter_still_runs_once() {
     let (ctx, mut app) = app_for_keys();
@@ -940,7 +940,21 @@ fn holding_cmd_z_or_enter_still_runs_once() {
     assert_eq!(app.engine.undo_history().len(), depth - 1, "auto-repeats of Cmd+Z are ignored");
     let markers = app.engine.session().markers.len();
     hold_key(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(app.engine.session().markers.len(), markers + 1, "auto-repeats of Enter are ignored");
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
+    assert_eq!(app.engine.session().markers.len(), markers, "auto-repeats of Enter do not press its OK");
+    key_pass(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    key_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(app.engine.session().markers.len(), markers + 1, "a fresh Enter presses OK once");
 }
 
 /// A fresh physical Cmd+Z and an identical scripted Cmd+Z in one frame are distinct actions.
