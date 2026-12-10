@@ -643,7 +643,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Ok(json!({"language": app.ui.language.id()})));
             };
             let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en or pt-BR)")));
+                let known = crate::localization::Language::ALL.iter().map(|language| language.id()).collect::<Vec<_>>().join(", ");
+                return Some(Err(format!("unknown language `{tag}` (one of {known})")));
             };
             if app.ui.language != language {
                 // The font chain is ordered for the interface language (Japanese and Korean shapes
