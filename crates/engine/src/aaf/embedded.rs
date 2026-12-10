@@ -374,7 +374,7 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
         if let CItem::Clip(c) = item {
             let mut l = leaf(doc, c, sr)?;
             let src = &doc.sources[l.index];
-            let len = stop - start;
+            let mut len = stop - start;
             let this = match src.channels {
                 1 => ChannelFormat::Mono,
                 2 => ChannelFormat::Stereo,
@@ -383,7 +383,7 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
             if layout.replace(this).is_some_and(|old| old != this) {
                 return Err(bad("mixed channel layouts on track"));
             }
-            let frames = source_window(reader, sr, &mut l, len, c.len)?;
+            let frames = source_window(reader, sr, &mut l, &mut len, c.len)?;
             if !l.gain.is_finite() || l.gain < 0.0 {
                 return Err(bad("invalid clip gain"));
             }
@@ -395,7 +395,8 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
             };
             let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
             let fade_in = edge(pos.0.checked_add(transition(i.checked_sub(1).and_then(|n| t.items.get(n)))))? - start;
-            let fade_out = stop - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?;
+            // An edit shortened to its source's end can end before a fade-out of no length would start.
+            let fade_out = (start + len - edge(end.0.checked_sub(transition(t.items.get(i + 1))))?).max(0);
             if fade_in > len || fade_out > len {
                 return Err(bad("transition exceeds clip duration"));
             }
@@ -420,24 +421,28 @@ fn check_track<'a>(reader: &Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTr
 /// Checks an edit's source window from the source's PCM descriptor and returns the source's length
 /// in frames. `len` is the edit's length between its rounded timeline edges and `exact_len` its
 /// length before rounding. When the window goes past the source's end only because of that
-/// rounding, `leaf.first` is moved back so the window ends at the source's end.
-fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: i64, exact_len: Tick) -> Result<i64> {
+/// rounding, `leaf.first` is moved back so the window ends at the source's end. Where there is no
+/// audio before it to move back to, `len` is shortened instead.
+fn source_window(reader: &Preview, sr: u32, leaf: &mut Leaf, len: &mut i64, exact_len: Tick) -> Result<i64> {
     let s = &reader.document().sources[leaf.index];
     let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(format!("{} requires supported embedded PCM", s.name)))?;
     let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
     if s.sample_rate != sr {
         return Err(bad(format!("{} is {} Hz, not the composition's {sr} Hz", s.name, s.sample_rate)));
     }
-    let mut end = leaf.first.checked_add(len).ok_or_else(|| bad("edit length overflow"))?;
+    let mut end = leaf.first.checked_add(*len).ok_or_else(|| bad("edit length overflow"))?;
     // The offset and the two timeline edges are rounded to samples separately. At a frame rate
     // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
     // past a source that the edit's exact end, rounded once, still fits.
     let exact_end = leaf.start.0.checked_add(exact_len.0).ok_or_else(|| bad("edit length overflow"))?;
     if end > frames && samples(Tick(exact_end), sr) <= frames {
-        leaf.first -= end - frames;
+        let over = end - frames;
+        let back = over.min(leaf.first.max(0));
+        leaf.first -= back;
+        *len -= over - back;
         end = frames;
     }
-    if len <= 0 || leaf.first < 0 || end > frames {
+    if *len <= 0 || leaf.first < 0 || end > frames {
         return Err(bad(format!("{} has an edit outside its source's audio", s.name)));
     }
     Ok(frames)

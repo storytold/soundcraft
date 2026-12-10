@@ -697,20 +697,27 @@ fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
 
 /// At 29.97 fps a frame is not a whole number of 48 kHz samples, so an edit's rounded timeline edges
 /// can span one sample more than the edit lasts. A tail edit whose exact end, rounded once, is the
-/// source's end still imports, with its window inside the source; a source one sample shorter is a
-/// real overrun and is refused.
+/// source's end still imports, with its window inside the source: moved back by the sample, or, from
+/// the source's first sample, ending one early. A source one sample shorter is a real overrun and is
+/// refused.
 #[test]
 fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_does_not() {
-    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::model::{CItem, CTransition, Document};
     use craft_aaf::time::{FrameRate, Tick};
-    // Four frames of filler, then two frames from source sample 100: exactly 3203.2 samples, whose
-    // rounded timeline edges are 3204 samples apart.
-    let (offset, exact) = (100, 2.0 * 48000.0 * 1001.0 / 30000.0_f64);
-    let import = |frames: usize| {
+    // Four frames of filler, then two frames from source sample `offset`: exactly 3203.2 samples,
+    // whose rounded timeline edges are 3204 samples apart. With `fade`, the second of them fades out.
+    let exact = 2.0 * 48000.0 * 1001.0 / 30000.0_f64;
+    let import = |offset: i64, frames: usize, fade: bool| {
         let f = DocAaf::new();
         let CItem::Clip(mut tail) = cut(0, offset, 0) else { unreachable!() };
         tail.len = Tick::from_units(2, MARKER);
-        let mut c = sound_composition("NTSC", FrameRate::FPS_29_97, vec![CItem::Filler(Tick::from_units(4, MARKER)), CItem::Clip(tail)]);
+        let frame = Tick::from_units(1, MARKER);
+        let mut items = vec![CItem::Filler(Tick::from_units(4, MARKER)), CItem::Clip(tail)];
+        if fade {
+            items.push(CItem::Transition(CTransition { len: frame, cut: Tick::ZERO, effect: "constant_power".into() }));
+            items.push(CItem::Filler(frame));
+        }
+        let mut c = sound_composition("NTSC", FrameRate::FPS_29_97, items);
         c.sample_rate = MARKER as u32;
         f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", frames, true)], ..Default::default() });
         f.clock_sound_slots_at_29_97(48000);
@@ -719,16 +726,20 @@ fn a_frame_clocked_tail_edit_that_reaches_its_source_end_imports_and_an_overrun_
         let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
         (result.map_err(|e| e.to_string()), e.session().tracks.iter().flat_map(|t| t.clips().to_vec()).collect::<Vec<_>>())
     };
-    let source = offset as usize + exact.round() as usize;
-    let (fits, clips) = import(source);
-    fits.unwrap();
-    let [clip] = clips.as_slice() else { panic!("one clip: {clips:?}") };
-    assert!(clip.length as f64 > exact, "the rounded edges span more than the edit lasts: {}", clip.length);
-    assert!(clip.source_offset() >= 0 && clip.source_offset() + clip.length <= source as i64, "{} + {}", clip.source_offset(), clip.length);
-    let (overrun, clips) = import(source - 1);
-    let err = overrun.unwrap_err();
-    assert!(err.contains("outside its source's audio"), "{err}");
-    assert!(clips.is_empty(), "nothing is imported");
+    for (offset, want, fade) in [(100, (99, 3204), true), (100, (99, 3204), false), (0, (0, 3203), true), (0, (0, 3203), false)] {
+        let source = offset as usize + exact.round() as usize;
+        let (fits, clips) = import(offset, source, fade);
+        fits.unwrap();
+        let [clip] = clips.as_slice() else { panic!("one clip: {clips:?}") };
+        assert_eq!((clip.source_offset(), clip.length), want, "from {offset}");
+        assert_eq!(clip.source_offset() + clip.length, source as i64, "the clip ends at its source's end");
+        // the fade still starts at the fifth frame's rounded edge
+        assert_eq!(clip.fade_out.len, if fade { clip.end() - 8008 } else { 0 }, "from {offset}");
+        let (overrun, clips) = import(offset, source - 1, fade);
+        let err = overrun.unwrap_err();
+        assert!(err.contains("outside its source's audio"), "{err}");
+        assert!(clips.is_empty(), "nothing is imported");
+    }
 }
 
 /// Source offsets through nested compositions add up before they are rounded to samples, so a clip
