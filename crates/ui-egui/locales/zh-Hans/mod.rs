@@ -1081,6 +1081,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Stop (Space)" => "停止（空格）",
         "Stop recording before recovering other work." => "请先停止录音，再恢复其他工作。",
         "Stop recording first" => "请先停止录音",
+        "Stopped before the punch-in point: nothing was recorded" => "在穿插起点之前已停止：没有录到内容",
         "Store Plugin State" => "保存插件状态",
         "Strength %" => "强度 %",
         "Stretch..." => "拉伸...",
