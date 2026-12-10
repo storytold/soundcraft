@@ -2917,3 +2917,54 @@ fn a_clip_dragged_to_another_track_is_painted_on_that_track() {
         assert_eq!((t, c.start), want, "{clip:?} lands where it was drawn");
     }
 }
+
+#[test]
+fn a_clip_dragged_past_the_session_start_is_painted_where_the_drop_stops_it() {
+    let (mut h, a, b) = move_harness("slip");
+    h.state_mut().run("edit.select", json!({"clips": [a.0, b.0]})).unwrap();
+    h.step();
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    // Grabbed 40 px into A and taken to the left edge: the pointer asks for more than A's start.
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(timeline(&h).min.x + 1.0, from.y);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips { delta, .. }) = h.state().gesture.clone() else { panic!("not moving") };
+    assert!(delta < -old_a.start, "the drag goes past the session start");
+    let (_, start) = move_landing(&h, a);
+    assert_eq!(start, 0, "A stops at the session start");
+    assert!(!bodies_in_row(&h, 0, clip_x(&h, 0)).is_empty(), "A is painted from the session start");
+    let b_at = move_landing(&h, b).1;
+    assert_eq!(b_at - old_b.start, -old_a.start, "B moves as far as A");
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).unwrap().1.start, start, "A lands where it was drawn");
+    assert_eq!(s.find_clip(b).unwrap().1.start, b_at, "B lands where it was drawn");
+}
+
+#[test]
+fn a_shuffle_drag_is_painted_on_the_slot_the_drop_takes() {
+    // Along the track, and onto the empty track below.
+    let mut slots = Vec::new();
+    for (dx, down) in [(70.0, false), (-90.0, false), (-330.0, false), (35.0, true)] {
+        let (mut h, a, _) = move_harness("shuffle");
+        let old_b = {
+            let s = h.state().engine.session();
+            s.tracks[0].clips().iter().find(|c| c.id != a).unwrap().clone()
+        };
+        let from = pos2(clip_x(&h, old_b.start) + 20.0, row(&h, 0).center().y);
+        let to = pos2(from.x + dx, row(&h, usize::from(down)).center().y);
+        hold_drag(&mut h, from, to);
+        let (t, start) = move_landing(&h, old_b.id);
+        assert!(!bodies_in_row(&h, usize::from(down), clip_x(&h, start)).is_empty(), "{dx} {down}: B is painted on its slot");
+        slots.push((t, start));
+        h.drop_at(to);
+        h.step();
+        let s = h.state().engine.session();
+        let (t2, c) = s.find_clip(old_b.id).unwrap();
+        assert_eq!((t2, c.start), (t, start), "{dx} {down}: the drop lands where the preview was drawn");
+    }
+    slots.dedup();
+    assert!(slots.len() > 2, "the drags reach different slots: {slots:?}");
+}
