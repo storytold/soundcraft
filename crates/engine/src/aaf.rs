@@ -18,6 +18,12 @@ fn bad(message: impl Into<String>) -> EngineError {
 }
 
 pub fn preview(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+    // OMF is read only through the embedded reader, which the web build does not have: say so
+    // rather than let the external AAF reader fail on it.
+    #[cfg(target_arch = "wasm32")]
+    if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("omf")) {
+        return Err(bad("OMF import is not available in the web build; open the file in the desktop app"));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let chosen = match embedded::analyze(path, media_dir, composition)? {
         embedded::Analysis::Embedded(preview) => return Ok(preview),
