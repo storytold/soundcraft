@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::{OutputOpen, OutputOpener};
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -42,6 +43,8 @@ impl SoundApp {
             punch: None,
             input_error: None,
             record_loss: None,
+            output_open: None,
+            output_opener: OutputOpener::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -232,6 +235,7 @@ impl SoundApp {
                 self.engine.end_merge();
             }
         }
+        self.poll_output_open();
         self.watch_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
@@ -254,7 +258,8 @@ impl SoundApp {
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        // An output opening off the UI thread is taken on the first frame after it is there.
+        ctx.request_repaint_after_secs(if editors || self.output_opening() { 0.03 } else { 1.0 });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;

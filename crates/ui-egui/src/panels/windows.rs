@@ -832,8 +832,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// `wasapi_mode` on WASAPI, `open_error` when the chosen device refused to open, and
 /// `exclusive_pace` when an exclusive output runs at a larger buffer because it did not keep up,
 /// see `audio.health`), the open
-/// input (null until the first record or monitor) and a `buffer_note` when the device does not run
-/// at the chosen buffer size.
+/// input (null until the first record or monitor), a `buffer_note` when the device does not run
+/// at the chosen buffer size, and `opening`: true while a WASAPI Exclusive output opens on its
+/// own thread (`device` is null until it is there; ask again).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -871,7 +872,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "wasapi_mode": pl.wasapi_mode, "open_error": pl.open_error, "exclusive_pace": crate::control::pace_json(pl.exclusive_pace.as_ref())})
     });
     let input = app.recorder.as_ref().map(crate::control::input_json);
-    let mut out = json!({"config": app.ui.audio, "device": device, "input": input, "buffer_note": buffer_note(app).map(|n| n.english())});
+    let mut out = json!({"config": app.ui.audio, "device": device, "input": input, "buffer_note": buffer_note(app).map(|n| n.english()), "opening": app.output_opening()});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }

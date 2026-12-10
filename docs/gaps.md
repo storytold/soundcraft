@@ -77,7 +77,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   buffer it runs at is reported, and the input asks for the output's), as Pro Tools ties latency
   to H/W Buffer Size (p. 117, p. 784) (`soundcraft-wasapi-host`); an output whose driver signals
   only at its own larger buffer (it then does not play) is reopened at a period that covers it,
-  and the status says so (#1963); a refused open says why and never
+  and the status says so (#1963); Apply and Reconnect open an exclusive output on a thread of its
+  own, so the window keeps running while it opens (the status says so; Record waits for it, and
+  `ui.audio_device` returns `opening: true` until it is there); a refused open says why and never
   falls back to shared mode, and a chosen device that is missing is not replaced by the default
   (the status names it). A WASAPI pass that delivers no frames, or in Shared mode exact digital
   silence while the endpoint's device format and Windows' mix format differ, is reported as such

@@ -116,6 +116,11 @@ impl SoundApp {
             .into();
             return;
         }
+        if audio_tracks && self.output_opening() {
+            // The input opens with the output's rate and period, so it waits for the output.
+            self.ui.status = crate::localization::text("Cannot record: the audio device is still opening.").into();
+            return;
+        }
         if audio_tracks {
             self.ensure_input();
         }

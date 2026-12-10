@@ -2119,6 +2119,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "“{device}” plays only every {ms} ms in Exclusive mode, so {slow} samples could not keep up; it now runs at {running} samples. To use a smaller buffer, lower the interface's own buffer (its control panel)." => {
             "“{device}” só toca a cada {ms} ms no modo Exclusivo, então {slow} amostras não acompanharam; agora funciona com {running} amostras. Para usar um buffer menor, reduza o buffer da própria interface (no painel de controle dela)."
         }
+        "Opening the audio device in Exclusive mode…" => "Abrindo o dispositivo de áudio no modo Exclusivo…",
+        "Cannot record: the audio device is still opening." => "Não foi possível gravar: o dispositivo de áudio ainda está abrindo.",
         "Windows' shared format ({mix}) differs from the device format ({format}): shared mode may record only digital silence. Choose Exclusive mode." => {
             "O formato compartilhado do Windows ({mix}) difere do formato do dispositivo ({format}): o modo Compartilhado pode gravar apenas silêncio digital. Escolha o modo Exclusivo."
         }

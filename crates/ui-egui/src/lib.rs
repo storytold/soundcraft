@@ -70,6 +70,7 @@ mod state;
 #[cfg(test)]
 mod exit_hook_tests;
 
+use app::{OutputOpen, OutputOpener};
 #[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
@@ -322,6 +323,11 @@ pub struct SoundApp {
     /// When a device loss last stopped a recording (uptime), and what was lost: the other side of
     /// the same interface, lost a moment later, is named beside it ([`SoundApp::device_lost`]).
     record_loss: Option<(f64, String)>,
+    /// A WASAPI Exclusive output opening on a thread of its own after Apply or Reconnect (#1963):
+    /// the open can take seconds when the driver does not keep up, so it must not hold the UI.
+    output_open: Option<OutputOpen>,
+    /// How the output opens, and whether off the UI thread (tests swap in a fake device).
+    output_opener: OutputOpener,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

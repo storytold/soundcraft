@@ -72,6 +72,22 @@ pub fn exclusive_applies(mode: WasapiMode, host: &str) -> bool {
     mode == WasapiMode::Exclusive && host.eq_ignore_ascii_case("WASAPI")
 }
 
+/// Whether `cfg`'s devices open in WASAPI exclusive mode on this machine: its audio system (else
+/// the default one) is WASAPI and Exclusive mode is chosen. Always false off Windows.
+pub fn opens_exclusively(cfg: &AudioConfig) -> bool {
+    if cfg.wasapi_mode != WasapiMode::Exclusive {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        exclusive_applies(cfg.wasapi_mode, host(cfg).id().name())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// One device as the settings window lists it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DeviceInfo {

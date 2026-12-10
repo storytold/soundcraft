@@ -17,7 +17,6 @@ impl SoundApp {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
         self.ui.audio = cfg;
-        let at = self.position();
         if let Some(p) = &self.player {
             p.stop();
             // The old player's plugin instances go away with it; their editor windows must be
@@ -32,12 +31,102 @@ impl SoundApp {
         if self.player.as_ref().is_some_and(|p| p.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)) {
             self.player = None;
         }
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        self.open_output(true);
+        Ok(())
+    }
+
+    /// Open the output `ui.audio` chooses in place of the open one (located to the transport
+    /// position when `locate`). A
+    /// WASAPI Exclusive output opens on a thread of its own: it plays silence until its pace
+    /// check says it keeps up and may reopen at a larger period, which takes from 0.5 s to
+    /// several seconds with a driver that does not keep up (#1963). The UI keeps running
+    /// meanwhile, the status says the device is opening, and [`SoundApp::poll_output_open`] takes
+    /// the player once it is there. Every other output opens here, as before (after an exclusive
+    /// one still opening, on the open thread too).
+    fn open_output(&mut self, locate: bool) {
+        let cfg = self.ui.audio.clone();
+        let exclusive = (self.output_opener.off_thread)(&cfg);
+        // While an exclusive output is still opening, any other open waits for it too: it holds
+        // the device, and it must not arrive after (and replace) the newer output.
+        if !exclusive && self.output_open.is_none() {
+            let open = std::sync::Arc::clone(&self.output_opener.open);
+            let player = reopen(&mut self.player, &cfg, || open(self.engine.session_arc(), &cfg));
+            self.output_opened(player, locate);
+            return;
+        }
+        // The exclusive device must be closed before it opens again: the open one now, and one
+        // still opening (an Apply or Reconnect before it was done) on the new open's thread,
+        // which waits for it and drops it before opening.
+        drop(self.player.take());
+        let earlier = self.output_open.take().map(|o| o.rx);
+        let (open, session) = (std::sync::Arc::clone(&self.output_opener.open), self.engine.session_arc());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work = move || {
+            if let Some(earlier) = earlier {
+                drop(earlier.recv());
+            }
+            // The app may be gone (or have asked for another open) by then: the player closes.
+            let _ = tx.send(open(session, &cfg));
+        };
+        match std::thread::Builder::new().name("audio-output-open".into()).spawn(work) {
+            Ok(_) => {
+                self.output_open = Some(OutputOpen { rx, locate });
+                if exclusive {
+                    self.ui.status = crate::localization::text("Opening the audio device in Exclusive mode…").into();
+                }
+            }
+            Err(e) => {
+                // No thread to open it on: open it here, as before.
+                log::warn!("cannot start the audio output open thread: {e}; opening on the UI thread");
+                let player = (self.output_opener.open)(self.engine.session_arc(), &self.ui.audio);
+                self.output_opened(player, locate);
+            }
+        }
+    }
+
+    /// Take the output opened off the UI thread once it is there (called every frame). It gets
+    /// the session as it is now, the transport position when Apply opened it, the MIDI inputs,
+    /// and says why it did not open or that it runs at a larger buffer.
+    pub(crate) fn poll_output_open(&mut self) {
+        let Some(o) = &self.output_open else { return };
+        match o.rx.try_recv() {
+            Ok(player) => {
+                let locate = o.locate;
+                self.output_open = None;
+                // Playback started meanwhile ran on the silent clock: stop it rather than have
+                // the transport say it plays while the new output does not.
+                if self.is_playing() {
+                    self.stop_play();
+                }
+                player.update_session(self.engine.session_arc());
+                // The status that said it was opening is done with; another message stays.
+                if self.ui.status == crate::localization::text("Opening the audio device in Exclusive mode…") {
+                    self.ui.status.clear();
+                }
+                self.output_opened(player, locate);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.output_open = None;
+                log::warn!("audio output: the open thread ended without a player");
+                self.ui.status = crate::localized_format!("No audio output: {e}", e = "the device did not open (see the log)");
+            }
+        }
+    }
+
+    /// Whether an output is opening off the UI thread.
+    pub(crate) fn output_opening(&self) -> bool {
+        self.output_open.is_some()
+    }
+
+    /// Keep `player` as the output: MIDI inputs, the transport position (`locate`) and its status.
+    fn output_opened(&mut self, player: Player, locate: bool) {
         self.attach_midi(&player);
-        player.locate(at);
+        if locate {
+            player.locate(self.position());
+        }
         self.note_open_error(&player);
         self.player = Some(player);
-        Ok(())
     }
 
     /// Say why the chosen output did not open (an exclusive open the device refused), or that it
@@ -185,11 +274,36 @@ impl SoundApp {
         self.recorder = None;
         self.input_error = None;
         self.record_loss = None;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
-        self.attach_midi(&player);
-        self.note_open_error(&player);
-        self.player = Some(player);
+        self.open_output(false);
     }
+}
+
+/// Opens the output for a configuration: the real device, or a fake in tests.
+pub(crate) type OpenFn = dyn Fn(std::sync::Arc<soundcraft_model::Session>, &soundcraft_playback::AudioConfig) -> Player + Send + Sync;
+
+/// How Apply and Reconnect open the output, and which configurations open off the UI thread.
+#[derive(Clone)]
+pub(crate) struct OutputOpener {
+    pub(crate) open: std::sync::Arc<OpenFn>,
+    /// Whether the open can take seconds and runs on a thread of its own: a WASAPI Exclusive
+    /// output, which checks its pace before it plays (#1963).
+    pub(crate) off_thread: std::sync::Arc<dyn Fn(&soundcraft_playback::AudioConfig) -> bool + Send + Sync>,
+}
+
+impl Default for OutputOpener {
+    fn default() -> Self {
+        OutputOpener {
+            open: std::sync::Arc::new(Player::with_config),
+            off_thread: std::sync::Arc::new(soundcraft_playback::devices::opens_exclusively),
+        }
+    }
+}
+
+/// An output opening on its own thread: the player arrives on `rx`; `locate` says whether it
+/// takes the transport position (Apply does, Reconnect does not).
+pub(crate) struct OutputOpen {
+    rx: std::sync::mpsc::Receiver<Player>,
+    locate: bool,
 }
 
 /// The status for a WASAPI Exclusive output that did not keep up at the buffer it first opened
@@ -662,5 +776,146 @@ mod pace_tests {
         let s = pace_status("UFX", &n);
         assert!(s.contains("does not keep up even at 480 samples: the output may not play"), "{s}");
         assert!(pace_status("UFX", &PaceNote { event_interval_hns: 0, ..n }).contains("does not play in Exclusive mode, even at 480 samples"));
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::OutputOpener;
+    use crate::{Services, SoundApp};
+    use soundcraft_playback::{AudioConfig, Player, devices::WasapiMode};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// An app whose output opens as a fake slow device: each open waits for a `()` on the
+    /// returned sender (at most 3 s), as a WASAPI Exclusive output that does not keep up holds
+    /// its open for seconds (#1963), then gives a player and reports the open on the receiver.
+    fn app_with_slow_device() -> (SoundApp, Sender<()>, Receiver<(Instant, WasapiMode)>) {
+        let engine = soundcraft_engine::Engine::default();
+        let mut app = SoundApp::new(engine, None, Services::default());
+        let (gate_tx, gate_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel::<(Instant, WasapiMode)>();
+        let gate = Mutex::new(gate_rx);
+        let done = Mutex::new(done_tx);
+        app.output_opener = OutputOpener {
+            open: Arc::new(move |session, cfg| {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                let _ = done.lock().unwrap().send((Instant::now(), cfg.wasapi_mode));
+                Player::new(session)
+            }),
+            off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
+        };
+        (app, gate_tx, done_rx)
+    }
+
+    fn exclusive() -> AudioConfig {
+        AudioConfig { wasapi_mode: WasapiMode::Exclusive, ..AudioConfig::default() }
+    }
+
+    /// Call `poll` until the player is there (at most 5 s).
+    fn wait_for_player(app: &mut SoundApp) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.player.is_none() && Instant::now() < until {
+            app.poll_output_open();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// s0lidr0ck on #1963: Apply in Exclusive mode must not hold the UI thread while the output
+    /// opens (up to seconds, when it does not keep up). It returns at once, says the device is
+    /// opening, and the player arrives on a later frame.
+    #[test]
+    fn apply_in_exclusive_mode_returns_before_the_output_has_opened() {
+        let (mut app, gate, done) = app_with_slow_device();
+        let t0 = Instant::now();
+        app.apply_audio_config(exclusive()).unwrap();
+        let returned = Instant::now();
+        let _ = gate.send(());
+        assert!(returned - t0 < Duration::from_secs(1), "Apply held the UI thread for {:?}", returned - t0);
+        assert!(app.player.is_none(), "no player until the open is done");
+        assert_eq!(app.ui.status, "Opening the audio device in Exclusive mode…");
+        let reply = crate::windows::audio_device_command(&mut app, &serde_json::json!({})).unwrap();
+        assert_eq!((reply["opening"].as_bool(), reply["device"].is_null()), (Some(true), true), "{reply}");
+        wait_for_player(&mut app);
+        assert!(app.player.is_some(), "the player arrives once the open is done");
+        assert_eq!(app.ui.status, "", "the opening status goes once it is open");
+        let reply = crate::windows::audio_device_command(&mut app, &serde_json::json!({})).unwrap();
+        assert_eq!((reply["opening"].as_bool(), reply["device"].is_null()), (Some(false), false), "{reply}");
+        assert!(done.try_recv().is_ok_and(|(opened, _)| opened >= returned));
+        assert!(app.output_open.is_none());
+    }
+
+    /// Reconnect too.
+    #[test]
+    fn reconnect_in_exclusive_mode_returns_before_the_output_has_opened() {
+        let (mut app, gate, _done) = app_with_slow_device();
+        app.ui.audio = exclusive();
+        let t0 = Instant::now();
+        app.reconnect_audio();
+        let took = t0.elapsed();
+        let _ = gate.send(());
+        assert!(took < Duration::from_secs(1), "Reconnect held the UI thread for {took:?}");
+        wait_for_player(&mut app);
+        assert!(app.player.is_some());
+    }
+
+    /// An exclusive device must close before it opens again: a second Apply while the first open
+    /// is still running waits for it (on the open thread) and the newest open is the one kept.
+    #[test]
+    fn a_second_apply_while_opening_keeps_only_the_newest_output() {
+        let (mut app, gate, done) = app_with_slow_device();
+        app.apply_audio_config(exclusive()).unwrap();
+        app.apply_audio_config(AudioConfig { buffer_size: Some(256), ..exclusive() }).unwrap();
+        let _ = gate.send(());
+        let _ = gate.send(());
+        wait_for_player(&mut app);
+        // Both opens ran, one after the other; only the second player is kept.
+        let (first, _) = done.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (second, _) = done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(second >= first);
+        assert!(app.player.is_some() && app.output_open.is_none());
+    }
+
+    /// Shared mode chosen while an exclusive output is still opening: the shared open waits for
+    /// it (the exclusive stream holds the device) and is the output kept; the exclusive one never
+    /// arrives after it.
+    #[test]
+    fn shared_mode_chosen_while_exclusive_opens_waits_for_it_and_is_kept() {
+        let (mut app, gate, done) = app_with_slow_device();
+        app.apply_audio_config(exclusive()).unwrap();
+        let t0 = Instant::now();
+        app.apply_audio_config(AudioConfig::default()).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "the second Apply held the UI thread");
+        let _ = gate.send(());
+        let _ = gate.send(());
+        wait_for_player(&mut app);
+        let order: Vec<WasapiMode> = (0..2).map(|_| done.recv_timeout(Duration::from_secs(5)).unwrap().1).collect();
+        assert_eq!(order, [WasapiMode::Exclusive, WasapiMode::Shared]);
+        assert!(app.player.is_some() && app.output_open.is_none());
+        assert_ne!(app.ui.status, "Opening the audio device in Exclusive mode…");
+    }
+
+    /// Shared mode (and every other audio system) still opens on the spot, as before.
+    #[test]
+    fn shared_mode_opens_on_the_spot() {
+        let (mut app, gate, _done) = app_with_slow_device();
+        let _ = gate.send(());
+        app.apply_audio_config(AudioConfig::default()).unwrap();
+        assert!(app.player.is_some() && app.output_open.is_none());
+    }
+
+    /// Record waits for an output still opening, with the reason.
+    #[test]
+    fn record_is_refused_while_the_output_opens() {
+        let (mut app, gate, _done) = app_with_slow_device();
+        app.run("track.new", serde_json::json!({"count": 1, "format": "mono"})).unwrap();
+        app.run("mix.record_arm", serde_json::json!({})).unwrap();
+        app.apply_audio_config(exclusive()).unwrap();
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.25);
+        let _ = gate.send(());
+        assert_eq!(app.ui.status, "Cannot record: the audio device is still opening.");
+        assert!(!app.engine.transport.recording);
     }
 }
