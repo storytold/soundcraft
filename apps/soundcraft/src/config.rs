@@ -5,62 +5,27 @@ use std::path::{Path, PathBuf};
 
 use soundcraft_ui_egui::docking;
 
-/// Portable mode (#268): this file beside the executable keeps settings, autosaves, presets and
-/// logs in [`PORTABLE_DATA_DIR`] next to it instead of the user profile.
-const PORTABLE_MARKER: &str = "portable.txt";
-const PORTABLE_DATA_DIR: &str = "SoundCraftData";
+pub(crate) use soundcraft_automation::profile::PORTABLE_MARKER;
+use soundcraft_automation::profile::Platform;
 
-#[derive(Clone, Copy)]
-enum Platform {
-    Mac,
-    Windows,
-    Other,
-}
-
-/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`).
-/// A nonempty `$SOUNDCRAFT_CONFIG_DIR` overrides the platform default and is the complete
-/// directory; no application-name suffix is appended. An explicitly empty value means no settings
-/// folder instead of a fallback to a personal profile (the documented exception to RFC-0012 rule
-/// 1.7). Otherwise `portable.txt` beside the executable selects `<exe dir>/SoundCraftData`, when
-/// that folder can be written (a read-only medium falls back to the platform default).
+/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`):
+/// a validated Nightly profile, otherwise the Stable folder `soundcraft-cli mcp` also finds
+/// (`soundcraft_automation::profile::config_dir_with`: `$SOUNDCRAFT_CONFIG_DIR`, `portable.txt`
+/// beside the executable, the platform default).
 pub fn resolve_config_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let platform = if cfg!(target_os = "macos") {
-        Platform::Mac
-    } else if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Other
-    };
     let exe = std::env::current_exe().ok();
-    config_dir_with(platform, get, exe.as_deref().and_then(Path::parent))
+    // The one place a validated Nightly profile replaces every data root: ui.json, Autosave/,
+    // Presets/ and logs/ all hang off this folder, before any of them is first used.
+    config_dir_with(Platform::current(), get, exe.as_deref().and_then(Path::parent), crate::launch_profile::current().root())
 }
 
-fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = env(crate::env::CONFIG_DIR) {
-        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>, nightly: Option<&Path>) -> Option<PathBuf> {
+    // The compiled Nightly flavor always selects an isolated profile (`launch_profile::prepare`),
+    // so this is the complete settings folder and never falls back to Stable data.
+    if let Some(root) = nightly {
+        return Some(root.to_path_buf());
     }
-    if let Some(exe_dir) = exe_dir.filter(|d| d.join(PORTABLE_MARKER).is_file()) {
-        let data = exe_dir.join(PORTABLE_DATA_DIR);
-        match writable(&data) {
-            Ok(()) => return Some(data),
-            Err(e) => log::warn!("portable mode: {} can't be written ({e}); using the user profile instead", data.display()),
-        }
-    }
-    match platform {
-        Platform::Mac => env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft")),
-        Platform::Windows => env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft")),
-        Platform::Other => {
-            env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
-        }
-    }
-}
-
-/// Create `dir` if needed and prove a file can be written in it.
-fn writable(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".write-test-{}", std::process::id()));
-    std::fs::write(&probe, b"")?;
-    std::fs::remove_file(probe)
+    soundcraft_automation::profile::config_dir_with(platform, env, exe_dir)
 }
 
 /// Read bounded settings, recovering unreadable docking metadata independently of other settings.
@@ -156,10 +121,16 @@ mod config_tests {
         app.ui = load_ui(&path).unwrap().unwrap();
         assert_eq!(app.ui.theme, soundcraft_ui_egui::theme::ThemeMode::Light);
         assert_eq!(serde_json::to_value(&app.ui.docking).unwrap(), edit);
-        assert_eq!(app.ui.mix_docking.layout.floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect, [140.0, 150.0, 280.0, 420.0]);
+        assert_eq!(
+            app.ui.mix_docking.layout().floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect,
+            egui::Rect::from_min_size(egui::pos2(140.0, 150.0), egui::vec2(280.0, 420.0))
+        );
         app.ui.window = MainWindow::Edit;
         app.run("ui.dock", serde_json::json!({"operation":"open","panel":"tracks"})).unwrap();
-        assert_eq!(app.ui.docking.layout.floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect, [80.0, 90.0, 260.0, 400.0]);
+        assert_eq!(
+            app.ui.docking.layout().floating.iter().find(|g| g.contains(&Panel::Tracks)).unwrap().rect,
+            egui::Rect::from_min_size(egui::pos2(80.0, 90.0), egui::vec2(260.0, 400.0))
+        );
         let mut invalid_mix = app.ui.clone();
         invalid_mix.mix_docking = soundcraft_ui_egui::docking::edit_default();
         let invalid_bytes = serde_json::to_vec(&invalid_mix).unwrap();
@@ -251,7 +222,7 @@ mod config_tests {
     }
 
     fn resolve(platform: Platform, vars: &[(&str, &str)]) -> Option<PathBuf> {
-        config_dir_with(platform, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), None)
+        config_dir_with(platform, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), None, None)
     }
 
     #[test]
@@ -263,6 +234,7 @@ mod config_tests {
                     assert_eq!(name, "SOUNDCRAFT_CONFIG_DIR");
                     Some(OsString::from("isolated/settings"))
                 },
+                None,
                 None,
             );
             assert_eq!(actual, Some(PathBuf::from("isolated/settings")));
@@ -279,6 +251,7 @@ mod config_tests {
                         assert_eq!(name, "SOUNDCRAFT_CONFIG_DIR");
                         Some(OsString::new())
                     },
+                    None,
                     None
                 ),
                 None
@@ -318,7 +291,33 @@ mod config_tests {
     }
 
     fn resolve_with_exe(vars: &[(&str, &str)], exe: &Path) -> Option<PathBuf> {
-        config_dir_with(Platform::Windows, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), Some(exe))
+        config_dir_with(Platform::Windows, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), Some(exe), None)
+    }
+
+    #[test]
+    fn a_validated_nightly_profile_replaces_every_settings_root() {
+        let nightly = PathBuf::from("/launcher/profiles/soundcraft");
+        let vars = [("SOUNDCRAFT_CONFIG_DIR", "/custom"), ("HOME", "/user"), ("APPDATA", "/roaming"), ("XDG_CONFIG_HOME", "/xdg")];
+        for platform in [Platform::Mac, Platform::Windows, Platform::Other] {
+            let dir = config_dir_with(
+                platform,
+                |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))),
+                None,
+                Some(&nightly),
+            );
+            assert_eq!(dir, Some(nightly.clone()), "the profile wins over the variable and the platform default");
+        }
+        // Even an empty override variable cannot take the Nightly settings folder away.
+        let dir = config_dir_with(Platform::Other, |_| Some(OsString::new()), None, Some(&nightly));
+        assert_eq!(dir, Some(nightly.clone()));
+    }
+
+    #[test]
+    fn the_stable_channel_keeps_its_own_resolution() {
+        let vars = [("XDG_CONFIG_HOME", "/xdg")];
+        let dir =
+            config_dir_with(Platform::Other, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), None, None);
+        assert_eq!(dir, Some(PathBuf::from("/xdg/soundcraft")));
     }
 
     #[cfg(unix)]
@@ -326,6 +325,6 @@ mod config_tests {
     fn config_override_preserves_non_unicode_paths() {
         use std::os::unix::ffi::OsStringExt as _;
         let value = OsString::from_vec(b"isolated/\xff".to_vec());
-        assert_eq!(config_dir_with(Platform::Mac, |_| Some(value.clone()), None), Some(PathBuf::from(value)));
+        assert_eq!(config_dir_with(Platform::Mac, |_| Some(value.clone()), None, None), Some(PathBuf::from(value)));
     }
 }

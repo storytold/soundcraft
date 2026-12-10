@@ -8,19 +8,20 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
-use soundcraft_playback::MeterSnapshot;
+use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod output;
 mod plugin_menu;
 mod routing;
 mod sends;
 mod slots;
 
+pub(crate) use output::{output_window, toggle_output_window};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
-use sends::{Readout, editable_readout, parse_db, parse_pan};
+pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{send_slot, send_window};
 pub(crate) use slots::{insert_slot, instrument_slot};
 
@@ -36,7 +37,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// be seen at once, e.g. one per monitor. Closing that window brings Mix back into the main one.
 /// Backends without multiple windows show it as a floating egui window instead.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
-    let title = format!("{}  —  Mix", app.engine.session().name);
+    let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
@@ -56,21 +57,70 @@ pub fn separate_closed(app: &mut SoundApp) {
     app.ui.window = crate::MainWindow::Mix;
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, scroll one requested strip into view and open
-/// New Tracks when the space past the last strip is double-clicked.
+/// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
+/// less video tracks, which have no mixer.
+pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
+    t.kind != TrackKind::Video && s.track_shown(t)
+}
+
+/// The height of one row of folder bands over the strips.
+const BAND_H: f32 = 18.0;
+/// The least height of a strip's body, folder bands aside, before its controls are measured.
+const MIN_STRIP_H: f32 = 560.0;
+/// The most band rows drawn: folders nested deeper still close and open from the Edit window.
+const MAX_BAND_ROWS: usize = 8;
+
+/// The folders whose bands run over a strip, outermost first: the folders the track sits in, then the track itself
+/// when it is a folder, so a folder's band starts on its own strip.
+fn band_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
+    let mut chain = Vec::new();
+    let mut current = s.track(id).and_then(|t| t.folder);
+    // The cap guards against a cyclic folder chain in a hostile session file, as `track_shown` does.
+    for _ in 0..64 {
+        let Some(folder) = current.and_then(|f| s.track(f)) else { break };
+        chain.push(folder.id);
+        current = folder.folder;
+    }
+    chain.reverse();
+    if s.track(id).is_some_and(Track::is_folder) {
+        chain.push(id);
+    }
+    chain
+}
+
+/// Draw the horizontal Mix window strips for visible non-video tracks, with folder bands over them, scroll one
+/// requested strip into view and open New Tracks when the space past the last strip is double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
-    let ids: Vec<TrackId> = app.engine.session().tracks.iter().filter(|x| !x.hidden && x.kind != TrackKind::Video).map(|x| x.id).collect();
-    // Per-channel peaks for multichannel meters, from the snapshot `logic` takes from the player
-    // (taking them here too would split each period's peaks between two readers).
-    let snap = (app.player.is_some() && app.meters_live()).then(|| app.meter_snapshot.clone());
-    // Taken for this frame only: a strip that isn't drawn (hidden track) must not scroll the Mix
-    // whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
+    let s = app.engine.session();
+    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
+    let bands: Vec<Vec<TrackId>> = ids.iter().map(|id| band_folders(s, *id)).collect();
+    let rows = bands.iter().map(Vec::len).max().unwrap_or(0).min(MAX_BAND_ROWS);
+    // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
+    // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
-    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+    // Strips fill the window's height, but never less than their controls need: folder bands make them
+    // taller, so a window too short for them scrolls down to the bottom row rather than cutting it off.
+    // How tall a strip's body must be depends on the sections the Mix shows, so it is measured as the strips
+    // are drawn and used from the next frame on.
+    let body_id = ui.scope_id().with("mix_strip_body");
+    let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
+    let tall = ui.available_height() < body + rows as f32 * BAND_H;
+    egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
+        let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            for id in ids {
-                strip(app, ui, id, snap.as_ref(), scroll_to == Some(id));
+            let drawn: Vec<(Rect, f32)> =
+                ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
+            let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
+            let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
+            if (needed - body).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
+                ui.ctx().request_repaint();
+            }
+            for level in 0..rows {
+                for run in band_runs(&ids, &bands, &columns, level) {
+                    folder_band(app, ui, &run, level);
+                }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
@@ -78,6 +128,106 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// One folder's band at one row: from the first strip it covers to the last.
+struct BandRun {
+    folder: TrackId,
+    first: Rect,
+    last: Rect,
+    /// The first strip the band covers: tells apart two bands of one folder at one level, when a track outside the
+    /// folder sits between its members.
+    first_id: TrackId,
+    /// The member strips the band covers, the folder's own strip left out.
+    members: Vec<TrackId>,
+    /// The folder's own strip, when the band covers it (not when the folder track is hidden, nor on a band split off
+    /// from it). Usually the first, but a moved track can leave it after its members.
+    folder_column: Option<Rect>,
+}
+
+/// The bands of row `level`: each run of neighbouring strips under the same folder at that depth.
+fn band_runs(ids: &[TrackId], bands: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<BandRun> {
+    let at = |i: usize| bands.get(i).and_then(|b| b.get(level)).copied();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        let Some(folder) = at(i) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        while at(i) == Some(folder) {
+            i += 1;
+        }
+        let strips = ids.get(start..i).unwrap_or_default();
+        let (Some(first), Some(last), Some(first_id)) = (columns.get(start), columns.get(i - 1), strips.first()) else { continue };
+        let folder_column = strips.iter().position(|id| *id == folder).and_then(|k| columns.get(start + k)).copied();
+        runs.push(BandRun {
+            folder,
+            first: *first,
+            last: *last,
+            first_id: *first_id,
+            members: strips.iter().copied().filter(|id| *id != folder).collect(),
+            folder_column,
+        });
+    }
+    runs
+}
+
+/// A folder's band over its strip and its members': a stripe in the folder's colour and its name, so the colour is
+/// not the only sign of who belongs. Over the folder's own strip it opens and closes the folder.
+fn folder_band(app: &mut SoundApp, ui: &mut Ui, run: &BandRun, level: usize) {
+    let t = Tokens::current();
+    let session = app.engine.session_arc();
+    let Some(folder) = session.track(run.folder) else { return };
+    let y = run.first.min.y + level as f32 * BAND_H;
+    let band = Rect::from_min_max(pos2(run.first.min.x + 2.0, y + 1.0), pos2(run.last.max.x - 2.0, y + BAND_H - 1.0));
+    inset(ui.painter(), band, t.strip_section);
+    let stripe = Rect::from_min_size(band.min, vec2(band.width(), 4.0));
+    ui.painter().rect_filled(stripe, 1.0, rgb(folder.color));
+    let row = Rect::from_min_max(pos2(band.min.x, stripe.max.y), band.max);
+    if !run.members.is_empty() {
+        let names: Vec<&str> = run.members.iter().filter_map(|m| session.track(*m)).map(|m| m.name.as_str()).collect();
+        let name = crate::localized_format!("{} folder: {}", folder.name, names.join(", "));
+        let resp = ui.interact(band, ui.scope_id().with(("folder_band", run.folder.0, level, run.first_id.0)), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
+    }
+    let mut text_x = row.min.x + 4.0;
+    let mut text_end = row.max.x;
+    if let Some(column) = run.folder_column {
+        let open = folder.folder_open;
+        let tr = Rect::from_min_max(pos2(row.min.x.max(column.min.x + 2.0), row.min.y), pos2(column.max.x - 2.0, row.max.y));
+        if tr.min.x > row.min.x {
+            // The folder's strip comes after members: the name stays at the band's start, clear of the toggle.
+            text_end = tr.min.x - 2.0;
+        }
+        let resp = ui.interact(tr, ui.scope_id().with(("folder_toggle", run.folder.0)), Sense::click());
+        let name = crate::localized_format!("{} folder", folder.name);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        }
+        disclosure(ui.painter(), pos2(tr.min.x + 7.0, tr.center().y), open, t.section_label);
+        if tr.min.x <= row.min.x {
+            text_x = tr.min.x + 13.0;
+        }
+        let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+        if resp.on_hover_text(tip).clicked() {
+            let _ = app.run("track.folder_toggle", json!({"track": run.folder.0, "open": !open}));
+        }
+    }
+    let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(row.min.x + 1.0, row.min.y), pos2(text_end - 1.0, row.max.y)));
+    p.text(pos2(text_x, row.center().y), Align2::LEFT_CENTER, &folder.name, bold(10.0), t.section_label);
+}
+
+/// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
+fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
+    } else {
+        vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 /// Format of the destination a track's output feeds (the main mix, a bus, or stereo).
@@ -88,6 +238,12 @@ fn output_format(app: &SoundApp, track: &Track) -> ChannelFormat {
         Route::Bus(b) => s.bus(*b).map_or(ChannelFormat::Stereo, |b| b.format),
         _ => ChannelFormat::Stereo,
     }
+}
+
+/// Whether the strip pans a track with the surround panner, because its output is multichannel, instead of the stereo pans.
+pub(crate) fn surround_panned(app: &SoundApp, track: &Track) -> bool {
+    let out_fmt = output_format(app, track);
+    out_fmt.channels() > 2 && !out_fmt.is_ambisonic() && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) && track.channels() <= 2
 }
 
 /// Speaker dots of a format, placed on the panner square.
@@ -102,24 +258,6 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
             PannerSpeaker { label: s.label(), x, y, height: s.is_height() }
         })
         .collect()
-}
-
-/// Ballistic per-channel meter levels for multichannel strips, kept in egui memory.
-fn channel_levels(ui: &Ui, key: (&str, u64), peaks: &[f32], n: usize) -> Vec<f32> {
-    let id = egui::Id::unique(key);
-    let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.25);
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
-    let mut lv: Vec<f32> = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    lv.resize(n, 0.0);
-    for (i, l) in lv.iter_mut().enumerate() {
-        let p = peaks.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-        *l = if p >= *l { p } else { (*l * fall).max(p) };
-        if *l < 1e-5 {
-            *l = 0.0;
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(id, lv.clone()));
-    lv
 }
 
 /// Pro Tools' names for sections in narrow strips, and in any strip too narrow for the full ones.
@@ -141,10 +279,13 @@ fn short_label(text: &str) -> &str {
 fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
     let p = ui.painter();
     let color = Tokens::current().section_label;
-    let text = if narrow { short_label(text) } else { text };
-    let mut galley = p.layout_no_wrap(text.to_owned(), bold(10.0), color);
+    let source = text;
+    let short = crate::localization::text(short_label(source));
+    let text = crate::localization::text(source);
+    let label = if narrow { short } else { text };
+    let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
-        galley = p.layout_no_wrap(short_label(text).to_owned(), bold(10.0), color);
+        galley = p.layout_no_wrap(short.to_owned(), bold(10.0), color);
     }
     p.galley(Align2::CENTER_CENTER.anchor_size(pos2(r.center().x, r.min.y + 7.0), galley.size()).min, galley, color);
 }
@@ -153,6 +294,8 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
+/// The least height of a strip's fader.
+const MIN_FADER_H: f32 = 120.0;
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -175,24 +318,28 @@ impl StripCtx<'_> {
     }
 }
 
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapshot>, scroll_here: bool) {
+/// Returns the strip's whole column, `band_h` of folder-band rows at its top included, and the body height its
+/// controls need: the sections above the fader, the fader's least height and the footer. The column is `fill`
+/// tall (the window's height) when that leaves room for a `body` tall body, as the strips needed last frame.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> (Rect, f32) {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return };
+    let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
-    let h = ui.available_height().max(560.0);
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let h = fill.max(body + band_h);
+    let (column, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let r = Rect::from_min_max(pos2(column.min.x, column.min.y + band_h), column.max);
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
         let margin = ui.ctx().global_style().spacing.item_spacing.x;
-        ui.scroll_to_rect(r.translate(vec2(margin, 0.0)), Some(egui::Align::Min));
+        ui.scroll_to_rect(column.translate(vec2(margin, 0.0)), Some(egui::Align::Min));
     }
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
     let bg = if selected { t.strip_selected } else { t.strip_bg };
-    vgradient(ui.painter(), r, shade(bg, 0.06), bg);
-    ui.painter().vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, t.edge_light));
+    vgradient(ui.painter(), column, shade(bg, 0.06), bg);
+    ui.painter().vline(r.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
     let mut y = r.min.y + 4.0;
     let inner_w = w - 8.0;
     let x0 = r.min.x + 4.0;
@@ -211,8 +358,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    fader_and_meter(app, ui, &cx, y, snap);
+    let needed = y - r.min.y + MIN_FADER_H + STRIP_FOOT_H;
+    fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
+    (column, needed)
 }
 
 /// Input gain stage ahead of the inserts (the track's trim).
@@ -231,7 +380,7 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let resp = c
                 .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                .accessible_name("Input trim (dB)");
+                .accessible_name(crate::localization::text("Input trim (dB)"));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
@@ -258,7 +407,7 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
             Some(k) => insert_slot(app, ui, track, k, sr),
             None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, "MIDI in: all", regular(9.0), t.text_dim);
+                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
             }
             None => {}
         }
@@ -276,8 +425,11 @@ fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
         if has_input {
             let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(if on { "OBJECT" } else { "BED" }).font(bold(9.0));
-            if c.add_sized(sec.size(), egui::Button::new(label).selected(on)).on_hover_text("Route as an immersive object or to the bed").clicked() {
+            let label = egui::RichText::new(crate::localization::text(if on { "OBJECT" } else { "BED" })).font(bold(9.0));
+            if c.add_sized(sec.size(), egui::Button::new(label).selected(on))
+                .on_hover_text(crate::localization::text("Route as an immersive object or to the bed"))
+                .clicked()
+            {
                 let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
             }
         }
@@ -358,10 +510,10 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 44.0));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-        let hint = if narrow { "" } else { "comments" };
+        let hint = if narrow { "" } else { crate::localization::text("comments") };
         let field = crate::widgets::named_text_field(
             child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
-            &format!("Comments for {}", track.name),
+            &crate::localized_format!("Comments for {}", track.name),
         );
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
@@ -371,27 +523,40 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f
     y
 }
 
-/// Input, output and automation mode selectors.
+/// Whether a track shows an input selector. A master fader has no input of its own:
+/// it only shows the output of the path it controls.
+pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
+    kind != TrackKind::Master
+}
+
+/// Input (except on master faders), output and automation mode selectors.
 fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("io") {
+        let has_input = has_input_selector(track.kind);
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 2.0 * 18.0 + 30.0));
         inset(ui.painter(), sec, t.strip_section);
         section_label(ui, sec, "I / O", narrow);
         let in_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0), vec2(inner_w - 4.0, 16.0));
-        let out_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0));
-        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
-        let input = input_name(app, track);
-        let resp = selector_box_named(
-            &mut c,
-            in_r.width(),
-            in_r.height(),
-            &input,
-            t.text,
-            SelectorLabels { name: &format!("Input for {}", track.name), value: &input, tooltip: "Input" },
-        );
-        route_popup(app, &resp, id, true);
+        let out_r = if has_input { Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0)) } else { in_r };
+        if has_input {
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
+            let input = input_name(app, track);
+            let resp = selector_box_named(
+                &mut c,
+                in_r.width(),
+                in_r.height(),
+                &input,
+                t.text,
+                SelectorLabels {
+                    name: &crate::localized_format!("Input for {}", track.name),
+                    value: &input,
+                    tooltip: crate::localization::text("Input"),
+                },
+            );
+            route_popup(app, &resp, id, true);
+        }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
         let output = route_name(app, &track.mixer.output);
         let resp = selector_box_named(
@@ -400,11 +565,15 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             out_r.height(),
             &output,
             t.text,
-            SelectorLabels { name: &format!("Output for {}", track.name), value: &output, tooltip: "Output" },
+            SelectorLabels {
+                name: &crate::localized_format!("Output for {}", track.name),
+                value: &output,
+                tooltip: crate::localization::text("Output"),
+            },
         );
         route_popup(app, &resp, id, false);
         // Automation mode.
-        let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 51.0), vec2(inner_w - 4.0, 16.0));
+        let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + 2.0 * 18.0), vec2(inner_w - 4.0, 16.0));
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
@@ -415,11 +584,11 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             t.auto_write
         };
-        let full_label = format!("auto {}", mode.label());
+        let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
         let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
-            if narrow { "t/l" } else { mode.label() }
+            if narrow { "t/l" } else { crate::localization::text(mode.label()) }
         } else if narrow {
-            mode.label()
+            crate::localization::text(mode.label())
         } else {
             &full_label
         };
@@ -429,11 +598,11 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             am_r.height(),
             label,
             col,
-            SelectorLabels { name: &format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
+            SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
         egui::Popup::menu(&resp).show(|ui| {
             for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, m.label()).clicked() {
+                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
                     let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
                 }
             }
@@ -449,7 +618,13 @@ fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
     let t = Tokens::current();
     // Group selector.
     let no_group = if narrow { "nogrp" } else { "no group" };
-    let gname = app.engine.session().groups.iter().find(|g| g.members.contains(&id)).map_or(no_group.to_string(), |g| g.name.clone());
+    let gname = app
+        .engine
+        .session()
+        .groups
+        .iter()
+        .find(|g| g.members.contains(&id))
+        .map_or(crate::localization::text(no_group).to_string(), |g| g.name.clone());
     let gr = Rect::from_min_size(pos2(x0 + 2.0, y), vec2(inner_w - 4.0, 16.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(gr));
     let _ = selector_box_named(
@@ -458,7 +633,7 @@ fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
         gr.height(),
         &gname,
         t.text_dim,
-        SelectorLabels { name: &format!("Group for {}", track.name), value: &gname, tooltip: "Group" },
+        SelectorLabels { name: &crate::localized_format!("Group for {}", track.name), value: &gname, tooltip: crate::localization::text("Group") },
     );
     y += 22.0;
     y
@@ -470,9 +645,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let t = Tokens::current();
     // Pan: a surround panner when the output is multichannel, else the stereo knobs.
     let out_fmt = output_format(app, track);
-    let surround_out =
-        out_fmt.channels() > 2 && !out_fmt.is_ambisonic() && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) && track.channels() <= 2;
-    if surround_out {
+    if surround_panned(app, track) {
         let size = (inner_w - 4.0).min(88.0);
         let sp = track.mixer.surround.unwrap_or_else(|| {
             SurroundPan::from_stereo(if track.mixer.pan.len() == 1 { track.mixer.pan.first().copied().unwrap_or(0.0) } else { 0.0 })
@@ -513,7 +686,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 pr,
                 ui.scope_id().with(("pan-value", id.0, i)),
                 Readout {
-                    name: &format!("{} pan {}", track.name, i + 1),
+                    name: &crate::localized_format!("{} pan {}", track.name, i + 1),
                     display: &pan_text(v),
                     edit_initial: &format!("{:.0}", v * 100.0),
                     parse: parse_pan,
@@ -540,11 +713,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
-        let input_label = format!("Input monitoring for {}", track.name);
+        let input_label = crate::localized_format!("Input monitoring for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
             let _ = app.run("mix.input_monitor", json!({"track": id.0}));
         }
-        let record_label = format!("Record enable for {}", track.name);
+        let record_label = crate::localized_format!("Record enable for {}", track.name);
         if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
             let _ = app.run("mix.record_arm", json!({"track": id.0}));
         }
@@ -555,13 +728,17 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
-        let solo_label = format!("Solo for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label).clicked() {
-            let _ = app.run("mix.solo", json!({"track": id.0}));
+        let solo_label = crate::localized_format!("Solo for {}", track.name);
+        let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
+        if track.mixer.solo_safe {
+            crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
-        let mute_label = format!("Mute for {}", track.name);
+        if solo.clicked() {
+            crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
+        }
+        let mute_label = crate::localized_format!("Mute for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
-            let _ = app.run("mix.mute", json!({"track": id.0}));
+            crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));
         }
     }
     y += 26.0;
@@ -569,11 +746,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
 }
 
 /// The fader and its meter.
-fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, snap: Option<&MeterSnapshot>) {
+fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.
-    let fh = (r.max.y - STRIP_FOOT_H - y).max(120.0);
+    let fh = (r.max.y - STRIP_FOOT_H - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
@@ -591,10 +768,10 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, s
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
         // One bar per channel, labelled (L R C LFE …).
-        let peaks = snap.and_then(|s| s.tracks.get(&id)).map(|m| m.peaks.as_slice()).unwrap_or(&[]);
-        let lv = channel_levels(ui, ("mc_meter", id.0), peaks, all_chans);
         let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
-        multi_meter(ui, mr, &lv, &labels, md.clip);
+        let level = md.level.get(..all_chans).unwrap_or_default();
+        let hold = md.hold.get(..all_chans).unwrap_or_default();
+        multi_meter(ui, mr, level, hold, &labels, md.clip);
     } else if chans >= 2 {
         let mw = mr.width() / 2.0 - 1.0;
         meter(ui, Rect::from_min_size(mr.min, vec2(mw, mr.height())), md.level[0], md.hold[0], md.clip);
@@ -619,7 +796,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         vr,
         ui.scope_id().with(("volume-value", id.0)),
         Readout {
-            name: &format!("{} volume", track.name),
+            name: &crate::localized_format!("{} volume", track.name),
             display: &db_text(track.mixer.volume_db),
             edit_initial: &format!("{:.1}", track.mixer.volume_db),
             parse: parse_db,
@@ -639,7 +816,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Folder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(9.5), t.text_dim);
+    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
     ui.painter().rect(
         nr,
@@ -651,7 +828,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
     let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| !t.hidden && t.kind != TrackKind::Video);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
@@ -667,6 +844,14 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
 mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+    use soundcraft_model::TrackKind;
+
+    #[test]
+    fn master_strip_has_no_input_selector() {
+        assert!(!super::has_input_selector(TrackKind::Master));
+        assert!(super::has_input_selector(TrackKind::Audio));
+        assert!(super::has_input_selector(TrackKind::Aux));
+    }
 
     #[test]
     fn typed_db_accepts_console_notation_and_clamps() {

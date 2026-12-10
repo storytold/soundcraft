@@ -16,7 +16,8 @@ asio = ["soundcraft-playback/asio"]
 
 [dependencies]
 soundcraft-engine.workspace = true
-soundcraft-audio-io.workspace = true
+craft-audio.workspace = true
+craft-nightly.workspace = true
 soundcraft-ui-egui.workspace = true
 soundcraft-playback.workspace = true
 soundcraft-automation.workspace = true
@@ -36,6 +37,8 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd.workspace = true
+# The launcher's switch and the stale connection file at start.
+craft-control = { workspace = true, features = ["agents"] }
 
 [build-dependencies]
 # Icon + VERSIONINFO for soundcraft.exe; build.rs only uses it when the target is Windows.
@@ -48,3 +51,5 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
+# The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
+winsafe = { version = "0.0.29", features = ["user", "shell"] }

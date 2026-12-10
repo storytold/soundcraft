@@ -6,6 +6,7 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+mod aaf;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
@@ -26,6 +27,7 @@ mod more_util;
 mod options;
 mod plugin_state;
 mod query;
+mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
 mod strip_silence;
@@ -61,10 +63,12 @@ mod panic_probe {
     }
 }
 
+pub use clip_more::is_looped;
 pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
+pub use tab::tab_stop_ahead;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -131,6 +135,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(file::specs());
+        v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
         v.extend(view::specs());
@@ -162,6 +167,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
+        v.extend(room_tone::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
         v

@@ -1,10 +1,12 @@
 //! Test-only CLAP plugins for soundcraft-clap-host: a gain effect and a "DC synth".
 //!
 //! - `org.soundcraft.test.gain`: stereo in/out, param 7 "Gain" (0..2, default 1), param 3 "Mode"
-//!   (stepped enum A/B/C), hidden param 9, latency 3 samples.
+//!   (stepped enum A/B/C), hidden param 9, latency 3 samples. Mode C needs 16: like LSP, the
+//!   plugin finds that out in `process`, asks for `on_main_thread`, from there for a second
+//!   `on_main_thread`, and from that one for a restart; it reports 16 once activated again.
 //! - `org.soundcraft.test.synth`: instrument, stereo out, CLAP note port; outputs a constant equal
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
-//!   MIDI CC 7 (volume) sets the constant to its value / 127.
+//!   MIDI CC 7 (volume) sets the constant to its value / 127. `reset` leaves the note sounding.
 //!
 //! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
 //!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
@@ -99,9 +101,16 @@ struct Fx {
     gain: f64,
     mode: f64,
     level: f64,
+    /// The latency the plugin was activated with, and whether it asked for a restart to change it.
+    latency: u32,
+    restart_wanted: bool,
+    /// The first `on_main_thread` after a latency change only asks for another one.
+    second_callback_asked: bool,
     active: bool,
     processing: bool,
     gui_created: bool,
+    /// The thread that created the GUI (the host's main thread).
+    gui_thread: Option<std::thread::ThreadId>,
     gui_visible: bool,
     gui_edit_pending: bool,
     /// `clap.render` set the offline mode (wide fixtures only).
@@ -130,7 +139,10 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
-    assert!(!unsafe { fx(p) }.gui_created, "plugin destroyed with its GUI alive");
+    let f = unsafe { fx(p) };
+    // A host destroying the plugin off the GUI's thread can't destroy the GUI there (clap.gui is
+    // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
+    assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
 }
@@ -141,7 +153,12 @@ unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32
         return false;
     }
     f.active = true;
+    f.latency = latency_for(f.mode);
     true
+}
+
+fn latency_for(mode: f64) -> u32 {
+    if mode >= 2.0 { 16 } else { 3 }
 }
 
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {
@@ -161,9 +178,9 @@ unsafe extern "C" fn stop_processing(p: *const clap_plugin) {
     unsafe { fx(p) }.processing = false;
 }
 
-unsafe extern "C" fn reset(p: *const clap_plugin) {
-    unsafe { fx(p) }.level = 0.0;
-}
+/// Leaves the synth's note sounding. CLAP asks `reset` to kill voices, but some synths' doesn't
+/// (Surge XT's), so the host must send the releases itself.
+unsafe extern "C" fn reset(_p: *const clap_plugin) {}
 
 fn apply(f: &mut Fx, h: &clap_event_header) {
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
@@ -305,6 +322,11 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
             unsafe { *o.add(i) = v };
         }
     }
+    if latency_for(f.mode) != f.latency && !f.restart_wanted {
+        f.restart_wanted = true;
+        let host = unsafe { &*f.host };
+        unsafe { (host.request_callback.unwrap())(f.host) };
+    }
     CLAP_PROCESS_CONTINUE
 }
 
@@ -417,8 +439,8 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
 
 static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(ports_count), get: Some(ports_get) };
 
-unsafe extern "C" fn latency_get(_p: *const clap_plugin) -> u32 {
-    3
+unsafe extern "C" fn latency_get(p: *const clap_plugin) -> u32 {
+    unsafe { fx(p) }.latency
 }
 
 static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
@@ -492,6 +514,7 @@ unsafe extern "C" fn gui_create(p: *const clap_plugin, _api: *const c_char, floa
     let f = unsafe { fx(p) };
     assert!(floating && !f.gui_created, "create");
     f.gui_created = true;
+    f.gui_thread = Some(std::thread::current().id());
     true
 }
 
@@ -580,7 +603,20 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
     }
 }
 
-unsafe extern "C" fn on_main_thread(_p: *const clap_plugin) {}
+unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
+    let f = unsafe { fx(p) };
+    if !f.restart_wanted {
+        return;
+    }
+    let host = unsafe { &*f.host };
+    if std::mem::replace(&mut f.second_callback_asked, true) {
+        f.restart_wanted = false;
+        f.second_callback_asked = false;
+        unsafe { (host.request_restart.unwrap())(f.host) };
+    } else {
+        unsafe { (host.request_callback.unwrap())(f.host) };
+    }
+}
 
 // ---- factory + entry ----
 
@@ -635,9 +671,13 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         gain: 1.0,
         mode: 0.0,
         level: 0.0,
+        latency: 3,
+        restart_wanted: false,
+        second_callback_asked: false,
         active: false,
         processing: false,
         gui_created: false,
+        gui_thread: None,
         gui_visible: false,
         gui_edit_pending: false,
         offline: false,
