@@ -308,6 +308,8 @@ pub enum Gesture {
         track: TrackId,
         anchor: Samples,
         tracks: Vec<TrackId>,
+        /// Tracks a Shift-press drag keeps selected besides the rows it spans.
+        kept: Vec<TrackId>,
     },
     MoveClips {
         clips: Vec<soundcraft_model::ClipId>,

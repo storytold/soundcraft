@@ -311,7 +311,7 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
-            Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(s, at_origin), tracks: vec![track.id] }),
+            Tool::Selector | Tool::Smart => Some(select_gesture(s, track.id, snap(s, at_origin), mods.shift)),
             Tool::Grabber => hit.as_ref().map(|c| {
                 let clips = if s.edit.selected_clips.contains(&c.id) { s.edit.selected_clips.clone() } else { vec![c.id] };
                 Gesture::MoveClips { clips, grab_at: at_origin, delta: 0, from_track: track.id, to_track: track.id }
@@ -521,6 +521,17 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
     }
+}
+
+/// The selection drag a press starts. With Shift the press has already extended the selection to `at`, so the drag
+/// keeps extending it: it anchors at the selection's far end and keeps the tracks already selected.
+fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Gesture {
+    let sel = s.edit.selection;
+    if extend && !s.edit.selected_tracks.is_empty() {
+        let anchor = if (at - sel.start).abs() >= (sel.end - at).abs() { sel.start } else { sel.end };
+        return Gesture::Select { track, anchor, tracks: vec![track], kept: s.edit.selected_tracks.clone() };
+    }
+    Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new() }
 }
 
 fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {

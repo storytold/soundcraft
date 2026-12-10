@@ -58,10 +58,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     let to_track = rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i));
     let mut invalid_fade = false;
     match &mut app.gesture {
-        Some(Gesture::Select { track, tracks, .. }) => {
+        Some(Gesture::Select { track, tracks, kept, .. }) => {
             let row_of = |t: TrackId| rows.iter().position(|(i, _)| *i == t.0);
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
-                *tracks = rows.get(a.min(b)..=a.max(b)).unwrap_or_default().iter().map(|(i, _)| TrackId(*i)).collect();
+                let spanned = a.min(b)..=a.max(b);
+                *tracks = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, (i, _))| spanned.contains(k) || kept.contains(&TrackId(*i)))
+                    .map(|(_, (i, _))| TrackId(*i))
+                    .collect();
             }
         }
         Some(Gesture::MoveClips { clips, grab_at, delta, from_track, to_track: tt }) => {

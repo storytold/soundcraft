@@ -521,6 +521,49 @@ fn shift_click_adds_another_track_to_the_selection() {
     assert_eq!(highlighted_rows(&h), [0, 2, 3]);
 }
 
+fn drag_with(h: &mut Harness<SoundApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
+    h.event(egui::Event::ModifiersChanged(mods));
+    drag(h, from, to);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
+/// #2041: a drag that goes on from a Shift-press keeps extending the selection from the insertion point, either way.
+#[test]
+fn a_shift_press_drag_extends_the_selection_from_the_insertion_point() {
+    let mut h = harness(4);
+    let a = lane_point(&h, 1) + vec2(200.0, 0.0);
+    for (to, after) in [(a + vec2(300.0, 0.0), true), (a - vec2(150.0, 0.0), false)] {
+        click(&mut h, a);
+        let cursor = h.state().engine.session().edit.selection.start;
+        let press = a + if after { vec2(100.0, 0.0) } else { vec2(-50.0, 0.0) };
+        drag_with(&mut h, press, to, egui::Modifiers::SHIFT);
+        let s = h.state().engine.session();
+        let pressed = sample_at(s, timeline(&h), press.x);
+        if after {
+            assert_eq!(s.edit.selection.start, cursor, "the selection lost its anchor");
+            assert!(s.edit.selection.end > pressed, "the drag did not extend past the Shift-press");
+        } else {
+            assert_eq!(s.edit.selection.end, cursor, "the selection lost its anchor");
+            assert!(s.edit.selection.start < pressed, "the drag did not extend past the Shift-press");
+        }
+        assert_eq!(s.edit.selected_tracks, row_ids(&h)[1..2]);
+    }
+}
+
+/// #2041: a Shift-press drag on another track keeps the tracks already selected.
+#[test]
+fn a_shift_press_drag_keeps_the_selected_tracks() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let (a, b) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(100.0, 0.0));
+    click(&mut h, a);
+    drag_with(&mut h, b, b + vec2(200.0, 0.0), egui::Modifiers::SHIFT);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selected_tracks, [ids[0], ids[2]]);
+    assert_eq!(s.edit.selection.start, sample_at(s, timeline(&h), a.x));
+    assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
+}
+
 #[test]
 fn shift_and_cmd_click_on_track_names_extend_the_selection() {
     let mut h = harness(5);
