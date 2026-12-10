@@ -1,6 +1,12 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
+        "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
+        "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
+        "From {start} to {end}." => "De {start} a {end}.",
+        "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
+        "{name} clip preview" => "{name}, prévia dos clipes",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
@@ -327,6 +333,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
         "The audio settings were changed outside this window; your unapplied changes were replaced." => {
             "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
         }
@@ -791,6 +798,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
         "AI Agents" => "Agentes de IA",
+        "Let AI agents use this window" => "Permitir que agentes de IA usem esta janela",
         "These settings are saved as you change them; Cancel doesn't undo them." => {
             "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
         }
@@ -1018,6 +1026,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Instrument for {}" => "Instrumento de {}",
         "Insert {} for {}" => "Insert {} para {}",
         "Group for {}" => "Grupo da faixa {}",
+        "{} folder" => "{} (pasta)",
+        "{} folder: {}" => "{} (pasta): {}",
         "In 1-{}" => "Entradas 1-{}",
         "Send {} for {}" => "Envio {} de {}",
         "Send {} · {}" => "Envio {} · {}",
@@ -1084,6 +1094,23 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Deselect All" => "Desmarcar tudo",
         "Duplicate Playlist" => "Duplicar playlist",
         "Edit Memory Location" => "Editar localização de memória",
+        "Marker" => "Marcador",
+        "Color" => "Cor",
+        "No color" => "Sem cor",
+        "Original color" => "Cor original",
+        "Ruler" => "Régua",
+        "Red" => "Vermelho",
+        "Orange" => "Laranja",
+        "Yellow" => "Amarelo",
+        "Green" => "Verde",
+        "Teal" => "Verde-azulado",
+        "Blue" => "Azul",
+        "Purple" => "Roxo",
+        "Pink" => "Rosa",
+        "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "The start is not a position." => "O início não é uma posição.",
+        "The end is not a position." => "O fim não é uma posição.",
+        "The end is before the start." => "O fim está antes do início.",
         "Edit Mode" => "Modo de edição",
         "Edit Note" => "Editar nota",
         "Edit Tool" => "Ferramenta de edição",
