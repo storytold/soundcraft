@@ -1,0 +1,126 @@
+//! The one-value dialogs: Repeat, Shift, Transpose and Quantize strength (`Dialog::Number`), Tempo Change and Fades,
+//! drawn by craft-ui's shared parameter dialog (`ParamDialog`). The dialog's values stay in [`Dialog`]; each pass
+//! shows them as the form's fields and writes the edits back, so automation, the tests and the rest of `dialogs`
+//! read them as before.
+
+use super::Dialog;
+use craft_ui::contract::Bind;
+use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind, RadioLayout};
+use serde_json::{Value, json};
+
+/// Whether `d` is drawn here rather than in `dialogs::show`'s own window.
+pub(super) fn handles(d: &Dialog) -> bool {
+    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::Fades { .. })
+}
+
+/// What one pass of a form came to.
+pub(super) enum Outcome {
+    /// Still open.
+    Open,
+    /// Closed by Cancel, Escape or the close box.
+    Cancelled,
+    /// Closed by OK, with the command to run.
+    Accepted(String, Value),
+}
+
+/// The command a form answers for: the key of its shared dialog.
+fn command(d: &Dialog) -> &str {
+    match d {
+        Dialog::Number { cmd, .. } => cmd,
+        Dialog::TempoChange { .. } => "event.tempo",
+        _ => "edit.fades_create",
+    }
+}
+
+/// The form's rows. Labels and units are English keys, shown in the interface language.
+fn params(d: &Dialog) -> Vec<Param> {
+    let text = |s: &str| crate::localization::text(s).to_owned();
+    match d {
+        Dialog::Number { key, value, suffix, .. } => {
+            // Whole counts step by one; a shift in seconds by a tenth.
+            let step = if key == "by_seconds" { 0.1 } else { 1.0 };
+            vec![Param::new("value", text("Value"), ParamKind::number(None, None, *value, step, 3)).unit_label(text(suffix))]
+        }
+        // The engine's tempo limits (time crate `valid_bpm`).
+        Dialog::TempoChange { bpm, .. } => {
+            vec![Param::new("bpm", text("Tempo (BPM)"), ParamKind::number(Some(5.0), Some(1000.0), *bpm, 0.1, 2)).unit_label(text("bpm"))]
+        }
+        Dialog::Fades { shape } => {
+            let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
+            vec![Param::new("shape", text("Shape"), ParamKind::radio(options, Some(shape.clone())))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The dialog's values as the form's fields.
+fn fields(d: &Dialog) -> DialogFields {
+    match d {
+        Dialog::Number { value, .. } => DialogFields::from_pairs([("value", FieldValue::Number(*value))]),
+        Dialog::TempoChange { bpm, .. } => DialogFields::from_pairs([("bpm", FieldValue::Number(*bpm))]),
+        Dialog::Fades { shape } => DialogFields::from_pairs([("shape", FieldValue::Text(shape.clone()))]),
+        _ => DialogFields::new(),
+    }
+}
+
+/// Writes the form's edited `fields` back into `d`.
+fn store(d: &mut Dialog, fields: &DialogFields) {
+    match d {
+        Dialog::Number { value, .. } => *value = fields.number("value").unwrap_or(*value),
+        Dialog::TempoChange { bpm, .. } => *bpm = fields.number("bpm").unwrap_or(*bpm),
+        Dialog::Fades { shape } => {
+            if let Some(s) = fields.text("shape") {
+                *shape = s.to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form.
+fn action(d: &Dialog) -> Option<(String, Value)> {
+    match d {
+        Dialog::Number { cmd, key, value, .. } => {
+            let v = if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key.as_str(): value}) };
+            Some((cmd.clone(), v))
+        }
+        Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
+        Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
+        _ => None,
+    }
+}
+
+/// Shows `d`, titled `title`, for one pass.
+pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
+    let params = params(d);
+    let mut values = fields(d);
+    let mut open = true;
+    let out = ParamDialog::command(command(d).to_owned(), crate::localization::text(title).to_owned(), params)
+        .values(Bind::bound(&mut values))
+        .opened(Bind::bound(&mut open))
+        .radios(RadioLayout::Column)
+        .show(ui);
+    store(d, &values);
+    if let Some(result) = out.result {
+        store(d, &result.fields);
+        return action(d).map_or(Outcome::Cancelled, |(cmd, params)| Outcome::Accepted(cmd, params));
+    }
+    if !open || out.closed.is_some() { Outcome::Cancelled } else { Outcome::Open }
+}
+
+/// Hides `dialogs::show`'s own window while a shared form stands in for it.
+pub(super) trait HiddenWhen<'a> {
+    /// The window, or none at all while `hide`: `hidden` is the closed state egui reads, false.
+    fn hidden_when(self, hide: bool, hidden: &'a mut bool) -> Self;
+}
+
+impl<'a> HiddenWhen<'a> for egui::Window<'a> {
+    fn hidden_when(self, hide: bool, hidden: &'a mut bool) -> Self {
+        if hide {
+            *hidden = false;
+            self.open(hidden)
+        } else {
+            self
+        }
+    }
+}
