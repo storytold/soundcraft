@@ -5,7 +5,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
-fn mix(size: Vec2, count: usize) -> Harness<'static, SoundApp> {
+pub(super) fn mix(size: Vec2, count: usize) -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     for n in 1..=count {
         engine.execute("track.new", &json!({"name": format!("Channel {n}"), "format": "stereo"})).unwrap();
@@ -28,7 +28,7 @@ fn mix(size: Vec2, count: usize) -> Harness<'static, SoundApp> {
     h
 }
 
-fn wheel(h: &mut Harness<SoundApp>, at: Pos2, delta: Vec2) {
+pub(super) fn wheel(h: &mut Harness<SoundApp>, at: Pos2, delta: Vec2) {
     h.hover_at(at);
     h.run_steps(2);
     h.event(Event::MouseWheel {
