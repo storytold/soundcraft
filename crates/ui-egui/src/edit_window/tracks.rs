@@ -96,8 +96,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let cut_of = clip_cuts(track.clips());
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
-    if let Some((x0, x1)) = selection_span(&s, track, tl, lane) {
-        painter.rect_filled(Rect::from_x_y_ranges(x0.max(lane.min.x)..=x1.min(lane.max.x), lane.y_range()), 0.0, t.selection_veil);
+    if let Some(span) = selection_span(&s, track, tl, lane) {
+        draw_selection_veil(&painter, &t, lane, span);
     }
     for clip in track.clips() {
         if !clip.range().overlaps(&view) {
@@ -143,26 +143,37 @@ pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -
 }
 
 /// A 1 px edge around the selection on one lane, and a 1 px line of the opposite tone just inside
-/// it, so it reads against the lane and against the brightest clip body alike. A side scrolled out
-/// of view is left open.
+/// it, so it reads against the lane and against the brightest clip body alike. A selection
+/// narrower than its edge still gets a 1 px line; a side scrolled out of view is left open.
 fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
     let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
     for (inset, color) in [(0.5, t.selection_edge), (1.5, t.selection_edge_inner)] {
+        let (left, right) = (x0 + inset, x1 - inset);
+        // The inner line only fits inside a selection wider than both of them.
+        if inset > 1.0 && right <= left {
+            continue;
+        }
+        let right = right.max(left);
         let stroke = Stroke::new(1.0, color);
         let (top, bottom) = (lane.min.y + inset, lane.max.y - inset);
-        let (left, right) = (x0 + inset, x1 - inset);
-        let (ha, hb) = (if x0 >= lane.min.x { left } else { a }, if x1 <= lane.max.x { right } else { b });
+        let (ha, hb) = (if open_left { a } else { left }, if open_right { b } else { right });
         if hb > ha {
             painter.hline(ha..=hb, top, stroke);
             painter.hline(ha..=hb, bottom, stroke);
         }
-        if x0 >= lane.min.x && right > left {
+        if !open_left {
             painter.vline(left, top..=bottom, stroke);
         }
-        if x1 <= lane.max.x && right > left {
+        if !open_right && right > left {
             painter.vline(right, top..=bottom, stroke);
         }
     }
+}
+
+/// The neutral veil over the lane inside the selection, drawn under the clips.
+fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
+    painter.rect_filled(Rect::from_x_y_ranges(x0.max(lane.min.x)..=x1.min(lane.max.x), lane.y_range()), 0.0, t.selection_veil);
 }
 
 /// Alternate playlists as lanes under the main one; clicking a clip promotes it (comping).
@@ -182,8 +193,17 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let sorted = track.clips().is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
+        // The selection shows on every lane of a selected track: clicking inside it here promotes
+        // that range of this take.
+        let span = selection_span(&s, track, tl, lane);
+        if let Some(span) = span {
+            draw_selection_veil(&painter, &t, lane, span);
+        }
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
             draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, cut_of(c), false);
+        }
+        if let Some(span) = span {
+            draw_selection_edge(&painter, &t, lane, span);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()

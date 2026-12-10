@@ -188,6 +188,16 @@ struct ClipGeom<'a> {
     prev: Option<&'a Clip>,
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
+    /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
+    pitches: (u8, u8),
+}
+
+/// The lowest and highest pitch a MIDI clip's lane shows, worked out once per clip and frame: its
+/// notes with a little room, or two octaves around middle C when it has none.
+fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
+    let ClipContent::Midi { sequence } = &clip.content else { return (48, 72) };
+    let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+    if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
@@ -209,29 +219,42 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
         let body = if s.edit.flag("view.clip.transparency") { body.gamma_multiply(0.55) } else { body };
         (body, wave)
     };
-    let (body, wave) = paint(selected);
-    draw_clip_body(painter, r, cut, body);
     // The body is the whole clip: the name is a small pill drawn over it (see `draw_clip_pills`).
     let body_r = r;
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
     let prev = crossfade_partner(track, clip);
-    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
-    draw_clip_content(cl, clip, &g);
-    // A clip the selection covers only in part: the covered part again, in the selected colours.
-    // Muted and dimmed clips keep their grey look; the selection's edge marks them.
-    if !selected
-        && !greyed
-        && let Some(sel) = range.filter(|sel| sel.overlaps(&clip.range()))
-    {
-        let part = Rect::from_x_y_ranges(x_of(s, tl, sel.start).max(x0)..=x_of(s, tl, sel.end).min(x1), r.y_range()).intersect(vis);
-        if part.width() > 0.0 {
-            let (body, wave) = paint(true);
-            let clipped = painter.with_clip_rect(painter.clip_rect().intersect(part));
-            draw_clip_body(&clipped, r, cut, body);
-            let cl = ClipLane { painter: &clipped, ..*cl };
-            draw_clip_content(&cl, clip, &ClipGeom { vis: part, body, wave, selected: true, ..g });
+    let pitches = midi_pitch_span(clip);
+    let (body, wave) = paint(selected);
+    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches };
+    // A clip the selection covers only in part is drawn in up to three side-by-side parts, the
+    // covered one in the selected colours, so every point of it is painted once: it looks the
+    // same as a clip the selection covers whole, transparency included. Muted and dimmed clips keep
+    // their grey look; the selection's edge marks them.
+    let part = range.filter(|sel| !selected && !greyed && sel.overlaps(&clip.range())).map(|sel| {
+        // Both neighbours clip at the same physical pixel, so they meet with no seam or overlap.
+        let ppp = painter.ctx().pixels_per_point();
+        let snap = |x: f32| (x * ppp).round() / ppp;
+        (snap(x_of(s, tl, sel.start).max(x0)), snap(x_of(s, tl, sel.end).min(x1)))
+    });
+    match part {
+        Some((a, b)) if b > a => {
+            for (from, to, covered) in [(x0, a, false), (a, b, true), (b, x1, false)] {
+                if to <= from {
+                    continue;
+                }
+                let seg = Rect::from_x_y_ranges(from..=to, r.y_range());
+                let clipped = painter.with_clip_rect(painter.clip_rect().intersect(seg));
+                let (body, wave) = paint(covered);
+                draw_clip_body(&clipped, r, cut, body);
+                let cl = ClipLane { painter: &clipped, ..*cl };
+                draw_clip_content(&cl, clip, &ClipGeom { vis: vis.intersect(seg), body, wave, selected: covered, ..g });
+            }
+        }
+        _ => {
+            draw_clip_body(painter, r, cut, body);
+            draw_clip_content(cl, clip, &g);
         }
     }
     draw_crossfade_tail(cl, &g);
@@ -298,12 +321,17 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         }
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
-            let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-            let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
+            let (lo, hi) = g.pitches;
             let span = f32::from(hi.saturating_sub(lo).max(1));
             let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+            // Only the notes under `vis` (one part of a partly selected clip) are converted.
+            let shown = s.tempo.samples_to_ticks(sample_at(s, tl, vis.min.x), s.sample_rate) - base
+                ..=s.tempo.samples_to_ticks(sample_at(s, tl, vis.max.x), s.sample_rate) - base;
             let p = painter.with_clip_rect(vis);
             for n in &sequence.notes {
+                if n.start > *shown.end() || n.start + n.length < *shown.start() {
+                    continue;
+                }
                 let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
                 let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(clip.end());
                 let nx0 = x_of(s, tl, a);
