@@ -163,10 +163,47 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Respons
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
 fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
     if dot.has_focus() {
-        ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, Tokens::current().accent), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, dot_focus_colour(&Tokens::current())), egui::StrokeKind::Inside);
     }
     let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
     let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, true));
+}
+
+/// The dot's focus ring: the slot name's colour, which stands out from a used slot's face, active
+/// or bypassed, in either theme (the accent doesn't on the dark theme's grey and blue faces).
+fn dot_focus_colour(t: &Tokens) -> Color32 {
+    t.text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
+    /// active or bypassed, in both themes.
+    #[test]
+    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let ring = dot_focus_colour(&t);
+            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+                let ratio = contrast(ring, *face);
+                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            }
+        }
+    }
 }
