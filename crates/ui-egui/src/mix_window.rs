@@ -824,6 +824,27 @@ mod tests {
     }
 
     #[test]
+    fn replacing_session_discards_stopped_fader_override() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Old"));
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains(&id));
+
+        // A failed open must leave the current session and its stopped level alone.
+        assert!(app.run("session.open", json!({"path": ""})).is_err());
+        assert!(app.stopped_volume_overrides.contains(&id));
+
+        app.run("session.new", json!({})).unwrap();
+        let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
+        assert_eq!(id, new_id, "exercise a track ID reused by the new session");
+        let track = app.engine.session_mut().track_mut(new_id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let track = app.engine.session().track(new_id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, new_id), -12.0, "new session displays its automation");
+    }
+
+    #[test]
     fn a_stopped_mix_fader_drag_holds_its_level_until_playback() {
         use egui_kittest::{
             Harness,
