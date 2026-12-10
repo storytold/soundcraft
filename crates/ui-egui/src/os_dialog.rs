@@ -1,0 +1,100 @@
+//! Dialogs in OS windows of their own on macOS, as the platform's dialogs are: a modal one blocks the app's other
+//! windows (`FrameInput::app_modal`), and its window takes the size of its content. Elsewhere, and where viewports are
+//! embedded (the web, tests), a dialog is the egui window it always was.
+
+use egui::{Context, Id, Pos2, Rect, Ui, Vec2, ViewportCommand, ViewportId, vec2};
+
+/// Whether dialogs open in OS windows of their own.
+pub(crate) fn native(ctx: &Context) -> bool {
+    cfg!(target_os = "macos") && !ctx.embed_viewports()
+}
+
+/// The window of the modal dialog shown in the last pass, for the next frame's `FrameInput::app_modal`.
+fn modal_key() -> Id {
+    Id::unique("soundcraft.os_dialog.modal")
+}
+
+/// The window of the modal dialog shown since the last call: the app's other windows wait for it.
+pub(crate) fn take_modal(ctx: &Context) -> Option<ViewportId> {
+    ctx.data_mut(|data| data.remove_temp::<ViewportId>(modal_key()))
+}
+
+/// Where a dialog's window is and how large, kept while it is open.
+#[derive(Clone, Copy)]
+struct Placement {
+    position: Pos2,
+    size: Vec2,
+}
+
+/// Shows a dialog: `window` where dialogs are egui windows, otherwise an OS window titled `title`, in front of the main
+/// window: as large as its content, or, given a `resizable` size, at that size and resizable. Returns whether the OS
+/// window was asked to close (its close button), which the dialog takes as Cancel or Close. `body` reads its keys from
+/// the window it is in; egui may draw it more than once a frame.
+pub(crate) fn show(
+    ctx: &Context,
+    window: egui::Window<'_>,
+    title: &str,
+    modal: bool,
+    resizable: Option<Vec2>,
+    mut body: impl FnMut(&mut Ui),
+) -> bool {
+    if !native(ctx) {
+        window.show(ctx, body);
+        return false;
+    }
+    let viewport = ViewportId::from_hash_of(("soundcraft.dialog", title));
+    if modal {
+        ctx.data_mut(|data| data.insert_temp(modal_key(), viewport));
+    }
+    let key = Id::unique(viewport);
+    // A window that is not open yet is placed anew, over the middle of the main window, as its egui window was.
+    let open = ctx.input(|input| input.raw.viewports.contains_key(&viewport));
+    let placement = ctx.data(|data| data.get_temp::<Placement>(key)).filter(|_| open).unwrap_or_else(|| {
+        let size = resizable.unwrap_or(vec2(420.0, 180.0));
+        let main = ctx.input_for(ViewportId::ROOT, |input| input.viewport().outer_rect).unwrap_or(Rect::ZERO);
+        Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size }
+    });
+    let builder = crate::os_window::builder()
+        .with_title(title)
+        .with_position(placement.position)
+        .with_inner_size(placement.size)
+        .with_resizable(resizable.is_some())
+        .with_minimize_button(false)
+        .with_maximize_button(false);
+    let mut closed = false;
+    ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
+        ui.set_style(ui.ctx().global_style());
+        if !open {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+        }
+        if resizable.is_some() {
+            // The user sizes the window; the content fills it.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::window(ui.style()).corner_radius(0.0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE))
+                .show(ui, |ui| body(ui));
+            let size = ui.ctx().input(|input| input.viewport().inner_rect).map_or(placement.size, |rect| rect.size());
+            ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position: placement.position, size }));
+            closed = ui.ctx().input(|input| input.viewport().close_requested());
+            return;
+        }
+        let style = ui.style().clone();
+        // An undecorated egui window at the corner, free to take the size its content wants, which the OS window then
+        // takes.
+        let shown = egui::Window::new(title)
+            .id(key.with("content"))
+            .title_bar(false)
+            .resizable(false)
+            .movable(false)
+            .collapsible(false)
+            .fixed_pos(Pos2::ZERO)
+            .constrain_to(Rect::from_min_size(Pos2::ZERO, vec2(4096.0, 4096.0)))
+            .frame(egui::Frame::window(&style).corner_radius(0.0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE))
+            .show(ui.ctx(), |ui| body(ui));
+        let size = shown.map_or(placement.size, |shown| shown.response.rect.size().round());
+        // A window that grows or shrinks keeps its centre, as a sheet keeps its top.
+        let position = if open { placement.position } else { placement.position - (size - placement.size) / 2.0 };
+        ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size }));
+        closed = ui.ctx().input(|input| input.viewport().close_requested());
+    });
+    closed
+}

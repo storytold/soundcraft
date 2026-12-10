@@ -792,22 +792,21 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         page = PreferencesPage::Display;
     }
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut page);
-    // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
-    // ownership before drawing so Enter in Search cannot also apply and close the window.
-    let typing = crate::framework::widget_has_keyboard(ctx);
     // egui closes a ComboBox before this window observes Escape, so preserve the previous frame's
     // popup state to keep the same key from also canceling the complete Preferences window.
     let popup_was_open = app.preferences.popup_open;
 
-    // A transparent middle-layer area makes this a modal window without borrowing the app while
-    // the window body is drawn. The Preferences window itself is on the foreground layer.
     let screen = ctx.content_rect();
     let window_height = preferences_window_height(screen.height());
     let body_height = (PREFERENCES_BODY_HEIGHT - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(160.0);
-    egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-    });
+    // A transparent middle-layer area makes this a modal window without borrowing the app while
+    // the window body is drawn. The Preferences window itself is on the foreground layer. In a
+    // window of its own the app-modal window blocks the others instead.
+    if !crate::os_dialog::native(ctx) {
+        egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+        });
+    }
 
     let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
         .id(egui::Id::unique("preferences_window"))
@@ -820,7 +819,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         window = window.default_pos(egui::pos2(x, y));
     }
 
-    let shown = window.show(ctx, |ui| {
+    let mut esc = false;
+    let mut enter = false;
+    let title = crate::localization::text("SoundCraft Preferences");
+    let closed = crate::os_dialog::show(ctx, window, title, true, None, |ui| {
+        // The keys come from the window Preferences is in.
+        let keys = ui.ctx().clone();
+        select_page_from_keyboard(&keys, &mut page);
+        // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
+        // ownership before drawing so Enter in Search cannot also apply and close the window.
+        let typing = crate::framework::widget_has_keyboard(&keys);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
@@ -873,21 +881,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 action = Some(Action::Apply);
             }
         });
+        app.preferences.popup_open = keys.any_popup_open();
+        esc = crate::framework::escape_pressed(&keys);
+        enter = keys.input(|i| i.key_pressed(Key::Enter)) && !typing;
     });
-    if let Some(shown) = shown {
-        let rect = shown.response.rect;
-        if rect.min.x.is_finite() && rect.min.y.is_finite() {
-            app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
-        }
+    if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique("preferences_window")))
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+    {
+        app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
     }
     draft.remember_user_edits(draft_before_ui);
-    app.preferences.popup_open = ctx.any_popup_open();
 
-    if crate::framework::escape_pressed(ctx) && !popup_was_open {
+    if esc && !popup_was_open {
         action = Some(Action::Cancel);
-    } else if action.is_none() && ctx.input(|i| i.key_pressed(Key::Enter)) && !typing {
+    } else if action.is_none() && enter {
         action = Some(Action::Apply);
     }
+    open &= !closed;
 
     if !open && action.is_none() {
         action = Some(Action::Cancel);
