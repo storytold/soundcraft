@@ -12,6 +12,18 @@ pub fn is_third_party(id: &str) -> bool {
         || id.starts_with(soundcraft_au_host::ID_PREFIX)
 }
 
+/// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are
+/// main-thread only; Audio Units and built-in processors parse anywhere.
+pub fn param_text_on_this_thread(id: &str) -> bool {
+    if id.starts_with(soundcraft_clap_host::ID_PREFIX) {
+        soundcraft_clap_host::param_text_on_this_thread()
+    } else if id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        soundcraft_vst3_host::param_text_on_this_thread()
+    } else {
+        true
+    }
+}
+
 /// A third-party plugin instance a session needs: which slot, which plugin, how many channels,
 /// and the state to restore.
 #[derive(Debug, Clone, PartialEq)]
