@@ -319,6 +319,43 @@ mod tests {
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
 
+    fn client(h: HWND) -> (i32, i32) {
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        (c.right, c.bottom)
+    }
+
+    /// The resize border keeps the view's client size, and the reference to the sizer the
+    /// window keeps in its user data is released when the window goes.
+    #[test]
+    fn the_resize_border_keeps_the_view_size_and_the_window_releases_its_sizer() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let mut window = HostWindow::new("resize test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                assert_eq!(client(h), (320, 240), "the client area has the view's size");
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                window.set_sizer(&sizer);
+                window.set_sizer(&sizer);
+                assert_eq!(Arc::strong_count(&sizer), 2, "the window holds one reference, once");
+                window.set_resizable(true);
+                // SAFETY: a live window of this thread; the style is only read.
+                assert_ne!(unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME, 0, "a resize border");
+                assert_eq!(client(h), (320, 240), "the border did not take room from the view");
+                window.set_resizable(false);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME, 0);
+                assert_eq!(client(h), (320, 240));
+                window.close();
+                assert_eq!(Arc::strong_count(&sizer), 1, "WM_NCDESTROY released the window's reference");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
     unsafe extern "system" fn on_timer(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
         FIRED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: a live window of this thread.

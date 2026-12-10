@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::sizer::SizeTarget;
 use super::sizer::{GuiSizer, sizing_rect};
 use clap_sys::ext::gui::clap_window_handle;
 use std::ffi::c_void;
@@ -320,9 +322,81 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, SetTimer};
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Accepts 200..=800 × 100..=600.
+    unsafe extern "C" fn clamp_adjust(_p: *const super::super::clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w = (*w).clamp(200, 800);
+            *h = (*h).clamp(100, 600);
+        }
+        true
+    }
+
+    /// `set_size` calls of the window test's fake plugin.
+    static TOLD: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_set_size(_p: *const super::super::clap_plugin, w: u32, h: u32) -> bool {
+        TOLD.lock().unwrap().push((w, h));
+        true
+    }
+
+    fn client(h: HWND) -> (i32, i32) {
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        (c.right, c.bottom)
+    }
+
+    /// The window procedure routes resizes through the sizer in the window's user data: a
+    /// sizing border that keeps the client size, drags shaped by `adjust_size`, a finished
+    /// resize told with `set_size`, and the user data's reference released when the window goes.
+    #[test]
+    fn the_window_negotiates_user_resizes_and_releases_its_sizer() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let mut window = HostWindow::new("resize test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                assert_eq!(client(h), (320, 240), "the client area has the plugin's size");
+                let sizer = Arc::new(GuiSizer::new(320, 240));
+                let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(clamp_adjust), set_size: Some(record_set_size) };
+                sizer.set_target(Some(target), true);
+                window.set_sizer(&sizer);
+                assert_eq!(Arc::strong_count(&sizer), 2, "the window holds one reference");
+                {
+                    let _applying = sizer.applying();
+                    window.set_resizable(true);
+                }
+                // SAFETY: a live window of this thread; the style is only read.
+                assert_ne!(unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME, 0, "a sizing border");
+                assert_eq!(client(h), (320, 240), "the border did not take room from the plugin");
+                assert!(TOLD.lock().unwrap().is_empty(), "the border change was not a user resize");
+
+                // A drag of the bottom-right corner to a client area the plugin refuses.
+                let (fw, fh) = frame_size(h).expect("frame");
+                let mut r = RECT { left: 100, top: 100, right: 100 + 50 + fw, bottom: 100 + 5000 + fh };
+                // SAFETY: WM_SIZING to our own window with a writable rect, as Windows sends it.
+                let handled = unsafe { SendMessageW(h, WM_SIZING, 8, &mut r as *mut RECT as LPARAM) };
+                assert_eq!(handled, 1);
+                assert_eq!((r.left, r.top, r.right - r.left - fw, r.bottom - r.top - fh), (100, 100, 200, 600), "adjust_size shaped the drag");
+
+                // A finished resize: the plugin is told, the window snaps to its adjusted size.
+                // SAFETY: WM_SIZE to our own window, with the client size packed as Windows does.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (1000 | (50 << 16)) as LPARAM) };
+                assert_eq!(*TOLD.lock().unwrap(), vec![(800, 100)]);
+                assert_eq!(client(h), (800, 100));
+
+                window.close();
+                assert_eq!(Arc::strong_count(&sizer), 1, "WM_NCDESTROY released the window's reference");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
 
     unsafe extern "system" fn on_timer(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
         FIRED.fetch_add(1, Ordering::Relaxed);
