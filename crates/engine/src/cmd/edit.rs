@@ -383,12 +383,14 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     if range.is_empty() && !ids.is_empty() {
         n = ops::remove_clips(s, &ids, sh);
-        s.edit.selected_clips.clear();
     } else {
         for t in &tracks {
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
+    let mut selected = std::mem::take(&mut s.edit.selected_clips);
+    selected.retain(|&id| s.find_clip(id).is_some());
+    s.edit.selected_clips = selected;
     Ok(json!({"removed": n}))
 }
 
