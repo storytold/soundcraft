@@ -309,6 +309,10 @@ pub(crate) struct PlacingTake {
     pub(crate) tracks: usize,
     pub(crate) problem: Option<String>,
     pub(crate) rx: std::sync::mpsc::Receiver<Vec<soundcraft_engine::io::DecodedTake>>,
+    /// The MIDI take of the same punch-out: where it goes, how the pass ran over that, and
+    /// whether the audio engine confirmed its stop. Taken down at the punch-out — the transport
+    /// has kept rolling since — and placed right after the audio clips, as at Stop.
+    pub(crate) midi: Option<(Range, soundcraft_engine::io::MidiPass, bool)>,
 }
 
 pub struct SoundApp {

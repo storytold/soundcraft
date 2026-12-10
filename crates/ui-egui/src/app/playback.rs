@@ -314,12 +314,15 @@ impl SoundApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_recording_async(&mut self) {
         self.engine.transport.recording = false;
+        // The MIDI pass ends here too, as at Stop: without it, a punch-out while playing would
+        // place the audio takes but lose the MIDI, and a MIDI-only pass would place nothing.
+        let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
-            p.set_recording(false);
+            match midi_pass {
+                Some(pass) => p.end_recording(pass),
+                None => p.set_recording(false),
+            }
         }
-        let Some(r) = &mut self.recorder else { return };
-        let (takes, problem) = r.finish();
-        let tracks = takes.len().max(1);
         // The plan is cloned, not taken: autosave keeps writing it until placement completes, so
         // a crash while the take decodes still leaves a RECORDING file that recovers it.
         let plan = self.take_plan.clone().unwrap_or_else(|| soundcraft_engine::io::Recording {
@@ -329,9 +332,36 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
+        // The audio input stops taking in before the MIDI wait below, as at Stop. The recorder
+        // can already be gone (tests run headless): the plan still names the takes to decode.
+        let (takes, problem) = match &mut self.recorder {
+            Some(r) => r.finish(),
+            None => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
+        };
+        let midi_confirmed = self.await_midi_capture(midi_pass);
+        // The pass stopped here: the transport keeps rolling, so where the MIDI goes is taken
+        // down now, not when the decode hands its buffers back — the playhead has moved on by then.
+        let engine_at = self.player.as_ref().map(|p| p.position());
+        let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
+        let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
+        // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it.
+        let midi_loop = match plan.pass {
+            Some(len) => Some(Range::new(plan.start, plan.start.saturating_add(len))),
+            None => self.play_loop,
+        };
+        let (midi_range, midi_kind) =
+            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         self.punch = None;
         self.autosaved_rev = 0;
+        let tracks = takes.len().max(1);
+        let midi = Some((midi_range, midi_kind, midi_confirmed));
         let rate = self.engine.session().sample_rate.hz();
+        if takes.is_empty() {
+            // A MIDI-only pass, or nothing recordable: no decode to wait for, so the take lands
+            // now, as at Stop.
+            self.place_decoded_takes(&plan, tracks, problem, Vec::new(), midi);
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let work = takes.clone();
         let spawned = std::thread::Builder::new()
@@ -341,10 +371,10 @@ impl SoundApp {
             })
             .is_ok();
         if spawned {
-            self.placing.push(crate::PlacingTake { plan, tracks, problem, rx });
+            self.placing.push(crate::PlacingTake { plan, tracks, problem, rx, midi });
         } else {
             // No thread to spare: decode on this one, as when the transport has already stopped.
-            self.place_decoded_takes(&plan, tracks, problem, decode_all(takes, rate));
+            self.place_decoded_takes(&plan, tracks, problem, decode_all(takes, rate), midi);
         }
     }
 
@@ -365,30 +395,46 @@ impl SoundApp {
             }
         }
         for (p, takes) in done {
-            self.place_decoded_takes(&p.plan, p.tracks, p.problem, takes);
+            self.place_decoded_takes(&p.plan, p.tracks, p.problem, takes, p.midi);
         }
     }
 
-    /// Places a finished take's decoded buffers, as one "Record" undo step, reporting on the
-    /// status line exactly as the stop-time path does.
+    /// Places a finished take's decoded buffers — and the MIDI take of the same punch-out, right
+    /// after them, as at Stop — as one "Record" undo step, reporting on the status line exactly
+    /// as the stop-time path does.
     fn place_decoded_takes(
         &mut self,
         plan: &soundcraft_engine::io::Recording,
         tracks: usize,
         problem: Option<String>,
         takes: Vec<soundcraft_engine::io::DecodedTake>,
+        midi: Option<(Range, soundcraft_engine::io::MidiPass, bool)>,
     ) {
         // The "Record" step must stand alone even when a Write-mode pass reopened its merge while
         // the take decoded: end the merge before placing, as the punch-out itself does.
         self.engine.end_merge();
         let ids = soundcraft_engine::io::place_recording_decoded(&mut self.engine, plan, takes);
+        // The MIDI of the same pass goes where the audio of the pass goes, and after it: with
+        // audio clips placed, it joins their undo step, exactly as at Stop.
+        let (midi_clips, midi_problem) = match midi {
+            Some((range, kind, confirmed)) => self.finish_midi_take(range, !ids.is_empty(), confirmed, kind),
+            None => (0, None),
+        };
         // The plan kept the take recoverable through the decode; drop it now that the take is
         // placed — unless a later punch-in has already replaced it with a new plan.
         if self.take_plan.as_ref() == Some(plan) {
             self.take_plan = None;
         }
-        self.ui.status =
-            if plan.pass.is_some() { format!("Loop-recorded {} take(s)", ids.len() / tracks) } else { format!("Recorded {} clip(s)", ids.len()) };
+        self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
+            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+        } else if ids.is_empty() && midi_clips == 0 {
+            crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
+        } else {
+            crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
+        };
+        if let Some(p) = midi_problem {
+            self.ui.status = format!("{} ({p})", self.ui.status);
+        }
         if let Some(p) = problem {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
@@ -729,7 +775,16 @@ mod tests {
         assert!(app.punch.is_none(), "the punch clears");
         assert!(app.is_playing(), "playback continues after the punch-out");
         assert!(app.engine.transport.position >= 96_000, "the playhead keeps its place instead of restarting");
-        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        // The take decodes off the UI thread: it lands on a later poll, the transport rolling on.
+        let mut clips = Vec::new();
+        for _ in 0..600 {
+            app.handle_transport(1.0 / 60.0);
+            clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            if !clips.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
