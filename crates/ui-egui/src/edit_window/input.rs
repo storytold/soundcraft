@@ -544,6 +544,10 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     // A clip of the edit selection acts on the whole selection (the commands default to it); any other clip acts alone.
     let in_selection = clip_in_selection(app.engine.session(), c);
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
+    // Each item shows its command's shortcut only when pressing it would do the same as clicking the item. With no
+    // clip given, a shortcut acts on the selected clips or else the clips the edit selection touches.
+    let shortcut_clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    let same_clips = in_selection || shortcut_clips == [c];
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
         ("Edit Lock/Unlock", "clip.edit_lock"),
@@ -553,7 +557,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Bring to Front", "clip.bring_to_front"),
         ("Send to Back", "clip.send_to_back"),
     ] {
-        if menu_button(ui, label, cmd) {
+        if menu_button(ui, label, cmd, same_clips) {
             let _ = app.run(cmd, target.clone());
         }
     }
@@ -563,17 +567,19 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     if !edits.is_empty() {
         ui.separator();
         for (label, cmd) in edits {
-            if menu_button(ui, label, cmd) {
+            if menu_button(ui, label, cmd, true) {
                 let _ = app.run(cmd, json!({}));
             }
         }
     }
     ui.separator();
-    if menu_button(ui, "Rename...", "clip.rename") {
+    // Rename's shortcut renames the first of those clips.
+    if menu_button(ui, "Rename...", "clip.rename", shortcut_clips.first() == Some(&c)) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
     }
-    if menu_button(ui, "Delete", "edit.clear") {
+    let delete_as_shortcut = in_selection && delete_matches_clear(app.engine.session(), c);
+    if menu_button(ui, "Delete", "edit.clear", delete_as_shortcut) {
         let s = app.engine.session();
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
         let track: Vec<u64> = s.find_clip(c).map(|(t, _)| t.0).into_iter().collect();
@@ -590,11 +596,19 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     }
 }
 
-/// A clip menu item with its translated label and the shortcut of `cmd`, as the menu bar shows it.
-fn menu_button(ui: &mut Ui, label: &str, cmd: &str) -> bool {
-    let shortcut = crate::menus::shortcut_for(cmd).unwrap_or("");
-    let text = crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac());
-    ui.add(egui::Button::new(crate::localization::text(label)).shortcut_text(text)).clicked()
+/// A clip menu item with its translated label. When `same_as_shortcut` says clicking it does what the shortcut of
+/// `cmd` does, it shows that shortcut as the menu bar does; otherwise it shows none, so the menu promises nothing the
+/// keys would not do.
+fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
+    let mut button = egui::Button::new(crate::localization::text(label));
+    let mac = ui.ctx().os().is_mac();
+    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(s, mac));
+    // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the
+    // item's accessible name.
+    if same_as_shortcut && let Some(text) = shortcut.filter(|t| !t.is_empty()) {
+        button = button.shortcut_text(text);
+    }
+    ui.add(button).clicked()
 }
 
 /// The split and join commands the clip menu offers for a right-click on `clicked`: (label, command id). They act on
@@ -631,6 +645,22 @@ pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str
         items.push(("Consolidate", "edit.consolidate"));
     }
     items
+}
+
+/// Whether Delete on `clicked`, a clip of the edit selection, does what its shortcut, Clear, does. Clear clears the
+/// selected range on the selected tracks; so does Delete for a range selection. Delete removes selected clips by id
+/// instead, which comes to the same only when `clicked` is the one selected clip, on a selected track, unlocked, and
+/// the range is its span with no other clip on a selected track inside it: Clear keeps locked clips, trims clips
+/// layered under the range and wipes unselected clips between selected ones.
+fn delete_matches_clear(s: &Session, clicked: ClipId) -> bool {
+    let ed = &s.edit;
+    if ed.selected_clips.is_empty() {
+        return true;
+    }
+    let r = ed.selection;
+    ed.selected_clips == [clicked]
+        && s.find_clip(clicked).is_some_and(|(t, c)| ed.selected_tracks.contains(&t) && !ops::locked(c) && c.range() == r)
+        && s.tracks.iter().filter(|t| ed.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).all(|c| c.id == clicked || !c.range().overlaps(&r))
 }
 
 /// Whether `c` is part of the edit selection: one of the selected clips or, when no clip is selected, a clip on a

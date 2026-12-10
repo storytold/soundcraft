@@ -3,7 +3,7 @@
 //! returned early (no hover position) before the menu was drawn. A right-click on a clip of the
 //! edit selection acts on the whole selection (#1191).
 
-use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -56,20 +56,26 @@ fn select_all_of(h: &mut Harness<'_, SoundApp>, tracks: &[&str]) {
     h.state_mut().engine.execute("edit.select", &serde_json::json!({"tracks": tracks, "start": 0, "end": 48_000 * 600})).unwrap();
 }
 
-/// Right-clicks the Kick clip and clicks `item` in its menu, moving onto the item first as a real pointer would.
-fn kick_menu(h: &mut Harness<'_, SoundApp>, item: &str) {
+/// Right-clicks the Kick clip and lets its menu open.
+fn open_kick_menu(h: &mut Harness<'_, SoundApp>) {
     press(h, 880.0, 240.0, PointerButton::Secondary);
     for _ in 0..10 {
         step(h);
     }
+}
+
+/// The open menu's `item`: its name (its label, followed by its shortcut if it shows one) and its centre.
+fn menu_item(h: &Harness<'_, SoundApp>, item: &str) -> (String, Pos2) {
     // Ask the newly laid-out menu where the item is instead of pinning coordinates that change with egui's item metrics.
-    // An item's name is its label followed by its shortcut, if it has one.
-    let at = h
-        .query_all_by_label_contains(item)
-        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(item)))
+    h.query_all_by_label_contains(item)
+        .find_map(|n| n.accesskit_node().label().filter(|l| l.starts_with(item)).map(|l| (l.to_string(), n.rect().center())))
         .unwrap_or_else(|| panic!("no clip menu item named {item}"))
-        .rect()
-        .center();
+}
+
+/// Right-clicks the Kick clip and clicks `item` in its menu, moving onto the item first as a real pointer would.
+fn kick_menu(h: &mut Harness<'_, SoundApp>, item: &str) {
+    open_kick_menu(h);
+    let (_, at) = menu_item(h, item);
     h.state_mut().synthetic.push(Event::PointerMoved(at));
     for _ in 0..10 {
         step(h);
@@ -173,4 +179,79 @@ fn mute_on_a_selected_clip_mutes_every_selected_clip() {
     let clips: Vec<_> = s.tracks.iter().filter(|t| t.name == "Kick" || t.name == "Snare").flat_map(|t| t.clips()).collect();
     assert!(clips.len() > 2);
     assert!(clips.iter().all(|c| c.muted), "every selected clip should be muted");
+}
+
+/// Clicks the Kick clip where its menu opens with `tool`: the Selector puts the insertion point in the clip under the
+/// pointer, the Grabber selects that clip.
+fn click_kick_with(h: &mut Harness<'_, SoundApp>, tool: &str) {
+    h.state_mut().engine.execute("edit.tool", &serde_json::json!({ "tool": tool })).unwrap();
+    press(h, 880.0, 240.0, PointerButton::Primary);
+    for _ in 0..10 {
+        step(h);
+    }
+}
+
+fn kick_clips(h: &Harness<'_, SoundApp>) -> Vec<(i64, i64)> {
+    let s = h.state().engine.session();
+    s.tracks.iter().filter(|t| t.name == "Kick").flat_map(|t| t.clips()).map(|c| (c.start, c.end())).collect()
+}
+
+/// Separate in the clip menu splits the clicked clip at the insertion point, as Edit > Separate does (#1678).
+#[test]
+fn separate_in_the_clip_menu_splits_the_clip_at_the_insertion_point() {
+    let mut h = demo();
+    let before = kick_clips(&h);
+    click_kick_with(&mut h, "selector");
+    let sel = h.state().engine.session().edit.selection;
+    let at = sel.start;
+    assert!(sel.is_empty() && before.iter().any(|&(s, e)| s < at && at < e), "the click should put the insertion point inside a Kick clip");
+
+    kick_menu(&mut h, "Separate");
+
+    let after = kick_clips(&h);
+    assert_eq!(after.len(), before.len() + 1, "the clicked Kick clip should be split in two");
+    assert!(after.iter().any(|c| c.1 == at) && after.iter().any(|c| c.0 == at), "the pieces should meet at the insertion point");
+}
+
+/// An item shows its shortcut only where pressing the shortcut does what clicking the item does: not on a clip outside
+/// the selection, which the item acts on alone while the shortcut acts on the selection, and not for Delete on clips
+/// selected one by one, which it removes by id while the shortcut clears their whole span, unless that span holds only
+/// the one selected clip and Clear would remove it too.
+#[test]
+fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
+    let shows = |h: &Harness<'_, SoundApp>, item: &str| menu_item(h, item).0 != item;
+    let menu_after = |select: &dyn Fn(&mut Harness<'_, SoundApp>)| {
+        let mut h = demo();
+        select(&mut h);
+        open_kick_menu(&mut h);
+        h
+    };
+    let range_over = |track: &'static str| {
+        move |h: &mut Harness<'_, SoundApp>| {
+            let params = serde_json::json!({"tracks": [track], "start": 0, "end": 48_000 * 600});
+            h.state_mut().engine.execute("edit.select", &params).unwrap();
+        }
+    };
+
+    let h = menu_after(&range_over("Kick"));
+    assert!(shows(&h, "Mute/Unmute") && shows(&h, "Delete"), "a range over the clicked clip acts as the shortcuts do");
+    let h = menu_after(&range_over("Snare"));
+    assert!(!shows(&h, "Mute/Unmute") && !shows(&h, "Delete"), "a clip outside the selection acts alone");
+    let h = menu_after(&|h: &mut Harness<'_, SoundApp>| click_kick_with(h, "selector"));
+    assert!(shows(&h, "Mute/Unmute"), "an insertion point in the clicked clip aims a shortcut at that clip alone");
+    assert!(!shows(&h, "Delete"), "Delete clears the clicked clip's span, its shortcut removes the clip by id");
+    let h = menu_after(&|h: &mut Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        let kick: Vec<u64> = s.tracks.iter().filter(|t| t.name == "Kick").flat_map(|t| t.clips()).map(|c| c.id.0).collect();
+        h.state_mut().engine.execute("edit.select", &serde_json::json!({ "clips": kick })).unwrap();
+    });
+    assert!(shows(&h, "Mute/Unmute") && !shows(&h, "Delete"), "Delete removes selected clips by id");
+    let h = menu_after(&|h: &mut Harness<'_, SoundApp>| click_kick_with(h, "grabber"));
+    assert_eq!(h.state().engine.session().edit.selected_clips.len(), 1, "the Grabber click should select the clicked clip");
+    assert!(shows(&h, "Delete"), "clearing the span of the one selected clip removes just that clip");
+    let h = menu_after(&|h: &mut Harness<'_, SoundApp>| {
+        click_kick_with(h, "grabber");
+        h.state_mut().engine.execute("clip.edit_lock", &serde_json::json!({})).unwrap();
+    });
+    assert!(!shows(&h, "Delete"), "Delete removes a locked clip, which Clear keeps");
 }
