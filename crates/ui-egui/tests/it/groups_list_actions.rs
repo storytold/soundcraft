@@ -309,3 +309,61 @@ fn closing_the_dialog_from_a_track_menu_gives_the_focus_back_to_the_track() {
         "the focus is on the control the menu was opened from: {rect:?}, row {row:?}"
     );
 }
+
+#[test]
+fn a_duplicate_name_already_in_use_keeps_the_dialog_open_with_its_values() {
+    let mut h = harness(session(5));
+    group_menu(&mut h);
+    h.get_by_label("Duplicate…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Name").click();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, "Name").type_text("Pair");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "T05").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups.len(), 1, "the name is taken, so nothing is made");
+    let kept = match &h.state().dialogs.open {
+        Some(Dialog::Group { id: None, name, members, .. }) => Some((name.clone(), members.iter().filter(|m| m.2).count())),
+        _ => None,
+    };
+    assert_eq!(kept, Some(("Pair".to_string(), 3)), "the dialog stays open with what was typed and ticked");
+    // Fixing the name and pressing OK again still makes a copy, not a new group.
+    h.get_by_role_and_label(Role::TextInput, "Name").click();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, "Name").type_text("Backing");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(s.groups.len(), 2);
+    assert_eq!(s.groups[1].name, "Backing");
+    assert_eq!(s.groups[1].members.len(), 3);
+}
+
+#[test]
+fn choosing_a_track_from_the_tracks_submenu_by_keyboard_gives_the_focus_back_to_the_row() {
+    let mut h = harness(session(5));
+    h.get_by_role_and_label(Role::CheckBox, "Pair").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Tracks").click();
+    h.run_steps(3);
+    let item = h.get_all_by_role_and_label(Role::Button, "T04").last().expect("the submenu lists T04").accesskit_node().id();
+    h.get_all_by_role_and_label(Role::Button, "T04").find(|n| n.accesskit_node().id() == item).unwrap().focus();
+    h.run_steps(2);
+    assert!(
+        h.get_all_by_role_and_label(Role::Button, "T04").any(|n| n.accesskit_node().id() == item && n.is_focused()),
+        "the submenu item has the focus"
+    );
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Select Tracks in Group").is_none(), "the menu closed");
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "the focus is back on the row");
+}

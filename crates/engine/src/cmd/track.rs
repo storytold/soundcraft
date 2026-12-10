@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             reveal_track
         ),
-        cmd!("track.show_all", "Show All Tracks", [], None, "{} — shows every hidden track", has_hidden_tracks, show_all_tracks),
+        cmd!("track.show_all", "Show All Tracks", [], None, "{} — shows every hidden track", always, show_all_tracks),
         cmd!(
             "track.duplicate",
             "Duplicate...",
@@ -473,10 +473,6 @@ fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
     if free_group_letter(e.session()).is_some() { Ok(()) } else { Err("every group letter is in use".into()) }
 }
 
-fn has_hidden_tracks(e: &Engine) -> std::result::Result<(), String> {
-    if e.session().tracks.iter().any(|t| t.hidden) { Ok(()) } else { Err("no track is hidden".into()) }
-}
-
 /// The first letter, a to z, no group has yet.
 fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
@@ -667,7 +663,7 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let mut shown = Vec::new();
     if !e.session().tracks.iter().any(|t| t.hidden) {
-        return Ok(json!({"tracks": shown}));
+        return Ok(json!({"tracks": shown, "changed": false}));
     }
     for t in &mut e.session_mut().tracks {
         if t.hidden {
@@ -1553,7 +1549,11 @@ mod tests {
         assert!(e.session().tracks.iter().filter(|t| t.name != "Kick" && t.name != "Snare").all(|t| t.hidden), "every other track is hidden");
         e.execute("track.show_all", &json!({})).unwrap();
         assert!(e.session().tracks.iter().all(|t| !t.hidden));
-        assert!(e.execute("track.show_all", &json!({})).is_err(), "nothing to show");
+        // With nothing hidden it changes nothing, like the other group commands: no error and no undo step.
+        let before = e.undo_label().map(str::to_string);
+        let r = e.execute("track.show_all", &json!({})).expect("nothing to show is not an error");
+        assert_eq!(r["changed"], json!(false));
+        assert_eq!(e.undo_label().map(str::to_string), before);
         assert!(e.execute("track.group_hide", &json!({"group": 9999})).is_err());
     }
 

@@ -940,7 +940,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                Err(e) => app.ui.status = e,
+                Err(e) => {
+                    // A group the command refuses (a name already in use) keeps its form, so what was typed
+                    // and ticked can be corrected instead of entered again.
+                    keep = matches!(d, Dialog::Group { .. });
+                    app.ui.status = e;
+                }
             }
         }
     }

@@ -1244,6 +1244,25 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
     (resp.has_focus() && ctx.input(|i| i.events.iter().any(menu_key))) || ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false)
 }
 
+/// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.
+fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
+    ctx.viewport(|v| {
+        let widgets = &v.this_pass.widgets;
+        let mut layers = vec![layer];
+        let mut i = 0;
+        while let Some(&l) = layers.get(i) {
+            if widgets.get_layer(l).any(|w| w.id == id) {
+                return true;
+            }
+            let subs: Vec<egui::Id> = widgets.get_layer(l).map(|w| egui::containers::menu::SubMenu::id_from_widget_id(w.id)).collect();
+            let opened: Vec<egui::LayerId> = widgets.layer_ids().filter(|s| subs.contains(&s.id) && !layers.contains(s)).collect();
+            layers.extend(opened);
+            i += 1;
+        }
+        false
+    })
+}
+
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
@@ -1295,7 +1314,7 @@ pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
         }
     }
     if let Some(f) = ctx.memory(|m| m.focused())
-        && ctx.viewport(|v| v.this_pass.widgets.get_layer(menu).any(|w| w.id == f))
+        && in_menu(ctx, menu, f)
     {
         ctx.data_mut(|d| d.insert_temp(focus_inside, f));
     }
