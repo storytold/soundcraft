@@ -814,10 +814,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let draft_before_ui = draft;
     let mut search = std::mem::take(&mut app.preferences.search);
     let agents_shown = agents_page_shown(app);
-    let mut page = app.ui.preferences_page;
+    let mut requested_page = app.ui.preferences_page;
     let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut page, show_unavailable);
+    select_page_from_keyboard(ctx, &mut requested_page, show_unavailable);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
     // ownership before drawing so Enter in Search cannot also apply and close the window.
     let typing = crate::framework::widget_has_keyboard(ctx);
@@ -860,10 +860,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
         ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
-        if !page.visible(show_unavailable, agents_shown) {
-            page = PreferencesPage::Display;
-        }
-        tabs(ui, &mut page, &search, agents_shown, show_unavailable);
+        let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
@@ -938,7 +935,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.preferences.search = search;
         }
     }
-    app.ui.preferences_page = page;
+    app.ui.preferences_page = requested_page;
     app.ui.show_unavailable_preferences = show_unavailable;
     app.ui.show_preferences = open;
 }
@@ -1029,8 +1026,10 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 
 /// Draws the fixed-order page tabs and highlights pages containing a search match; the AI Agents
-/// page follows them when `agents` is set.
-fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) {
+/// page follows them when `agents` is set. Returns the page to render, keeping a hidden request
+/// until the user explicitly picks a tab or the requested page is visible again.
+fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) -> PreferencesPage {
+    let mut shown_page = if requested_page.visible(show_unavailable, agents) { *requested_page } else { PreferencesPage::Display };
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1044,12 +1043,14 @@ fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: boo
                 } else {
                     RichText::new(crate::localization::text(candidate.label()))
                 };
-                if ui.selectable_label(*page == candidate, text).clicked() {
-                    *page = candidate;
+                if ui.selectable_label(shown_page == candidate, text).clicked() {
+                    *requested_page = candidate;
+                    shown_page = candidate;
                 }
             }
         });
     });
+    shown_page
 }
 
 /// Draws one page using its standard two-column section layout.
@@ -1229,6 +1230,7 @@ fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, sh
             _ => None,
         })
     });
+    // Hidden tabs keep their original digit slots; Agents has no number shortcut.
     if let Some(candidate) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied())
         && candidate.visible(show_unavailable, false)
     {
@@ -1377,9 +1379,57 @@ mod tests {
 
         harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false})).unwrap();
         harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
         assert!(harness.query_by_label("Metering").is_none());
+        assert!(harness.query_by_label("UI Theme").is_some());
+
+        harness.get_by_label("Show unavailable settings").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+        assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
+
+        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false, "preferences_page": "editing"})).unwrap();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Editing);
+        assert!(harness.query_by_label("UI Theme").is_some());
+
+        // Explicitly choosing the already highlighted fallback replaces the hidden request.
+        harness.get_by_label("Display").click();
+        harness.run_steps(2);
+        harness.get_by_label("Show unavailable settings").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
+        assert!(harness.query_by_label("UI Theme").is_some());
         assert!(!harness.state().engine.is_dirty());
+    }
+
+    #[test]
+    fn page_shortcuts_keep_their_digits_when_tabs_are_hidden() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.ctx.set_os(egui::os::OperatingSystem::Windows);
+        harness.state_mut().ui.preferences_page = PreferencesPage::Metering;
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Editing").is_none());
+
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+        harness.key_press_modifiers(modifiers, Key::Num3);
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
+        assert!(harness.query_by_label("UI Theme").is_some());
+
+        harness.key_press_modifiers(modifiers, Key::Num4);
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
+        assert!(harness.query_by_label("Sends Default to").is_some());
+
+        harness.get_by_label("Show unavailable settings").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
+        assert!(harness.query_by_label("Editing").is_some());
+
+        harness.key_press_modifiers(modifiers, Key::Num3);
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Editing);
     }
 
     /// Implemented preferences use commands without becoming document edits.
