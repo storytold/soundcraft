@@ -111,6 +111,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             audition: false,
             noise_profile_restored: false,
+            noise_job: None,
             editor_states: Vec::new(),
             editor_poll_due: true,
             #[cfg(test)]
@@ -176,6 +177,9 @@ impl SoundApp {
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self);
+        // A saved noise profile goes back to the engine before the first command can read or
+        // replace it.
+        crate::dialogs::noise_reduction::sync_profile(self);
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
@@ -201,11 +205,13 @@ impl SoundApp {
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
-            if let Some(p) = &self.player {
+            if self.audition {
+                // An edit ends an audition: stop it, rather than go on looping the document,
+                // where automation in Write mode would be written as if Play had been pressed.
+                self.stop_audition();
+            } else if let Some(p) = &self.player {
                 p.update_session(self.engine.session_arc());
             }
-            // The document replaced any audition session in the player.
-            self.audition = false;
         }
         self.open_inserted();
         self.autosave_changes();

@@ -449,6 +449,9 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
     st.noise_profile = app.ui.noise_profile.clone();
+    // Noise Reduction's settings are preferences, not layout.
+    st.noise_settings = app.ui.noise_settings;
+    st.noise_mute_original = app.ui.noise_mute_original;
     st.theme = app.ui.theme;
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;

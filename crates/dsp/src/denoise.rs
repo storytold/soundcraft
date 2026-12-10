@@ -158,9 +158,27 @@ impl NoiseProfile {
 /// profile serves every channel). An invalid profile (see [`NoiseProfile::is_valid`]) returns the
 /// audio unchanged. Non-finite samples are read as silence.
 pub fn reduce(ch: &[Vec<f32>], profile: &NoiseProfile, settings: ReduceSettings) -> Vec<Vec<f32>> {
+    reduce_with_progress(ch, profile, settings, &mut |_| true).unwrap_or_else(|| ch.to_vec())
+}
+
+/// Analysis frames between two calls of the `progress` callback of [`reduce_with_progress`]:
+/// 64 hops, about 0.7 s of audio at 48 kHz.
+const PROGRESS_FRAMES: usize = 64;
+
+/// [`reduce`], reporting how far it has got: `progress` is called now and then with the share of
+/// the work done (0 to 1, over every channel) and returns false to stop. Returns `None` when
+/// stopped that way, the cleaned audio otherwise.
+pub fn reduce_with_progress(
+    ch: &[Vec<f32>],
+    profile: &NoiseProfile,
+    settings: ReduceSettings,
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Option<Vec<Vec<f32>>> {
     if !profile.is_valid() {
-        return ch.to_vec();
+        return Some(ch.to_vec());
     }
+    let total: usize = ch.iter().map(|x| x.len().min(crate::offline::MAX_OFFLINE_SAMPLES)).sum::<usize>().max(1);
+    let mut done = 0usize;
     let s = settings.sanitized();
     let floor = db_to_gain(-s.reduction_db);
     let over = db_to_gain(s.sensitivity_db);
@@ -183,12 +201,18 @@ pub fn reduce(ch: &[Vec<f32>], profile: &NoiseProfile, settings: ReduceSettings)
         let noise = profile.magnitudes.get(c).or_else(|| profile.magnitudes.last());
         let (Some(noise), true) = (noise, len > 0) else {
             out.push(x.iter().take(len).copied().map(finite).collect());
+            done += len;
             continue;
         };
         let mut acc = vec![0.0f32; pre + len + FFT_SIZE];
         prev.fill(1.0);
         let mut pos = 0;
+        let mut frame = 0usize;
         while pos < pre + len {
+            if frame.is_multiple_of(PROGRESS_FRAMES) && !progress((done + pos.saturating_sub(pre).min(len)) as f32 / total as f32) {
+                return None;
+            }
+            frame += 1;
             for (i, b) in buf.iter_mut().enumerate() {
                 let s = (pos + i).checked_sub(pre).and_then(|j| x.get(j).filter(|_| j < len)).copied().map_or(0.0, finite);
                 *b = Complex::new(s * w.get(i).copied().unwrap_or(0.0), 0.0);
@@ -230,8 +254,9 @@ pub fn reduce(ch: &[Vec<f32>], profile: &NoiseProfile, settings: ReduceSettings)
             pos += HOP;
         }
         out.push(acc.get(pre..pre + len).map(<[f32]>::to_vec).unwrap_or_default());
+        done += len;
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -263,6 +288,33 @@ mod tests {
         let p = NoiseProfile::learn(&[noise(MIN_LEARN_SAMPLES, 0.1, 1), noise(9000, 0.1, 2)], 48_000).unwrap();
         assert!(p.is_valid());
         assert_eq!((p.channels(), p.frames), (2, MIN_LEARN_SAMPLES as u64));
+    }
+
+    #[test]
+    fn progress_rises_to_the_end_and_can_stop_the_work() {
+        let x = noise(200_000, 0.1, 9);
+        let p = NoiseProfile::learn(std::slice::from_ref(&x), 48_000).unwrap();
+        let both = [x.clone(), x.clone()];
+        let mut seen = Vec::new();
+        let y = reduce_with_progress(&both, &p, ReduceSettings::default(), &mut |f| {
+            seen.push(f);
+            true
+        })
+        .unwrap();
+        assert_eq!(y, reduce(&both, &p, ReduceSettings::default()), "the same audio as without progress");
+        assert!(seen.len() > 4 && seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert!(seen.first() == Some(&0.0) && seen.iter().all(|f| (0.0..=1.0).contains(f)));
+        assert!(seen.last().is_some_and(|f| *f > 0.9), "{seen:?}");
+        // Stopped halfway: nothing comes back.
+        let mut calls = 0;
+        assert!(
+            reduce_with_progress(&both, &p, ReduceSettings::default(), &mut |f| {
+                calls += 1;
+                f < 0.5
+            })
+            .is_none()
+        );
+        assert!(calls < seen.len());
     }
 
     #[test]

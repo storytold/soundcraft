@@ -2051,6 +2051,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Forget" => "Esquecer",
         "Noise profile: {secs:.2} s, {channels} channel(s), {rate} Hz" => "Perfil de ruído: {secs:.2} s, {channels} canal(is), {rate} Hz",
         "No noise profile learned yet." => "Nenhum perfil de ruído aprendido ainda.",
+        "Noise spectrum" => "Espectro do ruído",
+        "Noise spectrum: loudest near {hz:.0} Hz at {db:.0} dBFS; {marks}" => {
+            "Espectro do ruído: mais forte perto de {hz:.0} Hz, a {db:.0} dBFS; {marks}"
+        }
+        "Cleaning the preview…" => "Limpando a pré-escuta…",
+        "Cleaning…" => "Limpando…",
+        "The cleaning stopped." => "A limpeza parou.",
         "2. Remove it" => "2. Removê-lo",
         "Reduction (dB)" => "Redução (dB)",
         "Sensitivity (dB)" => "Sensibilidade (dB)",

@@ -48,11 +48,12 @@ pub(crate) fn recommended() -> [f32; 3] {
 }
 
 /// A running preview: the targets it was started on (kept, so a refresh after a setting change
-/// cleans the same audio the loop plays) and the settings it plays.
+/// cleans the same audio the loop plays), and the settings and profile it plays.
 #[derive(Clone, PartialEq)]
 struct Preview {
     targets: Value,
     settings: [f32; 3],
+    profile: Option<NoiseProfile>,
 }
 
 /// `targets` with the current settings.
@@ -71,21 +72,195 @@ fn no_targets() -> String {
     crate::localization::text("Select the clips to clean, or a range on audio tracks, first.").to_string()
 }
 
-/// Starts a preview of the current targets and settings.
-fn start_preview(app: &mut SoundApp) -> Result<Preview, String> {
-    let targets = targets(app).ok_or_else(no_targets)?;
-    let (session, r) = soundcraft_engine::cmd::noise_reduction_preview(&app.engine, &with_settings(app, &targets))
-        .map_err(|e| crate::localization::error_text(&e.to_string()))?;
-    app.loop_preview(session, r)?;
-    Ok(Preview { targets, settings: app.ui.noise_settings })
+fn stop_recording_first() -> String {
+    crate::localization::text("Stop recording first.").to_string()
 }
 
-/// Re-renders a running preview with the current settings, on the targets it started with.
-fn refresh_preview(app: &mut SoundApp, pv: &Preview) -> Result<Preview, String> {
-    let (session, _) = soundcraft_engine::cmd::noise_reduction_preview(&app.engine, &with_settings(app, &pv.targets))
-        .map_err(|e| crate::localization::error_text(&e.to_string()))?;
-    app.update_preview(session);
-    Ok(Preview { targets: pv.targets.clone(), settings: app.ui.noise_settings })
+/// What a [`Job`] does with the audio once it is cleaned.
+#[derive(Clone)]
+enum Then {
+    /// Loop it as this preview; when the flag is set, swap it into the preview already playing.
+    Preview(Preview, bool),
+    /// Run `audiosuite.noise_reduce` with these parameters.
+    Apply(Value),
+}
+
+/// Cleaning off the UI thread, so a long selection does not freeze the window. The command it
+/// prepares runs on the UI thread once the audio is ready, and uses that audio only if the clips,
+/// profile and settings are still the ones it was cleaned from ([`soundcraft_engine::Engine::offer_noise`]).
+pub(crate) struct Job {
+    then: Then,
+    /// `audiosuite.noise_reduce` parameters, settings included.
+    params: Value,
+    /// Share done, in millionths.
+    progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<Option<soundcraft_engine::cmd::CleanedNoise>, String>>,
+}
+
+impl Job {
+    fn progress(&self) -> f32 {
+        self.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1e6
+    }
+
+    fn previews(&self) -> Option<&Preview> {
+        match &self.then {
+            Then::Preview(pv, _) => Some(pv),
+            Then::Apply(_) => None,
+        }
+    }
+}
+
+impl Drop for Job {
+    /// A job no one waits for stops cleaning.
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Starts cleaning for `then`, replacing (and stopping) any job already running. A problem found
+/// before cleaning starts is returned at once.
+fn start_job(app: &mut SoundApp, then: Then, params: Value, ctx: &egui::Context) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    app.noise_job = None;
+    let preview = matches!(then, Then::Preview(..));
+    let job = if preview {
+        soundcraft_engine::cmd::noise_reduction_preview_job(&app.engine, &params)
+    } else {
+        soundcraft_engine::cmd::noise_reduction_job(&app.engine, &params)
+    }
+    .map_err(|e| crate::localization::error_text(&e.to_string()))?;
+    let progress = std::sync::Arc::new(AtomicU32::new(0));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = {
+        let (progress, cancel, ctx) = (progress.clone(), cancel.clone(), ctx.clone());
+        move || {
+            let mut tick = |f: f32| {
+                progress.store((f.clamp(0.0, 1.0) * 1e6) as u32, Ordering::Relaxed);
+                ctx.request_repaint();
+                !cancel.load(Ordering::Relaxed)
+            };
+            let _ = tx.send(job.run(&mut tick).map_err(|e| crate::localization::error_text(&e.to_string())));
+            ctx.request_repaint();
+        }
+    };
+    // No threads on the web, and none to spare: clean here, as before.
+    let work = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+    let take = |w: &std::sync::Mutex<Option<_>>| w.lock().ok().and_then(|mut w| w.take());
+    #[cfg(not(target_arch = "wasm32"))]
+    let spawned = {
+        let on_thread = work.clone();
+        std::thread::Builder::new()
+            .name("noise-reduction".into())
+            .spawn(move || {
+                if let Some(work) = take(&on_thread) {
+                    work();
+                }
+            })
+            .is_ok()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let spawned = false;
+    if !spawned && let Some(work) = take(&work) {
+        work();
+    }
+    app.noise_job = Some(Job { then, params, progress, cancel, rx });
+    Ok(())
+}
+
+/// Starts a preview of the current targets and settings.
+fn start_preview(app: &mut SoundApp, ctx: &egui::Context) -> Result<(), String> {
+    // Checked before cleaning anything, which could take a while for nothing.
+    if app.engine.transport.recording {
+        return Err(stop_recording_first());
+    }
+    let targets = targets(app).ok_or_else(no_targets)?;
+    let pv = Preview { targets: targets.clone(), settings: app.ui.noise_settings, profile: app.engine.noise_profile.clone() };
+    let params = with_settings(app, &targets);
+    start_job(app, Then::Preview(pv, false), params, ctx)
+}
+
+/// Cleans a running preview again with the current settings and profile, on the targets it started
+/// with; it goes on playing what it played until the new audio is ready.
+fn refresh_preview(app: &mut SoundApp, pv: &Preview, ctx: &egui::Context) -> Result<(), String> {
+    let next = Preview { targets: pv.targets.clone(), settings: app.ui.noise_settings, profile: app.engine.noise_profile.clone() };
+    let params = with_settings(app, &pv.targets);
+    start_job(app, Then::Preview(next, true), params, ctx)
+}
+
+/// Takes the result of a finished job and does what it was for. Returns the preview now playing,
+/// if this started or refreshed one, and a message for the window.
+fn finish_job(app: &mut SoundApp, ctx: &egui::Context) -> Option<(Option<Preview>, String)> {
+    let job = app.noise_job.as_ref()?;
+    let done = match job.rx.try_recv() {
+        Ok(done) => done,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(crate::localization::text("The cleaning stopped.").to_string()),
+    };
+    let job = app.noise_job.take()?;
+    let (then, params) = (job.then.clone(), job.params.clone());
+    let preview = matches!(then, Then::Preview(..));
+    let cleaned = match done {
+        Ok(Some(c)) => c,
+        // Stopped on purpose: nothing to say.
+        Ok(None) => return Some((None, String::new())),
+        Err(e) => {
+            if matches!(then, Then::Preview(_, true)) {
+                // The loop would go on playing settings that are no longer the ones shown.
+                app.stop_audition();
+            }
+            return Some((None, e));
+        }
+    };
+    // The clips changed while cleaning: clean them again rather than place stale audio.
+    if !app.engine.noise_offer_fits(&cleaned, &params, preview) {
+        return match start_job(app, then, params, ctx) {
+            Ok(()) => None,
+            Err(e) => Some((None, e)),
+        };
+    }
+    app.engine.offer_noise(cleaned);
+    match then {
+        Then::Preview(pv, refresh) => {
+            let r = soundcraft_engine::cmd::noise_reduction_preview(&mut app.engine, &params);
+            let r = r.map_err(|e| crate::localization::error_text(&e.to_string()));
+            match r {
+                // Ended meanwhile (Play, an edit, a stop): it stays ended.
+                Ok(_) if refresh && !app.auditioning() => Some((None, String::new())),
+                Ok((session, _)) if refresh => {
+                    app.update_preview(session);
+                    Some((Some(pv), String::new()))
+                }
+                // Something else started playing meanwhile: leave it be.
+                Ok(_) if app.is_playing() && !app.auditioning() => Some((None, String::new())),
+                Ok((session, range)) => match app.loop_preview(session, range) {
+                    Ok(()) => Some((Some(pv), String::new())),
+                    Err(e) => Some((None, e)),
+                },
+                Err(e) => {
+                    if refresh {
+                        app.stop_audition();
+                    }
+                    Some((None, e))
+                }
+            }
+        }
+        Then::Apply(p) => {
+            app.stop_audition();
+            let msg = match app.run("audiosuite.noise_reduce", p) {
+                Ok(v) => crate::localized_format!("Cleaned {n} clip(s) into a copy of the track.", n = v["processed"].as_u64().unwrap_or(0)),
+                Err(e) => e,
+            };
+            Some((None, msg))
+        }
+    }
+}
+
+/// Closes the window's work: its preview or Original stops, and so does any cleaning.
+pub(crate) fn close(app: &mut SoundApp) {
+    app.noise_job = None;
+    app.stop_audition();
 }
 
 /// The loop range Original plays for the current targets: the same range Preview would loop.
@@ -101,25 +276,41 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let pkey = egui::Id::unique("noise_reduction_preview");
     // The preview's state lasts only while its own audition plays: Play, a stop or an edit ends it.
     let mut previewing: Option<Preview> = ctx.data(|d| d.get_temp(pkey)).flatten().filter(|_| app.auditioning());
-    // A setting changed while the preview plays: hear the new one once the slider is let go.
+    // A refresh for a preview that has ended meanwhile is no longer wanted.
+    if previewing.is_none() && app.noise_job.as_ref().is_some_and(|j| matches!(j.then, Then::Preview(_, true))) {
+        app.noise_job = None;
+    }
+    if let Some((started, msg)) = finish_job(app, ctx) {
+        if started.is_some() {
+            previewing = started;
+        } else if !app.auditioning() {
+            previewing = None;
+        }
+        ctx.data_mut(|d| d.insert_temp(key, msg));
+    }
+    // A setting or the profile changed while the preview plays: hear the new one once the slider
+    // is let go (a profile forgotten ends the preview).
     if let Some(pv) = previewing.clone()
-        && pv.settings != app.ui.noise_settings
+        && (pv.settings != app.ui.noise_settings || pv.profile != app.engine.noise_profile)
         && !ctx.input(|i| i.pointer.any_down())
     {
-        match refresh_preview(app, &pv) {
-            Ok(next) => previewing = Some(next),
+        let wanted = |j: &Job| j.previews().is_some_and(|q| q.settings == app.ui.noise_settings && q.profile == app.engine.noise_profile);
+        if app.engine.noise_profile.is_none() {
+            close(app);
+            previewing = None;
+        } else if !app.noise_job.as_ref().is_some_and(wanted)
+            && let Err(e) = refresh_preview(app, &pv, ctx)
+        {
             // The loop would go on playing settings that are no longer the ones shown: stop it
             // and say why, rather than pass it off as the new settings.
-            Err(e) => {
-                app.stop_audition();
-                previewing = None;
-                ctx.data_mut(|d| d.insert_temp(key, e));
-            }
+            app.stop_audition();
+            previewing = None;
+            ctx.data_mut(|d| d.insert_temp(key, e));
         }
     }
     if !open {
-        if previewing.take().is_some() {
-            app.stop_audition();
+        if previewing.take().is_some() || app.noise_job.is_some() {
+            close(app);
         }
         ctx.data_mut(|d| d.insert_temp(pkey, previewing));
         return;
@@ -184,20 +375,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.label(crate::localization::text("Listen:"));
                 if ui.add_enabled(has, egui::Button::new(crate::localization::text("Preview"))).clicked() {
-                    let msg = match start_preview(app) {
-                        Ok(pv) => {
-                            previewing = Some(pv);
-                            String::new()
-                        }
-                        Err(e) => e,
-                    };
+                    let msg = start_preview(app, ui.ctx()).err().unwrap_or_default();
                     ui.ctx().data_mut(|d| d.insert_temp(key, msg));
                 }
                 if ui.button(crate::localization::text("Original")).clicked() {
                     // Starting the original ends the preview; failing to start leaves it as it is.
-                    let msg = match original_range(app).and_then(|r| app.loop_range(r)) {
+                    let msg = match original_range(app).and_then(|r| app.loop_original(r)) {
                         Ok(()) => {
                             previewing = None;
+                            if app.noise_job.as_ref().is_some_and(|j| j.previews().is_some()) {
+                                app.noise_job = None;
+                            }
                             String::new()
                         }
                         Err(e) => e,
@@ -221,38 +409,56 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             crate::widgets::checkbox(ui, &mut app.ui.noise_mute_original, crate::localization::text("Mute the original track"));
             if ui.add_enabled(has, egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked() {
-                // The same targets the preview played, when it still plays.
-                let on = previewing.as_ref().map(|pv| pv.targets.clone()).or_else(|| targets(app)).unwrap_or_else(|| json!({}));
-                let mut p = with_settings(app, &on);
-                p["mute_original"] = json!(app.ui.noise_mute_original);
-                if previewing.take().is_some() {
-                    app.stop_audition();
-                }
-                let r = app.run("audiosuite.noise_reduce", p);
-                let msg = match r {
-                    Ok(v) => crate::localized_format!("Cleaned {n} clip(s) into a copy of the track.", n = v["processed"].as_u64().unwrap_or(0)),
-                    Err(e) => e,
+                // The same targets the preview played, when it still plays; else the selection.
+                // Without either nothing is sent: the command would fall back on the clip under
+                // the insertion, which the window never offered.
+                let msg = match previewing.as_ref().map(|pv| pv.targets.clone()).or_else(|| targets(app)) {
+                    None => no_targets(),
+                    Some(on) => {
+                        let mut p = with_settings(app, &on);
+                        p["mute_original"] = json!(app.ui.noise_mute_original);
+                        start_job(app, Then::Apply(p.clone()), p, ui.ctx()).err().unwrap_or_default()
+                    }
                 };
                 ui.ctx().data_mut(|d| d.insert_temp(key, msg));
+            }
+            if let Some(job) = &app.noise_job {
+                let what = if job.previews().is_some() {
+                    crate::localization::text("Cleaning the preview…")
+                } else {
+                    crate::localization::text("Cleaning…")
+                };
+                let mut stop = false;
+                ui.horizontal(|ui| {
+                    let bar = egui::ProgressBar::new(job.progress()).desired_width((ui.available_width() - 80.0).max(80.0)).show_percentage().text(what);
+                    ui.add(bar);
+                    stop = ui.button(crate::localization::text("Cancel")).clicked();
+                });
+                if stop {
+                    app.noise_job = None;
+                }
             }
             let msg: String = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
             if !msg.is_empty() {
                 ui.label(egui::RichText::new(msg).small());
             }
         });
-    if !open && previewing.take().is_some() {
-        app.stop_audition();
+    if !open {
+        previewing = None;
+        close(app);
     }
     ctx.data_mut(|d| d.insert_temp(pkey, previewing));
     app.ui.show_noise_reduction = open;
 }
 
 /// The learned noise level over frequency, on a log scale from 20 Hz to Nyquist, −120..0 dBFS.
+/// A screen reader hears what the picture shows ([`spectrum_description`]).
 fn spectrum(ui: &mut egui::Ui, p: &NoiseProfile) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(200.0), 80.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(200.0), 80.0), egui::Sense::hover());
+    let db = p.spectrum_db();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, spectrum_description(p, &db)));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    let db = p.spectrum_db();
     let nyquist = (p.sample_rate as f32 / 2.0).max(40.0);
     let (lo, hi) = (20f32.ln(), nyquist.ln());
     let points: Vec<Pos2> = (1..BINS)
@@ -272,6 +478,34 @@ fn spectrum(ui: &mut egui::Ui, p: &NoiseProfile) {
             painter.text(Pos2::new(x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(9.0), dim);
         }
     }
+}
+
+/// The spectrum plot in words: where the learned noise is loudest, and its level at 100 Hz, 1 kHz
+/// and 10 kHz (those below Nyquist), as the plot's grid lines mark them.
+fn spectrum_description(p: &NoiseProfile, db: &[f32]) -> String {
+    let hz_of = |k: usize| k as f32 * p.sample_rate as f32 / FFT_SIZE as f32;
+    let level = |hz: f32| {
+        let k = (hz * FFT_SIZE as f32 / p.sample_rate.max(1) as f32).round() as usize;
+        db.get(k).copied().unwrap_or(-120.0).clamp(-120.0, 0.0)
+    };
+    let loudest = (1..BINS)
+        .filter(|k| hz_of(*k) >= 20.0)
+        .filter_map(|k| db.get(k).map(|v| (k, *v)))
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let Some((k, peak)) = loudest else { return crate::localization::text("Noise spectrum").to_string() };
+    let nyquist = p.sample_rate as f32 / 2.0;
+    let marks: Vec<String> = [(100.0f32, "100 Hz"), (1000.0, "1 kHz"), (10_000.0, "10 kHz")]
+        .iter()
+        .filter(|(hz, _)| *hz < nyquist)
+        .map(|(hz, name)| format!("{name} {:.0} dBFS", level(*hz)))
+        .collect();
+    crate::localized_format!(
+        "Noise spectrum: loudest near {hz:.0} Hz at {db:.0} dBFS; {marks}",
+        hz = hz_of(k),
+        db = peak.clamp(-120.0, 0.0),
+        marks = marks.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -299,6 +533,29 @@ mod tests {
         (app, t, id)
     }
 
+    /// Waits for the running job and finishes it, as the window does on its next frame.
+    fn settle(app: &mut SoundApp, ctx: &egui::Context) -> Option<(Option<Preview>, String)> {
+        for _ in 0..4_000 {
+            app.noise_job.as_ref()?;
+            if let Some(done) = finish_job(app, ctx) {
+                return Some(done);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the cleaning did not finish");
+    }
+
+    /// Starts a preview and waits for it to play.
+    fn preview_now(app: &mut SoundApp) -> Result<Preview, String> {
+        let ctx = egui::Context::default();
+        start_preview(app, &ctx)?;
+        match settle(app, &ctx) {
+            Some((Some(pv), _)) => Ok(pv),
+            Some((None, msg)) => Err(msg),
+            None => Err("no job".into()),
+        }
+    }
+
     #[test]
     fn the_window_defaults_are_the_recommended_settings() {
         assert_eq!(crate::UiState::default().noise_settings, recommended());
@@ -324,16 +581,16 @@ mod tests {
     #[test]
     fn preview_auditions_without_changing_the_session_and_play_ends_it() {
         let (mut app, t, _) = app_with_take();
-        assert!(start_preview(&mut app).is_err(), "nothing selected");
+        assert!(preview_now(&mut app).is_err(), "nothing selected");
         app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
         let rev = app.engine.revision;
-        let pv = start_preview(&mut app).unwrap();
+        let pv = preview_now(&mut app).unwrap();
         assert!(app.auditioning());
         assert_eq!((app.engine.revision, app.engine.session().tracks.len()), (rev, 1));
         assert_eq!(pv.targets, json!({"tracks": [t.0], "start": 0, "end": 24_000}));
-        // Original plays the document: the audition is over.
-        app.loop_range(original_range(&app).unwrap()).unwrap();
-        assert!(app.is_playing() && !app.auditioning());
+        // Original plays the document, still as an audition.
+        app.loop_original(original_range(&app).unwrap()).unwrap();
+        assert!(app.is_playing() && app.auditioning());
     }
 
     #[test]
@@ -341,7 +598,7 @@ mod tests {
         let (mut app, t, _) = app_with_take();
         app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
-        start_preview(&mut app).unwrap();
+        preview_now(&mut app).unwrap();
         app.engine.transport.position = 12_000;
         app.stop_audition();
         assert!(!app.is_playing());
@@ -362,7 +619,7 @@ mod tests {
         app.engine.session_mut().edit.selection = Range::point(0);
         app.engine.session_mut().edit.selected_clips = vec![other];
         assert_eq!(targets(&app), Some(json!({"clips": [other.0]})));
-        let pv = start_preview(&mut app).unwrap();
+        let pv = preview_now(&mut app).unwrap();
         assert_eq!(pv.targets, json!({"clips": [other.0]}));
     }
 
@@ -371,7 +628,8 @@ mod tests {
         let (mut app, t, _) = app_with_take();
         app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
         app.engine.transport.recording = true;
-        assert!(start_preview(&mut app).is_err());
+        assert!(preview_now(&mut app).is_err());
+        assert!(app.noise_job.is_none(), "cleaned for a preview that could not play");
         assert!(app.loop_range(Range::new(0, 24_000)).is_err());
         assert!(!app.auditioning());
     }
@@ -381,7 +639,7 @@ mod tests {
         let (mut app, t, _) = app_with_take();
         app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
         app.engine.session_mut().track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Write;
-        start_preview(&mut app).unwrap();
+        preview_now(&mut app).unwrap();
         let rev = app.engine.revision;
         for pos in [0, 4_800, 9_600] {
             app.engine.transport.position = pos;
@@ -399,19 +657,122 @@ mod tests {
     fn a_failed_refresh_stops_the_preview() {
         let (mut app, t, _) = app_with_take();
         app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
-        let pv = start_preview(&mut app).unwrap();
+        let pv = preview_now(&mut app).unwrap();
         // The profile no longer matches the session's rate: the refresh cannot render.
         if let Some(p) = app.engine.noise_profile.as_mut() {
             p.sample_rate = 44_100;
         }
         app.ui.noise_settings = [24.0, 6.0, 0.5];
-        assert!(refresh_preview(&mut app, &pv).is_err());
         let ctx = egui::Context::default();
+        assert!(refresh_preview(&mut app, &pv, &ctx).is_err());
         app.ui.show_noise_reduction = true;
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("noise_reduction_preview"), Some(pv)));
         let mut out = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
         out.textures_delta.clear();
         assert!(!app.auditioning(), "the stale preview kept playing");
+    }
+
+    #[test]
+    fn a_new_profile_cleans_the_preview_again() {
+        let (mut app, t, _) = app_with_take();
+        app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        let pv = preview_now(&mut app).unwrap();
+        // An agent sets another profile while the preview plays.
+        let other = NoiseProfile::learn(&[vec![0.2; 8192]], 48_000).unwrap();
+        app.run("audiosuite.noise_profile_set", json!({"profile": serde_json::to_value(&other).unwrap()})).unwrap();
+        let ctx = egui::Context::default();
+        app.ui.show_noise_reduction = true;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("noise_reduction_preview"), Some(pv)));
+        let mut out = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.noise_job.as_ref().and_then(Job::previews).is_some_and(|q| q.profile.as_ref() == Some(&other)), "no refresh for the new profile");
+        let (now, _) = settle(&mut app, &ctx).unwrap();
+        assert_eq!(now.unwrap().profile, Some(other));
+        assert!(app.auditioning());
+        // Forgotten: the preview stops.
+        app.run("audiosuite.noise_profile_set", json!({"profile": null})).unwrap();
+        let mut out = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(!app.auditioning(), "a preview of a forgotten profile kept playing");
+    }
+
+    #[test]
+    fn apply_cleans_off_the_ui_thread_and_needs_a_target() {
+        let (mut app, t, id) = app_with_take();
+        let ctx = egui::Context::default();
+        // Only an insertion inside the clip: nothing to apply to, and nothing is sent.
+        app.engine.session_mut().edit.selection = Range::point(12_000);
+        app.engine.session_mut().edit.selected_clips.clear();
+        app.engine.session_mut().edit.selected_tracks = vec![t];
+        app.ui.show_noise_reduction = true;
+        assert_eq!(targets(&app), None);
+        let tracks = app.engine.session().tracks.len();
+        let p = json!({"clips": [id.0], "mute_original": true});
+        start_job(&mut app, Then::Apply(p.clone()), p, &ctx).unwrap();
+        assert_eq!(app.engine.session().tracks.len(), tracks, "applied before the audio was ready");
+        let (_, msg) = settle(&mut app, &ctx).unwrap();
+        assert!(msg.contains('1'), "{msg}");
+        assert_eq!(app.engine.session().tracks.len(), tracks + 1);
+        // One undo removes the copy.
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    #[test]
+    fn cancelling_leaves_the_session_alone() {
+        let (mut app, _, id) = app_with_take();
+        let ctx = egui::Context::default();
+        let tracks = app.engine.session().tracks.len();
+        let p = json!({"clips": [id.0]});
+        start_job(&mut app, Then::Apply(p.clone()), p, &ctx).unwrap();
+        close(&mut app);
+        assert!(app.noise_job.is_none());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    #[test]
+    fn an_edit_ends_an_audition_without_playing_the_document() {
+        let (mut app, t, _) = app_with_take();
+        app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        preview_now(&mut app).unwrap();
+        app.engine.session_mut().track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Write;
+        app.run("mix.volume", json!({"tracks": [t.0], "db": -3.0})).unwrap();
+        let ctx = egui::Context::default();
+        app.logic(&ctx);
+        assert!(!app.is_playing(), "the edit left the loop playing the document");
+        let rev = app.engine.revision;
+        app.write_automation();
+        assert_eq!(app.engine.revision, rev);
+    }
+
+    #[test]
+    fn original_writes_no_automation_and_play_from_leaves_the_preview() {
+        let (mut app, t, _) = app_with_take();
+        app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        app.engine.session_mut().track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Write;
+        app.loop_original(original_range(&app).unwrap()).unwrap();
+        let rev = app.engine.revision;
+        for pos in [0, 4_800, 9_600] {
+            app.engine.transport.position = pos;
+            app.write_automation();
+        }
+        assert_eq!(app.engine.revision, rev, "Original wrote automation");
+        app.stop_audition();
+        // Play From during a preview plays the document.
+        app.engine.session_mut().track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+        preview_now(&mut app).unwrap();
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(6_000));
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && !app.auditioning());
+    }
+
+    #[test]
+    fn the_spectrum_says_where_the_noise_is() {
+        let p = profile();
+        let text = spectrum_description(&p, &p.spectrum_db());
+        assert!(text.starts_with("Noise spectrum: loudest near "), "{text}");
+        assert!(text.contains("1 kHz") && text.contains("10 kHz"), "{text}");
     }
 
     #[test]
@@ -426,6 +787,24 @@ mod tests {
         }
         app.run("window.hide_floating", json!({})).unwrap();
         assert!(!app.ui.show_noise_reduction);
+        // With a preview playing, hiding the window stops it, though no frame draws the window.
+        let (mut app, t, _) = app_with_take();
+        app.ui.show_noise_reduction = true;
+        app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        preview_now(&mut app).unwrap();
+        app.run("window.hide_floating", json!({})).unwrap();
+        assert!(!app.auditioning() && !app.is_playing());
+    }
+
+    #[test]
+    fn record_never_punches_into_a_preview() {
+        let (mut app, t, _) = app_with_take();
+        app.run("edit.select", json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+        preview_now(&mut app).unwrap();
+        app.engine.session_mut().track_mut(t).unwrap().mixer.record_arm = true;
+        app.engine.transport_requests.push(crate::TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(!app.auditioning(), "recording started over the preview");
     }
 
     #[test]
@@ -441,5 +820,10 @@ mod tests {
         app.ui.noise_profile = Some(profile());
         crate::panels::windows::recall_configuration(&mut app, &saved).unwrap();
         assert!(app.ui.noise_profile.is_some(), "recall keeps the current profile");
+        // Nor its settings: those are preferences, not layout.
+        app.ui.noise_settings = [30.0, 3.0, 0.2];
+        app.ui.noise_mute_original = false;
+        crate::panels::windows::recall_configuration(&mut app, &saved).unwrap();
+        assert_eq!((app.ui.noise_settings, app.ui.noise_mute_original), ([30.0, 3.0, 0.2], false));
     }
 }

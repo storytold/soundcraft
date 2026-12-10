@@ -213,6 +213,8 @@ pub struct Engine {
     /// The background noise learned by `audiosuite.noise_learn`, which `audiosuite.noise_reduce`
     /// removes. Kept out of the document, so it outlives undo and opening another session.
     pub noise_profile: Option<soundcraft_dsp::denoise::NoiseProfile>,
+    /// Audio cleaned off the UI thread, waiting for its `audiosuite.noise_reduce` (see `offer_noise`).
+    offered_noise: Option<cmd::CleanedNoise>,
 }
 
 impl Default for Engine {
@@ -245,6 +247,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             noise_profile: None,
+            offered_noise: None,
         }
     }
 

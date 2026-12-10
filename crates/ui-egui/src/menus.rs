@@ -764,6 +764,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.output_window = None;
             app.ui.audiosuite = None;
             app.ui.show_noise_reduction = false;
+            // The window's preview and its cleaning go with it, even when no frame draws it.
+            crate::dialogs::noise_reduction::close(app);
             json!({})
         }
         "view.mix_section" => {

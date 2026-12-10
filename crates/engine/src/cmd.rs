@@ -66,7 +66,8 @@ pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;
 pub use noise_reduction::{
-    PREVIEW_SECONDS as NOISE_PREVIEW_SECONDS, preview as noise_reduction_preview, preview_range as noise_reduction_preview_range,
+    CleanedNoise, NoiseJob, PREVIEW_SECONDS as NOISE_PREVIEW_SECONDS, preview as noise_reduction_preview, preview_job as noise_reduction_preview_job,
+    preview_range as noise_reduction_preview_range, reduce_job as noise_reduction_job,
 };
 pub use strip_silence::strip_silence_scan;
 

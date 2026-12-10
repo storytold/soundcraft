@@ -91,11 +91,15 @@ fn unprocessed(c: &mut Clip) {
     c.muted = false;
 }
 
-/// Whether every sample of `range` on `track` lies inside an audio clip.
+/// Whether every sample of `range` on `track` lies inside an audio clip whose audio is loaded. A
+/// clip whose source is missing (offline media) renders as silence, which would teach "no noise".
 fn covered_by_audio(s: &soundcraft_model::Session, track: TrackId, range: Range) -> bool {
     let Some(t) = s.track(track) else { return false };
-    let mut spans: Vec<Range> =
-        t.clips().iter().filter(|c| c.is_audio()).filter_map(|c| c.range().intersect(&range)).filter(|r| !r.is_empty()).collect();
+    let loaded = |c: &&Clip| match c.content {
+        ClipContent::Audio { source, .. } => s.pool.get(source).is_some_and(|a| a.buffer.channels.iter().any(|ch| !ch.is_empty())),
+        _ => false,
+    };
+    let mut spans: Vec<Range> = t.clips().iter().filter(loaded).filter_map(|c| c.range().intersect(&range)).filter(|r| !r.is_empty()).collect();
     spans.sort_by_key(|r| r.start);
     let mut at = range.start;
     for r in spans {
@@ -210,8 +214,101 @@ fn reduce(e: &mut Engine, p: &Value) -> Result<Value> {
     reduce_in(e, p, None)
 }
 
-/// `audiosuite.noise_reduce`, cleaning only what falls inside `window` when one is given.
-fn reduce_in(e: &mut Engine, p: &Value, window: Option<Range>) -> Result<Value> {
+/// What a [`NoiseJob`] cleaned it from: the profile, the settings and every part with the clip it
+/// comes from as it was then. Audio cleaned off the UI thread is used only while all of it still
+/// holds ([`Engine::offer_noise`]).
+#[derive(Clone, PartialEq)]
+struct JobKey {
+    profile: NoiseProfile,
+    settings: ReduceSettings,
+    rate: u32,
+    parts: Vec<(TrackId, Clip, Range, usize)>,
+}
+
+/// The cleaning `audiosuite.noise_reduce` does for some parameters, worked out and checked but not
+/// rendered: [`NoiseJob::run`] renders it, which may take long, on any thread. Made by
+/// [`reduce_job`] and [`preview_job`].
+pub struct NoiseJob {
+    session: std::sync::Arc<soundcraft_model::Session>,
+    key: JobKey,
+}
+
+/// Audio a [`NoiseJob`] cleaned, for [`Engine::offer_noise`].
+#[derive(Clone)]
+pub struct CleanedNoise {
+    key: JobKey,
+    pieces: Vec<(TrackId, Clip, Vec<Vec<f32>>)>,
+}
+
+impl NoiseJob {
+    /// Cleans every part. `progress` is called now and then with the share done (0 to 1) and
+    /// returns false to stop, which returns `Ok(None)`.
+    pub fn run(&self, progress: &mut dyn FnMut(f32) -> bool) -> Result<Option<CleanedNoise>> {
+        const CMD: &str = "audiosuite.noise_reduce";
+        let weight = |part: &Range, channels: usize| (part.len().max(0) as f64) * channels as f64;
+        let total = self.key.parts.iter().map(|(_, _, r, ch)| weight(r, *ch)).sum::<f64>().max(1.0);
+        let mut done = 0.0;
+        let mut pieces = Vec::new();
+        for (track, clip, part, channels) in &self.key.parts {
+            let share = weight(part, *channels);
+            let mut tick = |f: f32| progress(((done + share * f64::from(f)) / total) as f32);
+            let Some(audio) = clean_part(&self.session, &self.key.profile, self.key.settings, *track, clip, *part, &mut tick) else {
+                return Ok(None);
+            };
+            done += share;
+            // Every channel must cover the whole part, or the copy would be short; checked before
+            // anything is changed.
+            let want = usize::try_from(part.len()).unwrap_or(0);
+            if audio.is_empty() || audio.iter().any(|c| c.len() != want) {
+                return Err(bad(CMD, format!("could not render all of {} to clean it", clip.name)));
+            }
+            // The clip as it will sit on the copy: cut to the part, its fades kept only at its own edges.
+            let mut piece = clip.clone();
+            if part.start > clip.start {
+                piece.trim_start_to(part.start);
+                piece.fade_in = Default::default();
+            }
+            if part.end < clip.end() {
+                piece.trim_end_to(part.end);
+                piece.fade_out = Default::default();
+            }
+            pieces.push((*track, piece, audio));
+        }
+        if pieces.is_empty() {
+            return Err(bad(CMD, "nothing could be processed"));
+        }
+        progress(1.0);
+        Ok(Some(CleanedNoise { key: self.key.clone(), pieces }))
+    }
+}
+
+impl Engine {
+    /// Hands over audio a [`NoiseJob`] cleaned off the UI thread: the next `audiosuite.noise_reduce`
+    /// (or [`preview`]) that would clean the same parts, from the same clips, with the same profile
+    /// and settings places it instead of cleaning it again. Anything else drops it.
+    pub fn offer_noise(&mut self, cleaned: CleanedNoise) {
+        self.offered_noise = Some(cleaned);
+    }
+
+    /// Whether [`Engine::offer_noise`] would be used by `audiosuite.noise_reduce` with `p` now.
+    pub fn noise_offer_fits(&self, cleaned: &CleanedNoise, p: &Value, preview: bool) -> bool {
+        let job = if preview { preview_job(self, p) } else { reduce_job(self, p) };
+        job.is_ok_and(|j| j.key == cleaned.key)
+    }
+}
+
+/// The job `audiosuite.noise_reduce` runs for `p`, not rendered yet.
+pub fn reduce_job(e: &Engine, p: &Value) -> Result<NoiseJob> {
+    job(e, p, None)
+}
+
+/// The job [`preview`] runs for `p` (its first [`PREVIEW_SECONDS`]), not rendered yet.
+pub fn preview_job(e: &Engine, p: &Value) -> Result<NoiseJob> {
+    job(e, p, Some(preview_range(e, p)?))
+}
+
+/// Checks `p` and works out the parts to clean, only what falls inside `window` when one is given.
+fn job(e: &Engine, p: &Value, window: Option<Range>) -> Result<NoiseJob> {
     const CMD: &str = "audiosuite.noise_reduce";
     let profile = e.noise_profile.clone().ok_or_else(|| bad(CMD, "learn a noise profile first (audiosuite.noise_learn)"))?;
     let sr = e.session().sample_rate;
@@ -224,7 +321,6 @@ fn reduce_in(e: &mut Engine, p: &Value, window: Option<Range>) -> Result<Value> 
         smoothing: f32_or(p, "smoothing", ReduceSettings::default().smoothing),
     }
     .sanitized();
-    let mute_original = p.get("mute_original").and_then(Value::as_bool).unwrap_or(true);
     let mut parts = segments(e, p)?;
     if let Some(w) = window {
         parts = parts.into_iter().filter_map(|(t, id, r)| r.intersect(&w).filter(|r| !r.is_empty()).map(|r| (t, id, r))).collect();
@@ -235,51 +331,38 @@ fn reduce_in(e: &mut Engine, p: &Value, window: Option<Range>) -> Result<Value> 
     // Refuse before changing anything, rather than stop halfway; the cleaned audio is all kept
     // until the copies are made, so cap the total too.
     let mut budget = soundcraft_mix::MAX_RENDER_SAMPLES;
-    for (track, id, part) in &parts {
-        let channels = e.session().track(*track).map_or(1, |t| t.channels()).max(1);
-        let (name, rendered) =
-            e.session().find_clip(*id).map_or((String::new(), part.len()), |(_, c)| (c.name.clone(), with_handles(c, *part).len()));
+    let mut keyed = Vec::with_capacity(parts.len());
+    for (track, id, part) in parts {
+        let channels = e.session().track(track).map_or(1, |t| t.channels()).max(1);
+        let Some(clip) = e.session().find_clip(id).map(|(_, c)| c.clone()) else { continue };
         // The render includes the handles: a part that fits but whose handles do not would come
         // back cut short.
-        crate::io::refuse_longer(e.session(), CMD, &name, "clean", rendered, crate::io::render_limit(channels))?;
+        crate::io::refuse_longer(e.session(), CMD, &clip.name, "clean", with_handles(&clip, part).len(), crate::io::render_limit(channels))?;
         budget = budget
             .checked_sub(usize::try_from(part.len()).unwrap_or(usize::MAX).saturating_mul(channels))
             .ok_or_else(|| bad(CMD, "too much audio to clean in one command"))?;
+        keyed.push((track, clip, part, channels));
     }
-    // Clean every part first, from the untouched session.
-    let mut cleaned: Vec<(TrackId, Clip, Vec<Vec<f32>>)> = Vec::new();
-    for (track, id, part) in parts {
-        let Some(clip) = e.session().find_clip(id).map(|(_, c)| c.clone()) else { continue };
-        let audio = clean_part(e.session(), &profile, settings, track, &clip, part);
-        // Every channel must cover the whole part, or the copy would be short; checked before
-        // anything is changed.
-        let want = usize::try_from(part.len()).unwrap_or(0);
-        if audio.is_empty() || audio.iter().any(|c| c.len() != want) {
-            return Err(bad(CMD, format!("could not render all of {} to clean it", clip.name)));
-        }
-        {
-            // The clip as it will sit on the copy: cut to the part, its fades kept only at its own edges.
-            let mut piece = clip.clone();
-            if part.start > clip.start {
-                piece.trim_start_to(part.start);
-                piece.fade_in = Default::default();
-            }
-            if part.end < clip.end() {
-                piece.trim_end_to(part.end);
-                piece.fade_out = Default::default();
-            }
-            cleaned.push((track, piece, audio));
-        }
-    }
-    if cleaned.is_empty() {
-        return Err(bad(CMD, "nothing could be processed"));
-    }
+    Ok(NoiseJob { session: e.session_arc(), key: JobKey { profile, settings, rate: sr.hz(), parts: keyed } })
+}
+
+/// `audiosuite.noise_reduce`, cleaning only what falls inside `window` when one is given.
+fn reduce_in(e: &mut Engine, p: &Value, window: Option<Range>) -> Result<Value> {
+    const CMD: &str = "audiosuite.noise_reduce";
+    let job = job(e, p, window)?;
+    let mute_original = p.get("mute_original").and_then(Value::as_bool).unwrap_or(true);
+    // Audio cleaned off the UI thread for exactly this, or else cleaned now.
+    let cleaned = match e.offered_noise.take().filter(|c| c.key == job.key) {
+        Some(c) => c,
+        None => job.run(&mut |_| true)?.ok_or_else(|| bad(CMD, "nothing could be processed"))?,
+    };
+    let sr = e.session().sample_rate;
     // One copy of each source track, just after it, holding the cleaned audio. The original
     // track is left as it is (muted by default, so the copy is what plays).
     let s = e.session_mut();
     let mut copies: Vec<(TrackId, TrackId)> = Vec::new();
     let mut clips = Vec::new();
-    for (track, piece, audio) in cleaned {
+    for (track, piece, audio) in cleaned.pieces {
         let copy = match copies.iter().find(|(from, _)| *from == track) {
             Some((_, c)) => *c,
             None => {
@@ -348,7 +431,8 @@ fn clean_part(
     track: TrackId,
     clip: &Clip,
     part: Range,
-) -> Vec<Vec<f32>> {
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Option<Vec<Vec<f32>>> {
     let mut tmp = s.clone();
     if let Some(c) = tmp.find_clip_mut(clip.id) {
         unprocessed(c);
@@ -358,10 +442,10 @@ fn clean_part(
     }
     let around = with_handles(clip, part);
     let audio = soundcraft_mix::render_clips(&tmp, track, around);
-    let out = denoise::reduce(&audio, profile, settings);
+    let out = denoise::reduce_with_progress(&audio, profile, settings, progress)?;
     let skip = usize::try_from(part.start.saturating_sub(around.start)).unwrap_or(0);
     let len = usize::try_from(part.len()).unwrap_or(0);
-    out.iter().map(|c| c.get(skip..).unwrap_or_default().iter().take(len).copied().collect()).collect()
+    Some(out.iter().map(|c| c.get(skip..).unwrap_or_default().iter().take(len).copied().collect()).collect())
 }
 
 /// Longest stretch [`preview`] cleans.
@@ -384,10 +468,13 @@ pub fn preview_range(e: &Engine, p: &Value) -> Result<Range> {
 /// and the range to loop. The original tracks are muted and their cleaned copies sit beside them;
 /// only the first [`PREVIEW_SECONDS`] of the targets (as `noise_reduce` resolves them: named clips,
 /// or a range on tracks) are cleaned. The document is not changed.
-pub fn preview(e: &Engine, p: &Value) -> Result<(std::sync::Arc<soundcraft_model::Session>, Range)> {
+/// Audio offered with [`Engine::offer_noise`] for the same preview is used instead of cleaning it
+/// again.
+pub fn preview(e: &mut Engine, p: &Value) -> Result<(std::sync::Arc<soundcraft_model::Session>, Range)> {
     let window = preview_range(e, p)?;
     let mut tmp = Engine::new(e.session().clone());
     tmp.noise_profile = e.noise_profile.clone();
+    tmp.offered_noise = e.offered_noise.take();
     let mut p = p.clone();
     if let Some(o) = p.as_object_mut() {
         o.insert("mute_original".into(), json!(true));
@@ -519,7 +606,7 @@ mod tests {
         e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 0, "end": 24_000})).unwrap();
         let rev = e.revision;
         let undo = e.can_undo();
-        let (s, r) = preview(&e, &json!({"tracks": [t.0], "start": 0, "end": 96_000, "mute_original": false})).unwrap();
+        let (s, r) = preview(&mut e, &json!({"tracks": [t.0], "start": 0, "end": 96_000, "mute_original": false})).unwrap();
         assert_eq!((r.start, r.end), (0, 96_000));
         assert_eq!((e.revision, e.can_undo(), e.session().tracks.len()), (rev, undo, 1));
         assert_eq!(s.tracks.len(), 2);
@@ -534,11 +621,11 @@ mod tests {
         c.length = 96_000 * 30;
         let mut e2 = Engine::new(long);
         e2.noise_profile = e.noise_profile.clone();
-        let (s, r) = preview(&e2, &json!({"tracks": [t.0], "start": 0, "end": 96_000 * 30})).unwrap();
+        let (s, r) = preview(&mut e2, &json!({"tracks": [t.0], "start": 0, "end": 96_000 * 30})).unwrap();
         assert_eq!((s.tracks[1].clips()[0].length, r.len()), (most, most));
         // Named clips with no range are cut to the limit too, after they are resolved.
         let id = e2.session().tracks[0].clips()[0].id;
-        let (s, r) = preview(&e2, &json!({"clips": [id.0]})).unwrap();
+        let (s, r) = preview(&mut e2, &json!({"clips": [id.0]})).unwrap();
         assert_eq!((s.tracks[1].clips()[0].length, r.len()), (most, most));
     }
 
@@ -575,6 +662,65 @@ mod tests {
         let err = e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 90_000, "end": 102_000})).unwrap_err().to_string();
         assert!(err.contains("gap"), "{err}");
         assert_eq!(e.noise_profile, before);
+    }
+
+    #[test]
+    fn learning_from_a_clip_whose_audio_is_missing_is_refused_and_keeps_the_profile() {
+        let (mut e, t, id) = take();
+        e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 0, "end": 24_000})).unwrap();
+        let before = e.noise_profile.clone();
+        let source = match e.session().find_clip(id).unwrap().1.content {
+            ClipContent::Audio { source, .. } => source,
+            _ => panic!("an audio clip"),
+        };
+        // Offline media: the clip is still there, its audio is not.
+        e.session_mut().pool.remove(source);
+        let err = e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 0, "end": 24_000})).unwrap_err().to_string();
+        assert!(err.contains("gap"), "{err}");
+        assert_eq!(e.noise_profile, before);
+    }
+
+    #[test]
+    fn audio_cleaned_off_the_ui_thread_is_placed_only_while_it_still_fits() {
+        let (mut e, t, id) = take();
+        e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 0, "end": 24_000})).unwrap();
+        let p = json!({"clips": [id.0], "reduction_db": 18.0});
+        let mut seen = Vec::new();
+        let cleaned = reduce_job(&e, &p).unwrap().run(&mut |f| {
+            seen.push(f);
+            true
+        });
+        let cleaned = cleaned.unwrap().unwrap();
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]) && seen.last() == Some(&1.0), "{seen:?}");
+        // A marker: the offered audio, not a new render, ends up on the copy.
+        let mut marked = CleanedNoise { key: cleaned.key.clone(), pieces: cleaned.pieces.clone() };
+        marked.pieces[0].2[0][0] = 0.75;
+        assert!(e.noise_offer_fits(&marked, &p, false));
+        assert!(!e.noise_offer_fits(&marked, &json!({"clips": [id.0], "reduction_db": 12.0}), false), "other settings");
+        e.offer_noise(marked);
+        let out = e.execute("audiosuite.noise_reduce", &p).unwrap();
+        let copy = TrackId(out["tracks"][0].as_u64().unwrap());
+        assert_eq!(track_audio(&e, copy, Range::new(0, 1))[0], 0.75);
+        assert!(e.offered_noise.is_none(), "used once");
+        // Offered, then the clip moved: cleaned again rather than placed.
+        e.execute("edit.undo", &json!({})).unwrap();
+        let mut stale = CleanedNoise { key: cleaned.key.clone(), pieces: cleaned.pieces.clone() };
+        stale.pieces[0].2[0][0] = 0.75;
+        e.session_mut().find_clip_mut(id).unwrap().gain_db = -9.0;
+        assert!(!e.noise_offer_fits(&stale, &p, false));
+        e.offer_noise(stale);
+        let out = e.execute("audiosuite.noise_reduce", &p).unwrap();
+        let copy = TrackId(out["tracks"][0].as_u64().unwrap());
+        assert_ne!(track_audio(&e, copy, Range::new(0, 1))[0], 0.75);
+        let _ = t;
+    }
+
+    #[test]
+    fn a_stopped_job_returns_nothing() {
+        let (mut e, t, _) = take();
+        e.execute("audiosuite.noise_learn", &json!({"track": t.0, "start": 0, "end": 24_000})).unwrap();
+        let job = reduce_job(&e, &json!({"tracks": [t.0], "start": 0, "end": 96_000})).unwrap();
+        assert!(job.run(&mut |_| false).unwrap().is_none());
     }
 
     #[test]

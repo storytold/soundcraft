@@ -439,6 +439,8 @@ pub struct SoundApp {
     pub(crate) audition: bool,
     /// The noise profile saved with the settings has been offered to the engine once, at start-up.
     pub(crate) noise_profile_restored: bool,
+    /// Noise Reduction cleaning off the UI thread (a preview or Apply), with its progress.
+    pub(crate) noise_job: Option<dialogs::noise_reduction::Job>,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.

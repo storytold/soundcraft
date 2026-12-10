@@ -42,6 +42,15 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Loops `range` of the document as the untreated side of an audition (Noise Reduction's
+    /// Original): like [`SoundApp::loop_range`], but nothing it plays writes automation, and an
+    /// edit, Play or a stop ends it.
+    pub(crate) fn loop_original(&mut self, range: Range) -> Result<(), String> {
+        self.loop_range(range)?;
+        self.audition = true;
+        Ok(())
+    }
+
     /// Loops `range` of `session` in place of the document, for an audition (Noise Reduction's
     /// Preview). Not while recording. The next change to the document, the next Play or a stop
     /// ends the audition.
@@ -164,6 +173,8 @@ impl SoundApp {
             self.record_hint = Some((self.last_frame.unwrap_or_default(), why));
             return;
         }
+        // Never punch in on an audition: it plays a session that is not the document.
+        self.stop_audition();
         self.ensure_input();
         let takes = match self.arm_recorder() {
             Ok(takes) => takes,
@@ -438,7 +449,8 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::PlayFrom(at) => {
-                    if self.is_playing() {
+                    // An audition plays another session: Play From starts the document instead.
+                    if self.is_playing() && !self.audition {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             p.play(at, None, None);
