@@ -430,8 +430,9 @@ fn a_track_routed_here_while_playing_is_chased_like_a_locate() {
                 MidiOutput::store(&mut s.edit, late, Some(MidiOutput { device: "DIN", channel: 2 }));
             }
         });
-        // The values at the play position (50 ms is past tick 48), not the later one.
-        assert_eq!(sent, [vec![0xb2, 7, 70], vec![0xc2, 12]], "{case}");
+        // The values at the play position (50 ms is past tick 48), not the later one, the program
+        // first.
+        assert_eq!(sent, [vec![0xc2, 12], vec![0xb2, 7, 70]], "{case}");
     }
 }
 
@@ -515,6 +516,53 @@ fn a_key_struck_again_while_held_is_let_go_before_the_new_note_on() {
     assert_eq!(
         keys.iter().map(|(t, m)| (*t, m.clone())).collect::<Vec<_>>(),
         [(at(0), vec![0x92, 60, 100]), (at(480), vec![0x82, 60, 0]), (at(480), vec![0x92, 60, 90]), (at(1440), vec![0x82, 60, 0]),],
+        "{wire:?}"
+    );
+}
+
+/// The messages in the order the worker hands them to the port: by deadline, in emission order
+/// among equal deadlines (`sync_output` sorts a stable sort by deadline).
+fn delivered(wire: &Wire) -> Vec<Vec<u8>> {
+    let mut sorted = wire.clone();
+    sorted.sort_by_key(|(at, _)| *at);
+    bytes(&sorted)
+}
+
+/// A program, a volume and the sustain pedal before 10 s, and a C4 at 10 s, on channel 5.
+fn chased_c4(s: &mut Session, notes: Vec<Note>) {
+    let ctrls = vec![cc(0, CtrlKind::Program, 5), cc(0, CtrlKind::Cc(7), 60), cc(10, CtrlKind::Cc(64), 127)];
+    add_track(s, TrackKind::Midi, notes, ctrls, "DIN", 4);
+}
+
+#[test]
+fn a_start_after_a_locate_sends_the_program_and_controllers_before_the_note_they_shape() {
+    let base = Instant::now();
+    let mut s = session();
+    chased_c4(&mut s, vec![note(60, 100, 19_200, 96)]);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    // Located to 10 s while stopped, then played: the worker wakes 1 ms after the block is heard.
+    run(&mut enc, &s, stopped(base, 1, 19_200 * TICK), Duration::ZERO, Duration::ZERO, &mut wire);
+    let play = rolling(base + Duration::from_millis(10), 2, 19_200 * TICK);
+    run(&mut enc, &s, play, Duration::from_millis(1), Duration::from_millis(1), &mut wire);
+    assert_eq!(delivered(&wire), [vec![0xc4, 5], vec![0xb4, 7, 60], vec![0xb4, 64, 127], vec![0x94, 60, 100]], "{wire:?}");
+}
+
+#[test]
+fn a_locate_while_playing_releases_the_old_note_before_the_chase_and_the_new_note_on_its_key() {
+    let base = Instant::now();
+    let mut s = session();
+    chased_c4(&mut s, vec![note(60, 100, 0, 4800), note(60, 100, 3840, 96)]);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(30), &mut wire);
+    wire.clear();
+    // Located to 2 s, where the same key starts again.
+    let located = rolling(base + Duration::from_millis(40), 2, 3840 * TICK);
+    run(&mut enc, &s, located, Duration::from_millis(1), Duration::from_millis(1), &mut wire);
+    assert_eq!(
+        delivered(&wire),
+        [vec![0x84, 60, 0], vec![0xb4, 64, 0], vec![0xc4, 5], vec![0xb4, 7, 60], vec![0xb4, 64, 127], vec![0x94, 60, 100]],
         "{wire:?}"
     );
 }

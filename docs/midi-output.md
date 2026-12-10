@@ -77,10 +77,12 @@ track itself (p740, step 2) is not available.
 
 - Notes, control changes, pitch bend, channel and key pressure, and program changes from the
   track's MIDI clips, with the track's MIDI Real-Time Properties applied (as the instrument hears them).
-- **When playback starts or jumps** (play, locate, loop), each controller, pitch bend, channel
-  pressure and program change that has an event before the play position is sent with its last
-  value, bank select before the program. Controllers without an event are left alone, and no Reset
-  All Controllers is sent, so the device keeps its own setup.
+- **When playback starts or jumps** (play, locate, loop), the notes still sounding get their
+  Note-Offs and the sustain pedal goes up. Then each controller, pitch bend, channel pressure and
+  program change that has an event before the play position is sent with its last value: bank
+  select, then the program, then the other controllers, so a program change cannot reset them.
+  Only then come the notes at the new position. Controllers without an event are left alone, and
+  no Reset All Controllers is sent, so the device keeps its own setup.
 - Notes that started before the play position do not sound (no note chasing yet).
 - At one position, releases go first, then control changes, program changes, bend and pressure,
   then new notes.
