@@ -586,7 +586,9 @@ fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
 }
 
 /// #2041: a Shift-press inside the selection on its own track shortens it there. With the press and the first move
-/// in one frame, the drag still goes on from the shorter range instead of bringing the old end back.
+/// in one frame, the drag still goes on from the shorter range instead of bringing the old end back. Today the
+/// runtime holds every event after a press for the next frame, so the drag starts a frame later; this keeps the
+/// selection right if the drag ever starts in the press's own pass.
 #[test]
 fn a_shift_press_and_drag_in_one_frame_goes_on_from_the_shortened_selection() {
     let mut h = harness(4);
