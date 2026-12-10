@@ -367,3 +367,33 @@ fn the_window_only_commands_are_ui_commands() {
         assert!(soundcraft_ui_egui::menus::UI_COMMANDS.iter().any(|(c, ..)| c == id), "{id}");
     }
 }
+
+/// A click on a collapsed kept window's insert opens the window out and moves focus into it.
+#[test]
+fn a_collapsed_kept_window_opens_and_takes_focus() {
+    let mut h = harness();
+    let gtr = track(&h, "Gtr");
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    let collapse_id = window_id(gtr, 0).with("collapsing");
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, collapse_id, true);
+    state.set_open(false);
+    state.store(&h.ctx);
+    h.run_steps(4);
+    assert!(h.query_by_label("Keep this window, Gtr · Insert A").is_none(), "the window is collapsed");
+    click(&mut h, "Insert A for Gtr", Modifiers::NONE);
+    assert!(h.get_by_label("Keep this window, Gtr · Insert A").is_focused(), "focus moved into the window");
+}
+
+/// Hide All Floating Windows puts focus back on the insert of the kept window that had it.
+#[test]
+fn hiding_all_windows_returns_focus_from_a_kept_window() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    assert!(h.get_by_label("Keep this window, Gtr · Insert A").is_focused());
+    let r = h.state_mut().run("window.hide_floating", json!({}));
+    assert!(r.is_ok(), "{r:?}");
+    h.run_steps(4);
+    assert!(open(&h).is_empty());
+    assert!(h.get_by_label("Insert A for Gtr").is_focused(), "focus went back to the insert");
+}

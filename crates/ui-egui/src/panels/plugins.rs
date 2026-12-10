@@ -65,6 +65,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if focus_into {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
+            // A collapsed window opens out, so focus has a control to move to.
+            let id = window_id(at).with("collapsing");
+            let mut collapsing = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+            if !collapsing.is_open() {
+                collapsing.set_open(true);
+                collapsing.store(ctx);
+            }
         }
         let shown = window.show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -206,13 +213,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+        // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
+        let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
         if let Some(w) = shown
             && instrument
             && ins.plugin == crate::sampler_window::SAMPLER
         {
             crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
         }
-        if focus_into {
+        if focus_into && body_drawn {
             app.ui.plugin_window_focus.into = None;
         }
         if !open {
@@ -223,13 +232,17 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.plugin_windows.retain(|w| !gone.contains(w));
         let open = &app.ui.plugin_windows;
         app.ui.plugin_window_focus.openers.retain(|(s, _)| open.contains(s));
-        if reusable.is_some_and(|r| !open.contains(&r)) {
+        // The reusable window now, which a toggle drawn this frame may have changed.
+        if app.ui.reusable_plugin_window.is_some_and(|r| !open.contains(&r)) {
             app.ui.reusable_plugin_window = None;
         }
     }
     for at in closed {
         app.close_plugin_window(at);
     }
+    // The window keyboard focus is in, for Hide All to return focus from.
+    let focused = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).map(|r| r.layer_id.id);
+    app.ui.plugin_window_focus.holder = app.ui.plugin_windows.iter().copied().find(|at| Some(window_id(*at)) == focused);
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {

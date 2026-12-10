@@ -49,6 +49,8 @@ pub struct FocusRequests {
     /// A change to another window than the one with focus, spoken from the window that has it:
     /// (the window showing it, the words).
     pub announce: Option<(Slot, String)>,
+    /// The window keyboard focus was in when the windows were last drawn.
+    pub holder: Option<Slot>,
 }
 
 /// The egui id of a slot's plugin window. It stays with the slot, whatever the window's role.
@@ -146,11 +148,12 @@ impl SoundApp {
     pub fn close_all_plugin_windows(&mut self) {
         let windows = std::mem::take(&mut self.ui.plugin_windows);
         let focus = &mut self.ui.plugin_window_focus;
-        let had_focus = focus.into.or(self.ui.reusable_plugin_window);
+        let had_focus = focus.into.or(focus.holder).or(self.ui.reusable_plugin_window);
         focus.back = had_focus.and_then(|w| focus.openers.iter().find(|(s, _)| *s == w)).map(|(_, id)| *id).or(focus.back);
         focus.into = None;
         focus.replaced = None;
         focus.announce = None;
+        focus.holder = None;
         self.ui.reusable_plugin_window = None;
         for at in windows {
             self.slot_left_window(at);
@@ -195,6 +198,9 @@ impl SoundApp {
         focus.openers.retain(|(s, _)| *s != at);
         if focus.announce.as_ref().is_some_and(|(s, _)| *s == at) {
             focus.announce = None;
+        }
+        if focus.holder == Some(at) {
+            focus.holder = None;
         }
         if let Some(p) = &self.player
             && p.editor_open(at.0, at.1)
