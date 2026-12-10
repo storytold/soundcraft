@@ -237,6 +237,105 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
 }
 
 #[test]
+fn fractional_scroll_keeps_the_small_track_readouts() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Lead-in"})).unwrap();
+    app.run("track.new", json!({"name": "Witness"})).unwrap();
+    app.run("track.new", json!({"name": "Filler", "count": 24})).unwrap();
+    let (mut h, id, _) = header_harness(app, "Witness", "small", "view.edit_io");
+    let row_rect = |h: &Harness<'_, SoundApp>| {
+        let [x0, y0, x1, y1] = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1;
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    };
+    let top = h.state().edit_layout.timeline[1];
+    let nominal = h.state().engine.session().track(id).unwrap().height.points();
+    // Across a power of two, the bottom edge has fewer representable positions than the top.
+    let boundary = (top + 32.0).log2().ceil().exp2();
+    let target = boundary - 16.0;
+    h.state_mut().run("track.height", json!({"tracks": ["Lead-in"], "height": (target - top + 8.0).round()})).unwrap();
+    step(&mut h);
+    let at_zero = row_rect(&h).top();
+    let row = (1..=8)
+        .find_map(|ulp| {
+            let y = f32::from_bits(target.to_bits() + ulp);
+            h.state_mut().edit_layout.scroll_y = at_zero - y;
+            step(&mut h);
+            let row = row_rect(&h);
+            (row.height() < nominal).then_some(row)
+        })
+        .expect("fractional scrolling should produce an actual row slightly shorter than its configured height");
+    let layout = &h.state().edit_layout;
+    assert!(layout.scroll_y > 0.0 && layout.scroll_y.fract() != 0.0);
+    assert!(row.top() > top && row.bottom() < layout.timeline[3] && nominal - row.height() < 0.01);
+
+    let input = h.get_by_label("Input for Witness").rect();
+    let output = h.get_by_label("Output for Witness").rect();
+    let window = h.get_by_label("Output window for Witness").rect();
+    let volume = h.get_by_label_contains("Witness volume").rect();
+    let pan = h.get_by_label_contains("Witness pan").rect();
+    assert!([input, output, window, volume, pan].iter().all(|r| row.contains_rect(*r)));
+    assert_eq!(input.y_range(), output.y_range());
+    assert_eq!(output.y_range(), window.y_range());
+    assert!(input.max.x < output.min.x && output.max.x <= window.min.x);
+    assert!(output.max.y < volume.min.y && volume.max.y < pan.min.y);
+}
+
+#[test]
+fn small_edit_io_paints_default_route_names_in_full() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let cases = [("Stereo", "audio", "In 1-2"), ("Return", "aux", "no input"), ("Keys", "midi", "All MIDI")];
+    for (name, kind, _) in cases {
+        app.run("track.new", json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
+        app.run("track.height", json!({"tracks": [name], "height": "small"})).unwrap();
+    }
+    let (mut h, id, _) = header_harness(app, "Stereo", "small", "view.edit_io");
+    let main = h.state().engine.session().outputs.first().map_or("Out 1-2", |output| output.name.as_str());
+    for (name, _, input) in cases {
+        for (direction, expected) in [("Input", input), ("Output", main)] {
+            let selector = h.get_by_label(&format!("{direction} for {name}"));
+            assert!(selector.value().is_some_and(|value| value == expected));
+            let target = selector.rect();
+            let (label, clip) = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == expected && target.contains(label.visual_bounding_rect().center()) => {
+                        Some((label, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted {direction} for {name}: {expected}"));
+            assert!(!label.galley.elided && clip.contains_rect(label.visual_bounding_rect()), "{name} {direction} is clipped: {expected}");
+        }
+    }
+
+    // Longer routes can be elided in the split row, but both common names remain available to
+    // assistive technology and on hover without taking the separate Output window button.
+    h.state_mut().engine.session_mut().add_bus("Drum Bus", soundcraft_model::ChannelFormat::Stereo);
+    for route in ["no output", "Drum Bus"] {
+        h.state_mut().run("track.output", json!({"track": id.0, "output": route})).unwrap();
+        h.hover_at(pos2(800.0, 990.0));
+        step(&mut h);
+        let selector = h.get_by_label("Output for Stereo");
+        assert!(selector.value().is_some_and(|value| value == route));
+        let target = selector.rect();
+        h.hover_at(target.center());
+        for _ in 0..8 {
+            step(&mut h);
+        }
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label)
+                if label.galley.job.text == route && !label.galley.elided
+                    && !target.contains(label.visual_bounding_rect().center()))
+            }),
+            "no complete tooltip for {route}"
+        );
+    }
+}
+
+#[test]
 fn edit_io_preserves_small_master_and_mini_audio_controls() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "master", "name": "Main"})).unwrap();
