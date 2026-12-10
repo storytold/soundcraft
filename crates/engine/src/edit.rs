@@ -597,7 +597,8 @@ pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
 pub fn can_heal(s: &Session, track: TrackId, range: Range) -> bool {
     let Some(t) = s.track(track) else { return false };
     let mut clips: Vec<&Clip> = t.clips().iter().collect();
-    clips.sort_by_key(|c| c.start);
+    // The order `heal` sees after `Playlist::sort`: clips that start together go by id.
+    clips.sort_by_key(|c| (c.start, c.id.0));
     clips.windows(2).any(|w| heals_into(w[0], w[1], range))
 }
 

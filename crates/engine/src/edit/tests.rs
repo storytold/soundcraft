@@ -170,7 +170,16 @@ fn can_heal_agrees_with_heal() {
             pl.clips[1].gain_db = 3.0;
         }
     };
-    let cases: [fn(&mut Session, TrackId); 4] = [split, cut, other_file, louder];
+    // Another file's clip starts exactly at the seam and comes before the right-hand piece in the playlist, though
+    // its id is higher: Heal orders clips that start together by id, so it still joins the two pieces.
+    let layered = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        let id = s.new_clip_id();
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips.insert(1, Clip::audio(id, "over", SourceId(501), 0, 3000, 500));
+        }
+    };
+    let cases: [fn(&mut Session, TrackId); 5] = [split, cut, other_file, louder, layered];
     for (i, setup) in cases.into_iter().enumerate() {
         for range in [Range::new(0, 10_000), heal_range(Range::point(3000)), heal_range(Range::point(2500)), Range::new(6000, 7000)] {
             let (mut s, t) = session_with_clip();
