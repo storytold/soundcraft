@@ -190,6 +190,9 @@ struct ClipGeom<'a> {
     cut: ClipCut,
     /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
     pitches: (u8, u8),
+    /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
+    /// time selection covers when it covers only part, else none.
+    covered: Option<(f32, f32)>,
 }
 
 /// The lowest and highest pitch a MIDI clip's lane shows, worked out once per clip and frame: its
@@ -227,7 +230,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let prev = crossfade_partner(track, clip);
     let pitches = midi_pitch_span(clip);
     let (body, wave) = paint(selected);
-    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches };
+    let mut g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None };
     // A clip the selection covers only in part is drawn in up to three side-by-side parts, the
     // covered one in the selected colours, so every point of it is painted once: it looks the
     // same as a clip the selection covers whole, transparency included. Muted and dimmed clips keep
@@ -238,6 +241,11 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
         let snap = |x: f32| (x * ppp).round() / ppp;
         (snap(x_of(s, tl, sel.start).max(x0)), snap(x_of(s, tl, sel.end).min(x1)))
     });
+    g.covered = match part {
+        Some((a, b)) if b > a => Some((a, b)),
+        _ if selected => Some((x0, x1)),
+        _ => None,
+    };
     match part {
         Some((a, b)) if b > a => {
             for (from, to, covered) in [(x0, a, false), (a, b, true), (b, x1, false)] {
@@ -324,9 +332,11 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
             let (lo, hi) = g.pitches;
             let span = f32::from(hi.saturating_sub(lo).max(1));
             let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
-            // Only the notes under `vis` (one part of a partly selected clip) are converted.
-            let shown = s.tempo.samples_to_ticks(sample_at(s, tl, vis.min.x), s.sample_rate) - base
-                ..=s.tempo.samples_to_ticks(sample_at(s, tl, vis.max.x), s.sample_rate) - base;
+            // Only the notes that can show under `vis` (one part of a partly selected clip) are
+            // converted. A note is drawn at least 2 points wide, so one ending up to 2 points
+            // before `vis` may still reach into it.
+            let ticks_at = |x: f32| s.tempo.samples_to_ticks(sample_at(s, tl, x).max(0), s.sample_rate) - base;
+            let shown = ticks_at(vis.min.x - 2.0)..=ticks_at(vis.max.x);
             let p = painter.with_clip_rect(vis);
             for n in &sequence.notes {
                 if n.start > *shown.end() || n.start + n.length < *shown.start() {
@@ -367,12 +377,22 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
         && let Some(audio) = s.pool.get(*source)
     {
         let xf = Rect::from_min_max(pos2(x0, body_r.min.y), pos2(x_of(s, tl, prev.end()).min(x1), body_r.max.y)).intersect(vis);
-        let tail = if prev.muted || dim {
-            Color32::from_rgb(70, 70, 70)
-        } else {
-            clip_colors(prev.color.unwrap_or(track.color), false).2.gamma_multiply(0.6)
+        let tail = |selected: bool| {
+            if prev.muted || dim {
+                Color32::from_rgb(70, 70, 70)
+            } else {
+                clip_colors(prev.color.unwrap_or(track.color), selected).2.gamma_multiply(0.6)
+            }
         };
-        crate::waveform::draw(crate::waveform::Canvas { painter: &painter.with_clip_rect(xf), s, tl }, prev, audio, track.channels(), body_r, tail);
+        // The tail takes the colours of the part of this clip it lies over.
+        let (a, b) = g.covered.unwrap_or((x1, x1));
+        for (from, to, selected) in [(xf.min.x, a, false), (a, b, true), (b, xf.max.x, false)] {
+            let part = Rect::from_x_y_ranges(from.max(xf.min.x)..=to.min(xf.max.x), xf.y_range());
+            if part.width() > 0.0 {
+                let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(painter.clip_rect().intersect(part)), s, tl };
+                crate::waveform::draw(canvas, prev, audio, track.channels(), body_r, tail(selected));
+            }
+        }
     }
 }
 

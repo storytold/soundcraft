@@ -2401,18 +2401,60 @@ fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
     partly_selected_clip_case(true);
 }
 
-/// A selection narrower than a point still gets an edge on its track.
+/// A selection narrower than a point still gets an edge on its track, in the middle of the view
+/// and where it straddles either edge of the view.
 #[test]
 fn a_selection_narrower_than_a_point_still_shows_its_edge() {
     let mut h = harness(1);
-    let (s, tl) = (h.state().engine.session(), timeline(&h));
-    let at = sample_at(s, tl, tl.center().x);
-    assert!(s.edit.zoom.samples_per_px > 2.0, "the test needs more than two samples per point");
-    let id = s.tracks[0].id.0;
-    h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at, "end": at + 1})).unwrap();
+    h.state_mut().engine.session_mut().edit.zoom.scroll = 480_000;
     h.run_steps(2);
-    let lane = row(&h, 0);
-    assert!(edge_lines(&h).iter().any(|p| lane.contains(*p)), "a one-sample selection draws an edge on its track");
+    let tl = timeline(&h);
+    for (place, x) in [("middle", tl.center().x), ("left edge", tl.min.x), ("right edge", tl.max.x)] {
+        let s = h.state().engine.session();
+        let spp = s.edit.zoom.samples_per_px;
+        assert!(spp > 4.0, "the test needs more than four samples per point");
+        let at = sample_at(s, tl, x);
+        let quarter = (spp / 4.0) as Samples;
+        let id = s.tracks[0].id.0;
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at - quarter, "end": at + quarter})).unwrap();
+        h.run_steps(2);
+        let lane = row(&h, 0);
+        assert!(
+            edge_lines(&h).iter().any(|p| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x)),
+            "{place}: a selection narrower than a point draws an edge on its track"
+        );
+    }
+}
+
+/// A note too short to see is drawn 2 points wide; when that carries it across the selection's
+/// start, the selected part draws it too.
+#[test]
+fn a_short_note_reaching_into_the_selection_is_drawn_there() {
+    let mut h = harness(1);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let clip_start = sample_at(s, tl, tl.min.x + 50.0);
+    let base = s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    // A one-tick note 100 points into the clip.
+    let at = sample_at(s, tl, tl.min.x + 150.0);
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate) - base;
+    let note_x = x_of(s, tl, s.tempo.tick_to_samples(base + tick, s.sample_rate));
+    let sel_start = sample_at(s, tl, note_x + 1.0);
+    let s = h.state_mut().engine.session_mut();
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: tick, length: 1 });
+    let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 480_000, seq);
+    let track = s.tracks[0].id;
+    s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [track.0], "start": sel_start, "end": sel_start + 96_000})).unwrap();
+    h.run_steps(2);
+    let sel_x = x_of(h.state().engine.session(), tl, sel_start);
+    let in_selected_part = h.output().shapes.iter().any(|c| match &c.shape {
+        Shape::Rect(r) => {
+            (r.rect.min.x - note_x).abs() < 0.6 && r.rect.width() < 3.0 && c.clip_rect.min.x >= sel_x - 1.0 && r.rect.max.x > c.clip_rect.min.x
+        }
+        _ => false,
+    });
+    assert!(in_selected_part, "the note's 2-point mark reaches into the selected part and is drawn there");
 }
 
 /// On a track in Playlists view, the selection shows on the alternate lanes too.

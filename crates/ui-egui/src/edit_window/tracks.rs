@@ -147,6 +147,12 @@ pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -
 /// narrower than its edge still gets a 1 px line; a side scrolled out of view is left open.
 fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
     let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    if b - a < 2.0 {
+        // Too narrow on screen for two sides: one line, kept inside the lane at its edges.
+        let x = ((a + b) / 2.0).clamp(lane.min.x + 0.5, lane.max.x - 0.5);
+        painter.vline(x, lane.min.y + 0.5..=lane.max.y - 0.5, Stroke::new(1.0, t.selection_edge));
+        return;
+    }
     let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
     for (inset, color) in [(0.5, t.selection_edge), (1.5, t.selection_edge_inner)] {
         let (left, right) = (x0 + inset, x1 - inset);
