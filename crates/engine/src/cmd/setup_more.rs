@@ -389,8 +389,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, "the main output path cannot be deleted"));
             }
             let path = s.outputs.remove(index);
-            // As Pro Tools does (Reference Guide, "Deleting Paths", printed p. 85), the track
-            // outputs and sends on the path are reset to No Output.
+            // The track outputs and sends on the deleted path are reset to No Output.
             rename_output_routes(s, &path.name, None);
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
@@ -416,8 +415,7 @@ fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
     }
 }
 
-/// The Output page's Default, as in Pro Tools (Reference Guide, "Restoring Default Paths and Path
-/// Names", printed p. 82–83): delete the paths no track output or send uses, give a path in use on
+/// The Output page's Default: delete the paths no track output or send uses, give a path in use on
 /// an interface pair that pair's default name ("Out 5-6"), put the main path back on channels 1-2
 /// as "Out 1-2" (see [`restore_main_name`]), and make a stereo path for every further pair of the device's `channels`
 /// outputs. A path in use with no default name (a mono or wider path, or one off the pairs) stays.
@@ -806,8 +804,7 @@ mod tests {
         assert!(e.can_undo());
     }
 
-    /// Default on the Output page, as in Pro Tools (Reference Guide, "Restoring Default Paths and
-    /// Path Names", printed p. 82–83): paths not in use are deleted, paths in use on an interface
+    /// Default on the Output page: paths not in use are deleted, paths in use on an interface
     /// pair get that pair's default name back, the main path is "Out 1-2" on channels 1-2 again,
     /// and a stereo path is made for every further pair of the device's outputs. One undo step.
     #[test]
@@ -907,8 +904,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Deleting an output path resets the track outputs and sends on it to No Output, as in Pro
-    /// Tools (Reference Guide, "Deleting Paths", printed p. 85), so they neither stay silent under
+    /// Deleting an output path resets the track outputs and sends on it to No Output, so they
+    /// neither stay silent under
     /// a name nothing lists nor come back on a later path of that name. One undo step.
     #[test]
     fn deleting_an_output_path_resets_its_tracks_and_sends_to_no_output() {

@@ -493,7 +493,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// Assign a send to a bus (`bus`) or, as Pro Tools sends can, to an output path (`output`: the main
+/// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);

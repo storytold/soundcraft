@@ -2480,8 +2480,8 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
 
-/// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and 1475): a send to a named output path sums into that path's hardware channels
+/// Sends go to output paths as well as busses: a send to a named output path sums into that
+/// path's hardware channels
 /// in the path's width (a mono send to a stereo path is panned; a mono path is fed as a mono bus
 /// is), and a send to the main path joins the main mix.
 #[test]
@@ -2548,10 +2548,8 @@ fn a_send_to_an_output_path_sums_into_its_hardware_channels() {
 }
 
 /// A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) takes the main path
-/// as its source, as Pro Tools' Bounce Mix with an Output source does (Reference Guide, Mixdown,
-/// printed p. 1641 "Audible Tracks" and p. 1647–1648 "Mix Source": "only audio routed to the selected
-/// output bus path"). What is routed to another output path is left out, even a path that shares
-/// the main path's channels; Pro Tools reaches that sum only with a Physical Output source.
+/// as its source: only what is routed to the main path is in it. What is routed to another output
+/// path is left out, even a path that shares the main path's channels.
 #[test]
 fn a_main_mix_bounce_leaves_out_what_is_routed_to_other_output_paths() {
     let (mut s, t) = session_with_dc(0.5, 4800);

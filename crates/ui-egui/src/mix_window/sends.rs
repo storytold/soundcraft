@@ -114,9 +114,8 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
                     }
                 });
-                // A send is as wide as its destination: a mono send has no panner, as in Pro Tools,
-                // where send pan is for stereo and multichannel sends (Reference Guide, "Sends",
-                // printed p. 1468).
+                // A send is as wide as its destination: a mono send has no panner; send pan is
+                // for stereo and multichannel sends.
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
                     pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
@@ -429,8 +428,8 @@ enum SendRow {
     Bus(soundcraft_model::BusId, String),
 }
 
-/// The send's destination menu: a title and the search on top, then, as in Pro Tools (Reference
-/// Guide, "Send Path Selector Choices", printed p. 1475), the output paths in I/O Setup (as the
+/// The send's destination menu: a title and the search on top, then the output paths in I/O
+/// Setup (as the
 /// track output selector lists them) and the buses in a list that scrolls, "new bus..." (and
 /// "Remove send" for an existing send) fixed under it.
 /// `current` is the send's destination and its name, if the slot has a send.
@@ -686,7 +685,7 @@ mod tests {
         assert_eq!(app.ui.send_window, None, "no window opened");
     }
 
-    /// As in Pro Tools (Reference Guide, Sends, printed p. 1468–1469 and 1475), the send selector
+    /// The send selector
     /// lists the output paths I/O Setup holds, as the track output selector does, and then the
     /// buses: an interface pair with no path is not offered until I/O Setup has its path. A mono
     /// destination's send has no panner.

@@ -26,8 +26,7 @@ fn a_bus_name_field_is_wide_enough_for_its_name() {
     assert!(bus.width() >= output.width() - 0.5, "bus name field {:.0} pt, output path name field {:.0} pt", bus.width(), output.width());
 }
 
-/// Setup › I/O's Default restores Pro Tools' default output paths (Reference Guide, printed p. 58
-/// and 82–83): the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
+/// Setup › I/O's Default restores the default output paths: the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
 #[test]
 fn default_restores_the_default_output_paths() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -83,8 +82,8 @@ fn new_bus_skips_an_output_path_name() {
     assert_eq!(busses, ["Bus 2"]);
 }
 
-/// Setup › I/O says why it refused an edit in its own window, in plain words, as Pro Tools tells
-/// you in the I/O Setup what to correct (Reference Guide, printed p. 55, 77 and 87). The field
+/// Setup › I/O says why it refused an edit in its own window, in plain words, so the window
+/// itself says what to correct. The field
 /// goes back to the path's name.
 #[test]
 fn a_refused_edit_is_explained_in_the_io_setup_window() {

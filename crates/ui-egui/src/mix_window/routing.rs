@@ -12,8 +12,7 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 
 /// The name an output or send selector shows for `r`. A route to an output path this session does
 /// not have (a deleted path in an older session, or an imported track's), or to one that does not
-/// fit the device, is marked unavailable: it plays nothing, as Pro Tools shows an inactive path in
-/// italics (Reference Guide, "Making Paths Active or Inactive", printed p. 85).
+/// fit the device, is marked unavailable: it plays nothing.
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
@@ -137,9 +136,8 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 }
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
-/// `mix.send` is given): the main path, then the other paths in I/O Setup. As in Pro Tools, only
-/// the paths I/O Setup holds are offered (Reference Guide, "Paths in Sessions", printed p. 57;
-/// "Assigning Audio Outputs", p. 358); Default there makes one for every pair of the device.
+/// `mix.send` is given): the main path, then the other paths in I/O Setup. Only the paths I/O
+/// Setup holds are offered; Default there makes one for every pair of the device.
 pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
@@ -246,8 +244,7 @@ mod tests {
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Main), "Out 1-2");
     }
 
-    /// As in Pro Tools, the output selector lists the paths I/O Setup holds and no others
-    /// (Reference Guide, "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358):
+    /// The output selector lists the paths I/O Setup holds and no others:
     /// an interface pair with no path is not offered, and once I/O Setup has its path, it is
     /// listed and chosen by its name.
     #[test]

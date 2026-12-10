@@ -551,8 +551,7 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
-/// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and "Send Path Selector Choices", p. 1475): `mix.send` with `output` names the main
+/// Sends go to output paths as well as busses: `mix.send` with `output` names the main
 /// path or a path in I/O Setup; an interface pair's default name ("Out 9-10") with no path of that
 /// name is refused and makes no path. One undo takes back the send; a renamed path keeps its sends;
 /// the session saves and reopens them.

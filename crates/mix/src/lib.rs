@@ -6,9 +6,8 @@
 //! During playback it also mixes the session's named output paths into their hardware channels
 //! ([`MixEngine::hardware_output`]).
 //! The same code drives realtime playback and offline bounces, so what you hear on the main path
-//! is what a bounce of the main mix gets. Like Pro Tools' Bounce Mix with an output path as its
-//! source (Reference Guide p. 1647–1648), that bounce leaves out what is routed to other output
-//! paths, even one sharing the main path's channels.
+//! is what a bounce of the main mix gets. That bounce takes the main path as its source, so it
+//! leaves out what is routed to other output paths, even one sharing the main path's channels.
 //! Steady-state rendering does not allocate.
 //!
 //! ## Surround
@@ -743,7 +742,7 @@ impl MixEngine {
             let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let clock = age.clock(pos);
-            // As in Pro Tools, a send goes to a bus or to an output path, in that path's width.
+            // A send goes to a bus or to an output path, in that path's width.
             let Some((dst, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
             else {
                 continue;

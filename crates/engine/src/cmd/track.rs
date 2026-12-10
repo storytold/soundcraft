@@ -1021,8 +1021,7 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
 }
 
 /// The route to the output path `name`: the main path (by its name, `main` or `Out 1-2`) or an
-/// output path in I/O Setup; `None` otherwise. As in Pro Tools, only the paths I/O Setup holds can
-/// be chosen (Reference Guide, "Paths in Sessions", printed p. 57).
+/// output path in I/O Setup; `None` otherwise. Only the paths I/O Setup holds can be chosen.
 pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Option<Route> {
     let name = name.trim();
     if parse_route(s, name) == Route::Main {
@@ -1156,8 +1155,7 @@ mod tests {
         let bus = e.session().busses[0].name.clone();
         assert!(step(&mut e, json!({"action":"rename_bus","name":bus,"new_name":"HEADPHONES"})).is_err());
     }
-    /// As in Pro Tools, a track output chooses among the paths I/O Setup holds (Reference Guide,
-    /// "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358): an interface pair's
+    /// A track output chooses among the paths I/O Setup holds: an interface pair's
     /// default name ("Out 9-10") with no path of that name is an unknown name like any other, and
     /// makes no path. Once Default makes the paths, the name routes to its path.
     #[test]

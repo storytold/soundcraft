@@ -954,7 +954,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     let (new_output, default) = ui
         .horizontal(|ui| {
             let new_output = ui.button(crate::localization::text("New Output")).clicked();
-            // Pro Tools' Default (Reference Guide, printed p. 58 and 82–83): delete the paths not in
+            // Default: delete the paths not in
             // use, restore default names, and make a path for every pair of the device's outputs.
             let default = ui
                 .button(crate::localization::text("Default"))
@@ -1057,8 +1057,7 @@ fn io_error_id() -> egui::Id {
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
-/// status line, without the command's name: Pro Tools tells you in the I/O Setup what to correct
-/// (Reference Guide, printed p. 55, 77 and 87).
+/// status line, without the command's name, so the window itself says what to correct.
 fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
