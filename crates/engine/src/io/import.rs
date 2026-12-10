@@ -121,7 +121,7 @@ pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u6
 /// import costs except placing the clip. Making one needs no engine, so the app makes it on a
 /// worker thread ([`decode_import`]) and hands it over with [`Engine::offer_import`] before it
 /// runs `file.import_audio`, which then only places the clip (issue #597).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DecodedImport {
     pub(crate) key: PathBuf,
     pub(crate) rate: u32,
@@ -130,10 +130,29 @@ pub struct DecodedImport {
     audio: Arc<SourceAudio>,
     /// How to link the file instead of copying its audio into the session ([`decode_link`]).
     pub(crate) link: Option<Link>,
+    /// The Media Folder its audio is copied to ([`decode_into`]), and the copy, which has no name
+    /// there until [`MediaCopy::publish`].
+    #[cfg(any(unix, windows))]
+    copy: Option<(PathBuf, MediaCopy)>,
 }
 
+/// What an import does with the audio of its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportTo<'a> {
+    /// Copies it into the session.
+    Session,
+    /// Plays it from where it is.
+    Link,
+    /// Copies it into this Media Folder, and plays it from there.
+    MediaFolder(&'a Path),
+}
+
+/// Audio on its way into a Media Folder. Dropping it leaves nothing there.
+#[cfg(any(unix, windows))]
+pub(crate) type MediaCopy = craft_media_catalog::PendingWave;
+
 /// A file a session plays from where it is.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Link {
     /// Its full path.
     path: String,
@@ -154,6 +173,21 @@ impl Link {
 }
 
 impl DecodedImport {
+    /// What it was made for.
+    pub(crate) fn to(&self) -> ImportTo<'_> {
+        #[cfg(any(unix, windows))]
+        if let Some((folder, _)) = &self.copy {
+            return ImportTo::MediaFolder(folder);
+        }
+        if self.link.is_some() { ImportTo::Link } else { ImportTo::Session }
+    }
+
+    /// The copy to publish once its clip is placed.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn take_copy(&mut self) -> Option<MediaCopy> {
+        self.copy.take().map(|(_, copy)| copy)
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         self.audio.frames()
@@ -166,7 +200,43 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
     let bytes = read_file(path)?;
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
-    Ok(DecodedImport { key: file_key(Path::new(path)), rate, metadata: metadata(&info, rate), audio, link: None })
+    Ok(DecodedImport {
+        key: file_key(Path::new(path)),
+        rate,
+        metadata: metadata(&info, rate),
+        audio,
+        link: None,
+        #[cfg(any(unix, windows))]
+        copy: None,
+    })
+}
+
+/// [`decode_import`], with the audio written to one of the Media Folders as a recording with an
+/// identity of its own, for the session to play from there. The file at `path` is only read.
+#[cfg(any(unix, windows))]
+pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, folder: &Path) -> Result<DecodedImport> {
+    folders.check_destination(folder)?;
+    let bytes = read_file(path)?;
+    let file = Path::new(path);
+    let name = file.file_name().and_then(OsStr::to_str).unwrap_or("Audio");
+    let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
+    drop(bytes);
+    let time_reference = metadata(&info, rate).1;
+    let mut bwf = info.bwf.unwrap_or_default();
+    bwf.time_reference = time_reference;
+    let wave = craft_media_catalog::ManagedWave::new(file.file_stem().and_then(OsStr::to_str).unwrap_or("Audio"));
+    let copy = wave.prepare(folder, &audio.buffer, bwf, Some(info.layout)).map_err(|err| EngineError::Io(err.to_string()))?;
+    let out = copy.output();
+    let stored = out.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", out.path.display())))?.to_owned();
+    let identity = (soundcraft_model::MediaIdentity::BroadcastWave(out.umid), out.digest);
+    Ok(DecodedImport {
+        key: file_key(file),
+        rate,
+        metadata: (FileFormat::Wav, time_reference),
+        audio,
+        link: Some(Link { path: stored, identity: Some(identity) }),
+        copy: Some((folder.to_owned(), copy)),
+    })
 }
 
 /// [`decode_import`], for a file the session is to play from where it is. One in a Media Folder
@@ -185,6 +255,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         metadata: loaded.metadata,
         audio: loaded.audio,
         link: Some(Link { path: stored, identity: Some((identity, loaded.digest)) }),
+        copy: None,
     })
 }
 

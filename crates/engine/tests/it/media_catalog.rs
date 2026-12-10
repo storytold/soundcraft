@@ -207,6 +207,85 @@ fn a_linked_file_stays_where_it_is_when_its_session_is_saved_copied_or_imported(
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
+/// The names of what is in a Media Folder, without the file that coordinates writers there.
+fn recordings(folder: &Path) -> Vec<String> {
+    let names = fs::read_dir(folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+    names.filter(|n| !n.ends_with(".lock")).collect()
+}
+
+/// Audio at another rate, imported into a Media Folder: an identified copy the session plays from
+/// there, finds again after it moves, and never copies.
+#[test]
+fn audio_imported_into_a_media_folder_is_a_recording_of_its_own_there() {
+    let (_tmp, dir) = scratch();
+    let (stage, archive) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+    let original = dir.join("Room tone.wav");
+    let audio = AudioBuffer { sample_rate: 24_000, channels: vec![vec![0.25; 2400], vec![-0.5; 2400]] };
+    let mut bwf = BwfInfo::default().with_umid(BwfUmid::from_material_uuid([7; 16]));
+    bwf.time_reference = 24_000;
+    let bytes = encode(&audio, &EncodeOptions::default().with_bwf(bwf)).unwrap();
+    fs::write(&original, &bytes).unwrap();
+    let session = dir.join("mix.scraft");
+
+    let mut e = engine(&dir, &[&stage, &archive]);
+    for _ in 0..2 {
+        run(&mut e, "file.import_audio", json!({"path": original, "media_folder": stage}));
+    }
+    let [first, second] = e.session().sources.as_slice() else { panic!("two sources") };
+    assert_ne!(first.media_identity, second.media_identity, "each import is a recording of its own");
+    assert_eq!((first.name.as_str(), first.frames, first.channels, first.time_reference), ("Room tone", 4800, 2, 48_000));
+    let path = location(first).unwrap().to_owned();
+    assert_eq!(path.parent(), Some(stage.as_path()));
+    assert_eq!(recordings(&stage).len(), 2);
+    let copy = craft_audio::decode(&fs::read(&path).unwrap(), None).unwrap().1;
+    assert_eq!(copy, e.session().pool.get(first.id).unwrap().buffer, "what is heard is what the file holds");
+    let expected = render(&e);
+    run(&mut e, "session.save", json!({"path": session}));
+    assert!(!dir.join("Audio Files").exists());
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+
+    let moved = archive.join("renamed.wav");
+    fs::rename(&path, &moved).unwrap();
+    let mut e = engine(&dir, &[&stage, &archive]);
+    run(&mut e, "media.refresh", json!({}));
+    assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(location(&e.session().sources[0]), Ok(moved.as_path()));
+    assert_eq!(render(&e), expected);
+}
+
+#[test]
+fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let (good, bad) = (dir.join("good.wav"), dir.join("bad.wav"));
+    fs::write(&good, wave(None, 0.25)).unwrap();
+    fs::write(&bad, b"not audio").unwrap();
+    let mut e = engine(&dir, &[&media]);
+    let track = run(&mut e, "track.new", json!({"kind": "aux"}));
+    let aux = e.session().tracks.iter().find(|t| t.kind != soundcraft_model::TrackKind::Audio).unwrap_or_else(|| panic!("{track}")).id;
+    let before = e.session_arc();
+    for params in [
+        json!({"paths": [good, bad], "media_folder": media}),
+        json!({"path": good, "media_folder": media, "track": aux}),
+        json!({"path": good, "media_folder": media, "link": true}),
+        json!({"path": good, "media_folder": dir}),
+        json!({"path": good, "media_folder": true}),
+    ] {
+        assert!(e.execute("file.import_audio", &params).is_err(), "{params}");
+        assert_eq!(recordings(&media), Vec::<String>::new(), "{params}");
+        assert_eq!(*e.session_arc(), *before, "{params}");
+    }
+    // Audio the app prepared off the UI thread, and then didn't place.
+    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    e.offer_import(prepared);
+    e.drop_offered_imports();
+    assert_eq!(recordings(&media), Vec::<String>::new());
+    // A folder that isn't connected is refused, not made.
+    fs::remove_dir_all(&media).unwrap();
+    assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
+    assert!(!media.exists());
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();

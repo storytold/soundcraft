@@ -308,7 +308,7 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
+        self.imports.retain(|x| x.key != d.key || x.to() != d.to());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
@@ -332,11 +332,11 @@ impl Engine {
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
-    /// and the same use (a copy in the session, or a `link`).
-    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
+    /// and the same use.
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, to: io::ImportTo<'_>) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.to() == to)?;
         Some(self.imports.remove(i))
     }
 

@@ -113,6 +113,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{name}: offline" => "{name}：离线",
         "{path}: its name isn't valid Unicode" => "{path}：名称不是有效的 Unicode",
         "Link to the file instead of copying it" => "链接到文件而不复制",
+        "Copy to" => "复制到",
+        "The session's folder" => "会话文件夹",
         "The session plays the file from where it is. Moving or changing the file changes the session." => "会话直接播放原位置的文件。移动或更改该文件会影响会话。",
         "AFL (After Fader Listen)" => "推子后监听 (AFL)",
         "ARA Note Overlay" => "ARA 音符叠加",

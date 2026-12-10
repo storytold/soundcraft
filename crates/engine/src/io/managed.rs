@@ -48,6 +48,18 @@ impl Settings {
         Ok(())
     }
 
+    /// An error unless `folder` is a Media Folder in use that audio can be written to now.
+    pub(crate) fn check_destination(&self, folder: &Path) -> Result<()> {
+        if !self.enabled || !self.folders.iter().any(|f| f == folder) {
+            return Err(error(format!("{}: not one of the Media Folders in use", folder.display())));
+        }
+        file_access::check_write(folder).map_err(error)?;
+        if !folder.is_dir() {
+            return Err(error(format!("the Media Folder isn't connected: {}", folder.display())));
+        }
+        Ok(())
+    }
+
     /// Whether `path` is inside a Media Folder that is in use.
     pub(crate) fn holds(&self, path: &Path) -> bool {
         self.enabled

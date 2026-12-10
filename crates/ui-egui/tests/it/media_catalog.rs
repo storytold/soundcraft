@@ -166,6 +166,46 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
 }
 
 #[test]
+fn import_audio_copies_its_file_to_the_media_folder_chosen_for_it() {
+    let dir = Scratch::new("import-to");
+    let file = dir.0.join("field.wav");
+    std::fs::rename(dir.take("field.wav"), &file).unwrap();
+    let mut h = harness(Services::default());
+    let ask = |h: &mut Harness<'static, SoundApp>| {
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, "file.import_audio"));
+        if let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open {
+            *path = file.display().to_string();
+        }
+        h.run_steps(3);
+    };
+    ask(&mut h);
+    assert!(h.query_by_label("Copy to").is_none(), "there is no choice while the catalog is off");
+    configure(&mut h, &dir.media());
+    for chosen in [true, false] {
+        ask(&mut h);
+        if chosen {
+            h.get_by_label("Copy to").click();
+            h.run_steps(3);
+            h.get_by_label(&dir.media().display().to_string()).click();
+            h.run_steps(3);
+        }
+        h.get_by_label("OK").click();
+        let before = h.state().engine.session().sources.len();
+        settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
+        let src = &h.state().engine.session().sources[before];
+        let parent = src.reference.external.then(|| Path::new(&src.path).parent().unwrap().to_owned());
+        assert_eq!(parent, chosen.then(|| dir.media()), "each import is asked anew");
+        assert_eq!(src.name, "field");
+    }
+    // Linking leaves the file where it is, so there is nowhere to copy it to.
+    ask(&mut h);
+    h.get_by_label("Link to the file instead of copying it").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Copy to").is_none());
+}
+
+#[test]
 fn import_audio_links_its_file_only_when_asked() {
     let dir = Scratch::new("dialog");
     let take = dir.take("take.wav");

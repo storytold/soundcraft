@@ -1468,3 +1468,5 @@ automation	trim	微调
 	Type: AAF • external MXF recordings	类型：AAF • 外部 MXF 录音
 	Locate source files in:	在此处查找源文件：
 	MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package.	MXF 录音不会被复制。它们从原位置播放，并通过文件包在媒体文件夹中查找。
+	Copy to	复制到
+	The session's folder	会话文件夹

@@ -80,6 +80,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The Media Folder Import Audio copies its file to, instead of into the session.
+    import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
@@ -217,7 +219,7 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
-        self.link_audio = false;
+        (self.link_audio, self.import_folder) = (false, None);
         let home = default_dir();
         let name = e.session().name.clone();
         let d = match id {
@@ -385,6 +387,35 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
     });
 }
 
+/// Import Audio's choice of where its file is copied: the session, or one of the Media Folders.
+#[cfg(any(unix, windows))]
+fn import_folder(app: &mut SoundApp, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    use crate::localization::text;
+    let catalog = &app.engine.media_catalog;
+    // A name that isn't Unicode can't be given to the command.
+    let folders: Vec<&std::path::PathBuf> = catalog.folders.iter().filter(|f| catalog.enabled && f.to_str().is_some()).collect();
+    let chosen = &mut app.dialogs.import_folder;
+    if chosen.as_ref().is_some_and(|f| !folders.contains(&f)) {
+        *chosen = None;
+    }
+    if folders.is_empty() {
+        return None;
+    }
+    let shown = chosen.as_ref().map_or_else(|| text("The session's folder").to_owned(), |f| f.display().to_string());
+    egui::ComboBox::from_label(text("Copy to")).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
+        ui.selectable_value(chosen, None, text("The session's folder"));
+        for folder in folders {
+            ui.selectable_value(chosen, Some(folder.clone()), folder.display().to_string());
+        }
+    });
+    chosen.clone()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -396,6 +427,8 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         );
         if app.dialogs.link_audio {
             params["link"] = json!(true);
+        } else if let Some(folder) = import_folder(app, ui) {
+            params["media_folder"] = json!(folder);
         }
     }
     let mut picked = None;

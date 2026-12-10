@@ -105,11 +105,14 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     #[cfg(any(unix, windows))]
-    let folders = linking(&params).then(|| app.engine.media_catalog.clone());
+    let (folders, link) = (app.engine.media_catalog.clone(), linking(&params));
+    #[cfg(any(unix, windows))]
+    let media_folder = params.get("media_folder").and_then(Value::as_str).map(std::path::PathBuf::from);
     let work = move || {
         #[cfg(any(unix, windows))]
-        let r = match &folders {
-            Some(folders) => soundcraft_engine::io::decode_link(&path, rate, folders),
+        let r = match &media_folder {
+            Some(folder) => soundcraft_engine::io::decode_into(&path, rate, &folders, folder),
+            None if link => soundcraft_engine::io::decode_link(&path, rate, &folders),
             None => soundcraft_engine::io::decode_import(&path, rate),
         };
         #[cfg(not(any(unix, windows)))]
