@@ -63,6 +63,7 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("View > Rulers > Meter", "view.ruler"),
     ("View > Rulers > Markers", "view.ruler"),
     ("View > Rulers > Chord Symbols", "view.ruler"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
 ];
 
 // Name migration fallbacks run after explicit UI mappings so opening a dialog
