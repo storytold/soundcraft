@@ -2817,3 +2817,21 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+/// Delete in a track's context menu (the name, header, Track options and Mix strip menus) asks first: it opens the
+/// Delete Track dialog for that track and deletes nothing until the answer.
+#[test]
+fn context_menu_delete_opens_the_delete_track_dialog() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let tracks = app.engine.session().tracks.len();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick), app);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run();
+    assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
+    assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
