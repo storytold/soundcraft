@@ -224,6 +224,21 @@ fn trim_cursor(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> egui::CursorIcon {
     CursorIcon::ResizeHorizontal
 }
 
+fn paint_windows_trim_direction(ui: &Ui, pointer: Pos2) {
+    let direction = match ui.ctx().output(|output| output.cursor_icon) {
+        egui::CursorIcon::ResizeEast => 1.0,
+        egui::CursorIcon::ResizeWest => -1.0,
+        _ => return,
+    };
+    // Windows maps both one-way resize cursors to the same double arrow.
+    let center = pointer + egui::vec2(0.0, -10.0);
+    let start = center - egui::vec2(direction * 6.0, 0.0);
+    let arrow = egui::vec2(direction * 12.0, 0.0);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("trim_direction")));
+    painter.arrow(start, arrow, egui::Stroke::new(3.0, ui.visuals().window_fill()));
+    painter.arrow(start, arrow, egui::Stroke::new(1.5, ui.visuals().text_color()));
+}
+
 /// Effective tool under the Smart tool; on a breakpoint every tool that edits one grabs it.
 fn effective_tool(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Tool {
     let upper = inp.origin.y < inp.lane.center().y;
@@ -536,6 +551,8 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if cfg!(target_os = "windows") && resp.hovered() {
+        paint_windows_trim_direction(ui, p);
     }
 }
 
