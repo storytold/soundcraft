@@ -16,7 +16,8 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
         return None;
     }
     let max_tau = ((sample_rate / min_hz.max(20.0)) as usize).min(frame.len() / 2);
-    let min_tau = ((sample_rate / max_hz.max(20.0)) as usize).max(2);
+    let min_lag = sample_rate / max_hz.max(20.0);
+    let min_tau = (min_lag as usize).max(2);
     if max_tau < min_tau {
         return None;
     }
@@ -49,17 +50,29 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
             while tau < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
                 tau += 1;
             }
+            // CMND selects the period, but its varying denominator biases the
+            // interpolated lag toward shorter periods. Near the upper frequency
+            // limit use the raw differences to refine the same measured minimum.
+            let near_ceiling = (tau as f32 - min_lag).abs() <= 1.0;
+            let interpolation = if near_ceiling { &d } else { &cmnd };
             // Parabolic interpolation needs a measured neighbor on each side.
-            let shift = if let Some([a, b, c]) = cmnd.get(tau - 1..=tau + 1) {
+            let neighbors = interpolation.get(tau - 1..=tau + 1);
+            let shift = if let Some([a, b, c]) = neighbors {
                 let denom = a - 2.0 * b + c;
                 if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 }
             } else {
                 0.0
             };
-            let t = (tau as f32 + shift.clamp(-1.0, 1.0)).clamp(min_tau as f32, max_tau as f32);
+            let t = tau as f32 + shift.clamp(-1.0, 1.0);
             let frequency = sample_rate / t;
-            // Do not turn an out-of-range first minimum into the same period at a lower octave.
-            return if frequency >= min_hz && frequency <= max_hz { Some(frequency) } else { None };
+            if (min_hz..=max_hz).contains(&frequency) {
+                return Some(frequency);
+            }
+            // Allow a thousandth of a sample for residual interpolation error
+            // at the ceiling, but never restart at a later (octave-aliased) lag.
+            const LAG_TOLERANCE: f32 = 0.001;
+            return (near_ceiling && neighbors.is_some() && max_hz >= min_hz && max_hz >= 20.0 && frequency > max_hz && t + LAG_TOLERANCE >= min_lag)
+                .then_some(max_hz);
         }
         tau += 1;
     }
@@ -133,6 +146,35 @@ mod tests {
         for max_hz in [1_010.0, 2_000.0] {
             let pitch = yin(&frame, 8_000.0, 1_000.0, max_hz, 0.15);
             assert!(pitch.is_some_and(|hz| (hz - 1_000.0).abs() < 1.0), "max_hz={max_hz}, pitch={pitch:?}");
+        }
+    }
+
+    #[test]
+    fn yin_keeps_tones_just_inside_the_upper_bound() {
+        for sr in [44_100.0, 48_000.0] {
+            for max_hz in [1_600.0, 5_000.0] {
+                let win = (sr * 0.046) as usize;
+                // Synthesized sines at the cutoff and just inside it stay voiced.
+                for frequency in [max_hz - 0.1, max_hz] {
+                    let audio = tone(frequency, 0.06, sr);
+                    for offset in [0, 19] {
+                        let pitch = yin(&audio[offset..offset + win], sr, 50.0, max_hz, 0.15);
+                        assert!(pitch.is_some_and(|hz| hz <= max_hz && hz > max_hz * 0.999), "{sr} Hz, {frequency} Hz: {pitch:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yin_rejects_a_refined_pitch_outside_the_upper_bound() {
+        for sr in [44_100.0, 48_000.0] {
+            let win = (sr * 0.046) as usize;
+            // A true too-short period must not be rounded into the range.
+            for (max_hz, frequency) in [(1_600.0, 1_640.0), (5_000.0, 5_040.0)] {
+                let audio = tone(frequency, 0.06, sr);
+                assert_eq!(yin(&audio[..win], sr, 50.0, max_hz, 0.15), None, "{sr} Hz, cap {max_hz} Hz");
+            }
         }
     }
 
