@@ -488,15 +488,17 @@ fn synth_noise_waves_are_appended_and_old_indexes_keep_their_waveform() {
         assert_eq!((p.min, p.max, p.default), (0.0, 5.0, 0.0), "{id}");
     }
     let rises = |x: &[f32]| x.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
-    let render = |wave: f32| {
+    // `osc_mix` 0 plays Osc 1 alone, 100 plays Osc 2 alone.
+    let render_osc = |osc: &str, wave: f32| {
         let mut p = prepared("subtractive_synth");
-        p.set_param("osc1_wave", wave);
-        p.set_param("osc_mix", 0.0);
+        p.set_param(osc, wave);
+        p.set_param("osc_mix", if osc == "osc2_wave" { 100.0 } else { 0.0 });
         p.set_param("cutoff", 20_000.0);
         p.set_param("filter_env_amount", 0.0);
         p.note_on(0, 69, 100);
         run(p.as_mut(), &[vec![0.0; 48_000]]).remove(0)
     };
+    let render = |wave: f32| render_osc("osc1_wave", wave);
     // The tones keep their pitch: one rising zero crossing per 440 Hz cycle.
     for wave in 0..=3 {
         let out = render(wave as f32);
@@ -512,14 +514,14 @@ fn synth_noise_waves_are_appended_and_old_indexes_keep_their_waveform() {
             _ => assert!(h2 < f * 0.05 && h3 > f * 0.07 && h3 < f * 0.16, "triangle: {f} {h2} {h3}"),
         }
     }
-    // The noises sound, stay bounded and finite, and are not a 440 Hz tone.
-    for wave in [4.0, 5.0] {
-        let out = render(wave);
-        assert!(out.iter().all(|v| v.is_finite()), "wave {wave} not finite");
-        assert!(rms(&out[4800..]) > 0.01, "wave {wave} silent");
-        assert!(peak(&out) <= 1.0, "wave {wave} peak {}", peak(&out));
+    // The noises sound, stay bounded and finite, and are not a 440 Hz tone, on either oscillator.
+    for (osc, wave) in [("osc1_wave", 4.0), ("osc1_wave", 5.0), ("osc2_wave", 4.0), ("osc2_wave", 5.0)] {
+        let out = render_osc(osc, wave);
+        assert!(out.iter().all(|v| v.is_finite()), "{osc} {wave} not finite");
+        assert!(rms(&out[4800..]) > 0.01, "{osc} {wave} silent");
+        assert!(peak(&out) <= 1.0, "{osc} {wave} peak {}", peak(&out));
         let n = rises(&out[4800..]);
-        assert!(n > 1500, "wave {wave} looks tonal: {n} rising crossings");
+        assert!(n > 1500, "{osc} {wave} looks tonal: {n} rising crossings");
         // White is spectrally flat; pink falls -3 dB/octave. The 50-400 Hz and 4-12 kHz band means
         // measure the slope at +1.1 and -14.9 dB here.
         let spec = soundcraft_dsp::spectrum::magnitude_db(&out[4800..], 8192);
@@ -530,9 +532,9 @@ fn synth_noise_waves_are_appended_and_old_indexes_keep_their_waveform() {
         };
         let slope = mean(4000.0, 12000.0) - mean(50.0, 400.0);
         if wave == 4.0 {
-            assert!(slope > -4.0, "white noise slope {slope} dB");
+            assert!(slope > -4.0, "{osc} white noise slope {slope} dB");
         } else {
-            assert!(slope < -8.0, "pink noise slope {slope} dB");
+            assert!(slope < -8.0, "{osc} pink noise slope {slope} dB");
         }
     }
 }
