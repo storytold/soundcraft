@@ -9,7 +9,7 @@ use crate::SoundApp;
 use crate::edit_window::{sample_at, x_of};
 use crate::theme::regular;
 use egui::{Color32, Painter, Rect, pos2};
-use soundcraft_model::{ClipContent, Session, SourceId, Track};
+use soundcraft_model::{Clip, ClipContent, Session, SourceId};
 use soundcraft_time::Samples;
 use soundcraft_video::{Frame, Movie, MovieInfo};
 use std::collections::HashMap;
@@ -430,17 +430,19 @@ pub fn picture_at(s: &Session, at: Samples) -> Option<(MovieKey, Result<String, 
     None
 }
 
-/// Draw thumbnails inside the video clips of `track` (called from the Edit window's track row,
+/// Draw thumbnails inside the video clips of a track lane (called from the Edit window's track row,
 /// after the clip blocks are painted).
-pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    if !track.clips().iter().any(|c| c.is_video()) {
+/// `clips`: the lane's clips in the order they are drawn, which during a trim drag holds the
+/// previewed clip.
+pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&Clip], tl: Rect, lane: Rect) {
+    if !clips.iter().any(|c| c.is_video()) {
         return;
     }
     let ctx = painter.ctx().clone();
     app.video.poll(&ctx);
     let on = online(s);
     let ppp = ctx.pixels_per_point();
-    for clip in track.clips() {
+    for &clip in clips {
         let ClipContent::Video { source, offset } = clip.content else { continue };
         'thumbs: {
             let x0 = x_of(s, tl, clip.start);

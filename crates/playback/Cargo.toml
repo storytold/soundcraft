@@ -36,3 +36,7 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+# GhostBSD ships a PulseAudio server.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }

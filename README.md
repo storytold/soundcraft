@@ -165,7 +165,7 @@ cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8
 ```
 
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
-<kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F10</kbd> tools, <kbd>⌘</kbd><kbd>E</kbd>
+<kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
 new tracks. **Setup › Keyboard Shortcuts** lists them all.
 
@@ -232,11 +232,14 @@ soundcraft --demo --control 7801 &
 soundcraft-cli app --port 7801 transport.play
 soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 
-# Give Claude a DAW.
-claude mcp add soundcraft -- soundcraft-cli mcp --demo
-
-# Or keep the agent to some folders (reads and writes are separate roots).
-soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
+# MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
+# server; the client starts it as below (use the absolute path if it isn't on PATH).
+cargo install --path apps/soundcraft-cli --locked
+# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
+#   /absolute/path/to/soundcraft-cli mcp
+# Headless, the agent's files kept to two folders (reads and writes are separate roots):
+#   soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
 See [`docs/cli.md`](docs/cli.md) for the command-line tool (subcommands, exit codes, environment

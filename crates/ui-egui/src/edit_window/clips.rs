@@ -5,6 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 /// The outline of the Strip Silence rectangles.
@@ -122,6 +123,38 @@ fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (soundcraft_mod
     (fade_in, fade_out)
 }
 
+/// The clip a trim drag of `clip` would leave if released now, from the same calculation the
+/// release runs, so the clip follows the dragged edge and does not jump on release.
+pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gesture>) -> Option<Clip> {
+    let shuffle = s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    match gesture {
+        Some(Gesture::TrimStart { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, Some((*to).min(clip.end().saturating_sub(1))), None, shuffle)
+        }
+        Some(Gesture::TrimEnd { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, None, Some((*to).max(clip.start.saturating_add(1))), shuffle)
+        }
+        _ => None,
+    }
+}
+
+/// The clip of `track` a trim drag is changing, as the release would leave it, and whether it is
+/// drawn over its neighbours: only in Shuffle, where an extended edge runs over the clips the
+/// release will push along. Elsewhere the lane keeps its usual stacking.
+pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> Option<(Clip, bool)> {
+    let (Some(Gesture::TrimStart { clip, track: on, .. }) | Some(Gesture::TrimEnd { clip, track: on, .. })) = &app.gesture else {
+        return None;
+    };
+    if *on != track.id {
+        return None;
+    }
+    let original = track.clips().iter().find(|c| c.id == *clip)?;
+    let preview = trim_drag_preview(s, original, app.gesture.as_ref())?;
+    let grows = preview.start < original.start || preview.end() > original.end();
+    let on_top = grows && s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    Some((preview, on_top))
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
@@ -165,7 +198,12 @@ pub(super) struct ClipLane<'a> {
     pub(super) painter: &'a egui::Painter,
     pub(super) s: &'a Session,
     pub(super) track: &'a Track,
-    /// Whether `track.clips()` is sorted by start (worked out once per track and frame).
+    /// The clips of the lane being drawn, sorted by start where the playlist is: a playlist's, or
+    /// during a trim drag the same with the previewed clip in place.
+    pub(super) clips: &'a [&'a Clip],
+    /// A clip drawn over its neighbours (a Shuffle trim's extension), which no later clip shades.
+    pub(super) on_top: Option<soundcraft_model::ClipId>,
+    /// Whether `clips` is sorted by start (worked out once per lane and frame).
     pub(super) sorted: bool,
     pub(super) tl: Rect,
     pub(super) lane: Rect,
@@ -222,7 +260,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
-    let prev = crossfade_partner(track, clip);
+    let prev = crossfade_partner(cl.clips, clip);
     let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
     draw_clip_content(cl, clip, &g);
     draw_crossfade_tail(cl, &g);
@@ -327,24 +365,18 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
 /// The clip gain line and its icon.
 fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { painter, s, track, tl, lane, .. } = *cl;
-    let ClipGeom { body_r, x0, x1, dim, .. } = *g;
-    // Clip gain line.
+    let ClipGeom { body_r, dim, .. } = *g;
+    // Clip gain line, drawn from the same points its hit-test uses.
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
-        let gy = |db: f32| body_r.max.y - 3.0 - ((db.clamp(-36.0, 36.0) + 36.0) / 72.0) * (body_r.height() - 6.0);
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
-        if clip.gain_env.is_empty() {
-            painter.line_segment([pos2(x0, gy(clip.gain_db)), pos2(x1, gy(clip.gain_db))], Stroke::new(1.0, col));
-        } else {
-            let mut pts = vec![pos2(x0, gy(clip.gain_db + clip.gain_env.first().map_or(0.0, |p| p.1)))];
-            for (o, db) in &clip.gain_env {
-                let p = pos2(x_of(s, tl, clip.start + o), gy(clip.gain_db + db));
-                pts.push(p);
-                painter.circle_filled(p, 2.5, col);
-            }
-            pts.push(pos2(x1, gy(clip.gain_db + clip.gain_env.last().map_or(0.0, |p| p.1))));
-            painter.add(Shape::line(pts, Stroke::new(1.0, col)));
+        let pts = super::gain_line::line_points(s, tl, clip, body_r);
+        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
+        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+            painter.circle_filled(*p, 2.5, col);
         }
+        painter.add(Shape::line(pts, Stroke::new(1.0, col)));
     }
     if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
@@ -385,7 +417,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 
 /// Optional clip overlays (View › Clip).
 fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, track, sorted, tl, lane, .. } = *cl;
+    let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
     let ClipGeom { r, cut, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
@@ -407,10 +439,9 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
         painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
     }
-    if s.edit.flag("view.clip.overlap_shadows") {
+    if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
         // start inside this one can: on a sorted track, find them instead of checking every clip.
-        let clips = track.clips();
         let later = if sorted {
             let from = clips.partition_point(|o| o.start <= clip.start);
             clips.get(from..clips.partition_point(|o| o.start < clip.end()).max(from)).unwrap_or_default()
@@ -543,7 +574,7 @@ fn draw_clip_pills(painter: &egui::Painter, lane: Rect, r: Rect, name: Option<&s
 }
 
 /// The 1 pt outline around a clip.
-const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
+pub(super) const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
 
 /// How a clip meets its neighbours in the playlist. Two clips butted at a cut share ONE 1 pt line, as in
 /// the incumbent: the later clip draws it (its left edge), the earlier one drops its right edge, and both
@@ -584,17 +615,17 @@ pub(super) fn clip_cut(start: Samples, end: Samples, others: impl IntoIterator<I
 }
 
 /// [`clip_cut`] for `clip` among its playlist's `clips`, scanning them all.
-pub(super) fn clip_cut_in(clips: &[Clip], clip: &Clip) -> ClipCut {
-    clip_cut(clip.start, clip.end(), clips.iter().filter(|c| c.id != clip.id).map(|c| (c.start, c.end())))
+pub(super) fn clip_cut_in<C: Borrow<Clip>>(clips: &[C], clip: &Clip) -> ClipCut {
+    clip_cut(clip.start, clip.end(), clips.iter().map(C::borrow).filter(|c| c.id != clip.id).map(|c| (c.start, c.end())))
 }
 
 /// [`clip_cut`] for each clip of a playlist. Sorted by start (the usual case), one pass over the playlist and two
 /// binary searches per clip, so large sessions do no per-clip scan every frame; unsorted, a scan per clip.
-pub(super) fn clip_cuts(clips: &[Clip]) -> impl Fn(&Clip) -> ClipCut + '_ {
+pub(super) fn clip_cuts<C: Borrow<Clip>>(clips: &[C]) -> impl Fn(&Clip) -> ClipCut + '_ {
     // reach[k]: the furthest end of the first k clips (empty clips reach nothing).
-    let reach: Option<Vec<Samples>> = clips.is_sorted_by_key(|c| c.start).then(|| {
+    let reach: Option<Vec<Samples>> = clips.is_sorted_by_key(|c| c.borrow().start).then(|| {
         std::iter::once(Samples::MIN)
-            .chain(clips.iter().scan(Samples::MIN, |far, c| {
+            .chain(clips.iter().map(C::borrow).scan(Samples::MIN, |far, c| {
                 if c.end() > c.start {
                     *far = (*far).max(c.end());
                 }
@@ -611,18 +642,16 @@ pub(super) fn clip_cuts(clips: &[Clip]) -> impl Fn(&Clip) -> ClipCut + '_ {
         let reached = |k: usize| reach.get(k).copied().unwrap_or(Samples::MIN);
         // Butted and uncovered on the left: the clips starting before it reach exactly its start. On the right: the
         // clips starting before its end (itself included) reach exactly its end, and a clip starts there.
-        let before = clips.partition_point(|c| c.start < start);
-        let upto = clips.partition_point(|c| c.start < end);
-        let next = clips.get(upto..).unwrap_or_default().iter().take_while(|c| c.start == end).any(|c| c.end() > c.start);
+        let before = clips.partition_point(|c| c.borrow().start < start);
+        let upto = clips.partition_point(|c| c.borrow().start < end);
+        let next = clips.get(upto..).unwrap_or_default().iter().map(C::borrow).take_while(|c| c.start == end).any(|c| c.end() > c.start);
         ClipCut { left: reached(before) == start, right: next && reached(upto) == end }
     }
 }
 
 /// The earlier clip of a crossfade pair: the one before `clip` in its playlist, overlapping its start.
-fn crossfade_partner<'a>(track: &'a Track, clip: &Clip) -> Option<&'a Clip> {
-    let (p, i) = track.playlists.iter().find_map(|p| {
-        let i = p.clips.partition_point(|c| c.start < clip.start);
-        p.clips.get(i).is_some_and(|c| c.id == clip.id).then_some((p, i))
-    })?;
-    p.clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
+fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip) -> Option<&'a Clip> {
+    let i = clips.partition_point(|c| c.start < clip.start);
+    clips.get(i).filter(|c| c.id == clip.id)?;
+    clips.get(i.checked_sub(1)?).copied().filter(|c| c.end() > clip.start)
 }

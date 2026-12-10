@@ -121,7 +121,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         let result = rx.try_recv();
         match result {
             Ok(Ok(preview)) => {
-                state.selected = vec![true; preview.get("tracks").and_then(Value::as_array).map_or(0, Vec::len)];
+                state.selected = importable(&preview);
                 state.preview = Some(preview);
                 state.busy = None;
             }
@@ -187,6 +187,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if let Some(error)=&state.error { ui.colored_label(ui.visuals().error_fg_color,error); }
             ui.separator();
             let preview=state.preview.clone();
+            let embedded=preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
@@ -194,7 +195,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label("Type: AAF • external PCM WAV");
+                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else {"Type: AAF • external PCM WAV"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));
@@ -204,15 +205,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Media Options").strong());
+                        if !embedded {
                         ui.label("Locate source WAV files in:");
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
                         if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
-                        ui.label("Copy full sources when saving");
+                        }
+                        ui.label(crate::localization::text("Copy full sources when saving"));
                         ui.small("Save the session before moving or removing original files.");
-                        ui.small("All available handles are retained. Sources are not consolidated or trimmed.");
+                        ui.small(crate::localization::text("Clips retain all available audio before and after each edit."));
                     });
                     ui.add_space(8.0);
                     ui.group(|ui| {
@@ -225,14 +228,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced.");
+                    if embedded { ui.small(crate::localization::text("Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.set_min_width(450.0);
                     ui.horizontal(|ui|{
                         ui.label("Tracks");ui.text_edit_singleline(&mut state.filter);
-                        if ui.button("All").clicked(){state.selected.fill(true);}
+                        if ui.button("All").clicked() && let Some(p)=&state.preview {state.selected=importable(p);}
                         if ui.button("Clear").clicked(){state.selected.fill(false);}
                     });
                     ui.separator();
@@ -243,9 +246,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                 for (i,t) in tracks.iter().enumerate() {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
-                                    let label=format!("{} ({})",name,if t["channels"].as_u64()==Some(2){"Stereo"}else{"Mono"});
-                                    if let Some(on)=state.selected.get_mut(i){ui.checkbox(on,label);}else{ui.label(label);}
-                                    ui.label(t["clips"].to_string());ui.label("New Track");ui.end_row();
+                                    let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>crate::localization::text("Mono"),Some(2)=>crate::localization::text("Stereo"),Some(_)=>crate::localization::text("Multichannel"),None=>crate::localization::text("Unspecified")});
+                                    // A track the import would refuse is listed but cannot be selected.
+                                    let ok=t["importable"].as_bool().unwrap_or(true);
+                                    if let Some(on)=state.selected.get_mut(i){ *on&=ok; ui.add_enabled(ok,egui::Checkbox::new(on,label)); }else{ui.label(label);}
+                                    ui.label(t["clips"].to_string());
+                                    if ok {ui.label("New Track");} else {
+                                        let reason=crate::localization::error_text(t["problem"].as_str().unwrap_or(""));
+                                        ui.colored_label(ui.visuals().warn_fg_color,crate::localized_format!("Cannot import: {}",reason));
+                                    }
+                                    ui.end_row();
                                 }
                             }
                         });
@@ -279,7 +289,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ctx,
             |ui| {
                 ui.heading("Session data imported");
-                ui.label(format!("{} new tracks • {} complete sources", report["tracks"].as_array().map_or(0, Vec::len), report["sources"]));
+                ui.label(crate::localized_format!(
+                    "{tracks} new tracks • {sources} audio sources",
+                    tracks = report["tracks"].as_array().map_or(0, Vec::len),
+                    sources = report["sources"].as_u64().unwrap_or(0)
+                ));
                 ui.label("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.button("Go to first imported clip").clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
@@ -305,6 +319,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     app.aaf_import = state;
 }
 
+/// Which of the preview's tracks can be imported: each one the preview does not flag. These are the
+/// tracks selected after analysis and by "All".
+fn importable(preview: &Value) -> Vec<bool> {
+    preview["tracks"].as_array().map_or_else(Vec::new, |tracks| tracks.iter().map(|t| t["importable"].as_bool().unwrap_or(true)).collect())
+}
+
 /// (name, MobID) pairs from the reader's "Choose exactly one composition" error, so the window
 /// can offer a choice instead of asking for an ID it gives no way to enter.
 fn composition_choices(error: &str) -> Vec<(String, String)> {
@@ -313,7 +333,8 @@ fn composition_choices(error: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let (name, rest) = entry.split_once("\", \"")?;
             let id = rest.split('"').next()?;
-            id.starts_with("urn:smpte:umid:").then(|| (name.to_string(), id.to_string()))
+            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())))
+                .then(|| (name.to_string(), id.to_string()))
         })
         .collect()
 }
@@ -355,6 +376,29 @@ mod tests {
         state.path = "/c/third.aaf".into();
         state.path_edited("/b/second.aaf");
         assert_eq!(state.media_dir, "/media/elsewhere");
+    }
+    /// A track the preview flags is listed but not selected after analysis, and a selection that
+    /// names it anyway is dropped when the list is drawn, so Import never sends it.
+    #[test]
+    fn a_track_the_preview_cannot_import_is_listed_but_not_selected() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let frame = |app: &mut SoundApp| {
+            let raw =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+            ctx.run_ui(raw, |ui| show(app, ui.ctx())).textures_delta.clear();
+        };
+        let (tx, rx) = mpsc::channel();
+        app.aaf_import.open = true;
+        app.aaf_import.busy = Some(rx);
+        let track = |name: &str, importable: bool| json!({"name": name, "channels": 1, "clips": 1, "importable": importable, "problem": "nested sequence needs multiple edits or gaps"});
+        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true)]}))).unwrap();
+        frame(&mut app);
+        assert_eq!(app.aaf_import.selected, [true, false, true]);
+        app.aaf_import.selected = vec![true; 3];
+        frame(&mut app);
+        assert_eq!(app.aaf_import.selected, [true, false, true]);
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {

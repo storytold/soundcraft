@@ -140,7 +140,6 @@ pub struct Recorder {
     shared: Arc<Shared>,
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
-    #[cfg(not(target_os = "freebsd"))]
     _stream: Option<cpal::Stream>,
     pub device_name: String,
     pub sample_rate: u32,
@@ -153,7 +152,6 @@ pub struct Recorder {
 
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
-#[cfg(not(target_os = "freebsd"))]
 fn build_input<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -231,7 +229,6 @@ impl Recorder {
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32.
-    #[cfg(not(target_os = "freebsd"))]
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio);
@@ -283,11 +280,6 @@ impl Recorder {
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
         Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
-    }
-
-    #[cfg(target_os = "freebsd")]
-    pub fn open_with(_audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        Err("recording is not supported on this platform yet".into())
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -583,7 +575,6 @@ mod tests {
         Recorder {
             shared: Arc::clone(shared),
             monitor: InputRing::new(1, 48_000),
-            #[cfg(not(target_os = "freebsd"))]
             _stream: None,
             device_name: "Mic In".into(),
             sample_rate: 48_000,

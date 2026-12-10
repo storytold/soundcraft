@@ -84,7 +84,10 @@ fn playback_engine_applies_the_device_choice_and_reports_the_open_device() {
     let player = app.player.as_ref().unwrap();
     assert_eq!(r["applied"], !player.silent);
     assert_eq!(r["device"], json!(player.device_name));
-    assert_eq!(r["buffer_size"], json!(player.device_buffer));
+    // The buffer in use: the chosen size when the device took it, else (the device runs at its
+    // default, e.g. shared-mode WASAPI at its period) the size the stream runs at; null with no device.
+    assert_eq!(r["buffer_size"], json!(player.device_buffer.or(player.device_buffer_running)), "{r}");
+    assert_eq!(r["buffer_default"], json!(!player.silent && player.device_buffer.is_none()), "{r}");
     assert_eq!(r["sample_rate"], player.device_rate);
     assert_eq!(r["bit_depth"], json!(bit_depth));
 }
@@ -209,4 +212,42 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
     assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
+}
+
+/// With the buffer on Device default, the window, `setup.playback_engine` and `audio.health` name
+/// the size the device runs at, not just "default" (or null): on Core Audio a device-default
+/// stream can run at the last size this process set (#1779).
+#[test]
+fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = new_app().with_control(rx);
+    app.run("ui.audio_device", json!({"buffer_size": null})).unwrap();
+    let player = app.player.as_mut().unwrap();
+    (player.silent, player.device_buffer, player.device_buffer_running) = (false, None, Some(512));
+
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(512), &json!(true)), "{r}");
+    let (req, reply) = soundcraft_ui_egui::ControlRequest::new("audio.health", json!({}));
+    tx.send(req).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    let health = reply.try_recv().unwrap();
+    assert_eq!((&health["result"]["buffer_frames"], &health["result"]["buffer_default"]), (&json!(512), &json!(true)), "{health}");
+
+    app.ui.show_playback_engine = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Device default (512 samples)").is_some(), "the Output row names the running size");
+
+    // A chosen size is reported as chosen, not as the device default.
+    let player = h.state_mut().player.as_mut().unwrap();
+    (player.device_buffer, player.device_buffer_running) = (Some(64), Some(64));
+    let r = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(64), &json!(false)), "{r}");
 }

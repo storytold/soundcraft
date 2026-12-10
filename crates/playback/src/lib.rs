@@ -39,7 +39,7 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -153,6 +153,53 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// What the output stream's callbacks report (see [`OutputLatency`]).
+    output_latency: OutputLatency,
+}
+
+/// The output latency the stream's callbacks report: from a callback to when its first frame is
+/// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
+/// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
+/// [`OutputLatency::report_of`]). Written by the audio callback, read by it and the UI.
+#[derive(Debug, Default)]
+struct OutputLatency(
+    /// Nanoseconds + 1; 0 before the first plausible report (and for the silent clock and
+    /// WASAPI), so a zero report stays a report.
+    AtomicU64,
+);
+
+impl OutputLatency {
+    /// A report longer than this is treated as missing: it would come from a mismatched clock.
+    const PLAUSIBLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The report of one callback of a stream of the audio system `host` (cpal's host name), as it
+    /// is taken: `None` (not reported) on WASAPI and where the system is not known.
+    ///
+    /// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position,
+    /// plus the stream latency. The device position is already the sample playing at the
+    /// speakers (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum
+    /// was not the same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a
+    /// TASCAM Model 12, whose shared-mode period is 480). Taking nothing leaves the recorded
+    /// position where the engine rendered it, as before.
+    fn report_of(host: Option<&str>, report: Option<std::time::Duration>) -> Option<std::time::Duration> {
+        host.filter(|h| *h != "WASAPI").and(report)
+    }
+
+    /// Record one callback's report. A missing or implausible one keeps the last valid report.
+    fn observe(&self, report: Option<std::time::Duration>) {
+        if let Some(l) = report.filter(|l| *l <= Self::PLAUSIBLE) {
+            let nanos = u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1);
+            self.0.store(nanos + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// The last plausible report, `None` before the first.
+    fn get(&self) -> Option<std::time::Duration> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(std::time::Duration::from_nanos(v - 1)),
+        }
+    }
 }
 
 /// What stopped the audio output.
@@ -248,6 +295,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -560,6 +608,13 @@ impl Player {
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// How far behind the audio engine's playhead the player hears, in session frames at
+    /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
+    /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
+    pub fn heard_lag(&self, rate: u32) -> Samples {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

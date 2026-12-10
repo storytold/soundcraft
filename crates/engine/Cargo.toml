@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
@@ -33,7 +34,6 @@ winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [dev-dependencies]
 cfb.workspace = true
-craft-aaf.workspace = true
 proptest.workspace = true
 zip.workspace = true
 
