@@ -595,8 +595,8 @@ fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usiz
     eng.set_external_instances(true);
     eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
     render_block(&mut eng, &s, start);
-    let heard = seen.lock().unwrap().clone();
-    heard
+    let heard = seen.lock().unwrap();
+    heard.clone()
 }
 
 /// What the instrument gets, in order, for the sample at tick 960 (sample 24 000) of a clip.
