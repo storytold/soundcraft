@@ -164,6 +164,29 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
+/// point instead of playing a single sample and stopping.
+#[test]
+fn play_selection_plays_on_from_an_insertion_point() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(48_000, 48_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((48_000, None, None)), "an insertion point plays on");
+    app.handle_transport(0.25);
+    assert!(app.is_playing(), "still playing after a quarter second");
+
+    app.stop_play();
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(12_000, 24_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
