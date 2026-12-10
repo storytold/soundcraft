@@ -292,7 +292,8 @@ fn small_edit_io_paints_default_route_names_in_full() {
     let main = h.state().engine.session().outputs.first().map_or("Out 1-2", |output| output.name.as_str());
     for (name, _, input) in cases {
         for (direction, expected) in [("Input", input), ("Output", main)] {
-            let selector = h.get_by_label(&format!("{direction} for {name}"));
+            let selector_label = format!("{direction} for {name}");
+            let selector = h.get_by_label(&selector_label);
             assert!(selector.value().is_some_and(|value| value == expected));
             let target = selector.rect();
             let (label, clip) = h
