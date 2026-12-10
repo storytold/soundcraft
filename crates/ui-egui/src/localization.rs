@@ -400,6 +400,10 @@ mod tests {
         let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
         assert!(ratio.contains("12,500"), "{ratio}");
         assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        // The MIDI inputs section's errors (soundcraft_playback::midi): the system's reason stays as it is.
+        assert_eq!(error_text("MIDI is not available: no MIDI service"), "MIDI não está disponível: no MIDI service");
+        assert_eq!(error_text("the system's MIDI service failed"), "o serviço MIDI do sistema falhou");
+        assert_ne!(error_text("MIDI devices are not supported on this system yet"), "MIDI devices are not supported on this system yet");
     }
 
     #[test]

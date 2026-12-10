@@ -532,7 +532,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         return;
     };
     if let Some(e) = m.error() {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
+        ui.colored_label(ui.visuals().warn_fg_color, crate::localization::error_text(e));
         return;
     }
     let ports = m.ports().to_vec();

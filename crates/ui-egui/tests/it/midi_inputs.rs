@@ -244,3 +244,20 @@ fn the_midi_inputs_section_is_translated() {
         assert!(!shows(&h, english), "{english} left in English");
     }
 }
+
+/// When the system's MIDI cannot be opened, the section says so in the interface's language too;
+/// the system's own reason is shown as it comes.
+#[test]
+fn the_midi_unavailable_line_is_translated() {
+    let mut h = harness(&[]);
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_unavailable(Some("no MIDI service".to_string()));
+    m.rescan();
+    h.run_steps(3);
+    let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
+    assert!(shows(&h, "MIDI is not available: no MIDI service"), "English first");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    assert!(shows(&h, "MIDI não está disponível: no MIDI service"), "in pt-BR");
+    assert!(!shows(&h, "MIDI is not available: no MIDI service"), "left in English");
+}
