@@ -229,7 +229,7 @@ struct ClipGeom<'a> {
 }
 
 /// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
-pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, clip: &Clip) {
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, list_name: Option<&str>, clip: &Clip) {
     let lane = cl.painter.clip_rect();
     let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
     if !ui.is_visible() || !bounds.is_positive() {
@@ -249,6 +249,9 @@ pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui
         if ctx
             .accesskit_node_builder(list, |node| {
                 node.set_role(Role::List);
+                if let Some(name) = list_name.filter(|name| !name.trim().is_empty()) {
+                    node.set_label(name);
+                }
                 node.set_bounds(access_bounds(lane));
             })
             .is_none()

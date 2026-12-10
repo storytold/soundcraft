@@ -72,27 +72,54 @@ fn alternate_playlist_clips_stay_in_their_own_accessible_lane() {
 
     let mut engine = soundcraft_engine::demo::demo_engine();
     let track = engine.session().track_by_name("Kick").unwrap().id;
-    engine.execute("track.playlist_duplicate", &json!({"track": track.0})).unwrap();
-    let t = engine.session_mut().track_mut(track).unwrap();
-    t.view = "playlists".into();
-    let alternate = &mut t.playlists[0].clips[0];
-    alternate.name = "Alternate kick".into();
-    alternate.muted = true;
-    let h = harness_with(engine);
-    let s = h.state().engine.session();
-    let t = s.track(track).unwrap();
-    let main_label = expected_timeline_clip_label(s, &t.clips()[0], "Audio");
-    let alt_label = expected_timeline_clip_label(s, &t.playlists[0].clips[0], "Audio");
-    let main = h.query_by_role_and_label(Role::ListItem, &main_label).unwrap();
-    let alt = h.query_by_role_and_label(Role::ListItem, &alt_label).unwrap();
-    let main_lane = main.parent().unwrap();
-    let alt_lane = alt.parent().unwrap();
-    assert_eq!(main_lane.accesskit_node().role(), Role::List);
-    assert_eq!(alt_lane.accesskit_node().role(), Role::List);
-    assert_ne!(main_lane.accesskit_node().id(), alt_lane.accesskit_node().id());
-    assert!(main_lane.rect().bottom() <= alt_lane.rect().top());
-    assert!(alt_lane.rect().contains_rect(alt.rect()));
-    assert_eq!(alt.accesskit_node().description().as_deref(), Some("Mute"));
+    engine.execute("track.playlist_duplicate", &json!({"track": track.0, "name": "Duplicate Kick take"})).unwrap();
+    engine.session_mut().track_mut(track).unwrap().playlists[0].clips[0].muted = true;
+    let (main_name, alt_name, clip_label) = {
+        let s = engine.session();
+        let t = s.track(track).unwrap();
+        let active = t.playlist().unwrap();
+        let alternate = &t.playlists[0];
+        let label = expected_timeline_clip_label(s, &active.clips[0], "Audio");
+        assert_eq!(label, expected_timeline_clip_label(s, &alternate.clips[0], "Audio"));
+        assert_ne!(active.name, alternate.name);
+        (active.name.clone(), alternate.name.clone(), label)
+    };
+    let mut h = harness_with(engine);
+    let waveform_ids = |h: &Harness<'_, SoundApp>| {
+        let main = h.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let lane = main.parent().unwrap().accesskit_node();
+        assert_eq!(lane.role(), Role::List);
+        assert!(lane.label().is_none(), "the waveform lane keeps its passive unnamed list");
+        assert!(h.query_by_role_and_label(Role::List, &main_name).is_none());
+        assert!(h.query_by_role_and_label(Role::List, &alt_name).is_none());
+        (lane.id(), main.accesskit_node().id())
+    };
+    let before = waveform_ids(&h);
+    h.state_mut().run("track.view", json!({"track": track.0, "view": "playlists"})).unwrap();
+    h.run_steps(2);
+
+    let playlist_ids = |h: &Harness<'_, SoundApp>| {
+        let main_lane = h.query_by_role_and_label(Role::List, &main_name).unwrap();
+        let alt_lane = h.query_by_role_and_label(Role::List, &alt_name).unwrap();
+        let main = main_lane.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let alternate = alt_lane.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let main_ids = (main_lane.accesskit_node().id(), main.accesskit_node().id());
+        let alt_ids = (alt_lane.accesskit_node().id(), alternate.accesskit_node().id());
+        assert_ne!(main_ids.0, alt_ids.0);
+        assert_ne!(main_ids.1, alt_ids.1);
+        assert!(main_lane.rect().bottom() <= alt_lane.rect().top());
+        assert!(alt_lane.rect().contains_rect(alternate.rect()));
+        assert_eq!(alternate.accesskit_node().description().as_deref(), Some("Mute"));
+        (main_ids, alt_ids)
+    };
+    let named_ids = playlist_ids(&h);
+    assert_eq!(named_ids.0, before);
+    h.run_steps(2);
+    assert_eq!(playlist_ids(&h), named_ids);
+
+    h.state_mut().run("track.view", json!({"track": track.0, "view": "waveform"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(waveform_ids(&h), before);
 }
 
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.

@@ -276,11 +276,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
     let clip_list = ui.scope_id().with(("timeline_clips", id.0));
+    let show_playlists = track.view == "playlists";
+    let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
         // The temporary trim preview shares its clip ID with the settled clip.
         if preview.as_ref().is_none_or(|(transient, _)| !std::ptr::eq(*clip, transient)) {
-            super::clips::describe_settled_clip(&lane_clips, ui, clip_list, clip);
+            super::clips::describe_settled_clip(&lane_clips, ui, clip_list, playlist_name, clip);
         }
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
@@ -309,7 +311,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_strip_silence(&painter, &s, tl, lane, ranges);
     }
     lane_interaction(app, ui, track, lane, tl);
-    if track.view == "playlists" {
+    if show_playlists {
         playlist_lanes(app, ui, track, row, main_h, tl);
     }
 }
@@ -337,7 +339,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
             draw_clip(&clip_lane, c, cut_of(c), false);
-            super::clips::describe_settled_clip(&clip_lane, ui, clip_list, c);
+            super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()
