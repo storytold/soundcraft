@@ -43,6 +43,88 @@ fn enter_on_widget(h: &mut Harness<'_, SoundApp>, role: Role, label: &str) {
 }
 
 #[test]
+fn duplicate_tracks_menu_and_shortcut_use_a_frozen_selection_and_cancel_is_clean() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    let before = app.engine.session_arc();
+    let steps = app.engine.undo_history().len();
+    menus::invoke_menu(&mut app, "track.duplicate", "Track > Duplicate...");
+    let mut h = harness(app);
+    assert_eq!(h.state().dialogs.open_name(), Some("duplicate_tracks"));
+    use egui::accesskit::Toggled;
+    use egui_kittest::kittest::NodeT;
+    for label in ["Playlists", "Automation", "Inserts", "Sends"] {
+        assert_eq!(h.get_by_role_and_label(Role::CheckBox, label).accesskit_node().toggled(), Some(Toggled::True));
+    }
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Group Membership").accesskit_node().toggled(), Some(Toggled::False));
+    enter_on(&mut h, "Cancel");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().engine.session(), before.as_ref());
+    assert_eq!(h.state().engine.undo_history().len(), steps);
+
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::D);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("duplicate_tracks"));
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().engine.session(), before.as_ref());
+    assert_eq!(h.state().engine.undo_history().len(), steps);
+
+    menus::invoke_menu(h.state_mut(), "track.duplicate", "Track > Duplicate...");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Playlists").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Group Membership").click();
+    h.run_steps(2);
+    h.state_mut().run("edit.select", json!({"tracks": ["Bass"]})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Duplicate").click();
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let session = h.state().engine.session();
+    assert_eq!(session.tracks.len(), before.tracks.len() + 2);
+    assert!(session.track_by_name("Bass.dup").is_none());
+    for name in ["Kick.dup", "Snare.dup"] {
+        let track = session.track_by_name(name).unwrap();
+        assert!(session.edit.selected_tracks.contains(&track.id));
+        assert!(session.groups.iter().find(|group| group.name == "Drums").unwrap().members.contains(&track.id));
+        assert!(track.playlists.iter().all(|playlist| playlist.clips.is_empty()));
+    }
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+}
+
+#[test]
+fn duplicate_tracks_dialog_rejects_missing_targets_and_closes_before_ids_can_be_reused() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    menus::invoke_menu(&mut app, "track.duplicate", "Track > Duplicate...");
+    let mut h = harness(app);
+    h.state_mut().run("track.delete", json!({"tracks": ["Snare"]})).unwrap();
+    let after_delete = h.state().engine.session_arc();
+    let steps = h.state().engine.undo_history().len();
+    h.get_by_role_and_label(Role::Button, "Duplicate").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session(), after_delete.as_ref());
+    assert_eq!(h.state().engine.undo_history().len(), steps);
+
+    let old = h.state_mut().run("track.new", json!({"name": "To duplicate"})).unwrap();
+    h.state_mut().run("edit.select", json!({"tracks": ["To duplicate"]})).unwrap();
+    menus::invoke_menu(h.state_mut(), "track.duplicate", "Track > Duplicate...");
+    assert_eq!(h.state().dialogs.open_name(), Some("duplicate_tracks"));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let new = h.state_mut().run("track.new", json!({"name": "Replacement"})).unwrap();
+    assert_eq!(new["tracks"], old["tracks"], "history can recycle the captured ID");
+
+    h.state_mut().run("edit.select", json!({"tracks": ["Replacement"]})).unwrap();
+    menus::invoke_menu(h.state_mut(), "track.duplicate", "Track > Duplicate...");
+    assert_eq!(h.state().dialogs.open_name(), Some("duplicate_tracks"));
+    h.state_mut().run("session.new", json!({})).unwrap();
+    assert_eq!(h.state().dialogs.open_name(), None);
+}
+
+#[test]
 fn enter_on_a_focused_cancel_closes_the_dialog_without_its_action() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let groups = app.engine.session().groups.len();

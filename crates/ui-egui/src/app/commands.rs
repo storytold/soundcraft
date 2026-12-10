@@ -21,6 +21,9 @@ impl SoundApp {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
                 }
+                if matches!(id, "edit.undo" | "edit.redo") {
+                    self.dialogs.track_history_changed();
+                }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }
