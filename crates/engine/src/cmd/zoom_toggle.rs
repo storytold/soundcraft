@@ -20,22 +20,31 @@ fn cancel(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(json!({"on": false, "canceled": was_on}))
 }
 
-/// Turn Zoom Toggle on or off. The track heights it sets are view, not edits: the same change is
-/// made in the undo history, so Undo and Redo leave them alone.
+/// Turn Zoom Toggle on or off. The track heights it sets are view, not edits, so the undo history
+/// gets them too and Undo and Redo leave them alone:
+/// - On: every snapshot where a sized track still has the height the toggle remembers gets the
+///   fitted height.
+/// - Off: snapshots taken while the toggle was on (they hold its memory) get the remembered
+///   heights, as the document does. Older snapshots only lose the fitted height the toggle gave
+///   them; a height saved there before the toggle stays.
 fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
-    let before: Vec<_> = e.session().tracks.iter().map(|t| (t.id, t.height)).collect();
-    let on = switch(e, p);
-    let changes: Vec<_> = e
-        .session()
-        .tracks
-        .iter()
-        .filter_map(|t| before.iter().find(|(id, _)| *id == t.id).filter(|(_, was)| *was != t.height).map(|(id, was)| (*id, *was, t.height)))
-        .collect();
-    e.resize_in_history(&changes);
-    Ok(json!({"on": on}))
+    if let Some(back) = e.session().edit.zoom_toggle.clone() {
+        switch(e, p);
+        e.resize_in_history(|snap, t| {
+            let (_, saved) = back.heights.iter().find(|(id, _)| *id == t.id)?;
+            (snap.edit.zoom_toggle.is_some() || matches!(t.height, TrackHeight::Fit(_))).then_some(*saved)
+        });
+        return Ok(json!({"on": false}));
+    }
+    switch(e, p);
+    let s = e.session();
+    let memory = s.edit.zoom_toggle.as_ref().map_or_else(Vec::new, |z| z.heights.clone());
+    let fitted: Vec<_> = memory.iter().filter_map(|(id, saved)| Some((*id, *saved, s.track(*id)?.height))).collect();
+    e.resize_in_history(|_, t| fitted.iter().find(|(id, saved, _)| *id == t.id && *saved == t.height).map(|(.., fit)| *fit));
+    Ok(json!({"on": true}))
 }
 
-fn switch(e: &mut Engine, p: &Value) -> bool {
+fn switch(e: &mut Engine, p: &Value) {
     let s = e.session_mut();
     if let Some(back) = s.edit.zoom_toggle.take() {
         s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
@@ -43,7 +52,7 @@ fn switch(e: &mut Engine, p: &Value) -> bool {
         for t in &mut s.tracks {
             t.height = back.heights.iter().find(|(id, _)| *id == t.id).map_or(t.height, |(_, h)| *h);
         }
-        return false;
+        return;
     }
     let heights: Vec<_> = s.tracks.iter().filter(|t| !t.hidden && s.edit.selected_tracks.contains(&t.id)).map(|t| (t.id, t.height)).collect();
     // Rows sit 1 point apart.
@@ -58,7 +67,6 @@ fn switch(e: &mut Engine, p: &Value) -> bool {
         z.samples_per_px = (r.len() as f64 / f64_or(p, "width_px", 1200.0).max(100.0)).clamp(0.25, 1_000_000.0);
         z.scroll = r.start;
     }
-    true
 }
 
 #[cfg(test)]

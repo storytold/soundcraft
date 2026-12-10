@@ -420,18 +420,17 @@ impl Engine {
     }
 
     /// Track heights a view command (Zoom Toggle) set are part of the view, so Undo and Redo must
-    /// not bring the old ones back: make the same change, `(track, was, now)`, in every snapshot
-    /// where that track still has the height it replaced. A height chosen by hand differs from the
-    /// replaced one in the snapshots that record it, so it still undoes and redoes.
-    pub(crate) fn resize_in_history(&mut self, changes: &[(TrackId, TrackHeight, TrackHeight)]) {
+    /// not bring the old ones back: give each track in every undo and redo snapshot the height
+    /// `resize(snapshot, track)` returns, if any.
+    pub(crate) fn resize_in_history(&mut self, resize: impl Fn(&Session, &soundcraft_model::Track) -> Option<TrackHeight>) {
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            let stale = |t: &soundcraft_model::Track| changes.iter().any(|(id, was, _)| t.id == *id && t.height == *was);
-            if !entry.doc.tracks.iter().any(stale) {
+            let heights: Vec<_> = entry.doc.tracks.iter().map(|t| resize(&entry.doc, t).filter(|h| *h != t.height)).collect();
+            if heights.iter().all(Option::is_none) {
                 continue;
             }
-            for t in &mut Arc::make_mut(&mut entry.doc).tracks {
-                if let Some((.., now)) = changes.iter().find(|(id, was, _)| t.id == *id && t.height == *was) {
-                    t.height = *now;
+            for (t, h) in Arc::make_mut(&mut entry.doc).tracks.iter_mut().zip(heights) {
+                if let Some(h) = h {
+                    t.height = h;
                 }
             }
         }

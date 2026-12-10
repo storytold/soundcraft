@@ -608,6 +608,22 @@ fn undoing_an_unrelated_edit_keeps_the_height_zoom_toggle_put_back() {
 }
 
 #[test]
+fn turning_zoom_toggle_off_leaves_heights_saved_before_it_alone() {
+    let (mut e, t, _) = engine("slip");
+    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    let large = height(&e);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "medium"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert!(e.undo());
+    assert!(e.undo());
+    assert_eq!(height(&e), large, "the height before the first edit came back");
+}
+
+#[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": -5000, "end": 500}));
