@@ -444,23 +444,24 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    let cmd_key = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
-    ui.painter().text(
-        pos2(header.min.x + 110.0, header.center().y),
-        Align2::LEFT_CENTER,
-        format!(
+    let grid_ticks = grid_ticks_of(app);
+    let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
+    // The hint fills the header between the title and the toolbar. Where the editor is too narrow for all
+    // of it, it ends in "…" and shows in full on hover.
+    let hint = Rect::from_min_max(pos2(header.min.x + 110.0, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
+    if hint.width() > 24.0 {
+        let cmd_key = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
+        let text = format!(
             "{} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove · {}+wheel, {}+[ ]: zoom · Alt+wheel: row height",
             clip.name,
             sequence.notes.len(),
             app.midi.selected.len(),
             cmd_key,
             cmd_key
-        ),
-        regular(11.0),
-        t.text_dim,
-    );
-    let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
+        );
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(hint).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        c.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_dim)).truncate().selectable(false));
+    }
     let s = app.engine.session_arc();
     let len_ticks = clip_len_ticks(app, &clip);
     let foot = Rect::from_min_max(pos2(full.min.x, full.max.y - FOOT_H), full.max);
@@ -645,8 +646,8 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
+/// The header toolbar: whole-clip MIDI operations. Returns its left edge.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
     // Header toolbar: whole-clip MIDI operations.
     let bar = Rect::from_min_max(pos2(header.max.x - 370.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -671,6 +672,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
+    tb.min_rect().left()
 }
 
 /// Background rows, piano keys and the grid.

@@ -167,18 +167,22 @@ fn a_clip_fitted_before_the_editor_is_drawn_opens_with_its_notes_in_the_middle()
 
 /// The demo session's Keys clip in the MIDI Editor, in a kittest harness.
 fn harness() -> Harness<'static, SoundApp> {
+    harness_sized(1600.0)
+}
+
+/// [`harness`] in a window `width` points wide.
+fn harness_sized(width: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -213,4 +217,12 @@ fn the_focused_time_scroll_bar_moves_along_the_clip_by_keyboard() {
     let on = press(&mut h, Key::ArrowRight);
     assert!(on.left_tick > 0.0, "Right steps on");
     assert_eq!(on.x_zoom, end.x_zoom, "the keys move the view without zooming it");
+}
+
+#[test]
+fn the_header_hint_stays_left_of_the_toolbar_in_a_narrow_window() {
+    let h = harness_sized(1000.0);
+    let hint = h.get_by_label_contains("Pencil: add").rect();
+    let fit = h.get_by_role_and_label(Role::Button, "Fit").rect();
+    assert!(hint.right() <= fit.left(), "the hint {hint:?} runs under the toolbar, whose first button is {fit:?}");
 }
