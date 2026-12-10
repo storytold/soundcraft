@@ -397,6 +397,29 @@ fn a_7_1_lfe_only_passage_is_not_raised() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A range that ends on a transient at its last sample has inter-sample peaks past that sample.
+/// The ceiling and the reported true peak must count them: measured with silence after it, the
+/// written file stays at or under the ceiling and reads what the result says.
+#[test]
+fn a_bounce_ending_on_a_transient_keeps_its_true_peak_under_the_ceiling() {
+    let dir = scratch("bounce-lufs-end-transient");
+    let mut samples = sine(0.02, 1.0);
+    samples.extend([0.7, 0.7, -0.7, -0.7]);
+    let mut e = engine_with(samples.clone());
+    let path = dir.join("Mix.wav");
+    let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -10.0, "true_peak_ceiling_db": -1.0}));
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    assert_eq!(file.channels[0].len(), samples.len(), "the range ends on the transient: {r}");
+    let mut m = soundcraft_dsp::meter::LoudnessMeter::new(48_000.0, file.channels.len());
+    m.process(&file.channels, samples.len());
+    m.process(&vec![vec![0.0; 32]; file.channels.len()], 32);
+    let written = f64::from(m.true_peak_db());
+    assert!(written <= -1.0 + 1e-3, "the file's true peak is over the ceiling: {written} dBTP, {r}");
+    let reported = r["true_peak_db"].as_f64().unwrap();
+    assert!((reported - written).abs() < 1e-3, "reported {reported}, written {written}: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn loudness_options_are_checked() {
     let dir = scratch("bounce-lufs-params");

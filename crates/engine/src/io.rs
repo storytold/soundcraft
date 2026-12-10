@@ -555,6 +555,10 @@ impl Bounce {
 
     /// The gain that brings the measured loudness to `t`, held back by the true-peak ceiling.
     fn loudness_gain(&mut self, t: LoudnessTarget) -> f32 {
+        // A range that ends on a transient has inter-sample peaks the meter reaches only with more
+        // input: complete them before the ceiling uses the true peak (the reset after this pass
+        // clears what the flush fed).
+        self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
         if lufs <= soundcraft_dsp::MIN_DB {
             // Gating blocks are 400 ms long: a longer range with any sound had blocks to measure,
@@ -586,6 +590,7 @@ impl Bounce {
 
     fn finish(&mut self) -> Result<Bounced> {
         // The second pass measures what was written: check it before calling the target reached.
+        self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
         if let (Some(t), Some(LoudnessOutcome::Reached)) = (self.loudness, self.outcome)
             && (lufs <= soundcraft_dsp::MIN_DB || (lufs - t.lufs).abs() > LOUDNESS_TOLERANCE_LU)
