@@ -4,6 +4,29 @@ use super::layout::{lane_rect, rect, sample_at};
 use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
 };
+use std::borrow::Cow;
+
+/// A Grabber gesture and the resolved move shown by its latest preview.
+#[derive(Clone, Debug)]
+pub struct ClipDrag {
+    clips: Vec<ClipId>,
+    group_companions: bool,
+    grab_at: Samples,
+    pub(super) delta: Samples,
+    from: TrackId,
+    to: TrackId,
+    pub(super) plan: Arc<DragPlan>,
+}
+
+impl ClipDrag {
+    pub(super) fn new(ctx: &egui::Context, s: &Session, revision: u64, clip: ClipId, from: TrackId, grab_at: Samples) -> Self {
+        let selected = s.edit.selected_clips.contains(&clip);
+        let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
+        let group_companions = !selected;
+        let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
+        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan }
+    }
+}
 
 /// The same bounded range drives the preview and the committed fade.
 pub(super) fn fade_drag_range(clip: &Clip, fade_in: bool, to: Samples) -> Option<Range> {
@@ -64,12 +87,12 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 *tracks = rows.get(a.min(b)..=a.max(b)).unwrap_or_default().iter().map(|(i, _)| TrackId(*i)).collect();
             }
         }
-        Some(Gesture::MoveClips { clips, grab_at, delta, from_track, to_track: tt }) => {
+        Some(Gesture::MoveClips(drag)) => {
             if let Some(t2) = to_track {
-                *tt = t2;
+                drag.to = t2;
             }
-            let plan = drag_plan(ctx, &s, app.engine.revision, clips, (*from_track, *tt), *grab_at);
-            *delta = move_delta(&plan, &s, *from_track, at - *grab_at, ctx.input(|i| i.modifiers.command));
+            drag.plan = drag_plan(ctx, &s, app.engine.revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
+            drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, ctx.input(|i| i.modifiers.command));
         }
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::TrimEnd { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, false, ctx.input(|i| i.modifiers.command)),
@@ -153,7 +176,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     let out = p - inside;
-    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips { .. })) {
+    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
@@ -165,7 +188,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
     match app.gesture.take() {
-        Some(Gesture::MoveClips { clips, delta, from_track, to_track, .. }) => drop_clips(app, clips, delta, from_track, to_track),
+        Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag.plan, drag.delta, drag.from, drag.to),
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {
             let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
             if let Some(fade) = s.find_clip(clip).and_then(|(_, c)| fade_drag_preview(c, fade_in, to)) {
@@ -228,35 +251,86 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
     if origin == Some(at) { at } else { drag_snap_excluding(s, at, flip, &[clip]) }
 }
 
-/// What a clip drag works out once per target track rather than every frame: where the tracks go
-/// (None when the clips can't land there), each destination's earliest clip and Shuffle slots,
-/// the clips that move (track, start, length) and the clip Grid snaps.
+/// The resolved clip move shared by the held gesture, its ghost and the drop.
+#[derive(Debug)]
 pub(super) struct DragPlan {
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
-    pub(super) moving: Vec<(TrackId, Samples, Samples)>,
+    pub(super) moving: Vec<MovingClip>,
+    clips: Vec<ClipId>,
+    mode: EditMode,
     moving_ids: Vec<ClipId>,
     grabbed: Option<Clip>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MovingClip {
+    id: ClipId,
+    pub(super) track: TrackId,
+    pub(super) start: Samples,
+    pub(super) length: Samples,
+    visible: bool,
+}
+
+fn movable_clips<'a>(s: &'a Session, ids: &'a HashSet<ClipId>) -> impl Iterator<Item = MovingClip> + 'a {
+    s.tracks.iter().flat_map(move |t| {
+        t.clips().iter().filter(move |c| ids.contains(&c.id) && !ops::locked(c)).map(move |c| MovingClip {
+            id: c.id,
+            track: t.id,
+            start: c.start,
+            length: c.length,
+            visible: super::tracks::in_edit_window(s, t),
+        })
+    })
+}
+
+/// An unselected horizontal Slip or Grid drag carries whole clips in the grabbed time span
+/// on other visible tracks in its active edit groups.
+fn horizontal_move_clips<'a>(s: &Session, clips: &'a [ClipId], group_companions: bool, from: TrackId, to: TrackId) -> Cow<'a, [ClipId]> {
+    let [anchor] = clips else { return Cow::Borrowed(clips) };
+    if !group_companions || from != to || !matches!(s.edit.edit_mode, EditMode::Slip | EditMode::Grid | EditMode::GridRelative) {
+        return Cow::Borrowed(clips);
+    }
+    let Some((_, grabbed)) = s.find_clip(*anchor).filter(|(t, c)| *t == from && !ops::locked(c)) else { return Cow::Borrowed(clips) };
+    let members: HashSet<TrackId> =
+        s.groups.iter().filter(|g| g.active && g.edit && g.members.contains(&from)).flat_map(|g| g.members.iter().copied()).collect();
+    if members.is_empty() {
+        return Cow::Borrowed(clips);
+    }
+    let mut companions = s
+        .tracks
+        .iter()
+        .filter(|t| t.id != from && members.contains(&t.id) && super::tracks::in_edit_window(s, t))
+        .flat_map(|t| t.clips())
+        .filter(|c| c.start >= grabbed.start && c.end() <= grabbed.end() && !ops::locked(c))
+        .map(|c| c.id);
+    let Some(first) = companions.next() else { return Cow::Borrowed(clips) };
+    let mut moved = vec![*anchor, first];
+    moved.extend(companions);
+    Cow::Owned(moved)
+}
+
 /// The [`DragPlan`] for `clips` grabbed at `grab_at` on track `from` and dragged onto `to`, kept
 /// until the document, the Edit mode or the target changes.
-pub(super) fn drag_plan(
+fn drag_plan(
     ctx: &egui::Context,
     s: &Session,
     revision: u64,
     clips: &[ClipId],
+    group_companions: bool,
     (from, to): (TrackId, TrackId),
     grab_at: Samples,
 ) -> Arc<DragPlan> {
-    type Key = (u64, EditMode, Vec<ClipId>, TrackId, TrackId, Samples);
+    type Key = (u64, EditMode, Vec<ClipId>, bool, TrackId, TrackId, Samples);
     let id = egui::Id::unique("clip_drag_plan");
-    let key: Key = (revision, s.edit.edit_mode, clips.to_vec(), from, to, grab_at);
+    let key: Key = (revision, s.edit.edit_mode, clips.to_vec(), group_companions, from, to, grab_at);
     if let Some((k, plan)) = ctx.data(|d| d.get_temp::<(Key, Arc<DragPlan>)>(id))
         && k == key
     {
         return plan;
     }
+    let clips = horizontal_move_clips(s, clips, group_companions, from, to);
+    let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
     let groups = match &dest {
         Some(d) if s.edit.edit_mode == EditMode::Shuffle => {
@@ -266,11 +340,11 @@ pub(super) fn drag_plan(
     };
     let ids: HashSet<ClipId> = clips.iter().copied().collect();
     let movable = |c: &&Clip| ids.contains(&c.id) && !ops::locked(c);
-    let moving: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| (t.id, c.start, c.length))).collect();
-    let moving_ids: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| c.id)).collect();
+    let moving: Vec<_> = movable_clips(s, &ids).collect();
+    let moving_ids = moving.iter().map(|c| c.id).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
-    let plan = Arc::new(DragPlan { dest, groups, moving, moving_ids, grabbed });
+    let plan = Arc::new(DragPlan { dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed });
     ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
     plan
 }
@@ -307,9 +381,20 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
     v
 }
 
-fn drop_clips(app: &mut SoundApp, clips: Vec<ClipId>, delta: Samples, from: TrackId, to: TrackId) {
+fn drop_clips(app: &mut SoundApp, plan: &DragPlan, delta: Samples, from: TrackId, to: TrackId) {
     let s = app.engine.session();
-    let spot = Spot::clips(s, grabbed_first(s, &clips, from), (to != from).then_some(to), delta);
+    // Treat a structural change as a cancelled drag. The engine skips missing or locked
+    // clips, so letting this command run on an invalid plan could move only part of it.
+    // Group membership does not matter here: the ghost already showed the resolved IDs.
+    let Some(dest) = &plan.dest else { return };
+    let ids = plan.clips.iter().copied().collect();
+    if plan.mode != s.edit.edit_mode
+        || !movable_clips(s, &ids).eq(plan.moving.iter().copied())
+        || (from != to && ops::destinations(s, &plan.clips, from, to).as_ref() != Some(dest))
+    {
+        return;
+    }
+    let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta);
     spot_or_run(app, spot);
 }
 
