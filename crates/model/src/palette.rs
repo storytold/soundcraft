@@ -100,6 +100,9 @@ mod tests {
                 assert!(hue_gap(*a, *b) > near * 4.0, "the {PALETTE_COLUMNS} columns are distinct hues: {hues:?}");
             }
         }
+        // The approved formula starts the grid at blue.
+        let half_column = 360.0 / PALETTE_COLUMNS as f64 / 2.0;
+        assert!(hue_gap(hues[0], 240.0) < half_column, "column 0 is blue: hue {:.1}", hues[0]);
         assert_eq!(palette_index_color(PALETTE_COLUMNS + 2), palette_color(1, 2), "indices count row by row");
         assert_eq!(palette_index_color(PALETTE_LEN), None, "no swatch past the last");
     }

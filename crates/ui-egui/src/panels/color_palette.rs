@@ -2,17 +2,20 @@
 //! 23 hues, applied to the selected tracks, or with Shift to the selected clips.
 //!
 //! The swatches are a grid: Tab reaches it, the arrow keys move between swatches (Home and End to the ends of a
-//! row), and Space or Enter applies the focused one.
+//! row), and Space or Enter applies the focused one. The swatches shrink to fit a narrow window, down to
+//! `MIN_SWATCH`; below that the grid scrolls sideways, and the focused swatch is scrolled into view.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, rgb};
 use egui::{Color32, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde_json::json;
-use soundcraft_model::{PALETTE_COLUMNS, PALETTE_ROWS, palette_color};
+use soundcraft_model::{ClipId, PALETTE_COLUMNS, PALETTE_ROWS, palette_color};
 
-/// Width and height of a swatch, in points. With the gap between them each takes 24 points, the smallest
-/// comfortable pointer target.
+/// Width and height of a swatch when the window is wide enough, in points. With the gap between them each takes 24
+/// points, the smallest comfortable pointer target.
 const SWATCH: f32 = 22.0;
+/// The smallest a swatch gets in a narrow window before the grid scrolls instead.
+const MIN_SWATCH: f32 = 16.0;
 const GAP: f32 = 2.0;
 
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -38,33 +41,95 @@ pub(crate) fn swatch_outline(t: &Tokens) -> Color32 {
     t.text_dim
 }
 
-fn swatches(app: &mut SoundApp, ui: &mut Ui) {
+/// The swatch size that fits 23 swatches and their gaps in `width`, between `MIN_SWATCH` and `SWATCH`.
+fn swatch_size(width: f32) -> f32 {
+    let columns = PALETTE_COLUMNS as f32;
+    ((width - GAP * (columns - 1.0)) / columns).floor().clamp(MIN_SWATCH, SWATCH)
+}
+
+/// The colour a clip shows: its own, or its track's.
+fn clip_color(app: &SoundApp, clip: ClipId) -> Option<[u8; 3]> {
     let s = app.engine.session();
-    // The colour the first selected track has now, marked in the grid.
-    let current = s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color);
+    let (track, c) = s.find_clip(clip)?;
+    c.color.or_else(|| s.track(track).map(|t| t.color))
+}
+
+/// The colour a click would replace: the first selected track's, or with Shift held the first clip `clip.color`
+/// would colour (the selected clips, or those the edit selection touches on the selected tracks).
+fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
+    let s = app.engine.session();
+    if shift {
+        soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).first().and_then(|c| clip_color(app, *c))
+    } else {
+        s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color)
+    }
+}
+
+/// A chip that always shows the colour a click would replace, with its hex code, whether or not it is a swatch.
+fn current_chip(ui: &mut Ui, color: Option<[u8; 3]>) {
+    let t = Tokens::current();
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Current color"));
+        let (r, resp) = ui.allocate_exact_size(vec2(SWATCH * 2.0, SWATCH * 0.75), Sense::hover());
+        let (name, code) = match color {
+            Some([red, green, blue]) => {
+                let code = format!("#{red:02X}{green:02X}{blue:02X}");
+                (crate::localized_format!("Current color {code}", code = code.as_str()), code)
+            }
+            None => (crate::localization::text("Current color: nothing selected").to_owned(), "\u{2014}".to_owned()),
+        };
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
+        // Shift changes what the chip shows while the focus stays on a swatch, so it announces itself.
+        let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        let p = ui.painter();
+        if let Some(color) = color {
+            p.rect_filled(r, 3.0, rgb(color));
+        } else {
+            p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, swatch_outline(&t)));
+        }
+        p.rect_stroke(r, 3.0, Stroke::new(1.0, swatch_outline(&t)), StrokeKind::Inside);
+        resp.on_hover_text(&name);
+        ui.label(egui::RichText::new(code).monospace());
+    });
+}
+
+fn swatches(app: &mut SoundApp, ui: &mut Ui) {
+    let shift = ui.input(|i| i.modifiers.shift);
+    let current = current_color(app, shift);
+    current_chip(ui, current);
+    let size = swatch_size(ui.available_width());
     let mut focused = None;
-    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-    for row in 0..PALETTE_ROWS {
-        ui.horizontal(|ui| {
-            for column in 0..PALETTE_COLUMNS {
-                let Some(color) = palette_color(row, column) else { continue };
-                let resp = swatch(ui, row, column, color, current == Some(color));
-                if resp.has_focus() {
-                    focused = Some((row, column));
-                }
-                if resp.clicked() {
-                    if ui.input(|i| i.modifiers.shift) {
-                        let _ = app.run("clip.color", json!({"color": color}));
-                    } else {
-                        let _ = app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column}));
+    // The swatch the arrow keys moved to last frame, to scroll into view as it is drawn.
+    let reveal_key = egui::Id::unique("color-palette-reveal");
+    let reveal = ui.data_mut(|d| d.remove_temp::<(usize, usize)>(reveal_key));
+    egui::ScrollArea::horizontal().id_salt("color-palette-grid").show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        for row in 0..PALETTE_ROWS {
+            ui.horizontal(|ui| {
+                for column in 0..PALETTE_COLUMNS {
+                    let Some(color) = palette_color(row, column) else { continue };
+                    let resp = swatch(ui, row, column, color, size, current == Some(color));
+                    if reveal == Some((row, column)) {
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.has_focus() {
+                        focused = Some((row, column));
+                    }
+                    if resp.clicked() {
+                        if ui.input(|i| i.modifiers.shift) {
+                            let _ = app.run("clip.color", json!({"color": color}));
+                        } else {
+                            let _ = app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column}));
+                        }
                     }
                 }
-            }
-        });
-    }
+            });
+        }
+    });
     if let Some((row, column)) = focused
         && let Some((row, column)) = arrow_target(ui, row, column)
     {
+        ui.data_mut(|d| d.insert_temp(reveal_key, (row, column)));
         ui.memory_mut(|m| {
             m.request_focus(swatch_id(row, column));
             // egui would otherwise move the focus by the same key to whatever lies that way, past the grid's edge too.
@@ -96,10 +161,14 @@ fn arrow_target(ui: &Ui, row: usize, column: usize) -> Option<(usize, usize)> {
     })
 }
 
-fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], on: bool) -> egui::Response {
+fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on: bool) -> egui::Response {
     let t = Tokens::current();
-    let (_, r) = ui.allocate_space(vec2(SWATCH, SWATCH));
+    let (_, r) = ui.allocate_space(vec2(size, size));
     let resp = ui.interact(r, swatch_id(row, column), Sense::click());
+    if resp.gained_focus() {
+        // In a narrow window the grid scrolls; keep the swatch Tab reaches in view.
+        resp.scroll_to_me(None);
+    }
     let name = crate::localized_format!("Color {column}, row {row}", column = column + 1, row = row + 1);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
     let p = ui.painter();
@@ -115,7 +184,7 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], on: bool) -> e
     resp.on_hover_text(name)
 }
 
-/// The swatch that is the selected track's colour gets a heavier frame and a tick, so it doesn't rest on colour
+/// The swatch that is the colour a click would replace gets a heavier frame and a tick, so it doesn't rest on colour
 /// alone.
 fn mark_chosen(p: &egui::Painter, r: Rect, color: [u8; 3], t: &Tokens) {
     p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
