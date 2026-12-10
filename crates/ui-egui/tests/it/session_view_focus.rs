@@ -300,3 +300,48 @@ fn the_shortcuts_run_with_the_session_view_focused() {
     press(&mut h, Modifiers::NONE, Key::Escape);
     assert_eq!(focused(&h), edit_view(), "the arrows and Escape leave the focus in the view");
 }
+
+#[test]
+fn home_reveals_the_session_start_without_changing_zoom_or_undo() {
+    let mut h = harness();
+    let scroll = 480_000;
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 20.0})).unwrap();
+    h.state_mut().run("view.scroll", json!({"to": scroll})).unwrap();
+    select(&mut h, json!({"tracks": ["Kick"], "start": scroll + 1000, "end": scroll + 2000, "exact": true}));
+    let engine = &h.state().engine;
+    let zoom = engine.session().edit.zoom.samples_per_px;
+    let tracks = engine.session().edit.selected_tracks.clone();
+    let undo = engine.undo_history();
+    let dirty = engine.is_dirty();
+    let start_on_screen = |h: &AppHarness| {
+        let app = h.state();
+        let timeline = edit_window::rect(app.edit_layout.timeline);
+        let x = edit_window::x_of(app.engine.session(), timeline, 0);
+        timeline.is_positive() && (timeline.min.x..=timeline.max.x).contains(&x)
+    };
+    assert!(!start_on_screen(&h), "the fixture puts session start off-screen");
+
+    press(&mut h, Modifiers::NONE, Key::Home);
+    let engine = &h.state().engine;
+    let edit = &engine.session().edit;
+    assert!(start_on_screen(&h), "Home reveals session start in the Edit timeline");
+    assert_eq!(edit.playhead, 0);
+    assert_eq!((edit.selection.start, edit.selection.end), (0, 0));
+    assert_eq!(edit.selected_tracks, tracks);
+    assert_eq!(edit.zoom.samples_per_px, zoom);
+    assert_eq!(engine.undo_history(), undo);
+    assert_eq!(engine.is_dirty(), dirty);
+    assert_eq!(focused(&h), edit_view());
+
+    select(&mut h, json!({"start": 100, "exact": true}));
+    press(&mut h, Modifiers::NONE, Key::Home);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.playhead, edit.zoom.scroll, edit.zoom.samples_per_px), (0, 0, zoom), "Home keeps the view when zero is already visible");
+
+    h.state_mut().run("view.scroll", json!({"to": scroll})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": scroll + 1000})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": 0})).unwrap();
+    h.run_steps(3);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.playhead, edit.zoom.scroll), (0, scroll), "ordinary Locate still leaves the view in place");
+}
