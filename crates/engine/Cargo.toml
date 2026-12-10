@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+craft-ai-agents.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
@@ -26,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
+zip.workspace = true
 craft-docpath.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -39,3 +41,7 @@ zip.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+wingman = []

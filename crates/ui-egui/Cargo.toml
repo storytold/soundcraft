@@ -8,6 +8,7 @@ rust-version = "1.95"
 repository.workspace = true
 
 [dependencies]
+craft-ai-agents = { workspace = true, default-features = true }
 craft-mime.workspace = true
 craft-ui.workspace = true
 craft-behavior.workspace = true
@@ -56,3 +57,7 @@ workspace = true
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
+
+[features]
+default = []
+wingman = ["soundcraft-engine/wingman"]

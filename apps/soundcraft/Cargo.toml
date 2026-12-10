@@ -11,10 +11,13 @@ default-run = "soundcraft"
 workspace = true
 
 [features]
+default = ["wingman"]
+wingman = ["soundcraft-automation/wingman", "soundcraft-engine/wingman", "soundcraft-ui-egui/wingman"]
 # ASIO audio devices on Windows (see soundcraft-playback's `asio` feature).
 asio = ["soundcraft-playback/asio"]
 
 [dependencies]
+craft-ai-agents.workspace = true
 soundcraft-engine.workspace = true
 craft-audio.workspace = true
 craft-nightly.workspace = true
