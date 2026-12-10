@@ -984,6 +984,25 @@ fn a_plugin_that_parses_garbage_as_zero_is_rejected() {
     assert!((just_inside - 1.0).abs() < 1e-5, "{just_inside}");
 }
 
+/// CLAP and VST3 parse text on the main thread only, and test threads are not the main thread
+/// where editors are hosted. The error says so instead of calling the text "not a value".
+#[test]
+fn hosted_text_off_the_main_thread_says_the_main_thread_is_needed() {
+    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    for id in ["vst3:00112233445566778899AABBCCDDEEFF", "clap:com.example.gain"] {
+        let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new(id), 48_000.0, Box::new(GarbageParsesAsZero));
+        let r = resolver.resolve(gain, &json!("29"));
+        if cfg!(any(target_os = "macos", windows, unix)) {
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("only on the main thread") && err.contains("pass a number"), "{id}: {err}");
+            assert!(!err.contains("is not a value"), "{id}: {err}");
+        } else {
+            assert!(r.is_ok(), "{id}");
+        }
+        assert_eq!(resolver.resolve(gain, &json!(0.5)).unwrap(), 0.5, "{id}: a number still works");
+    }
+}
+
 /// A plugin whose display text is long and carries control characters. It parses nothing.
 struct NoisyDisplay;
 
