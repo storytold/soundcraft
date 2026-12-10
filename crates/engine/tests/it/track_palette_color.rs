@@ -20,3 +20,18 @@ fn a_palette_index_addresses_every_swatch_and_none_past_it() {
     assert!(engine.execute("track.color", &json!({"tracks": [track.0], "color": PALETTE_LEN})).is_err());
     assert_eq!(engine.session().track(track).unwrap().color, before, "a refused index leaves the colour alone");
 }
+
+/// #1984: Default gives each track back the colour it got when it was added, whatever it was coloured since.
+#[test]
+fn default_restores_the_colour_each_track_was_added_with() {
+    let mut session = Session::default();
+    let tracks: Vec<_> = ["Kick", "Snare", "Bass"].map(|n| session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n))).to_vec();
+    let added: Vec<[u8; 3]> = tracks.iter().map(|t| session.track(*t).unwrap().color).collect();
+    let mut engine = Engine::new(session);
+    let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+    engine.execute("track.color", &json!({"tracks": ids, "color": [0, 0, 0]})).unwrap();
+    engine.execute("track.color", &json!({"tracks": ids, "color": "default"})).unwrap();
+    let now: Vec<[u8; 3]> = tracks.iter().map(|t| engine.session().track(*t).unwrap().color).collect();
+    assert_eq!(now, added);
+    assert!(engine.execute("track.color", &json!({"tracks": ids, "color": "nothing"})).is_err());
+}

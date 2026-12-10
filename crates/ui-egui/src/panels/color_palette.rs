@@ -4,6 +4,11 @@
 //! The swatches are a grid: Tab reaches it, the arrow keys move between swatches (Home and End to the ends of a
 //! row), and Space or Enter applies the focused one. The swatches shrink to fit a narrow window, down to
 //! `MIN_SWATCH`; below that the grid scrolls sideways, and the focused swatch is scrolled into view.
+//!
+//! Above the grid, Hold keeps the chosen swatch marked while the selection changes, Default gives the tracks back
+//! the colour a new track in their place would get, and None makes them black. With Shift, Default takes the
+//! selected clips' own colour away, so they show their track's. A black, translucent "no colour" clip is not
+//! available yet (a clip's colour has no transparency), so Shift with None says so and changes nothing.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, rgb};
@@ -22,7 +27,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_color_palette;
     super::windows::win(ctx, &mut open, "Color Palette", vec2(580.0, 150.0), |ui| {
         ui.label(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
-        swatches(app, ui);
+        buttons(app, ui);
+        ui.scope(|ui| swatches(app, ui));
         ui.separator();
         ui.add(
             egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
@@ -54,14 +60,75 @@ fn clip_color(app: &SoundApp, clip: ClipId) -> Option<[u8; 3]> {
     c.color.or_else(|| s.track(track).map(|t| t.color))
 }
 
-/// The colour a click would replace: the first selected track's, or with Shift held the first clip `clip.color`
-/// would colour (the selected clips, or those the edit selection touches on the selected tracks).
-fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
+/// The colour of the first selected track.
+pub(crate) fn selected_track_color(app: &SoundApp) -> Option<[u8; 3]> {
     let s = app.engine.session();
-    if shift {
-        soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).first().and_then(|c| clip_color(app, *c))
-    } else {
-        s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color)
+    s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color)
+}
+
+/// The clips a Shift click colours, as `clip.color` picks them: the selected clips, or else those the edit selection
+/// touches on the selected tracks.
+fn shift_clips(app: &SoundApp) -> Vec<ClipId> {
+    soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}))
+}
+
+/// The colour a click would replace: the first selected track's, or with Shift held the first Shift clip's.
+fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
+    if shift { shift_clips(app).first().and_then(|c| clip_color(app, *c)) } else { selected_track_color(app) }
+}
+
+/// Gives the Shift clips `color` (`null`: their track's). With none to colour it says so in the status bar and
+/// changes nothing, so Hold keeps what it had; `true` when the engine applied it.
+fn colour_clips(app: &mut SoundApp, color: serde_json::Value) -> bool {
+    let clips: Vec<u64> = shift_clips(app).iter().map(|c| c.0).collect();
+    if clips.is_empty() {
+        app.ui.status = crate::localization::text("No clips are selected").to_owned();
+        return false;
+    }
+    app.run("clip.color", json!({"clips": clips, "color": color})).is_ok()
+}
+
+fn buttons(app: &mut SoundApp, ui: &mut Ui) {
+    let clips = ui.input(|i| i.modifiers.shift);
+    ui.horizontal(|ui| {
+        let hold = ui
+            .add(egui::Button::selectable(app.ui.color_palette_hold, crate::localization::text("Hold Color")))
+            .on_hover_text(crate::localization::text("Keep the chosen color marked while the selection changes"));
+        if hold.clicked() {
+            let _ = app.run("window.color_palette_hold", json!({}));
+            // The command takes the selected track's colour; with Shift the swatch marked is the clip's.
+            if app.ui.color_palette_hold {
+                app.ui.color_palette_held = current_color(app, clips);
+            }
+        }
+        let default = ui.button(crate::localization::text("Default")).on_hover_text(crate::localization::text(
+            "Give the selected tracks the color a new track in their place would get (Shift: the selected clips follow their track)",
+        ));
+        if default.clicked() {
+            let done = if clips { colour_clips(app, json!(null)) } else { app.run("track.color", json!({"color": "default"})).is_ok() };
+            if done && app.ui.color_palette_hold {
+                app.ui.color_palette_held = current_color(app, clips);
+            }
+        }
+        let none = ui
+            .button(crate::localization::text("None"))
+            .on_hover_text(crate::localization::text("Make the selected tracks black (not available for clips yet)"));
+        if none.clicked() {
+            if clips {
+                // A clip's colour has no transparency, so the black, translucent "no colour" body can't be shown;
+                // say so rather than pass another look off as it.
+                app.ui.status = crate::localization::text("Clips cannot be set to no color yet; they are unchanged").to_owned();
+            } else if app.run("track.color", json!({"color": [0, 0, 0]})).is_ok() {
+                held(app, [0, 0, 0]);
+            }
+        }
+    });
+}
+
+/// While Hold is on, the colour just applied is the one it keeps marked.
+fn held(app: &mut SoundApp, color: [u8; 3]) {
+    if app.ui.color_palette_hold {
+        app.ui.color_palette_held = Some(color);
     }
 }
 
@@ -97,6 +164,8 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
     let shift = ui.input(|i| i.modifiers.shift);
     let current = current_color(app, shift);
     current_chip(ui, current);
+    // The swatch marked as chosen: the colour a click would replace, or the held one.
+    let marked = if app.ui.color_palette_hold { app.ui.color_palette_held } else { current };
     let size = swatch_size(ui.available_width());
     let mut focused = None;
     // The swatch the arrow keys moved to last frame, to scroll into view as it is drawn.
@@ -108,7 +177,7 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 for column in 0..PALETTE_COLUMNS {
                     let Some(color) = palette_color(row, column) else { continue };
-                    let resp = swatch(ui, row, column, color, size, current == Some(color));
+                    let resp = swatch(ui, row, column, color, size, marked == Some(color));
                     if reveal == Some((row, column)) {
                         resp.scroll_to_me(None);
                     }
@@ -116,10 +185,13 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
                         focused = Some((row, column));
                     }
                     if resp.clicked() {
-                        if ui.input(|i| i.modifiers.shift) {
-                            let _ = app.run("clip.color", json!({"color": color}));
+                        let done = if ui.input(|i| i.modifiers.shift) {
+                            colour_clips(app, json!(color))
                         } else {
-                            let _ = app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column}));
+                            app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column})).is_ok()
+                        };
+                        if done {
+                            held(app, color);
                         }
                     }
                 }

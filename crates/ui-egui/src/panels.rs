@@ -17,6 +17,7 @@ mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub(crate) use color_palette::selected_track_color;
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 use plugins::plugin_windows;

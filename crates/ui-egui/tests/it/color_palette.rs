@@ -1,12 +1,13 @@
 //! #2004: the Color Palette's 23 × 3 swatches, worked from the keyboard.
 
 use egui::accesskit::{Live, Role, Toggled};
-use egui::{Event, Key, Modifiers, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
 use soundcraft_model::{TrackId, palette_color};
+use soundcraft_time::Range;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 fn palette_open_on(track: &str) -> (Harness<'static, SoundApp>, TrackId) {
@@ -93,13 +94,60 @@ fn the_current_color_chip_shows_a_track_colour_that_is_no_swatch() {
 /// Feed `events` in through the app's raw-input hook, as the window does with its synthetic events.
 fn feed(h: &mut Harness<'_, SoundApp>, events: impl IntoIterator<Item = Event>) {
     h.state_mut().synthetic.extend(events);
-    for _ in 0..4 {
+    for _ in 0..6 {
         let mut raw = std::mem::take(h.input_mut());
         let ctx = h.ctx.clone();
         h.state_mut().raw_input_hook(&ctx, &mut raw);
         *h.input_mut() = raw;
         h.step();
     }
+}
+
+fn chosen(h: &Harness<'_, SoundApp>, name: &str) -> Option<Toggled> {
+    h.get_by_role_and_label(Role::Button, name).accesskit_node().toggled()
+}
+
+fn click(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.get_by_role_and_label(Role::Button, name).click();
+    h.run_steps(2);
+}
+
+/// #1984: Hold keeps the chosen swatch marked when another track is selected; Default and None recolour the track.
+#[test]
+fn hold_keeps_the_chosen_swatch_and_default_and_none_recolour_the_track() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").map(|t| t.id).unwrap();
+    click(&mut h, "Color 2, row 2");
+    click(&mut h, "Hold Color");
+    assert_eq!(chosen(&h, "Hold Color"), Some(Toggled::True), "Hold shows itself on");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![kick];
+    h.run_steps(2);
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "held, the swatch stays marked with Kick selected");
+    click(&mut h, "Hold Color");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::False), "let go, the mark follows Kick, which has another colour");
+
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![keys];
+    click(&mut h, "None");
+    assert_eq!(h.state().engine.session().track(keys).map(|t| t.color), Some([0, 0, 0]), "None makes the track black");
+    click(&mut h, "Default");
+    let default = h.state().engine.session().track(keys).map(|t| t.color).unwrap_or_default();
+    assert!(soundcraft_model::TRACK_COLORS.contains(&default), "Default gives the track an automatic colour, not {default:?}");
+}
+
+/// Click the button named `name` with Shift held.
+fn shift_click(h: &mut Harness<'_, SoundApp>, name: &str) {
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let pos = h.get_by_role_and_label(Role::Button, name).rect().center();
+    feed(
+        h,
+        [
+            Event::ModifiersChanged(shift),
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: shift },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: shift },
+            Event::ModifiersChanged(Modifiers::NONE),
+        ],
+    );
 }
 
 /// With Shift and no clip selected, a swatch colours the clips the edit selection touches; the chip shows theirs,
@@ -118,4 +166,72 @@ fn with_shift_the_chip_shows_the_clip_under_the_edit_selection() {
     let chip = h.get_by_role_and_label(Role::Image, "Current color #0A141E");
     assert_eq!(chip.accesskit_node().live(), Live::Polite, "the chip is a live region");
     assert_eq!(focused_name(&h).as_deref(), Some("Color 1, row 1"), "the focus stayed on the swatch");
+}
+
+/// #1984: with Shift, Default takes the selected clip's own colour away; None, which for a clip would be a black,
+/// translucent body, is not available yet, so it leaves the clip alone and says so.
+#[test]
+fn shift_default_clears_a_clip_colour_and_shift_none_leaves_it_and_says_so() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().map(|c| c.id)).unwrap();
+    h.state_mut().run("clip.color", serde_json::json!({"clips": [clip.0], "color": [10, 20, 30]})).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![clip];
+    h.state_mut().ui.status.clear();
+    h.run_steps(2);
+    let own = |h: &Harness<'_, SoundApp>| h.state().engine.session().find_clip(clip).and_then(|(_, c)| c.color);
+    shift_click(&mut h, "None");
+    assert_eq!(own(&h), Some([10, 20, 30]), "None leaves the clip's colour alone");
+    assert!(!h.state().ui.status.is_empty(), "and says it is not available for clips");
+    shift_click(&mut h, "Default");
+    assert_eq!(own(&h), None, "Default takes the clip's own colour away");
+}
+
+/// #1984: a click the engine refuses (no tracks selected) leaves the held swatch as it was.
+#[test]
+fn hold_keeps_its_swatch_when_a_click_colours_nothing() {
+    let (mut h, _) = palette_open_on("Keys");
+    click(&mut h, "Hold Color");
+    click(&mut h, "Color 2, row 2");
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    h.run_steps(2);
+    click(&mut h, "Color 5, row 1");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "the held swatch stays marked");
+    assert_eq!(chosen(&h, "Color 5, row 1"), Some(Toggled::False), "the refused one is not marked");
+}
+
+/// #1984: with Shift, Hold takes the colour of the clip a click would colour, the swatch Shift marks, not the
+/// track's.
+#[test]
+fn hold_with_shift_takes_the_clip_colour() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().map(|c| c.id)).unwrap();
+    let (track, own) = (palette_color(1, 1).unwrap(), palette_color(0, 4).unwrap());
+    h.state_mut().engine.session_mut().tracks.iter_mut().find(|t| t.id == keys).unwrap().color = track;
+    h.state_mut().engine.session_mut().find_clip_mut(clip).unwrap().color = Some(own);
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![clip];
+    h.run_steps(2);
+    shift_click(&mut h, "Hold Color");
+    h.run_steps(2);
+    assert_eq!(chosen(&h, "Color 5, row 1"), Some(Toggled::True), "the clip's swatch is held");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::False), "not the track's");
+}
+
+/// #1984: a Shift click with no clip to colour (none selected, the edit cursor in a gap) changes nothing, says so,
+/// and leaves the held swatch as it was.
+#[test]
+fn shift_clicks_with_no_clips_leave_the_hold_alone() {
+    let (mut h, keys) = palette_open_on("Keys");
+    click(&mut h, "Hold Color");
+    click(&mut h, "Color 2, row 2");
+    let end = h.state().engine.session().track(keys).map(|t| t.clips().iter().map(|c| c.start + c.length).max().unwrap_or(0)).unwrap();
+    let edit = &mut h.state_mut().engine.session_mut().edit;
+    edit.selected_clips.clear();
+    edit.selection = Range::new(end + 48_000, end + 48_000);
+    h.state_mut().ui.status.clear();
+    h.run_steps(2);
+    shift_click(&mut h, "Default");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "Default coloured nothing, so the hold stays");
+    assert!(!h.state().ui.status.is_empty(), "and the status bar says why");
+    shift_click(&mut h, "Color 5, row 1");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "neither did the swatch");
 }

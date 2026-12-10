@@ -136,6 +136,12 @@ pub struct UiState {
     pub status: String,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
+    #[serde(skip)]
+    pub color_palette_hold: bool,
+    /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
+    #[serde(skip)]
+    pub color_palette_held: Option<[u8; 3]>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     pub show_task_manager: bool,
@@ -218,6 +224,8 @@ impl Default for UiState {
             status: String::new(),
             show_automation: false,
             show_color_palette: false,
+            color_palette_hold: false,
+            color_palette_held: None,
             show_disk_usage: false,
             show_system_usage: false,
             show_task_manager: false,
