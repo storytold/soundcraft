@@ -2075,6 +2075,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "folder" => "pasta",
         "video" => "vídeo",
         "Select a MIDI clip (or a MIDI track) to edit its notes." => "Selecione um clipe MIDI (ou uma pista MIDI) para editar suas notas.",
+        "{} · {} Hz · {} · {}" => "{} · {} Hz · {} · {}",
+        "The session was not saved because a plug-in editor’s state could not be read." => {
+            "A sessão não foi salva porque não foi possível ler o estado do editor do plugin."
+        }
         "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
         "1 track" => "1 faixa",
         "{n} tracks" => "{n} faixas",

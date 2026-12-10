@@ -1349,6 +1349,8 @@ automation	trim	微调
 	1 track	1 条轨道
 	Undo {l}	撤销 {l}
 	{undo}   {ms:.1} ms/frame	{undo}   {ms:.1} ms/帧
+	{} · {} Hz · {} · {}	{} · {} Hz · {} · {}
+	The session was not saved because a plug-in editor’s state could not be read.	由于无法读取插件编辑器的状态，会话未保存。
 	{} · {} Hz · {} · {} · {}	{} · {} Hz · {} · {} · {}
 	Automation mode for {}	{} 的自动化模式
 	Comments for {}	{} 的备注
