@@ -23,6 +23,7 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod start_hint;
 mod tracks;
 mod universe;
 
@@ -201,6 +202,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         }
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    // An empty session offers the ways to start over the timeline.
+    start_hint::show(app, ui, empty);
     let _ = header;
     // Horizontal scrollbar.
     let sb = Rect::from_min_max(pos2(tl.min.x, full.max.y - hscroll_h), pos2(tl.max.x, full.max.y));
