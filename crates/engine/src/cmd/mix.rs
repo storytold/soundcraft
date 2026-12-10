@@ -32,6 +32,10 @@ pub fn specs() -> Vec<CommandSpec> {
             |tr| tr.mixer.solo_safe
         )),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
+            // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
+            if !e.session().tracks.iter().any(|t| t.mixer.solo) {
+                return Ok(json!({}));
+            }
             for t in &mut e.session_mut().tracks {
                 t.mixer.solo = false
             }
