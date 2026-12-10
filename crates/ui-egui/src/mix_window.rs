@@ -296,8 +296,34 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 const STRIP_FOOT_H: f32 = 64.0;
 /// The least height of a strip's fader.
 const MIN_FADER_H: f32 = 120.0;
-/// The height of the comments box at the foot of a strip, under the name plate.
-const COMMENTS_H: f32 = 44.0;
+/// How many lines of a track's comments the box at the foot of its strip shows.
+const COMMENTS_ROWS: usize = 6;
+/// The comments box's padding around its text.
+const COMMENTS_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// The comments box's text font.
+fn comments_font() -> egui::FontId {
+    regular(10.0)
+}
+
+/// The height of one line in the comments box: its font's row height plus the theme's extra line spacing, as the
+/// text editor lays it out.
+fn comments_line_h(ui: &Ui) -> f32 {
+    ui.fonts_mut(|f| f.row_height(&comments_font())) + ui.spacing().extra_text_line_spacing
+}
+
+/// The height of the comments box at the foot of a strip, under the name plate: `COMMENTS_ROWS` lines of its
+/// font, laid out as the editor lays them out (each line rounded to whole pixels), and its padding, so it shows as
+/// many whole lines at any text size and interface scale.
+fn comments_box_h(ui: &Ui) -> f32 {
+    let mut job = egui::text::LayoutJob::simple("\n".repeat(COMMENTS_ROWS - 1), comments_font(), Color32::PLACEHOLDER, f32::INFINITY);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    ui.fonts_mut(|f| f.layout_job(job)).size().y + COMMENTS_MARGIN.sum().y
+}
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -311,6 +337,8 @@ struct StripCtx<'a> {
     selected: bool,
     views: Vec<String>,
     all: bool,
+    /// The comments box's height, from [`comments_box_h`].
+    comments_box_h: f32,
 }
 
 impl StripCtx<'_> {
@@ -321,7 +349,7 @@ impl StripCtx<'_> {
 
     /// How much the comments box adds to the strip's footer: the box and the gap above it, when the Mix shows it.
     fn comments_h(&self) -> f32 {
-        if self.shows("comments") { COMMENTS_H + 4.0 } else { 0.0 }
+        if self.shows("comments") { self.comments_box_h + 4.0 } else { 0.0 }
     }
 
     /// The height of the strip's footer under the fader: volume readout, name plate and, when shown, comments.
@@ -357,7 +385,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     let x0 = r.min.x + 4.0;
     let views = app.ui.mix_views.clone();
     let all = views.iter().any(|x| x == "all");
-    let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all };
+    let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all, comments_box_h: comments_box_h(ui) };
     // Preamp, instrument and object rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
@@ -522,12 +550,30 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if cx.shows("comments") {
         // `name_and_readout` raises the footer by `comments_h`, so its name plate ends 8 pt above that raised
         // bottom: the box starts 4 pt under the plate and ends 8 pt above the strip's foot, over the colour band.
-        let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, COMMENTS_H));
+        let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, cx.comments_box_h));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
         // A multiline editor grows with its text: it scrolls inside the box instead of drawing over the colour band.
         child.set_clip_rect(sec.intersect(ui.clip_rect()));
         let hint = if narrow { "" } else { crate::localization::text("comments") };
+        let edit_id = ui.scope_id().with(("mix-comments-edit", id.0));
+        // Out of the editor, a comment longer than the box ends in an ellipsis on its last line; while it is
+        // being edited the whole text is laid out and scrolls inside the box.
+        let editing = ui.memory(|m| m.has_focus(edit_id));
+        let line_h = comments_line_h(ui);
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+            let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+            let mut job = egui::text::LayoutJob::simple(text.as_str().to_owned(), comments_font(), color, wrap_width);
+            job.keep_trailing_whitespace = true;
+            for section in &mut job.sections {
+                section.format.line_height = Some(line_h);
+            }
+            if !editing {
+                job.wrap.max_rows = COMMENTS_ROWS;
+                job.wrap.overflow_character = Some('…');
+            }
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
         let field = egui::ScrollArea::vertical()
             .id_salt(("mix-comments", id.0))
             .max_height(sec.height())
@@ -536,7 +582,16 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 crate::widgets::named_text_field(
-                    ui.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
+                    ui.add(
+                        egui::TextEdit::multiline(&mut c)
+                            .id(edit_id)
+                            .desired_width(inner_w)
+                            .desired_rows(COMMENTS_ROWS)
+                            .margin(COMMENTS_MARGIN)
+                            .hint_text(hint)
+                            .font(comments_font())
+                            .layouter(&mut layouter),
+                    ),
                     &crate::localized_format!("Comments for {}", track.name),
                 )
             })
