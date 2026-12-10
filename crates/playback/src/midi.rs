@@ -27,7 +27,8 @@
 //!   thread when a connection is dropped.
 //! - While recording, that point goes into the take as a [`RecordedMidi::LOST`] entry: the notes
 //!   the port held end there. Recorded events that do not fit the queue to the UI thread are
-//!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports.
+//!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports
+//!   (a SysEx placeholder is counted as a dropped SysEx message instead: no note was lost).
 //!   The UI reports a take with either as incomplete.
 //!
 //! # System Exclusive
@@ -69,8 +70,12 @@ const RECORDED: usize = 16_384;
 pub const MAX_SYSEX_BYTES: usize = 16 << 20;
 /// Most SysEx messages kept for one record pass. A placeholder names its message by 16 bits, so
 /// no two messages of a pass may share them: one whose placeholder was dropped stays in the store
-/// until a later one is collected, and must not be taken for it.
-pub const MAX_SYSEX_MESSAGES: u32 = 1 << 16;
+/// until a later one is collected, and must not be taken for it. Nor may a message of the pass
+/// share them with a placeholder of the pass before, written down late (a callback held up as
+/// the pass begins): that one is at most the queue to the audio thread ([`INCOMING`]) older than
+/// the first message of the pass, and the pass stops short of reaching round to it.
+pub const MAX_SYSEX_MESSAGES: u32 = 64_000;
+const _: () = assert!(MAX_SYSEX_MESSAGES as usize + INCOMING < 1 << 16);
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
@@ -312,6 +317,9 @@ pub struct MidiFeed {
     /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
     stop_pass: AtomicU64,
+    /// SysEx placeholders the audio thread could not write down (the queue to the UI was full),
+    /// until the UI asks ([`Self::take_sysex_dropped`]).
+    sysex_unrecorded: AtomicU32,
     /// SysEx of the record pass. Device threads take this lock before `writers`, never after.
     sysex: Mutex<SysexStore>,
     /// The ports ([`midi_port_bit`]) with a SysEx message begun and not ended, as `sysex` holds
@@ -349,6 +357,7 @@ impl Default for MidiFeed {
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
+            sysex_unrecorded: AtomicU32::new(0),
             sysex: Mutex::new(SysexStore::default()),
             sysex_open: AtomicU64::new(0),
             sysex_arriving: AtomicU64::new(0),
@@ -622,10 +631,12 @@ impl MidiFeed {
                 *owed &= !(1u64 << bit);
             }
             if *owed != 0 || !self.incoming.push(stamp.unwrap_or(now).min(now), e) {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                // A placeholder is counted with the SysEx of the take, not with the events whose
+                // loss released held notes.
                 if stamp.is_some() {
                     return Some(false);
                 }
+                self.dropped.fetch_add(1, Ordering::Relaxed);
                 // The queue is full. This may be a release, so the port's notes have to go.
                 // One time for the drop and for the loss it is: the mark in the queue and the
                 // port's flag are then known to stand for the same loss.
@@ -734,7 +745,23 @@ impl MidiFeed {
 
     /// Audio thread: an event played while recording, at timeline position `at`.
     pub(crate) fn record(&self, at: Samples, e: &LiveMidi) {
-        self.record_entry(at, pack(e));
+        if e.status != RecordedMidi::SYSEX {
+            self.record_entry(at, pack(e));
+            return;
+        }
+        // A SysEx placeholder that does not fit is a SysEx message dropped, not a gap: no note
+        // or release was lost, so it does not end the notes held in the take. A gap owed by an
+        // event dropped before still goes first.
+        if self.record_gap.load(Ordering::Relaxed) {
+            if !self.recorded.push(at, lost_entry(u8::MAX)) {
+                self.sysex_unrecorded.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.record_gap.store(false, Ordering::Relaxed);
+        }
+        if !self.recorded.push(at, pack(e)) {
+            self.sysex_unrecorded.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Audio thread: events of the ports in `lost` ([`midi_port_bit`]) were dropped at `at`.
@@ -780,6 +807,7 @@ impl MidiFeed {
             let next = st.next;
             *st = SysexStore { wanted: true, next, ..SysexStore::default() };
             self.sysex_open.store(0, Ordering::Release);
+            self.sysex_unrecorded.store(0, Ordering::Relaxed);
         }
         // The time first: whoever sees the pass as begun also sees when.
         self.pass_begin.store(self.now(), Ordering::Release);
@@ -952,7 +980,8 @@ impl MidiFeed {
     /// UI thread: how many SysEx messages of the record pass were dropped since the last call
     /// (see the module text). The take is incomplete when this is not zero.
     pub fn take_sysex_dropped(&self) -> u32 {
-        std::mem::take(&mut self.sysex.lock().unwrap_or_else(PoisonError::into_inner).dropped)
+        let unrecorded = self.sysex_unrecorded.swap(0, Ordering::Relaxed);
+        std::mem::take(&mut self.sysex.lock().unwrap_or_else(PoisonError::into_inner).dropped).saturating_add(unrecorded)
     }
 }
 
@@ -1606,13 +1635,12 @@ mod tests {
         let msg = |n: u32| vec![0xF0, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F, 0xF7];
         // The audio thread takes every placeholder and writes none down (the recorded queue was
         // full): the bytes stay stored until a later one is collected.
-        for n in 0..65_536 {
+        for n in 0..MAX_SYSEX_MESSAGES {
             f.receive(0, &msg(n));
             assert!(f.next().is_some());
         }
-        // The next one would share its 16-bit name with the first, still stored: the pass keeps
-        // no more than that many, so it is dropped and counted, not mistaken for it.
-        f.receive(0, &msg(65_536));
+        // The pass keeps no more than that many: the next one is dropped and counted.
+        f.receive(0, &msg(MAX_SYSEX_MESSAGES));
         assert!(f.next().is_none());
         assert_eq!(f.take_sysex_dropped(), 1);
         // A new pass keeps messages again.
@@ -1632,7 +1660,7 @@ mod tests {
         f.receive(0, &[0xF0, 0x01, 0xF7]);
         // The message is not kept and is counted; the port did not lose a channel event, so its
         // notes are not released.
-        assert_eq!((f.take_sysex_dropped(), f.take_lost()), (1, 0));
+        assert_eq!((f.take_sysex_dropped(), f.take_lost(), f.dropped()), (1, 0, 0), "no channel event was dropped");
         assert_eq!(f.sysex.lock().unwrap().bytes, 0);
         let (out, sysex) = record_all(&f);
         assert!(sysex.messages.is_empty());
@@ -1658,6 +1686,51 @@ mod tests {
         assert_eq!(sysex.messages, [vec![0xF0, 0x02, 0xF7]]);
         assert_eq!(out.iter().filter(|e| e.status == RecordedMidi::SYSEX).count(), 1);
         assert_eq!(f.take_sysex_dropped(), 0, "the old message is not this pass's to count");
+    }
+
+    #[test]
+    fn a_placeholder_of_an_ended_pass_takes_nothing_of_a_next_pass_that_is_full() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        f.receive(0, &[0xF0, 0x01, 0xF7]);
+        let (_, stale) = f.next().unwrap();
+        f.take_recorded(&mut Vec::new());
+        f.begin_pass();
+        f.record(0, &stale);
+        // The next pass keeps as many messages as it may before the take is collected; only the
+        // last one's placeholder is written down.
+        let msg = |n: u32| vec![0xF0, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F, 0xF7];
+        for n in 0..MAX_SYSEX_MESSAGES {
+            f.receive(0, &msg(n));
+            let (_, e) = f.next().unwrap();
+            if n + 1 == MAX_SYSEX_MESSAGES {
+                f.record(5, &e);
+            }
+        }
+        let (out, sysex) = record_all(&f);
+        assert_eq!(sysex.messages, [msg(MAX_SYSEX_MESSAGES - 1)]);
+        // At the place of its own placeholder, not the old one's.
+        assert_eq!(out.iter().map(|e| e.at).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn a_sysex_the_recorded_queue_cannot_take_is_counted_and_does_not_end_held_notes() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        f.receive(0, &[0xF0, 0x01, 0xF7]);
+        let (_, placeholder) = f.next().unwrap();
+        let note = LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100 };
+        for _ in 0..RECORDED {
+            f.record(0, &note);
+        }
+        f.record(0, &placeholder);
+        let (out, _) = record_all(&f);
+        assert_eq!(out.len(), RECORDED);
+        // The next entry is not preceded by a loss for all ports: no event was lost.
+        f.record(1, &LiveMidi { status: 0x80, data2: 0, ..note });
+        let (out, _) = record_all(&f);
+        assert_eq!(out.iter().map(|e| e.status).collect::<Vec<_>>(), [0x80]);
+        assert_eq!((f.take_recorded_lost(), f.take_sysex_dropped()), (0, 1));
     }
 
     #[test]
