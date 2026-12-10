@@ -4,7 +4,8 @@
 #   $DIST/soundcraft-<version>-macos-<arch>.dmg          SoundCraft.app on a drag-to-Applications DMG
 #   $DIST/soundcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
-# Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
+# Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build] [--allow-skip-smoke]
+#   --allow-skip-smoke    allow skipping the CLI --version smoke check when the host cannot execute --arch
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -19,11 +20,13 @@ HERE="$ROOT/packaging/macos"
 
 ARCH=universal
 SKIP_BUILD=0
+ALLOW_SKIP_SMOKE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    --allow-skip-smoke) ALLOW_SKIP_SMOKE=1; shift ;;
+    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -241,12 +244,23 @@ ditto -c -k --keepParent "$CLI_DIR" "$CLI_ZIP"
 if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
 
 HOST_ARCH="$(uname -m)"
-if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
+if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && ( "$HOST_ARCH" = arm64 || "$(sysctl -in hw.optional.arm64 2>/dev/null || true)" = 1 ) ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
   "$WORK/bin/soundcraft-cli" --version
 elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
   arch -x86_64 "$WORK/bin/soundcraft-cli" --version
+elif [[ "$ALLOW_SKIP_SMOKE" = 1 ]]; then
+  if [[ "$ARCH" = x86_64 ]]; then
+    warn "macOS: skipped soundcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta; --allow-skip-smoke set)"
+  else
+    warn "macOS: skipped soundcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host; --allow-skip-smoke set)"
+  fi
 else
-  warn "macOS: skipped soundcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta)"
+  if [[ "$ARCH" = x86_64 ]]; then
+    echo "error: cannot execute $ARCH soundcraft-cli on $HOST_ARCH host without Rosetta (install Rosetta 2 or pass --allow-skip-smoke)" >&2
+  else
+    echo "error: cannot execute $ARCH soundcraft-cli on $HOST_ARCH host (pass --allow-skip-smoke to skip the CLI smoke check)" >&2
+  fi
+  exit 1
 fi
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"
