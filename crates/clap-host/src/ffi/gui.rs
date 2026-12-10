@@ -443,7 +443,10 @@ impl GuiLink {
     }
 }
 
-#[cfg(test)]
+// Not on macOS: there the link's main-thread check is the process's real main thread, which a
+// unit test never runs on (libtest's harness owns it), so `close` and `idle` would return at once.
+// The deferral is the same code on every platform; the sizer tests run everywhere.
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::super::clap_plugin_gui;
     use super::*;

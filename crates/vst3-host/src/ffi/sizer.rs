@@ -520,6 +520,10 @@ mod tests {
 
     /// The editor closed from inside `checkSizeConstraint` is not `removed` under that call: the
     /// link reads as closed at once and tears the view down at its next `idle`.
+    // Not on macOS: there the link's main-thread check is the process's real main thread, which
+    // a unit test never runs on (libtest's harness owns it), so `close` and `idle` would return
+    // at once. The deferral is the same code on every platform; the sizer tests run everywhere.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_close_during_check_size_constraint_waits_for_it_to_return() {
         // Editor calls are main-thread only, and the link checks.
