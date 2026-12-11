@@ -257,3 +257,17 @@ fn hold_with_a_value_sets_it_and_keeps_the_held_colour() {
         assert!(app.ui.color_palette_held.is_none(), "off, Hold keeps no colour");
     }
 }
+
+/// A selected clip that no longer exists is skipped, as `clip.color` skips it, so the chip shows the next one.
+#[test]
+fn with_shift_the_chip_skips_a_selected_clip_that_is_gone() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().cloned()).unwrap();
+    h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap().color = Some([10, 20, 30]);
+    let gone = soundcraft_model::ClipId(u64::MAX);
+    assert!(h.state().engine.session().find_clip(gone).is_none(), "no clip has that id");
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![gone, clip.id];
+    h.run_steps(2);
+    feed(&mut h, [Event::ModifiersChanged(Modifiers { shift: true, ..Modifiers::NONE })]);
+    assert!(h.query_by_role_and_label(Role::Image, "Current color #0A141E").is_some(), "the chip shows the clip that is still there");
+}
