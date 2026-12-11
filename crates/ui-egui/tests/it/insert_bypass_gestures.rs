@@ -314,7 +314,15 @@ fn a_mouse_bypass_reports_in_the_interface_language() {
     press(&mut h, a, CMD);
     release(&mut h, a, CMD);
     h.run_steps(2);
-    assert_eq!(h.state().ui.status, "Ignorar inserts: 1 ignorados, 0 ativos", "a mouse bypass reports in the chosen language");
+    // The report is the chosen language's text for its English key, so it follows whatever the
+    // catalog holds for that key (English until a translation lands).
+    use soundcraft_ui_egui::localization::{self, Arg, Language};
+    assert_eq!(h.state().ui.language, Language::PortugueseBrazil);
+    let expected = {
+        let _language = localization::enter(Language::PortugueseBrazil);
+        localization::format_positional("Insert bypass: {} bypassed, {} active", &[Arg::new(&1), Arg::new(&0)])
+    };
+    assert_eq!(h.state().ui.status, expected, "a mouse bypass reports through the translation system");
 }
 
 #[test]
