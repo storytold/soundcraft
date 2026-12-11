@@ -520,6 +520,7 @@ fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
         0xC0 => format!("program {}, channel {ch}", u16::from(e.data1) + 1),
         0xD0 => format!("aftertouch {}, channel {ch}", e.data1),
         0xE0 => format!("pitch bend {}, channel {ch}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192),
+        0xF0 if e.status == 0xF0 => "System Exclusive (SysEx)".to_string(),
         _ => format!("message {:#04x}", e.status),
     }
 }

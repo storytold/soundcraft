@@ -412,6 +412,8 @@ pub struct SoundApp {
     midi_scan_at: f64,
     /// MIDI played during the current record pass.
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
+    /// The bytes of the SysEx messages in `midi_take`.
+    midi_take_sysex: soundcraft_playback::midi::RecordedSysex,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
     /// The MIDI input each record-enabled track had when the current pass started: the pass

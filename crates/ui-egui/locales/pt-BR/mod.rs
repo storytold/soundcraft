@@ -1608,6 +1608,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
         }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Mensagens SysEx foram descartadas durante o take (grandes demais, corrompidas ou não terminadas quando a gravação parou): ele está incompleto"
+        }
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
         }

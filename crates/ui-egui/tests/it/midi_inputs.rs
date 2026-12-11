@@ -219,6 +219,26 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
 }
 
 #[test]
+fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
+    // feed is not told the pass ended (`end_pass`).
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    // Stopped: a SysEx message the device begins and breaks off with a note is not kept, so it
+    // is not counted as dropped either.
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(0, &[0xF0, 0x43, 0x10]);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert_eq!(feed.take_sysex_dropped(), 0, "SysEx is still kept after the pass");
+}
+
+#[test]
 fn a_midi_pass_without_a_connected_device_says_so() {
     let (mut h, synth, _) = recording_harness();
     arm(&mut h, synth, true);

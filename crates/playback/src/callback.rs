@@ -176,6 +176,17 @@ pub(crate) struct AudioState {
     /// callback that runs late reads events that are older than it thinks by its lateness: they
     /// are not written before it either (`TakeWriter::at`).
     midi_reach: Samples,
+    /// Times loop recording went back to the start of the loop since the pass began, the
+    /// transport started or moved: the rounds the render went, written to the take or not. A
+    /// SysEx message is stamped with when it began, which may be rounds ago by the time its last
+    /// byte arrives (`TakeWriter::sysex`).
+    midi_rounds: u32,
+    /// `heard_from` in the first round of the pass, kept once the loop went round
+    /// (`midi_rounds`): a SysEx message begun then is not placed before it.
+    midi_first_floor: Samples,
+    /// When the queue was last read to its end, on the clock of the stamps: what the take holds
+    /// (`midi_reach`) arrived before then.
+    midi_read_at: i64,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
     midi_ended: Option<u64>,
@@ -265,6 +276,9 @@ impl AudioState {
             midi_speed: 1.0,
             midi_wraps: 0,
             midi_reach: Samples::MIN,
+            midi_rounds: 0,
+            midi_first_floor: 0,
+            midi_read_at: i64::MIN,
             midi_ended: None,
             midi_stopped: None,
             midi_stopped_loop: None,
@@ -293,6 +307,7 @@ impl AudioState {
                     // Its times are on its own clock.
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
+                    self.midi_read_at = i64::MIN;
                 }
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
@@ -311,6 +326,7 @@ impl AudioState {
                     // to the take before this command was read: it keeps how far that reached.
                     if r {
                         self.midi_wraps = 0;
+                        self.midi_rounds = 0;
                     } else {
                         self.midi_reach = Samples::MIN;
                     }
@@ -356,6 +372,7 @@ impl AudioState {
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.midi_rounds = 0;
                     self.midi_stopped = None;
                     self.playing = true;
                     self.pending_len = 0;
@@ -375,6 +392,7 @@ impl AudioState {
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
+                    self.midi_rounds = 0;
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
                     self.heard_from = at;
@@ -535,6 +553,7 @@ impl AudioState {
             pos: pass.pos,
             lag,
             floor: pass.floor,
+            first_floor: pass.first_floor,
             looped: pass.looped,
             wraps: pass.wraps,
             running: pass.running,
@@ -542,6 +561,9 @@ impl AudioState {
             begun: pass.begun,
             until: pass.until,
             stopped: pass.stopped,
+            rounds: pass.rounds,
+            read_at: self.midi_read_at,
+            read_reach: (i64::from(pass.rounds.saturating_sub(u32::from(pass.wraps))), pass.reach),
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
         let mut marks = if record { input_lost } else { 0 };
@@ -596,6 +618,11 @@ impl AudioState {
                     marks &= !bit;
                 }
             }
+            // A SysEx message is recorded, not played. It is stamped with when it began.
+            if e.status == midi::RecordedMidi::SYSEX {
+                take.sysex(stamp, take_age, &e);
+                continue;
+            }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
             // From before its port's loss: its release may be among what was lost.
@@ -627,6 +654,7 @@ impl AudioState {
         }
         let heard = take.heard();
         self.midi_reach = take.reach;
+        self.midi_read_at = feed.clock();
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
         // again (by its mark in the queue, or by a flag raised while the queue was read) is
         // not news.
@@ -677,10 +705,14 @@ impl AudioState {
             && self.pos >= l.end
         {
             self.pos = l.start;
+            if self.playing && self.recording && self.midi_rounds == 0 {
+                self.midi_first_floor = self.heard_from;
+            }
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
+                self.midi_rounds = self.midi_rounds.saturating_add(1);
             }
         }
         if let Some(l) = self.looped {
@@ -775,7 +807,9 @@ impl AudioState {
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
+            first_floor: if self.midi_rounds == 0 { self.heard_from } else { self.midi_first_floor },
             wraps: self.midi_wraps,
+            rounds: self.midi_rounds,
             reach: self.midi_reach,
             rate: self.session.sample_rate.as_f64(),
         };
@@ -812,6 +846,7 @@ impl AudioState {
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
+            self.midi_rounds = 0;
             self.midi_reach = Samples::MIN;
             drop(quiet);
         }
@@ -917,10 +952,14 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// The first position heard in the first round of the pass (`AudioState::midi_first_floor`).
+    first_floor: Samples,
     /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
     /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
     /// new pass read with the end starts the count anew for the next pass.
     wraps: u8,
+    /// Times the loop went round since the pass began (`AudioState::midi_rounds`).
+    rounds: u32,
     /// The furthest position written to the take in its round (`AudioState::midi_reach`): for
     /// the capture that ends the pass, where the first read of the queue left it.
     reach: Samples,
@@ -944,6 +983,8 @@ struct TakeWriter<'a> {
     /// The first position heard since the transport started or moved: nothing was heard before
     /// it, so an entry is never placed before it.
     floor: Samples,
+    /// The first position heard in the first round of the pass.
+    first_floor: Samples,
     looped: Option<Range>,
     /// Times the loop went round, as rendered, that are not written to the take yet: since the
     /// last callback, and any the player has not heard yet.
@@ -958,6 +999,13 @@ struct TakeWriter<'a> {
     until: i64,
     /// The playhead stands where the pass ends.
     stopped: bool,
+    /// Times the loop went round since the pass began (`AudioState::midi_rounds`).
+    rounds: u32,
+    /// When the queue was last read to its end (`AudioState::midi_read_at`).
+    read_at: i64,
+    /// The round of the take (counted like `rounds`) and `reach` in it as this read of the
+    /// queue began: what they stand for arrived before `read_at`.
+    read_reach: (i64, Samples),
 }
 
 impl TakeWriter<'_> {
@@ -977,6 +1025,60 @@ impl TakeWriter<'_> {
             let at = self.at(age);
             self.feed.record(at, e);
         }
+    }
+
+    /// Write down the SysEx placeholder `e`, whose message began (its `F0` arrived) at the
+    /// time `stamp`, `age` session frames ago. Its last byte came now, so it may be older than
+    /// entries already written, also from rounds of a loop ago. It is placed by the rules of
+    /// [`Self::at`], for when it began: where the player heard the music then (less the output
+    /// latency), in the round of the loop that was heard then, not before the first position
+    /// heard in that round (in the first round: since the transport started, also when the loop
+    /// has gone round since), and not before what the take held in that round from before it
+    /// began (`read_reach`, for a callback that runs late). The loop's rounds are said to the take
+    /// by the entries in the order of the queue: this one writes no mark. The take lays the
+    /// SysEx of all rounds over the loop in time order.
+    fn sysex(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
+        if !self.within(stamp) {
+            return;
+        }
+        let heard = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
+        // The round the take is writing, counted from the start of the pass: the rounds the
+        // render went less those not in the take yet.
+        let take_round = i64::from(self.rounds.saturating_sub(u32::from(self.wraps)));
+        let (at, round) = match self.looped {
+            Some(l) => {
+                let len = l.len().max(1);
+                // Where it was heard on the timeline unrolled over the rounds gone since the
+                // pass began; before the loop start: in the pre-roll.
+                let unrolled = heard.saturating_add(i64::from(self.rounds).saturating_mul(len));
+                let round = if unrolled < l.start { 0 } else { (unrolled - l.start) / len };
+                let at = if unrolled < l.start { unrolled } else { l.start + (unrolled - l.start) % len };
+                // Not before the first position heard in its round: in the round being heard now
+                // and in the first round, which began where the transport started. The others
+                // began at the loop start.
+                let at = if round == i64::from(self.rounds) {
+                    at.max(self.floor)
+                } else if round == 0 {
+                    at.max(self.first_floor)
+                } else {
+                    at
+                };
+                (at.min(l.end.saturating_sub(1).max(l.start)), round)
+            }
+            None => (heard.max(self.floor), 0),
+        };
+        // Not before what the take held in that round when this read began, all from before the
+        // message began. What this read wrote since may be from after it (a note played on
+        // another port while the message came in); what it wrote from before it lies before it.
+        let (read_round, read_reach) = self.read_reach;
+        let at = if round == read_round && stamp > self.read_at { at.max(read_reach) } else { at };
+        // A pass that is being ended stops at the playhead (see `at`).
+        let ending = self.looped.is_none() && (self.stopped || self.feed.record_until() != i64::MAX);
+        let at = if ending { at.min(self.pos.saturating_sub(1)) } else { at };
+        if round == take_round {
+            self.reach = self.reach.max(at);
+        }
+        self.feed.record(at, e);
     }
 
     /// Write down that the ports in `bits` lost input at the time `stamp`, `age` session frames

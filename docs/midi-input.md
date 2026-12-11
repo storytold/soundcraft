@@ -20,7 +20,8 @@ window.
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
-  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
+  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*. A SysEx
+  message (a patch dump) reads *System Exclusive (SysEx)*.
 
 On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
 a device open, another program may not be able to use it: untick the device here to give it up.
@@ -93,8 +94,24 @@ this. An audio callback that runs late takes what arrived meanwhile as that much
 place it up to its lateness early, but never before what was played ahead of it: the take keeps the
 order things were played in.
 
-**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+System Exclusive (SysEx) messages are recorded too: a patch dump, a GM/GS/XG reset or a SysEx
+parameter change sent during the pass goes into the clip at the place it began, with its bytes
+as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
+1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
+last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
+(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
+only once it is whole, so there such a message is placed where its last part arrived; Windows
+hands over each part as it comes. A SysEx message has no channel, so a track
+takes the SysEx of the device its input listens to (of every device when the input is *All*),
+whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
+recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
+delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
+back to an instrument or device on playback is not there yet.
+
+**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
+Exclusive) out of recordings. To record a SysEx dump alone, as in Pro Tools, filter every kind
+except System Exclusive.
 
 ## If something is lost
 
@@ -109,7 +126,15 @@ did not answer at the end of the pass (an audio device that stopped): the last n
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
 shows how many messages were dropped.
 
+A SysEx message that cannot be recorded whole is left out of the take, and the status line says
+so: one that is broken (cut off by another message from the device; clock and other real-time
+messages inside it are fine), one begun again before it ended, one still unfinished when the
+pass stops or its device is disconnected, one that arrives while the queue to the audio engine or
+the one back to the take is full, and one that would take the pass past 16 MiB of SysEx (counting
+messages still coming in) or past 64,000 SysEx messages.
+Notes are not affected.
+
 ## For agents
 
-`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
-and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so
+far; each delivery of a SysEx message counts, so the number keeps moving during a long dump) and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
