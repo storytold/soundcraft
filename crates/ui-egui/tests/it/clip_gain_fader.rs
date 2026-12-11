@@ -108,6 +108,9 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<Control
         frames: 160_000,
         sample_rate: 48_000,
         format: FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
