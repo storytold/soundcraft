@@ -850,6 +850,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         });
                         group_attribute_boxes(ui, attributes);
                         group_attribute_presets(app, ui, attributes);
+                        // egui doesn't scroll to a control Tab moves the focus to: bring one of the
+                        // form's into view, so Space never toggles a box the user can't see.
+                        let ctx = ui.ctx().clone();
+                        let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+                        if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                            ui.scroll_to_rect(rect, None);
+                        }
                     });
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.

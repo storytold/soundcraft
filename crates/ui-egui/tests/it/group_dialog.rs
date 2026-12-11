@@ -341,3 +341,62 @@ fn group_dialog_fits_a_short_window() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ok.bottom() <= SIZE.y && ok.top() >= 0.0, "OK stays in view: {ok:?}");
 }
+
+/// In a short window, Tab to an attribute or the preset row below the visible part of the group
+/// form scrolls it into view, so Space never toggles a box the user can't see.
+#[test]
+fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
+    const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-tab-{}", std::process::id()));
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let ok_top = h.get_by_role_and_label(Role::Button, "OK").rect().top();
+    // The lowest box of the form starts below the part that shows.
+    let (label, start) = h
+        .query_all_by_role(Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect())))
+        .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+        .expect("the form's check boxes");
+    assert!(start.top() >= ok_top, "`{label}` starts out of view: {start:?}, OK at {ok_top}");
+    h.get_by_role_and_label(Role::TextInput, "Name").focus();
+    h.run_steps(2);
+    let focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, &label).accesskit_node().is_focused();
+    for _ in 0..200 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(focused(&h), "Tab reaches `{label}`");
+    h.run_steps(3);
+    let at = h.get_by_role_and_label(Role::CheckBox, &label).rect();
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "`{label}` scrolled into view: {at:?}, OK at {ok_top}");
+
+    // On to the preset row at the bottom of the form.
+    let save_focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Save preset").accesskit_node().is_focused();
+    for _ in 0..20 {
+        if save_focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    let at = h.get_by_role_and_label(Role::Button, "Save preset").rect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(save_focused(&h), "Tab reaches Save preset");
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "Save preset scrolled into view: {at:?}, OK at {ok_top}");
+}
