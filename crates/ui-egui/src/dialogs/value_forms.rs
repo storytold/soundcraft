@@ -33,17 +33,23 @@ fn command(d: &Dialog) -> &str {
 }
 
 /// The form's rows. Labels and units are English keys, shown in the interface language.
-fn params(d: &Dialog) -> Vec<Param> {
+fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
+    // A typed `+3` is the number 3, as in SoundCraft's own fields, not 3 added to the shown value.
+    let absolute = |decimals: usize| craft_behavior::NumberCodec::new(reader.clone().leading_plus_absolute(true), decimals);
     match d {
         Dialog::Number { key, value, suffix, .. } => {
             // Whole counts step by one; a shift in seconds by a tenth.
             let step = if key == "by_seconds" { 0.1 } else { 1.0 };
-            vec![Param::new("value", text("Value"), ParamKind::number(None, None, *value, step, 3)).unit_label(text(suffix))]
+            vec![Param::new("value", text("Value"), ParamKind::number(None, None, *value, step, 3)).codec(absolute(3)).unit_label(text(suffix))]
         }
         // The engine's tempo limits (time crate `valid_bpm`).
         Dialog::TempoChange { bpm, .. } => {
-            vec![Param::new("bpm", text("Tempo (BPM)"), ParamKind::number(Some(5.0), Some(1000.0), *bpm, 0.1, 2)).unit_label(text("bpm"))]
+            vec![
+                Param::new("bpm", text("Tempo (BPM)"), ParamKind::number(Some(5.0), Some(1000.0), *bpm, 0.1, 2))
+                    .codec(absolute(2))
+                    .unit_label(text("bpm")),
+            ]
         }
         Dialog::Fades { shape } => {
             let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
@@ -92,7 +98,8 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
 
 /// Shows `d`, titled `title`, for one pass.
 pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
-    let params = params(d);
+    let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
+    let params = params(d, &reader);
     let mut values = fields(d);
     let mut open = true;
     let out = ParamDialog::command(command(d).to_owned(), crate::localization::text(title).to_owned(), params)

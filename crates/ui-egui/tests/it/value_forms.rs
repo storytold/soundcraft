@@ -232,3 +232,33 @@ fn the_footer_buttons_follow_the_interface_language() {
     assert!(h.query_by_role_and_label(Role::Button, "Cancelar").is_some(), "Cancel is shown in the interface language");
     assert!(h.query_by_role_and_label(Role::Button, "Cancel").is_none(), "no English Cancel beside it");
 }
+
+#[test]
+fn a_typed_plus_number_is_the_value_not_an_addition() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip with notes");
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        menus::invoke_menu(app, "event.transpose", "Event > Transpose...");
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Number { value, .. }) if *value != 0.0), "Transpose opens on a nonzero default");
+    let before: Vec<u8> = notes(h.state(), id).iter().map(|n| n.0).collect();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("+3".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter closes Transpose");
+    let after: Vec<u8> = notes(h.state(), id).iter().map(|n| n.0).collect();
+    let moved: Vec<i32> = before.iter().zip(&after).map(|(b, a)| i32::from(*a) - i32::from(*b)).collect();
+    assert!(moved.iter().all(|d| *d == 3), "+3 transposes by 3, not by the default plus 3: {moved:?}");
+}
