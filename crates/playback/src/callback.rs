@@ -3,7 +3,7 @@ use super::{
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
     SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
-use soundcraft_mix::{LiveMidi, instrument_live_while_stopped, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
 /// How the audio output is doing, for the UI.
@@ -826,9 +826,15 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || audible_while_stopped(&self.session, self.input.is_some());
+        let monitoring = midi_live
+            || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
+            || self.mix.hosted_instrument_live(&self.session);
         if !self.playing && !monitoring {
             self.drop_midi();
+            // What was rendered for a live instrument and not yet read is stale by the time
+            // anything renders again: drop it, so it is not heard first then.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
@@ -867,14 +873,6 @@ impl AudioState {
             self.read += step;
         }
     }
-}
-
-/// While stopped the callback stays silent unless something listens live (besides a MIDI
-/// keyboard, checked by the caller): an audio input (an armed or input-monitored track, with an
-/// input device present) or a hosted instrument, which keeps processing so its own keyboard and
-/// editor respond (#1600).
-pub(crate) fn audible_while_stopped(s: &Session, input_present: bool) -> bool {
-    (input_present && s.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)) || s.tracks.iter().any(instrument_live_while_stopped)
 }
 
 /// A port that the bit at place `bit` of a lost-ports mask ([`midi_port_bit`]) stands for. The

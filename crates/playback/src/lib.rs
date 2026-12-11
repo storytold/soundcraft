@@ -53,7 +53,7 @@ pub use callback::AudioHealth;
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
-pub(crate) mod callback;
+mod callback;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};

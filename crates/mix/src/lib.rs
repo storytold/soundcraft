@@ -222,6 +222,21 @@ impl MixEngine {
         self.offline = on;
     }
 
+    /// Whether a track of `s` has a hosted instrument that keeps processing while stopped
+    /// ([`instrument_live_while_stopped`]) and a working instance of it in place. A stored
+    /// instrument without one (a plugin that is not installed, or one that failed) has nothing to
+    /// keep running, so it does not keep a stopped engine awake. Does not allocate.
+    pub fn hosted_instrument_live(&self, s: &Session) -> bool {
+        s.tracks.iter().any(|t| {
+            instrument_live_while_stopped(t)
+                && self
+                    .strips
+                    .get(&t.id)
+                    .and_then(|st| st.instrument.as_ref())
+                    .is_some_and(|i| !i.failed && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+        })
+    }
+
     /// Takes instances created off the audio thread; the next render's `sync` places them.
     /// An earlier instance waiting for the same slot is retired.
     pub fn adopt(&mut self, instances: Vec<PreparedInstance>) {
