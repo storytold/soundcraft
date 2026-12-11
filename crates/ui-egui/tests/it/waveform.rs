@@ -1,6 +1,6 @@
+use craft_audio::AudioBuffer;
 use egui::{Color32, Pos2, RawInput, Rect, Shape, vec2};
 use serde_json::json;
-use soundcraft_audio_io::AudioBuffer;
 use soundcraft_model::{Clip, ClipId, Session, SourceAudio, SourceId};
 use soundcraft_time::SampleRate;
 use soundcraft_ui_egui::{Services, SoundApp, waveform};
@@ -22,13 +22,13 @@ fn paint(samples_per_px: f64, f: impl Fn(&egui::Painter, &Session, Rect)) -> Vec
 fn draw(samples: Vec<f32>, samples_per_px: f64) -> Vec<Shape> {
     let clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, samples.len() as i64);
     let audio = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![samples] });
-    paint(samples_per_px, |p, s, band| waveform::draw(p, s, band, &clip, &audio, 1, band, WAVE))
+    paint(samples_per_px, |p, s, band| waveform::draw(waveform::Canvas { painter: p, s, tl: band }, &clip, &audio, 1, band, WAVE))
 }
 
 #[test]
 fn a_take_draws_its_overview_while_it_records() {
     let blocks = vec![vec![(-0.5, 0.5); 100]];
-    let shapes = paint(128.0, |p, s, band| waveform::draw_live(p, s, band, 1280.0, 128.0, &blocks, band, WAVE));
+    let shapes = paint(128.0, |p, s, band| waveform::draw_live(waveform::Canvas { painter: p, s, tl: band }, 1280.0, 128.0, &blocks, band, WAVE));
     let [Shape::Mesh(mesh)] = shapes.as_slice() else { panic!("{shapes:?}") };
     let span = |f: fn(&Pos2) -> f32| mesh.vertices.iter().map(|v| f(&v.pos)).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
     let ((left, right), (top, bottom)) = (span(|p| p.x), span(|p| p.y));
@@ -87,6 +87,7 @@ fn blocks_hide_waveforms_and_playlist_lanes_show_them() {
     app.engine.execute("track.view", &json!({"tracks": ["Snare"], "view": "blocks"})).unwrap();
     let main = app.engine.session().track_by_name("Bass").unwrap().height.points();
     let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
     assert!(waveforms(&ctx, &mut app, "Kick", 0.0) > 0);
     assert_eq!(waveforms(&ctx, &mut app, "Snare", 0.0), 0);
     assert!(waveforms(&ctx, &mut app, "Bass", main) > 0, "the alternate playlist's lane");
@@ -99,6 +100,7 @@ fn overlapped_crossfades_show_the_outgoing_clip_too() {
     app.engine.execute("view.zoom_set", &json!({"samples_per_px": 64})).unwrap();
     app.engine.execute("view.scroll", &json!({"to": {"seconds": 18.0}})).unwrap();
     let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
     let plain = waveforms(&ctx, &mut app, "Bass", 0.0);
     app.engine.execute("view.waveform_overlapped_crossfades", &json!({"value": true})).unwrap();
     assert_eq!(waveforms(&ctx, &mut app, "Bass", 0.0), plain + 1);

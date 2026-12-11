@@ -1,33 +1,113 @@
 # MCP server
 
 SoundCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
-Claude and other agents can make music with it.
+agents can make music with it. The server is the `mcp` subcommand of
+`soundcraft-cli`, which [docs/cli.md](cli.md) describes.
+
+## Setting it up
+
+Install the CLI, so `soundcraft-cli` is on your `PATH` (Cargo puts it in `~/.cargo/bin`):
 
 ```sh
-soundcraft-cli mcp                    # headless engine (no window, no audio device)
-soundcraft-cli mcp --demo             # headless, starting from the demo session
-soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR   # headless, confined to folders
-soundcraft --control 7801 &           # the desktop app…
-soundcraft-cli mcp --connect 7801     # …driven over MCP: same tools plus screenshots and clicks
+cargo install --path apps/soundcraft-cli --locked
 ```
 
-Claude Code:
+Or build it with `cargo build --release -p soundcraft-cli` and use the absolute path of
+`target/release/soundcraft-cli` as the command below; a client can't find a bare name that isn't
+on its `PATH`.
 
-```sh
-claude mcp add soundcraft -- soundcraft-cli mcp --demo
-```
+You don't run the server in a terminal: your agent tool's MCP client starts it and talks to it
+over stdio. There are two setups.
 
-## Confining file access
+### In the open SoundCraft window
 
-```sh
-soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
-soundcraft-cli mcp --automation-read-root /work/project --automation-read-root /work/shared-samples \
-  --automation-write-root /work/project/out --automation-write-root /tmp/scratch
-```
+The agent works in the SoundCraft window you have open: it sees and changes the session you are
+working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
+
+1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, turn on *Let AI agents use this window* (off by
+   default) and leave *Allow Agent Control* on. The window starts serving agents at once, on a
+   loopback port only (the *Control Port*; 0, the default, picks a free one), with a token readable
+   only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
+   access list names only your account and SYSTEM, and a token file other accounts may read is
+   refused), and writes where in its settings folder (`agent-connection.json`).
+   Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once. The
+   choice is saved as `connectAgents` in `agents.json`; a file without it (also one saved before
+   the setting existed, whatever Control Port it names) leaves it off. Where the suite's `AI-MCP`
+   flag is on, the ArtCraft Launcher's *Settings › AI agents* switch lets agents in instead, and
+   *Let AI agents use this window* isn't shown: a Control Port alone lets nothing in.
+2. Register plain `soundcraft-cli mcp`, by absolute path, with no other arguments:
+
+   ```json
+   {"mcpServers": {"soundcraft": {"command": "/absolute/path/to/soundcraft-cli", "args": ["mcp"]}}}
+   ```
+
+   For Claude Code: `claude mcp add soundcraft -- /absolute/path/to/soundcraft-cli mcp`.
+
+The server looks for the window before every tool call: it reads `agent-connection.json` and signs
+in with the token, so the client configuration holds no port and no token, and SoundCraft may be
+restarted while the client stays connected. A session that started headless (its first call came
+while agents weren't let in, or SoundCraft was set to work headless while closed) stays headless,
+so the documents don't move under the agent: restart the MCP session in your client to reach the
+window after letting agents in.
+
+In the window an agent's files stay inside the agent folders: the folders saved in `agents.json`
+(`readRoot`, `writeRoot`; shown on *Preferences › AI Agents* where the suite's `AI-MCP` flag is
+on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
+writes, what its queued input runs and a screenshot path go through the same checks as the
+automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
+folder. An agent can't change the agent settings. Unlike the separate read and write roots, the
+write folder is readable too: an agent may open files already in it even when they lie outside the
+read folder.
+
+While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
+closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
+`launch` starts SoundCraft and waits for it, `headless` works without a window in the agent
+folders, and `error` answers that SoundCraft isn't running. A call can start SoundCraft only when
+the `soundcraft` app sits beside `soundcraft-cli`; the CLI install above doesn't put it there, so
+install both (`cargo install --path apps/soundcraft --locked` as well, or build both with
+`cargo build --release -p soundcraft -p soundcraft-cli`), or open SoundCraft yourself, or the call
+answers that SoundCraft isn't running and this install can't start it.
+
+With agents not let in (the setting or *Allow Agent Control* off, or turned off while a session
+runs), the window stops serving and plain `mcp` works headless with no file confinement, as it
+always did: a running MCP session keeps going there. To stop agents entirely, remove or disable
+the `soundcraft` server in your MCP client.
+
+### Headless, confined to folders
+
+The server runs the SoundCraft engine in its own process (no window, no audio device). Add it to
+the client's config with a folder it may read and a folder it may write:
 
 ```json
 {"mcpServers": {"soundcraft": {"command": "soundcraft-cli",
   "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+```
+
+The client then starts
+`soundcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out`,
+which keeps the agent's files to those folders: every file a command opens or imports must lie
+inside a read root, every file it saves or bounces inside a write root
+([below](#confining-file-access)). The root flags always mean headless, even while a SoundCraft
+window lets agents in. Add `--demo` to start from the demo session.
+
+Other forms the client can start:
+
+```sh
+soundcraft-cli mcp --headless         # the headless engine, files not confined
+soundcraft-cli mcp --demo             # headless, starting from the demo session, files not confined
+```
+
+`mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
+`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+above instead.
+
+## Confining file access
+
+For example, with several roots (the arguments the client starts the server with):
+
+```sh
+soundcraft-cli mcp --automation-read-root /work/project --automation-read-root /work/shared-samples \
+  --automation-write-root /work/project/out --automation-write-root /tmp/scratch
 ```
 
 The two flags (VectorCraft and the other Craft apps take the same ones, so one client config
@@ -42,8 +122,8 @@ works across the suite) keep the agent to the folders you give it:
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
   `file.export_session_text`, `file.export_selected_tracks_as_session`, `file.export_sibelius`,
-  `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups` and
-  `track.save_preset`, together with what a session save writes beside the session file
+  `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups`, `track.save_preset`
+  and the record folder `setup.disk_allocation` sets, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
 - Each flag may be given more than once (#874): a path inside any of the read roots may be read,
@@ -69,10 +149,10 @@ works across the suite) keep the agent to the folders you give it:
   one folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more, and a
   misspelled `--automation-...` flag is an error rather than an unconfined server.
 
-The flags confine the in-process server, so `--connect` together with them is an error: the server
-would otherwise talk to an app that isn't confined. SoundCraft's desktop app has no equivalent flags
-yet, so a running app (`soundcraft --control`) is not confined. `--demo` is the operator's own
-choice and is built before the roots apply.
+The flags confine the in-process server (and make plain `mcp` headless), so
+`--connect` together with them is an error: the server would otherwise talk to an app that isn't
+confined. A running app started with `soundcraft --control` is not confined. `--demo` is the
+operator's own choice and is built before the roots apply.
 
 Playback and bounce need no check of their own. SoundCraft decodes audio into the session when it
 enters it (import, open, sampler load), so rendering reads nothing from disk afterwards. Movies are
@@ -103,7 +183,8 @@ files it was given rather than guarding against other software on the computer.
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. |
 | `parity` | Feature-parity report. |
-| `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | App only (with `--connect`). |
+| `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |
+| `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | The open window only (plain `mcp` while SoundCraft lets agents in); the headless server has none. A screenshot without `path` comes back in the reply. |
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 
