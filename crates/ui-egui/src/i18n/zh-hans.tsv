@@ -1370,7 +1370,6 @@ automation	trim	微调
 	auto {}	自动 {}
 	{} pan {}	{} 声像 {}
 	{} volume	{} 音量
-	{} track name	{} 轨道名称
 	In 1-{}	输入 1-{}
 	In {}	输入 {}
 	{name} (not connected)	{name}（未连接）
