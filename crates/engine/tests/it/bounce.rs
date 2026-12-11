@@ -205,6 +205,66 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bounce `format`'s main mix with a 440 Hz sine only on the channel carrying speaker `label`
+/// (such as "LFE", "L", "Lrs", "Lss" or "Ltm"), and return the loudness and true peak it reports.
+fn bounce_one_speaker(format: &str, label: &str, dir: &std::path::Path, name: &str) -> (f32, f32) {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("setup.main_format", &serde_json::json!({"format": format})).unwrap();
+    let fmt = soundcraft_model::ChannelFormat::from_id(format).unwrap();
+    let which = fmt.speakers().iter().position(|sp| sp.label() == label).unwrap_or_else(|| panic!("{format} has no {label} speaker"));
+    let s = e.session_mut();
+    let sr = s.sample_rate.hz();
+    let frames = sr as usize * 3;
+    let mut channels = vec![vec![0.0f32; frames]; fmt.channels()];
+    for (i, v) in channels[which].iter_mut().enumerate() {
+        *v = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin();
+    }
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, fmt, Some(name));
+    let source = soundcraft_engine::io::add_source(s, name, craft_audio::AudioBuffer { sample_rate: sr, channels }, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let mut bounce = Bounce::new(e.session_arc(), &dir.join(format!("{name}.wav")), Range::new(0, frames as i64), &opts, None, false, false).unwrap();
+    let done = loop {
+        if let Some(done) = bounce.step(|| false).unwrap() {
+            break done;
+        }
+    };
+    (done.lufs, done.true_peak_db)
+}
+
+/// Every format with an LFE leaves it out of the bounce's loudness (#2257): signal only on the LFE
+/// channel measures nothing, as a 5.1 bounce has always done, while the same signal on another
+/// channel of the same format measures. The LFE still counts towards the true peak.
+#[test]
+fn surround_bounces_leave_the_lfe_out_of_their_loudness() {
+    let dir = scratch("bounce-lfe-loudness");
+    for format in ["5.1", "7.1", "7.1.2", "5.1.4"] {
+        let (lufs, true_peak) = bounce_one_speaker(format, "LFE", &dir, &format!("lfe-{format}"));
+        assert_eq!(lufs, soundcraft_dsp::MIN_DB, "{format}: the LFE was counted in the loudness");
+        assert!(true_peak > -60.0, "{format}: the LFE should still show in the true peak, got {true_peak}");
+        let (loud, _) = bounce_one_speaker(format, "L", &dir, &format!("front-{format}"));
+        assert!(loud > -60.0, "{format}: a front channel measured nothing ({loud})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ITU-R BS.1770 weighs the side surrounds 1.41 of their mean-square energy (+1.5 dB): the same
+/// signal measures louder on 7.1's sides (±90°) than on its rears (±150°), which count 1 like
+/// every other ear-height channel. Height channels count 1 too, however far to the side they sit.
+#[test]
+fn bounce_loudness_weighs_side_surrounds_and_not_rears_or_heights() {
+    let dir = scratch("bounce-surround-weights");
+    let (rear, _) = bounce_one_speaker("7.1", "Lrs", &dir, "rear");
+    let (side, _) = bounce_one_speaker("7.1", "Lss", &dir, "side");
+    let (top, _) = bounce_one_speaker("7.1.2", "Ltm", &dir, "top");
+    assert!(rear > -60.0 && side > -60.0 && top > -60.0, "the bounces measured nothing: {rear}, {side}, {top}");
+    let diff = side - rear;
+    assert!(diff > 1.2 && diff < 1.8, "the sides should count 1.41 of the energy the rears do (+1.5 dB), got {diff} dB");
+    assert!((top - rear).abs() < 0.05, "a height channel should count 1 like a rear, got {top} against {rear}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_e790, 0xbdcc_ccbf, 0xbdcc_ccbf]];
 
 #[test]

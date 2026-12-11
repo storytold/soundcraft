@@ -167,6 +167,18 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
 }
 
+/// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
+/// a speaker at ear height 60 to 120 degrees to the side counts 1.41 (+1.5 dB), any other 1.
+pub fn loudness_weight(sp: Speaker) -> f32 {
+    if sp.is_lfe() {
+        0.0
+    } else if sp.elevation().abs() < 30.0 && (60.0..=120.0).contains(&sp.azimuth().abs()) {
+        1.41
+    } else {
+        1.0
+    }
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);

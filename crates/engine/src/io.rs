@@ -394,7 +394,14 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
-        let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        // ITU-R BS.1770 weights of the bounced format's speakers (#2257): the LFE is left out of
+        // the loudness and the side surrounds count 1.41, in every format that has them. A stereo
+        // fold-down has two channels and weighs both 1, as before. Ambisonics has no speakers, so
+        // every channel counts 1.
+        for (c, sp) in fmt.speakers().iter().enumerate().take(channels) {
+            meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+        }
         Ok(Bounce {
             session: s,
             path: path.to_path_buf(),
