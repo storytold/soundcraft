@@ -214,18 +214,6 @@ fn draw_folder_preview(painter: &egui::Painter, s: &Session, preview: &FolderPre
             }
         }
     }
-    if !preview.omitted.is_empty() {
-        let bounds = painter.clip_rect();
-        let t = Tokens::current();
-        let count = painter.layout_no_wrap(format!("+{}", preview.omitted.len()), regular(9.0), t.counter_text);
-        let size = count.size() + vec2(4.0, 0.0);
-        let center = bounds.right_center() - vec2(size.x * 0.5 + 2.0, 0.0);
-        let badge = Rect::from_center_size(center, size);
-        if bounds.contains_rect(badge) {
-            painter.rect_filled(badge, 2.0, t.counter_bg);
-            painter.galley(center - count.size() * 0.5, count, t.counter_text);
-        }
-    }
 }
 
 /// Expose one read-only graphic per folder lane without registering a pointer widget.
@@ -314,14 +302,23 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let main_h = track.height.points();
     let lane = lane_rect(track, row, tl);
+    let bounds = lane.intersect(ui.clip_rect());
+    let spans = (track.is_folder() && !track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
+    let members = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
+    let folder = track.is_folder().then(|| {
+        let view = Range::new(sample_at(&s, tl, bounds.left()), sample_at(&s, tl, bounds.right()));
+        (fit_folder_preview(&s, members, view, lane, bounds), view)
+    });
+
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
-    track_header(app, ui, track, head, selected, head_bg);
+    let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
+    track_header(app, ui, track, head, selected, head_bg, omitted_rows);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
-    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
@@ -329,14 +326,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if track.is_folder() {
-        let spans = (!track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
-        let members = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
-        let bounds = painter.clip_rect();
-        let preview_view = Range::new(sample_at(&s, tl, bounds.left()), sample_at(&s, tl, bounds.right()));
-        let preview = fit_folder_preview(&s, members, preview_view, lane, bounds);
-        draw_folder_preview(&painter, &s, &preview, tl);
-        describe_folder_preview(ui, &s, track, members, &preview, preview_view, bounds);
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     let auto_view = AutoParam::parse(&track.view);
     let sorted = track.clips().is_sorted_by_key(|c| c.start);

@@ -2085,15 +2085,24 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
                     return None;
                 }
                 let glyphs = text.visual_bounding_rect();
-                lane.contains(glyphs.center()).then_some((text.galley.text(), glyphs, shape.clip_rect))
+                row.contains(glyphs.center()).then_some((text.galley.text(), glyphs, shape.clip_rect))
             })
             .collect();
         if let Some(expected) = expected {
             let [(label, glyphs, clip)] = markers.as_slice() else { panic!("expected one folder overflow marker: {markers:?}") };
             assert_eq!(*label, expected);
-            let visible = lane.intersect(*clip);
-            assert!(visible.contains_rect(*glyphs));
-            assert!(glyphs.center().x > visible.center().x);
+            assert!(row.intersect(*clip).contains_rect(*glyphs));
+            assert!(glyphs.right() < row.left() + 114.0, "the count must fit before Playlists");
+            let badge = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Rect(rect) = &shape.shape else { return None };
+                    (rect.fill == Tokens::current().counter_bg && rect.rect.contains_rect(*glyphs)).then_some(rect.rect.intersect(shape.clip_rect))
+                })
+                .expect("the count has a painted background");
+            assert!(badge.right() < lane.left(), "badge {badge:?} must be disjoint from lane {lane:?}");
         } else {
             assert!(markers.is_empty(), "{markers:?}");
         }
@@ -2107,7 +2116,11 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
             let end_x = if end == right { tl.max.x } else { x(h, end) };
             assert_eq!((rect.min.x, rect.max.x), (x(h, start), end_x));
         }
-        assert!(painted.windows(2).all(|rows| rows[0].1.max.y < rows[1].1.min.y));
+        assert!(
+            painted
+                .windows(2)
+                .all(|rows| rows[0].1.max.y < rows[1].1.min.y || (rows[0].1.top() == rows[1].1.top() && rows[0].1.right() < rows[1].1.left()))
+        );
     };
 
     assert!(blocks(&h, parent).is_empty());
@@ -2139,6 +2152,28 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     assert_blocks(&h, parent, &parent_preview[..3]);
     assert_preview(&h, "Parent", &format!("{}\nPreview rows not shown (1): Fourth member.", times(&h, &parent_names[..3])));
     assert_marker(&h, parent, Some("+1"));
+
+    // The compact middle row reaches across the location where the old lane badge painted.
+    let s = h.state_mut().engine.session_mut();
+    let middle_start = right - 900;
+    let middle_end = right - 400;
+    let middle = test_clip(s.new_clip_id().0, middle_start, middle_end - middle_start);
+    let middle_id = middle.id;
+    s.track_mut(deep).unwrap().playlist_mut().unwrap().clips.push(middle);
+    h.run_steps(2);
+    assert_blocks(&h, parent, &[parent_preview[0], parent_preview[1], (1, middle_start, middle_end), parent_preview[2]]);
+    assert_marker(&h, parent, Some("+1"));
+
+    let row = folder_row(&h, parent);
+    click(&mut h, pos2(row.left() + 64.0, row.top() + 8.0));
+    assert!(h.state().engine.session().edit.selected_tracks.contains(&parent));
+    click(&mut h, pos2(row.left() + 119.5, row.top() + 8.0));
+    assert!(h.query_by_label("Duplicate...").is_some(), "the ordinary Playlists button remains clickable");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.state_mut().engine.session_mut().track_mut(deep).unwrap().playlist_mut().unwrap().clips.retain(|clip| clip.id != middle_id);
+    h.run_steps(2);
+
     let point = blocks(&h, parent)[1].1.center();
     click(&mut h, point);
     assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
