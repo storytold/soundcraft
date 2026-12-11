@@ -494,6 +494,13 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         if !sw.active {
             continue;
         }
+        // A saved solo on a band freed since (by any path) is no solo: dropped now, before an
+        // added band can take that slot and be soloed by the restore.
+        if let Some(saved) = usize::try_from(choice(sw.solo) - 1).ok()
+            && cx.band(saved).is_none()
+        {
+            sw.solo = 0.0;
+        }
         let swept = (slot + 1) as f32;
         let parked = cx.band(slot).is_some_and(|b| b.gain as f32 == SWEEP_DB && b.q as f32 == SWEEP_Q);
         if !parked || solo != swept {

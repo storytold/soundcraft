@@ -26,8 +26,10 @@ pub(crate) struct PluginSlot {
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
-    /// Last values pushed to the plugin, in the insert's parameter-map order.
-    applied: Vec<f32>,
+    /// Last values pushed to the plugin, in the insert's parameter-map order, each with its
+    /// parameter's name key ([`name_key`]): a value counts as sent only under the same name, so a
+    /// slot that gets another insert's map (a move, a swap, a replacement) sends it afresh.
+    applied: Vec<(u64, f32)>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -646,12 +648,21 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     }
 }
 
+/// A parameter name as a number (FNV-1a), to tell cached values apart by name without allocating.
+fn name_key(k: &str) -> u64 {
+    k.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
+/// When the map's names differ from the cached ones (another insert's map now on this instance),
+/// every value is sent afresh; the cache only grows its allocation when the map does.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
-    if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
+    let same = slot.applied.len() == ins.params.len() && ins.params.keys().zip(&slot.applied).all(|(k, (n, _))| name_key(k) == *n);
+    if !same {
+        slot.applied.clear();
+        slot.applied.extend(ins.params.keys().map(|k| (name_key(k), f32::NAN)));
     }
-    for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
+    for ((k, v), (_, last)) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
             slot.plugin.set_param(k, val);
@@ -796,6 +807,28 @@ mod apply_params_tests {
         slot.audition = None;
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(solo(&sets), [0.0, 3.0, 0.0], "ended: the plugin's default");
+    }
+
+    #[test]
+    fn another_inserts_map_on_a_reused_instance_is_sent_by_name() {
+        // Two CleanQs with equal-sized maps swapped onto one instance: one stores output gain 1,
+        // the other solo 1. The solo must reach the plugin, not pass for the old output gain.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut a = Insert::new("cleanq");
+        a.params.insert("b01_on".into(), 2.0);
+        a.params.insert("output_gain".into(), 1.0);
+        let mut b = Insert::new("cleanq");
+        b.params.insert("b01_on".into(), 2.0);
+        b.params.insert(crate::AUDITION_PARAM.into(), 1.0);
+        let (mut slot, sets) = recorder_of("cleanq");
+        apply_params(&mut slot, &a, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        let sent = sets.lock().unwrap().clone();
+        assert!(sent.contains(&(crate::AUDITION_PARAM.to_string(), 1.0)), "{sent:?}");
+        assert!(sent.contains(&("b01_on".to_string(), 2.0)), "every value afresh: {sent:?}");
     }
 
     #[test]

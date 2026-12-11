@@ -659,3 +659,28 @@ fn a_band_added_where_a_soloed_band_was_freed_is_not_soloed() {
     assert_eq!(p["b02_on"], 2.0, "the new band took the free slot");
     assert_eq!(p["solo"], 0.0, "without the old band's solo");
 }
+
+#[test]
+fn a_sweep_never_restores_a_solo_onto_a_band_added_after_its_band_was_freed() {
+    let (mut h, track) = harness();
+    // Band 1 soloed, then a sweep of band 2 saves that solo.
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"solo": 1.0, "b02_on": 2.0, "b02_freq": 3000.0}})).unwrap();
+    h.run_steps(1);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 2.0);
+    // Band 1 freed by a command, then a new band takes its slot.
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 0.0}})).unwrap();
+    h.run_steps(1);
+    h.get_by_label("Add a Low Cut").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["b01_on"], 2.0, "the new band took band 1's slot");
+    // Band 2's Q changed by hand ends the sweep.
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_q": 3.0}})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
+    assert_eq!(params(&h, track)["solo"], 0.0, "not the new band 1");
+}
