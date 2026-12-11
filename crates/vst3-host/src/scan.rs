@@ -38,24 +38,40 @@ impl Os {
 /// `cargo xtask ci` sets it), only `VST3_PATH`: tests must not load the machine's installed
 /// plugins, some of which never let the process exit once loaded.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    search_paths(Os::current(), |k| std::env::var_os(k))
+    default_search_paths_with(Os::current(), |name| std::env::var_os(name), std::env::current_exe().ok())
 }
 
-/// [`default_search_paths`] for `os` with the environment given.
-fn search_paths(os: Os, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    let mut v = if env("SOUNDCRAFT_NO_SYSTEM_PLUGINS").is_some_and(|v| !v.is_empty()) {
+/// [`default_search_paths`] with the environment lookup and executable path injected, so the
+/// Windows common-files fallback, `VST3_PATH` and the application-local folders are testable.
+fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsString>, executable: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut v = if var("SOUNDCRAFT_NO_SYSTEM_PLUGINS").is_some_and(|v| !v.is_empty()) {
         Vec::new()
     } else {
-        os_search_paths(os, env("HOME").map(PathBuf::from), env("COMMONPROGRAMFILES").map(PathBuf::from), env("LOCALAPPDATA").map(PathBuf::from))
+        search_paths(
+            os,
+            var("HOME").map(PathBuf::from),
+            // A 32-bit process on 64-bit Windows sees the x86 directory in COMMONPROGRAMFILES.
+            var("COMMONPROGRAMW6432").or_else(|| var("COMMONPROGRAMFILES")).map(PathBuf::from),
+            var("COMMONPROGRAMFILES(X86)").map(PathBuf::from),
+            var("LOCALAPPDATA").map(PathBuf::from),
+            executable,
+        )
     };
-    if let Some(cp) = env("VST3_PATH") {
+    if let Some(cp) = var("VST3_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
 }
 
-/// The OS-specific standard locations, given the relevant environment values.
-pub fn os_search_paths(os: Os, home: Option<PathBuf>, common_program_files: Option<PathBuf>, local_app_data: Option<PathBuf>) -> Vec<PathBuf> {
+/// Builds the search list without reading process state, so every OS layout is testable anywhere.
+fn search_paths(
+    os: Os,
+    home: Option<PathBuf>,
+    common_program_files: Option<PathBuf>,
+    common_program_files_x86: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    executable: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut v = Vec::new();
     match os {
         Os::MacOs => {
@@ -63,21 +79,44 @@ pub fn os_search_paths(os: Os, home: Option<PathBuf>, common_program_files: Opti
                 v.push(h.join("Library/Audio/Plug-Ins/VST3"));
             }
             v.push(PathBuf::from("/Library/Audio/Plug-Ins/VST3"));
+            v.push(PathBuf::from("/Network/Library/Audio/Plug-Ins/VST3"));
+            // Standalone binaries have no app bundle; don't scan a directory above their executable.
+            let contents = executable.as_deref().and_then(Path::parent).filter(|dir| dir.ends_with("Contents/MacOS")).and_then(Path::parent);
+            if let Some(contents) = contents {
+                v.push(contents.join("VST3"));
+            }
         }
         Os::Windows => {
-            if let Some(c) = common_program_files {
-                v.push(c.join("VST3"));
-            }
             if let Some(l) = local_app_data {
                 v.push(l.join("Programs").join("Common").join("VST3"));
             }
+            for c in [common_program_files, common_program_files_x86].into_iter().flatten() {
+                let path = c.join("VST3");
+                // Both environment variables can name the same 32-bit common-files directory.
+                if !v.contains(&path) {
+                    v.push(path);
+                }
+            }
+            if let Some(exe) = executable
+                && let Some(app_dir) = exe.parent()
+            {
+                v.push(app_dir.join("VST3"));
+            }
         }
         Os::Unix => {
+            // Keep the user/global/application order from Steinberg's Linux plug-in locations.
             if let Some(h) = home {
                 v.push(h.join(".vst3"));
             }
+            v.push(PathBuf::from("/usr/lib64/vst3"));
             v.push(PathBuf::from("/usr/lib/vst3"));
+            v.push(PathBuf::from("/usr/local/lib64/vst3"));
             v.push(PathBuf::from("/usr/local/lib/vst3"));
+            if let Some(exe) = executable
+                && let Some(app_dir) = exe.parent()
+            {
+                v.push(app_dir.join("vst3"));
+            }
         }
     }
     v
@@ -85,7 +124,7 @@ pub fn os_search_paths(os: Os, home: Option<PathBuf>, common_program_files: Opti
 
 /// True when the path names a VST3 plugin (`*.vst3`, case-insensitive).
 pub fn is_vst3_path(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
+    p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
 }
 
 /// Recursively collects `.vst3` bundles and files under `dirs` (missing directories are skipped).
@@ -187,7 +226,7 @@ pub fn bundle_binary_for(os: Os, path: &Path) -> Option<PathBuf> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file())
-            .filter(|p| ext.is_none_or(|e| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case(e))))
+            .filter(|p| ext.is_none_or(|e| p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|x| x.eq_ignore_ascii_case(e))))
             .take(64)
             .collect();
         files.sort();
@@ -241,6 +280,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Returns a closure that looks up environment variables from the given pairs, for testing.
+    fn env_from(pairs: Vec<(&'static str, std::ffi::OsString)>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone())
     }
 
     #[test]
@@ -298,16 +342,10 @@ mod tests {
     }
 
     #[test]
-    fn os_paths_cover_the_standard_locations() {
-        let mac = os_search_paths(Os::MacOs, Some("/Users/u".into()), None, None);
-        assert_eq!(mac, vec![PathBuf::from("/Users/u/Library/Audio/Plug-Ins/VST3"), PathBuf::from("/Library/Audio/Plug-Ins/VST3")]);
-        let win = os_search_paths(Os::Windows, None, Some("C:/CPF".into()), Some("C:/LAD".into()));
-        assert_eq!(win[0], PathBuf::from("C:/CPF").join("VST3"));
-        assert_eq!(win.len(), 2);
-        let unix = os_search_paths(Os::Unix, Some("/home/u".into()), None, None);
-        assert_eq!(unix, vec![PathBuf::from("/home/u/.vst3"), PathBuf::from("/usr/lib/vst3"), PathBuf::from("/usr/local/lib/vst3")]);
-        let env = |k: &str| (k == "HOME").then(|| "/home/u".into());
-        assert_eq!(search_paths(Os::Unix, env), unix);
+    fn default_paths_are_not_empty() {
+        // The machine's own environment, without the test-run switch `cargo xtask ci` sets.
+        let var = |name: &str| std::env::var_os(name).filter(|_| name != "SOUNDCRAFT_NO_SYSTEM_PLUGINS");
+        assert!(!default_search_paths_with(Os::current(), var, std::env::current_exe().ok()).is_empty());
     }
 
     #[test]
@@ -319,14 +357,146 @@ mod tests {
             "VST3_PATH" => Some(extra.clone()),
             _ => None,
         };
-        assert_eq!(search_paths(Os::Unix, env), vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")]);
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")]);
         // Set but empty counts as unset.
         let env = |k: &str| match k {
             "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("".into()),
             "HOME" => Some("/home/u".into()),
             _ => None,
         };
-        assert_eq!(search_paths(Os::Unix, env).len(), 3);
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None));
+    }
+
+    #[test]
+    fn macos_paths_cover_documented_locations_in_order() {
+        let exe = PathBuf::from("/Applications/SoundCraft.app/Contents/MacOS/soundcraft");
+        let global_and_app = vec![
+            PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
+            PathBuf::from("/Network/Library/Audio/Plug-Ins/VST3"),
+            PathBuf::from("/Applications/SoundCraft.app/Contents/VST3"),
+        ];
+        let mut with_home = vec![PathBuf::from("/Users/u/Library/Audio/Plug-Ins/VST3")];
+        with_home.extend(global_and_app.iter().cloned());
+        assert_eq!(search_paths(Os::MacOs, Some("/Users/u".into()), None, None, None, Some(exe.clone())), with_home);
+        assert_eq!(search_paths(Os::MacOs, None, None, None, None, Some(exe)), global_and_app);
+    }
+
+    #[test]
+    fn macos_paths_without_a_bundle_keep_only_standard_directories() {
+        let globals = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3"), PathBuf::from("/Network/Library/Audio/Plug-Ins/VST3")];
+        assert_eq!(search_paths(Os::MacOs, None, None, None, None, None), globals);
+        for exe in ["/usr/local/bin/soundcraft", "/tmp/MacOS/soundcraft", "/tmp/Contents/bin/soundcraft"] {
+            assert_eq!(search_paths(Os::MacOs, None, None, None, None, Some(exe.into())), globals);
+        }
+        let mut with_home = vec![PathBuf::from("/Users/u/Library/Audio/Plug-Ins/VST3")];
+        with_home.extend(globals);
+        assert_eq!(search_paths(Os::MacOs, Some("/Users/u".into()), None, None, None, None), with_home);
+    }
+
+    #[test]
+    fn windows_paths_cover_documented_locations_in_order() {
+        let paths = search_paths(
+            Os::Windows,
+            None,
+            Some("D:/Program Files/Common Files".into()),
+            Some("D:/Program Files (x86)/Common Files".into()),
+            Some("C:/Users/u/AppData/Local".into()),
+            Some("D:/SoundCraft/soundcraft.exe".into()),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("C:/Users/u/AppData/Local/Programs/Common/VST3"),
+                PathBuf::from("D:/Program Files/Common Files/VST3"),
+                PathBuf::from("D:/Program Files (x86)/Common Files/VST3"),
+                PathBuf::from("D:/SoundCraft/VST3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_paths_handle_missing_values_and_shared_common_directory() {
+        assert!(search_paths(Os::Windows, None, None, None, None, None).is_empty());
+        assert_eq!(
+            search_paths(Os::Windows, None, None, None, None, Some("C:/SoundCraft/soundcraft.exe".into())),
+            vec![PathBuf::from("C:/SoundCraft/VST3")]
+        );
+        let common = PathBuf::from("C:/Program Files (x86)/Common Files");
+        assert_eq!(search_paths(Os::Windows, None, Some(common.clone()), Some(common.clone()), None, None), vec![common.join("VST3")]);
+        assert_eq!(search_paths(Os::Windows, None, None, Some(common.clone()), None, None), vec![common.join("VST3")]);
+    }
+
+    #[test]
+    fn default_paths_prefer_the_64_bit_windows_common_directory() {
+        let paths = default_search_paths_with(
+            Os::Windows,
+            env_from(vec![
+                ("COMMONPROGRAMW6432", "C:/Program Files/Common Files".into()),
+                ("COMMONPROGRAMFILES", "C:/ignored/Common Files".into()),
+                ("COMMONPROGRAMFILES(X86)", "C:/Program Files (x86)/Common Files".into()),
+                ("LOCALAPPDATA", "C:/Users/u/AppData/Local".into()),
+            ]),
+            Some("C:/SoundCraft/soundcraft.exe".into()),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("C:/Users/u/AppData/Local/Programs/Common/VST3"),
+                PathBuf::from("C:/Program Files/Common Files/VST3"),
+                PathBuf::from("C:/Program Files (x86)/Common Files/VST3"),
+                PathBuf::from("C:/SoundCraft/VST3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_paths_fall_back_to_common_program_files() {
+        let paths =
+            default_search_paths_with(Os::Windows, env_from(vec![("COMMONPROGRAMFILES", "C:/Program Files (x86)/Common Files".into())]), None);
+        assert_eq!(paths, vec![PathBuf::from("C:/Program Files (x86)/Common Files/VST3")]);
+    }
+
+    #[test]
+    fn default_paths_append_vst3_path_entries() {
+        let vst3_path = std::env::join_paths(["/opt/one", "/opt/two"]).unwrap();
+        let paths = default_search_paths_with(
+            Os::Unix,
+            env_from(vec![("HOME", "/home/u".into()), ("VST3_PATH", vst3_path)]),
+            Some("/opt/SoundCraft/soundcraft".into()),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.vst3"),
+                PathBuf::from("/usr/lib64/vst3"),
+                PathBuf::from("/usr/lib/vst3"),
+                PathBuf::from("/usr/local/lib64/vst3"),
+                PathBuf::from("/usr/local/lib/vst3"),
+                PathBuf::from("/opt/SoundCraft/vst3"),
+                PathBuf::from("/opt/one"),
+                PathBuf::from("/opt/two"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unix_paths_cover_documented_locations_in_order() {
+        let exe = PathBuf::from("/opt/SoundCraft/soundcraft");
+        let globals = vec![
+            PathBuf::from("/usr/lib64/vst3"),
+            PathBuf::from("/usr/lib/vst3"),
+            PathBuf::from("/usr/local/lib64/vst3"),
+            PathBuf::from("/usr/local/lib/vst3"),
+        ];
+        let mut global_and_app = globals.clone();
+        global_and_app.push(PathBuf::from("/opt/SoundCraft/vst3"));
+        let mut with_home = vec![PathBuf::from("/home/u/.vst3")];
+        with_home.extend(global_and_app.iter().cloned());
+        assert_eq!(search_paths(Os::Unix, Some("/home/u".into()), None, None, None, Some(exe.clone())), with_home);
+        assert_eq!(search_paths(Os::Unix, None, None, None, None, Some(exe)), global_and_app);
+        let mut home_and_globals = vec![PathBuf::from("/home/u/.vst3")];
+        home_and_globals.extend(globals);
+        assert_eq!(search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None), home_and_globals);
     }
 
     #[test]
