@@ -5,6 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -47,11 +48,8 @@ impl GridLines {
             lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         if s.edit.grid_lines {
-            let step_px = s.edit.grid.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-            if s.edit.grid_clips_markers || step_px > 7.0 {
-                let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
-                lines.grid = s.grid_lines(view.start, view.end, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
-            }
+            let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
+            lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         lines
     }
@@ -65,6 +63,148 @@ impl GridLines {
                 painter.line_segment([pos2(x, lane.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, col));
             }
         }
+    }
+}
+
+/// Narrowest spacing, in points, at which Grid lines are drawn.
+pub(super) const GRID_MIN_PX: f64 = 7.0;
+/// Spacings, in seconds, for a Grid still too dense at its largest value of its kind.
+const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
+
+/// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
+/// that is not, so a Grid stays visible at every zoom: larger plain values of the same kind, then
+/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, every 2nd,
+/// 4th… timecode second for Timecode, or whole seconds otherwise. A coarser spacing is used only if
+/// every gap between its lines is wide enough.
+pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
+    let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
+    let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
+    let grid = s.edit.grid;
+    if s.edit.grid_clips_markers || wide(grid) {
+        return s.grid_lines(view.start, view.end, max);
+    }
+    // The Session's own Grid origin: Timecode lines count from the session's timecode start.
+    let origin = if grid.scale() == GridScale::Timecode { s.timecode_start } else { 0 };
+    let lines = |g: GridValue| match g {
+        GridValue::FeetFrames(v) => v.lines(view.start, view.end, sr, rate, s.feet_frames_start(), max),
+        _ => g
+            .lines(view.start.saturating_add(origin), view.end.saturating_add(origin), sr, map, rate, max)
+            .into_iter()
+            .map(|at| at.saturating_sub(origin))
+            .collect(),
+    };
+    // Dotted and triplet lines restart at each bar, so their gaps are uneven: step through plain values.
+    let mut g = match grid {
+        GridValue::Note { value, .. } => GridValue::Note { value, dotted: false, triplet: false },
+        g => g,
+    };
+    loop {
+        if wide(g) {
+            let candidate = lines(g);
+            if spaced(&candidate, spp) {
+                return candidate;
+            }
+        }
+        let up = g.stepped(true);
+        if up == g {
+            break;
+        }
+        g = up;
+    }
+    match grid {
+        GridValue::Note { .. } => {
+            let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
+            let bar_start = |b| map.tick_to_samples(map.bar_start_tick(b), sr);
+            every_nth(view, max, spp, map.bar_beat_at_tick(0).bar, at_start, bar_start)
+        }
+        GridValue::FeetFrames(_) => {
+            // Foot `i` starts at frame 16 i less the counter's frame origin, as the ruler counts it.
+            let ff_origin = s.feet_frames_start();
+            let (num, den) = rate.rational();
+            let frame = (i128::from(view.start) * i128::from(num)).div_euclid((i128::from(sr.hz()) * i128::from(den)).max(1));
+            let foot = (frame + i128::from(ff_origin)).div_euclid(16);
+            let at_start = i64::try_from(foot).unwrap_or(if foot < 0 { i64::MIN } else { i64::MAX });
+            let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
+            every_nth(view, max, spp, 0, at_start, foot_start)
+        }
+        GridValue::Timecode(_) | GridValue::Frames(_) => {
+            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero as the ruler counts
+            // them. Second `k` is the label k seconds after zero, mapped to its frame and sample
+            // exactly, and the index at the view's start is read from the label there, so nothing
+            // is divided by a rounded second and late positions do not drift at fractional rates.
+            let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
+            every_nth(view, max, spp, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
+        }
+        _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
+    }
+}
+
+/// The frame at which timecode second `k` (counted from timecode zero, negative before it) begins:
+/// its label with zero frames, or the first label of a drop-frame minute that skips frames 0 and 1
+/// (0 to 3 at 59.94).
+fn timecode_second_frame(k: i64, rate: FrameRate) -> i64 {
+    let seconds = k.unsigned_abs();
+    let minutes = seconds / 60;
+    let dropped = rate.is_drop() && seconds.is_multiple_of(60) && !minutes.is_multiple_of(10);
+    Timecode {
+        negative: k < 0,
+        hours: i64::try_from(seconds / 3600).unwrap_or(i64::MAX),
+        minutes: i64::try_from(minutes % 60).unwrap_or(0),
+        seconds: i64::try_from(seconds % 60).unwrap_or(0),
+        frames: if dropped { if rate.nominal() >= 60 { 4 } else { 2 } } else { 0 },
+    }
+    .to_frames(rate)
+}
+
+/// The index of the last timecode second whose `line` is at or before `pos`, read from the timecode
+/// label at `pos` and corrected by at most a step either way at a second's edge.
+fn timecode_second_at(pos: Samples, line: impl Fn(i64) -> Samples, rate: FrameRate, sr: SampleRate, origin: Samples) -> i64 {
+    let tc = Timecode::from_frames(rate.frames_at(pos.saturating_add(origin), sr), rate);
+    let magnitude = tc.hours.saturating_mul(3600).saturating_add(tc.minutes * 60).saturating_add(tc.seconds);
+    let mut k = if tc.negative { magnitude.saturating_neg() } else { magnitude };
+    for _ in 0..2 {
+        if line(k) > pos {
+            k = k.saturating_sub(1);
+        } else if line(k.saturating_add(1)) <= pos {
+            k = k.saturating_add(1);
+        }
+    }
+    k
+}
+
+/// Whether every gap between neighbouring `lines` is wider than [`GRID_MIN_PX`].
+fn spaced(lines: &[Samples], spp: f64) -> bool {
+    lines.windows(2).all(|pair| pair[1].saturating_sub(pair[0]) as f64 / spp > GRID_MIN_PX)
+}
+
+/// The lines at `at(i)` across `view` for every `n`th index `i` counted from `first`, with `n` the
+/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `at_start` is the index at
+/// `view.start`. Gaps are measured, not taken from a nominal length, since bars change length with
+/// the tempo; a stride is dropped at its first narrow gap, so trying the finer ones costs little.
+fn every_nth(view: Range, max: usize, spp: f64, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
+    const LIMIT: i64 = 1 << 40;
+    let mut n: i64 = 2;
+    'stride: loop {
+        let mut i = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
+        let mut out: Vec<Samples> = Vec::new();
+        while out.len() < max {
+            let line = at(i);
+            if line >= view.end {
+                break;
+            }
+            if line >= view.start {
+                if n < LIMIT && out.last().is_some_and(|&last| line.saturating_sub(last) as f64 / spp <= GRID_MIN_PX) {
+                    n *= 2;
+                    continue 'stride;
+                }
+                out.push(line);
+            }
+            match i.checked_add(n) {
+                Some(next) => i = next,
+                None => break,
+            }
+        }
+        return out;
     }
 }
 
