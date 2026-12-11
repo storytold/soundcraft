@@ -405,11 +405,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
-    let response = if catalog::is_placeholder(&n.path) || NOT_AVAILABLE_YET.contains(&n.path.as_str()) {
-        response.on_disabled_hover_text(crate::localization::text("Not available yet."))
-    } else {
-        response
-    };
+    let response =
+        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
     if response.clicked()
         && let Some(id) = id
     {
@@ -418,14 +415,25 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     }
 }
 
-/// Engine commands that only store state for a feature that isn't implemented yet. The GUI offers
-/// none of them (no menu, control or Search row), so nothing claims an effect it doesn't have
-/// (AGENTS.md rule 15); scripts still reach them and are told so. Remove one when its feature lands.
-pub const NOT_IMPLEMENTED: &[&str] = &["track.object"];
+/// Engine commands that only store state for a feature that isn't implemented yet, with what is
+/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
+/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
+/// still reach them and are told so in the result. Remove one when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+
+/// Why the window doesn't run `id`, if its feature isn't implemented yet.
+pub fn not_implemented(id: &str) -> Option<String> {
+    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(c, why)| format!("`{c}` isn't available yet: {why}"))
+}
 
 /// Menu leaves kept, disabled, for a feature that isn't implemented yet: they say so on hover, as
 /// the catalog's placeholders do.
 const NOT_AVAILABLE_YET: &[&str] = &["View > Mix Window Views > Object"];
+
+/// Whether a disabled menu leaf says "Not available yet." on hover.
+fn says_not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.contains(&path)
+}
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
 pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
@@ -615,6 +623,10 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if let Some(why) = not_implemented(id) {
+        app.ui.status = why;
+        return;
+    }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
         let _ = crate::aaf_import::command(app, &json!({}));
         return;
@@ -1360,6 +1372,8 @@ mod tests {
         let before = app.ui.mix_views.clone();
         assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
         assert_eq!(app.ui.mix_views, before);
+        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments));
     }
 
     #[test]

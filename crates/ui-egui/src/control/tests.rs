@@ -957,3 +957,21 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+/// `ui.menu.invoke` refuses a command whose feature isn't implemented, as Search and the menus
+/// leave it out, and changes nothing.
+#[test]
+fn menu_invoke_refuses_the_object_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let flags = |app: &SoundApp| {
+        let s = app.engine.session();
+        s.tracks.iter().map(|t| s.edit.flag(&format!("object.{}", t.id.0))).collect::<Vec<_>>()
+    };
+    let before = flags(&app);
+    let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "track.object"}));
+    let v = handle(&mut app, &ctx, &req).expect("answered at once");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    assert_eq!(flags(&app), before, "no track's object flag changed");
+}

@@ -31,7 +31,7 @@ struct Command {
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
 fn commands() -> Vec<Command> {
-    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().copied().collect();
+    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
     let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
     let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
@@ -120,8 +120,10 @@ mod tests {
     fn search_leaves_out_unimplemented_commands() {
         let listed: Vec<&str> = commands().iter().map(|c| c.id).collect();
         assert!(!listed.is_empty());
-        for id in crate::menus::NOT_IMPLEMENTED {
-            assert!(soundcraft_engine::find_command(id).is_some(), "{id} is still a command");
+        // Named here, not only read from the list, so emptying the list fails the test.
+        assert!(soundcraft_engine::find_command("track.object").is_some(), "track.object is still a command");
+        assert!(!listed.contains(&"track.object"), "Search offers the Object command, which changes nothing you hear");
+        for (id, _) in crate::menus::NOT_IMPLEMENTED {
             assert!(!listed.contains(id), "Search offers {id}");
         }
     }

@@ -79,7 +79,7 @@ fn every_command_has_a_ui_path() {
         }
         // The UI source names these ids in its own `NOT_IMPLEMENTED` list, so only the menus and
         // shortcuts are checked here; Search is checked in `palette`.
-        if NOT_IMPLEMENTED.contains(&c.id) {
+        if NOT_IMPLEMENTED.iter().any(|(id, _)| *id == c.id) {
             assert!(!in_menus.contains(c.id) && c.shortcut.is_none(), "{} isn't implemented, but the GUI offers it", c.id);
             continue;
         }
