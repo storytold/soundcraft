@@ -90,9 +90,20 @@ fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
 /// window for the clipboard's text, which arrives in the next pass). With nothing focused, or the
 /// session view focused, the chord stays a key for [`handle`], and a copy is also offered to
 /// selected label text. The browser sends its own clipboard events, so the web build does nothing.
+///
+/// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
+/// if a click in the same pass moved the keyboard elsewhere, the paste that arrives is dropped
+/// rather than typed into the other field.
 pub fn clipboard_keys(ctx: &egui::Context) {
     if cfg!(target_arch = "wasm32") {
         return;
+    }
+    let pending = egui::Id::unique(("clipboard_keys.paste_for", ctx.viewport_id()));
+    let focused = ctx.memory(|m| m.focused());
+    if let Some(target) = ctx.data_mut(|d| d.remove_temp::<Option<egui::Id>>(pending))
+        && target != focused
+    {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
     }
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
     let editing = crate::framework::widget_has_keyboard(ctx);
@@ -118,6 +129,7 @@ pub fn clipboard_keys(ctx: &egui::Context) {
         paste
     });
     if paste {
+        ctx.data_mut(|d| d.insert_temp(pending, focused));
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         ctx.request_repaint();
     }
@@ -166,10 +178,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let windows = ctx.os() == egui::os::OperatingSystem::Windows;
     for (key, physical, mods, repeat) in events {
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
+            }
+            continue;
+        }
+        if let Some(id) = legacy_clipboard_command(key, mods, windows) {
+            if !crate::menus::invoke_shortcut_dialog(app, id) {
+                let _ = app.run(id, json!({}));
             }
             continue;
         }
@@ -182,6 +201,20 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             registered(app, base, mods, mac);
         }
     }
+}
+
+/// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
+/// do what Ctrl+X, Ctrl+C and Ctrl+V do. The window layer no longer turns them into clipboard events,
+/// so without this Shift+Delete would reach the Delete handlers as a plain delete.
+fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
+    if !matches!(key, Key::Delete | Key::Insert) {
+        return None;
+    }
+    clipboard_chord(key, mods, windows).map(|clip| match clip {
+        Clip::Cut => "edit.cut",
+        Clip::Copy => "edit.copy",
+        Clip::Paste => "edit.paste",
+    })
 }
 
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
@@ -789,6 +822,37 @@ mod tests {
             );
             assert!(!seen.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_))), "{seen:?}");
         }
+    }
+
+    #[test]
+    fn a_paste_for_a_field_the_keyboard_left_is_dropped() {
+        let ctx = egui::Context::default();
+        let (mut a, mut b) = (String::new(), String::new());
+        // One pass over two fields, `a` keeping the keyboard unless `click_b` moves it.
+        let mut pass = |events: Vec<egui::Event>, click_b: bool| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx());
+                let ra = ui.add(egui::TextEdit::singleline(&mut a));
+                let rb = ui.add(egui::TextEdit::singleline(&mut b));
+                if click_b {
+                    rb.request_focus();
+                } else if ui.ctx().memory(|m| m.focused()).is_none() {
+                    ra.request_focus();
+                }
+            });
+            out.textures_delta.clear();
+        };
+        pass(Vec::new(), false);
+        pass(Vec::new(), false);
+        // Ctrl+V in `a`, and the window's text arrives in the next pass: `a` gets it.
+        pass(vec![press(Key::V, PC_CTRL)], false);
+        pass(vec![egui::Event::Paste("one".into())], false);
+        // Ctrl+V in `a`, then a click on `b` in the same pass: the text is for neither field now.
+        pass(vec![press(Key::V, PC_CTRL)], true);
+        pass(vec![egui::Event::Paste("two".into())], false);
+        drop(pass);
+        assert_eq!(a, "one");
+        assert_eq!(b, "", "the paste asked for in the other field");
     }
 
     #[test]

@@ -56,3 +56,22 @@ fn deleting_in_the_editor_still_removes_the_selected_notes() {
         assert!(h.state().midi.selected.is_empty());
     }
 }
+
+#[test]
+fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let run = |chords: [(Key, Modifiers); 3]| {
+        let mut h = harness(false);
+        h.ctx.set_os(egui::os::OperatingSystem::Windows);
+        for (key, modifiers) in chords {
+            h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            h.step();
+        }
+        (h.state().engine.session().clone(), h.state().midi.selected.clone())
+    };
+    let legacy = run([(Key::Insert, ctrl), (Key::Delete, shift), (Key::Insert, shift)]);
+    let standard = run([(Key::C, ctrl), (Key::X, ctrl), (Key::V, ctrl)]);
+    assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
+    assert_eq!(legacy.1, standard.1, "the note selection");
+}
