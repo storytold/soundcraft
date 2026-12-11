@@ -234,7 +234,8 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let m = &track.mixer;
     let is_master = track.kind == TrackKind::Master;
     if h >= 37.0 && !is_master {
-        let (records, mixes) = (track.kind.has_playlist(), true);
+        // A basic folder has no audio path yet, so it has nothing to solo or mute.
+        let (records, mixes) = (track.kind.has_playlist(), track.kind != TrackKind::BasicFolder);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
@@ -337,7 +338,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
                 let _ = app.run("track.freeze", json!({"tracks": [id.0]}));
             }
         }
-        if !matches!(track.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Folder) {
+        if !matches!(track.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Folder | TrackKind::BasicFolder) {
             let (voice, color) = if track.inactive { ("off", t.text_dim) } else { ("dyn", t.text) };
             let voice_name = crate::localized_format!("Voice for {}", track.name);
             let resp = header_selector(
@@ -584,6 +585,10 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
 pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     match col {
+        // A basic folder has no audio path yet: no I/O, instrument, inserts or sends to show.
+        "io" | "instruments" | "inserts_ae" | "inserts_fj" | "sends_ae" | "sends_fj" if track.kind == TrackKind::BasicFolder => {
+            ui.painter().rect_filled(r, 0.0, Tokens::current().slot_well);
+        }
         "io" => io_column(app, ui, track, r),
         "comments" => {
             ui.painter().rect_filled(r, 0.0, head_bg);

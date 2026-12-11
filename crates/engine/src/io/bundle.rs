@@ -174,6 +174,9 @@ mod bundle_tests {
             frames: samples.len() as u64,
             sample_rate: 48_000,
             format: FileFormat::Wav,
+            media_identity: None,
+            reference: Default::default(),
+            original_media_identity: None,
             time_reference: 0,
             unsaved: false,
         });

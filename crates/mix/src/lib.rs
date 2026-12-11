@@ -754,8 +754,10 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Tracks that get a strip of their own. A basic folder only groups tracks and has no audio
+/// path: it renders nothing, and its members play through their own outputs.
 fn is_live(t: &Track) -> bool {
-    !(t.kind == TrackKind::Master || t.inactive || t.kind == TrackKind::Vca)
+    !(matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder) || t.inactive)
 }
 
 fn is_aux(t: &Track) -> bool {

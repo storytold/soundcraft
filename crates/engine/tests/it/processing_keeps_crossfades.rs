@@ -16,6 +16,9 @@ fn source(id: u64, name: &str) -> Source {
         frames: 20_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        reference: Default::default(),
+        original_media_identity: None,
         time_reference: 0,
         unsaved: false,
     }

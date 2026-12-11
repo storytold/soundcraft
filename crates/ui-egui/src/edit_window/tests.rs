@@ -2741,6 +2741,9 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         frames: 480_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        reference: Default::default(),
+        original_media_identity: None,
         time_reference: 0,
         unsaved: false,
     });
