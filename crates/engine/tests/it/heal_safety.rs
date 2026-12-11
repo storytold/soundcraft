@@ -1,8 +1,9 @@
 //! Heal must preserve rendered material and refuse clip semantics it cannot combine.
 
+use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_audio_io::{AudioBuffer, FileFormat};
 use soundcraft_engine::{Engine, edit, io};
+use soundcraft_model::FileFormat;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, Fade, FadeShape, Playlist, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
@@ -71,8 +72,8 @@ fn heal_unaligned_splits_preserves_mono_stereo_samples_and_one_undo() {
         let other_clip = Clip::audio(s.new_clip_id(), "Other", source, 0, 4, 5);
         s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(other_clip.clone());
         s.edit.selected_clips.push(other_clip.id);
-        let before = s.clone();
         let mut e = Engine::new(s);
+        let before = e.session().clone();
         let audio = render(&e, track);
         assert!(audio.iter().flatten().any(|x| *x != 0.0));
         assert_eq!(e.execute("edit.heal", &json!({"tracks": [track, track]})).unwrap(), json!({"healed": 2, "skipped": []}));
@@ -128,9 +129,9 @@ fn heal_preserves_upstream_cut_gap_stretch_and_envelope_joins_with_one_undo() {
     right.gain_env = vec![(0, -12.0), (99, -3.0)];
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![left.clone(), right.clone()];
     s.edit.selected_clips = vec![right.id];
-    let before = s.clone();
     let data = Arc::clone(s.pool.get(source).unwrap());
     let mut e = Engine::new(s);
+    let before = e.session().clone();
     assert_eq!(e.execute("edit.heal", &json!({"start":100,"end":170})).unwrap(), json!({"healed":1,"skipped":[]}));
     let joined = &e.session().track(track).unwrap().clips()[0];
     assert_eq!((joined.id, joined.start, joined.length, joined.source_offset(), joined.stretch), (left.id, 10, 250, 20, 2.0));
@@ -171,13 +172,14 @@ fn heal_refuses_processing_and_locks_without_consuming_redo() {
         e.execute("mix.volume", &json!({"track": track, "db": -2.0})).unwrap();
         assert!(e.undo());
         assert!(e.can_redo());
-        assert_noop(&mut e, track, json!({}), Some(reason));
+        // Only the first seam: a fade on the middle clip's far edge is an outer fade there.
+        assert_noop(&mut e, track, json!({"start": 121, "end": 121}), Some(reason));
     }
 }
 
 #[test]
-fn heal_refuses_unaligned_inner_and_outer_fades_without_changing_render() {
-    for (clip_index, fade_in) in [(0, true), (0, false), (1, true), (1, false), (2, false)] {
+fn heal_refuses_a_fade_at_the_seam_without_changing_render() {
+    for (clip_index, fade_in) in [(0, false), (1, true), (1, false), (2, true)] {
         let (mut s, track, _, ids) = fixture(ChannelFormat::Stereo);
         let c = s.find_clip_mut(ids[clip_index]).unwrap();
         let fade = Fade { len: 43, shape: FadeShape::EqualPower, curvature: 0.0 };
@@ -187,10 +189,60 @@ fn heal_refuses_unaligned_inner_and_outer_fades_without_changing_render() {
             c.fade_out = fade;
         }
         let mut e = Engine::new(s);
-        // Pick the seam involving that fade; other eligible seams are outside this range.
-        let seam = if clip_index == 2 { 227 } else { 121 };
+        // Pick the seam that fade sits on; the other seam is outside this range.
+        let seam = if clip_index == 2 || (clip_index == 1 && !fade_in) { 227 } else { 121 };
         assert_noop(&mut e, track, json!({"start": seam, "end": seam}), Some("unsupported_fade"));
     }
+}
+
+#[test]
+fn heal_keeps_the_outer_fades_of_split_clips() {
+    let (mut s, track, source, _) = fixture(ChannelFormat::Stereo);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "Faded", source, 7, 20, 301);
+    clip.fade_in = Fade { len: 43, shape: FadeShape::EqualPower, curvature: 0.0 };
+    clip.fade_out = Fade { len: 37, shape: FadeShape::Linear, curvature: 0.0 };
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip.clone()];
+    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    assert_eq!(edit::separate_at(&mut s, track, 121), 1);
+    assert_eq!(edit::separate_at(&mut s, track, 227), 1);
+    let mut e = Engine::new(s);
+    assert_eq!(e.execute("edit.heal", &json!({"start": 20, "end": 321})).unwrap(), json!({"healed": 2, "skipped": []}));
+    let clips = e.session().track(track).unwrap().clips();
+    assert_eq!(clips.len(), 1);
+    assert_eq!((clips[0].id, clips[0].start, clips[0].length, clips[0].source_offset()), (id, 20, 301, 7));
+    assert_eq!((clips[0].fade_in, clips[0].fade_out), (clip.fade_in, clip.fade_out));
+    assert_eq!(render(&e, track), unsplit);
+}
+
+#[test]
+fn heal_joins_separations_in_a_playlist_stored_out_of_time_order() {
+    let (mut s, track, _, ids) = fixture(ChannelFormat::Mono);
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.reverse();
+    let mut e = Engine::new(s);
+    let before = render(&e, track);
+    assert_eq!(e.execute("edit.heal", &json!({})).unwrap(), json!({"healed": 2, "skipped": []}));
+    let clips = e.session().track(track).unwrap().clips();
+    assert_eq!(clips.iter().map(|c| c.id).collect::<Vec<_>>(), vec![ids[0]]);
+    assert_eq!(render(&e, track), before);
+}
+
+#[test]
+fn heal_of_a_stretched_split_gives_back_the_clip_before_the_split() {
+    let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "Stretched", source, 5, 10, 301);
+    clip.stretch = 1.5;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip.clone()];
+    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    // 101 timeline samples is 67.33 source samples: the split rounds the right clip's offset.
+    assert_eq!(edit::separate_at(&mut s, track, 111), 1);
+    assert_eq!(s.track(track).unwrap().clips().len(), 2);
+    let mut e = Engine::new(s);
+    assert_eq!(e.execute("edit.heal", &json!({"start": 111, "end": 111})).unwrap()["healed"], 1);
+    let healed = &e.session().track(track).unwrap().clips()[0];
+    assert_eq!((healed.id, healed.start, healed.length, healed.source_offset(), healed.stretch), (id, 10, 301, 5, 1.5));
+    assert_eq!(render(&e, track), unsplit);
 }
 
 #[test]
@@ -266,7 +318,8 @@ fn heal_refuses_noncontinuous_sources_malformed_clips_and_duplicate_ids() {
         change(s.find_clip_mut(ids[1]).unwrap());
         let at = s.find_clip(ids[1]).unwrap().1.start;
         let mut e = Engine::new(s);
-        assert_noop(&mut e, track, json!({"start": at, "end": at}), Some(reason));
+        // Span the first seam and the moved start, whichever order the clips now sort in.
+        assert_noop(&mut e, track, json!({"start": at.min(121), "end": at.max(121)}), Some(reason));
     }
     let (mut s, track, _, ids) = fixture(ChannelFormat::Mono);
     let duplicate = s.find_clip(ids[1]).unwrap().1.clone();
@@ -362,8 +415,8 @@ fn heal_preserves_headroom_pcm_and_render_across_undo_redo() {
     let data = Arc::new(soundcraft_model::SourceAudio::new(buffer));
     s.pool.insert(source, Arc::clone(&data));
     s.edit.selected_clips = ids.clone();
-    let split = s.clone();
     let mut e = Engine::new(s);
+    let split = e.session().clone();
     let before_render = render(&e, track);
     assert!(before_render.iter().flatten().any(|sample| sample.abs() > 1.0));
     assert_eq!(e.execute("edit.heal", &json!({})).unwrap(), json!({"healed": 2, "skipped": []}));

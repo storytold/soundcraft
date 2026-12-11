@@ -637,8 +637,12 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
         }
         let Some(pl) = s.track(track).and_then(|t| t.playlist()) else { continue };
         let before = plan.report.healed;
+        // Walk the clips in time order (as `Playlist::sort` orders them) without sorting the
+        // stored playlist, so a heal that changes nothing leaves it as it was.
+        let mut order: Vec<&Clip> = pl.clips.iter().collect();
+        order.sort_by_key(|c| (c.start, c.id.0));
         let mut out: Vec<Clip> = Vec::with_capacity(pl.clips.len());
-        for c in &pl.clips {
+        for c in order {
             if let Some(prev) = out.last_mut()
                 && prev.end() >= range.start
                 && c.start <= range.end
@@ -702,9 +706,8 @@ fn heal_pair(s: &Session, a: &Clip, b: &Clip, duplicates: &std::collections::BTr
     if source_end != *ob {
         return Err("not_contiguous");
     }
-    if a.fade_in.len != 0 || a.fade_out.len != 0 || b.fade_in.len != 0 || b.fade_out.len != 0 {
-        // The renderer approximates gain on clip-relative segments. Even outer fades can
-        // change their interpolation grid when an unaligned seam disappears.
+    // A fade at the seam would be lost by joining; the outer fades stay on the joined clip.
+    if a.fade_out.len != 0 || b.fade_in.len != 0 || a.fade_in.len < 0 || b.fade_out.len < 0 {
         return Err("unsupported_fade");
     }
     for clip in [a, b] {
