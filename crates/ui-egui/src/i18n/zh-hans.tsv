@@ -1431,16 +1431,6 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
-	Inserted {plugin} on 1 track	已在 1 条轨道上插入 {plugin}
-	Inserted {plugin} on {n} tracks	已在 {n} 条轨道上插入 {plugin}
-	{head}; {n} skipped: {why}	{head}；跳过 {n} 条：{why}
-	slot in use	插槽已占用
-	no free insert slot	没有空闲的插入插槽
-	no inserts on this kind of track	此类轨道没有插入
-	an instrument goes in the instrument slot, not an insert	乐器应放在乐器槽，而非插入槽
-	Click to choose a plugin. {many}	点击以选择插件。{many}
-	Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks	选择插件时按住 {selected} 可插入到所选轨道，按住 {all} 可插入到所有轨道
-	{name}: click to open · {cmd}click to bypass · right-click to change. {many}	{name}：点击打开 · {cmd}点击旁通 · 右键点击更换。{many}
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件
