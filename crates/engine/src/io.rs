@@ -924,13 +924,54 @@ fn back_up(file: &Path) {
     }
     let prefix = format!("{stem} backup ");
     let suffix = format!(".{ext}");
-    let numbers: Vec<u32> = std::fs::read_dir(&backups)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| f.file_name().to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse().ok())
-        .collect();
-    let Some(next) = numbers.iter().max().map_or(Some(1), |n| n.checked_add(1)) else {
+    // #917: a symlinked `Backups/` still sends `create_dir_all`, the copy and every prune
+    // through the link, so the backups land wherever the link points. Refuse it outright.
+    if std::fs::symlink_metadata(&backups).is_ok_and(|m| m.file_type().is_symlink()) {
+        log::warn!("no backup of {}: {} is a link", file.display(), backups.display());
+        return;
+    }
+    // #917: only names in `1..=BACKUP_RUN_LIMIT` take part. A planted
+    // `Song backup 4294967295.scraft` used to make every save bail out (`checked_add` overflows)
+    // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
+    // save prune the real backups, because pruning kept only the ten highest. Names outside the
+    // range are now never numbered from and never pruned.
+    // Only regular files are backups: a folder or link named like one can't be pruned, so it
+    // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
+    // look wrapped). Its name is still taken, so the next backup steps past it.
+    // Only the name a save writes counts: `Song backup 010.scraft` or `+10` parses to 10 too, but
+    // is no backup, so it is never numbered from, never takes a name and never pruned. Each backup
+    // keeps its own file name, so a prune deletes exactly the file the plan chose.
+    let mut found = Vec::new();
+    let mut taken = std::collections::BTreeSet::new();
+    for f in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+        let name = f.file_name();
+        let Some(n) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
+            continue;
+        };
+        if name.to_str() != Some(format!("{prefix}{n}{suffix}").as_str()) {
+            continue;
+        }
+        if (1..=BACKUP_RUN_LIMIT).contains(&n) {
+            taken.insert(n);
+            if f.file_type().is_ok_and(|t| t.is_file()) {
+                found.push((n, f.metadata().and_then(|m| m.modified()).ok(), name));
+            }
+        }
+    }
+    // A time in the future can't be the real save time: a backup planted with one, or left by a
+    // clock that was later set back, would rank as the newest for good and every real save would
+    // prune the one before it. Such a time is treated as unknown, so the backup ranks below every
+    // backup with a real time and is pruned first. (Only read the clock when a time was read,
+    // so platforms without file times never ask for it.)
+    if found.iter().any(|(_, modified, _)| modified.is_some()) {
+        let latest = std::time::SystemTime::now() + BACKUP_CLOCK_SLACK;
+        for (_, modified, _) in &mut found {
+            if modified.is_some_and(|t| t > latest) {
+                *modified = None;
+            }
+        }
+    }
+    let Some((next, prune)) = backup_plan(&found, &taken) else {
         log::warn!("no backup of {}: backup numbers are exhausted", file.display());
         return;
     };
@@ -943,9 +984,45 @@ fn back_up(file: &Path) {
         log::warn!("no backup of {}: {err}", file.display());
         return;
     }
-    for n in numbers.into_iter().filter(|n| n.saturating_add(10) <= next) {
-        let _ = std::fs::remove_file(backups.join(format!("{prefix}{n}{suffix}")));
+    for name in prune {
+        let _ = std::fs::remove_file(backups.join(name));
     }
+}
+
+/// How many backups of a session are kept (#426).
+const BACKUPS_KEPT: usize = 10;
+/// How far ahead of the clock a backup's modification time may be and still count, for a shared
+/// folder whose file server's clock runs a little ahead.
+const BACKUP_CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The highest backup number. Numbering counts up to it and then starts again from 1.
+const BACKUP_RUN_LIMIT: u32 = 1_000_000;
+
+/// The number the next backup takes and the backups to prune once it is written (by their `T`,
+/// the file name), given the backups already in `Backups/` (number, modification time and file name, all within
+/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range, backup or not. `None` only when
+/// every number is taken.
+///
+/// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
+/// number alone can't say which is newest. A backup without a time (unreadable, or in the future)
+/// ranks below every backup with one. Where times tie or are missing, the numbering
+/// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
+/// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
+/// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
+/// any names held by something else. The lowest free number would not do: after the first prune
+/// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
+fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<T>)> {
+    let wrapped = found.iter().any(|&(n, ..)| n == BACKUP_RUN_LIMIT);
+    // The end of the run from 1, while wrapped: 0 when 1 is not a backup.
+    let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, ..)| n).collect();
+    let run_end = if wrapped { (1..BACKUP_RUN_LIMIT).take_while(|n| numbers.contains(n)).last().unwrap_or(0) } else { 0 };
+    let by_number = |n: u32| if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) };
+    // Most recent first.
+    let mut by_age = found.to_vec();
+    by_age.sort_by_key(|&(n, modified, _)| std::cmp::Reverse((modified, by_number(n))));
+    let newest = by_age.first().map_or(0, |&(n, ..)| n);
+    let next = (newest + 1..=BACKUP_RUN_LIMIT).chain(1..=newest).find(|n| !taken.contains(n))?;
+    // The new backup makes the tenth.
+    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len())).into_iter().map(|(.., name)| name).collect()))
 }
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
