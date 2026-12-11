@@ -5,6 +5,7 @@
 //! the control channel, the CLI and agents reach the same values; a node's drag is one undo step.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotNode, ResponsePlot};
 use craft_behavior::Mixed;
@@ -19,6 +20,11 @@ use super::{SoundApp, Ui};
 const GAIN_RANGE: f64 = 24.0;
 /// The distance between the gain axis's labelled lines, in dB.
 const GAIN_STEP: f64 = 6.0;
+/// The frequency range the curve is sampled over, in Hz: the plot's frequency axis.
+const CURVE_HZ: (f32, f32) = (20.0, 20_000.0);
+/// How many points the curve is sampled at, evenly spaced in octaves: about fifty an octave, close
+/// enough for the narrowest band to draw its peak.
+const CURVE_POINTS: usize = 512;
 /// How far one wheel notch over a node turns its band's Q: a sixth of an octave's ratio.
 const Q_PER_NOTCH: f32 = 1.122_462;
 
@@ -34,18 +40,26 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     let nodes = view
         .bands
         .iter()
-        .map(|band| {
+        .enumerate()
+        .map(|(n, band)| {
             let has_gain = band.has_gain(info, &params);
             let gain = band.gain.filter(|_| has_gain).map_or(0.0, |g| f64::from(value(g)));
             let at: NodeValue = [Mixed::Same(f64::from(value(band.freq))), Mixed::Same(gain)];
-            let node = PlotNode::new(band.freq, crate::localization::text(band.label), Bind::given(at).check_with(limits(info, band), keep_inside))
+            // The band's number leads its name, so a band is told apart by more than its colour or place.
+            let label = crate::localization::text(band.label);
+            let label = if view.bands.len() > 1 { format!("{} {label}", n + 1) } else { label.to_string() };
+            let node = PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside))
                 .on(band.is_on(info, &params))
                 .step(1.0, 0.1);
             if has_gain { node } else { node.fixed_y() }
         })
         .collect();
-    let curve =
-        PlotCurve::new(|f| (view.response)(&params, &[f as f32], sample_rate).first().map(|db| f64::from(*db)), revision(&params, sample_rate));
+    let revision = revision(&params, sample_rate);
+    let table = curve_table(ui, (tid, slot), revision, || {
+        let freqs: Vec<f32> = (0..CURVE_POINTS).map(|i| curve_hz(i as f32 / (CURVE_POINTS - 1) as f32)).collect();
+        (view.response)(&params, &freqs, sample_rate)
+    });
+    let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
     let shown = ResponsePlot::new(crate::localization::text("Frequency response"), PlotAxis::LogFrequency, -GAIN_RANGE..=GAIN_RANGE)
         .y_step(GAIN_STEP)
         .kind(PlotKind::Editor)
@@ -128,6 +142,38 @@ fn keep_inside(limits: &[f64; 4], value: &NodeValue) -> Validity<NodeValue> {
     };
     let kept = [clamp(value[0], limits[0], limits[1]), clamp(value[1], limits[2], limits[3])];
     if kept == *value { Validity::Ok } else { Validity::Fix(kept) }
+}
+
+/// The frequency a share `t` (0 to 1) of the way along the curve's range, in octaves.
+fn curve_hz(t: f32) -> f32 {
+    CURVE_HZ.0 * (CURVE_HZ.1 / CURVE_HZ.0).powf(t)
+}
+
+/// The response sampled over the curve's range, kept while `revision` stays the same, so a plot
+/// drawn at every pixel column computes the equalizer once per change, not once per column.
+fn curve_table(ui: &Ui, key: (TrackId, usize), revision: u64, sample: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
+    let id = egui::Id::unique(("eq_curve", key.0.0, key.1));
+    if let Some((kept, table)) = ui.data(|d| d.get_temp::<(u64, Arc<Vec<f32>>)>(id))
+        && kept == revision
+    {
+        return table;
+    }
+    let table = Arc::new(sample());
+    ui.data_mut(|d| d.insert_temp(id, (revision, Arc::clone(&table))));
+    table
+}
+
+/// The curve at `hz`, between the two samples around it (the plot asks only inside the sampled range;
+/// a frequency a rounding past an end takes that end's sample).
+fn curve_at(table: &[f32], hz: f64) -> Option<f64> {
+    let (lo, hi) = (f64::from(CURVE_HZ.0), f64::from(CURVE_HZ.1));
+    if table.len() < 2 || !hz.is_finite() {
+        return None;
+    }
+    let at = ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln() * (table.len() - 1) as f64).clamp(0.0, (table.len() - 1) as f64);
+    let i = (at.floor() as usize).min(table.len() - 2);
+    let t = at - i as f64;
+    Some(f64::from(table[i]) * (1.0 - t) + f64::from(table[i + 1]) * t)
 }
 
 /// The curve's revision: it changes whenever a value the curve is drawn from does.

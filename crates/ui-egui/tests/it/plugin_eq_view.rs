@@ -75,7 +75,7 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
     let (mut h, track) = harness();
     let before = params(&h, track);
     let steps = h.state().engine.undo_history().len();
-    drag(&mut h, "LMF", vec2(60.0, -50.0));
+    drag(&mut h, "3 LMF", vec2(60.0, -50.0));
     let after = params(&h, track);
     assert_eq!(changed(&before, &after), vec!["low_mid_freq", "low_mid_gain"], "{before:?}\n{after:?}");
     assert!(after["low_mid_freq"] > before["low_mid_freq"] && after["low_mid_gain"] > before["low_mid_gain"], "{after:?}");
@@ -89,7 +89,7 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
 fn a_pass_filter_node_moves_only_its_frequency() {
     let (mut h, track) = harness();
     let before = params(&h, track);
-    drag(&mut h, "HPF", vec2(80.0, -80.0));
+    drag(&mut h, "1 HPF", vec2(80.0, -80.0));
     assert_eq!(changed(&before, &params(&h, track)), vec!["hpf_freq"]);
 }
 
@@ -97,7 +97,7 @@ fn a_pass_filter_node_moves_only_its_frequency() {
 fn the_arrow_keys_move_a_focused_node() {
     let (mut h, track) = harness();
     let before = params(&h, track);
-    h.get_by_role_and_label(Role::Group, "MF").focus();
+    h.get_by_role_and_label(Role::Group, "4 MF").focus();
     h.run_steps(2);
     h.key_press(egui::Key::ArrowRight);
     h.run_steps(2);
@@ -117,7 +117,7 @@ fn the_arrow_keys_move_a_focused_node() {
 fn the_wheel_over_a_clicked_node_turns_its_q() {
     let (mut h, track) = harness();
     let before = params(&h, track);
-    let at = node(&h, "HMF").center();
+    let at = node(&h, "5 HMF").center();
     move_to(&mut h, at);
     pointer(&mut h, at, true);
     pointer(&mut h, at, false);
