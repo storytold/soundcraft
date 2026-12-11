@@ -327,3 +327,21 @@ fn ctrl_tab_moves_to_the_previous_boundary_while_strip_silence_is_open() {
     h.run_steps(2);
     assert!(h.state().engine.session().edit.selection.start < at, "Ctrl+Tab moved the cursor back");
 }
+
+/// A control outside the window with the focus (a track's volume readout) keeps the shortcuts
+/// off, as with no window open: Delete must not clear the selected audio behind Strip Silence.
+#[test]
+fn delete_with_a_control_outside_the_window_focused_removes_nothing() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.state_mut().run("view.edit_io", json!({})).unwrap();
+    h.run_steps(2);
+    h.get_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Kick volume")))
+        .expect("Kick's volume readout")
+        .focus();
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.focused().is_some()) && !h.ctx.text_edit_focused(), "the readout has the focus");
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Delete cleared nothing");
+}

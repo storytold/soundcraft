@@ -77,11 +77,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
     // A floating window leaves the shortcuts working while one of its controls has the focus, even
-    // a value box being typed in (below). Elsewhere any focused widget blocks them: a click or arrow
-    // key would reach both the widget and its shortcut, and a text field takes letters as text.
+    // a value box being typed in (below). Any other focused widget blocks them, with or without a
+    // window open: a click or arrow key would reach both the widget and its shortcut, a text field
+    // takes letters as text, and Delete must not clear the selection behind a focused readout.
     let in_window = floating && focus_in_floating_window(app, ctx);
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
-    let wants_keys = if floating { ctx.text_edit_focused() && !in_window } else { crate::framework::widget_has_keyboard(ctx) };
+    let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;
     }
