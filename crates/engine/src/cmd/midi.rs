@@ -92,7 +92,15 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"view": view.id()}))
 }
 
-fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
+pub(super) fn seq_ref<'a>(e: &'a Engine, id: ClipId, cmd: &str) -> Result<&'a Sequence> {
+    match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(sequence),
+        Some(_) => Err(bad(cmd, "not a MIDI clip")),
+        None => Err(bad(cmd, "no such clip")),
+    }
+}
+
+pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
     match e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => Ok(sequence),
         Some(_) => Err(bad(cmd, "not a MIDI clip")),

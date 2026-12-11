@@ -30,6 +30,7 @@ mod query;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
@@ -154,6 +155,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
         v.extend(clip_more::specs());

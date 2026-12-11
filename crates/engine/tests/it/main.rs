@@ -22,6 +22,7 @@ mod recording;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
+mod step_grid;
 mod sysex_import;
 mod time_key_signatures;
 mod track_name_collisions;

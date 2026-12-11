@@ -11,6 +11,7 @@ mod clips;
 mod history;
 mod memory;
 mod plugins;
+mod step_grid;
 mod tracks;
 mod transport;
 
@@ -20,6 +21,7 @@ pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
+use step_grid::step_grid;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 
@@ -94,4 +96,5 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
+    step_grid(app, ctx);
 }

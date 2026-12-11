@@ -54,6 +54,12 @@ Time Shift here is the incumbent's offline pitch-and-time process, which our `ti
 
 Other offline items already have descriptive names. Multiple legacy entries mapping to the same processor appear once per menu category. Every historical catalog path remains invokable. The catalog remains an observed interoperability/parity record; it is not used verbatim for rendered labels. Changing `lofi`'s display name does not change its id, parameters or audio implementation.
 
+## Name checks (naming.md rule 4)
+
+| Name | Date | Sources | Findings | Decision |
+| --- | --- | --- | --- | --- |
+| Step Grid (Window and Event menu; commands "Set Step" and "Read Step Grid") | 2026-12-11 | Web search only: "Step Grid" trademark music software; "step grid" drum sequencer DAW feature. The USPTO, EUIPO/TMview and WIPO register searches were not run. | Apple Logic Pro and MainStage documentation use "Step Grid" for the step area of Ultrabeat and its Step Sequencer guide, so one company names its own version of the feature this way. No registered mark "Step Grid" turned up in web results; "GridStep" is an app name (different word order). Other products say Step Editor, Pattern Editor or Step Sequencer. Three unrelated descriptive uses were not found. | Unclear, so per rule 5 the name is not settled. The pull request asks a Craft owner; if the answer is no, the label becomes a plain name of our own chosen with them. Command ids and labels stay as they are until then. |
+
 ## Product-name decision
 
 Deferred by the owner. The SoundCraft product name remains unchanged; this work only changes feature labels.
