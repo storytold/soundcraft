@@ -35,20 +35,33 @@ pub fn track_block(s: &Session, track: TrackId) -> Option<Range<usize>> {
     Some(start..start + 1 + members)
 }
 
-/// The parent folder a track's link names, when that track is in the session (a link to a
-/// missing track counts as the top level).
-pub(crate) fn parent_of(s: &Session, track: TrackId) -> Option<TrackId> {
-    s.track(track).and_then(|track| track.folder).filter(|parent| *parent != track && s.track(*parent).is_some())
+/// Each track's parent folder, built in one pass. A track at the top level has no entry, and a link
+/// to itself or to a missing track counts as the top level.
+pub(crate) fn parent_links(s: &Session) -> HashMap<TrackId, TrackId> {
+    let ids: HashSet<TrackId> = s.tracks.iter().map(|track| track.id).collect();
+    s.tracks
+        .iter()
+        .filter_map(|track| track.folder.filter(|parent| *parent != track.id && ids.contains(parent)).map(|parent| (track.id, parent)))
+        .collect()
+}
+
+/// How many of `rows` (the rows after `head` in [`folder_order`]) are `head`'s descendants. In that
+/// order they run straight after it and each one's parent comes before it, so a row belongs while
+/// its parent does: one pass, with no walk up each row's folder chain.
+pub(crate) fn block_len(parents: &HashMap<TrackId, TrackId>, head: TrackId, rows: &[TrackId]) -> usize {
+    let mut block: HashSet<TrackId> = HashSet::from([head]);
+    rows.iter().take_while(|id| parents.get(id).is_some_and(|parent| block.contains(parent)) && block.insert(**id)).count()
 }
 
 /// The track order with every folder's descendants pulled to directly after it, each group keeping
 /// its relative order. Tracks caught in a cyclic folder chain keep their place among the top level.
 pub(crate) fn folder_order(s: &Session) -> Vec<TrackId> {
+    let parents = parent_links(s);
     let mut children: HashMap<TrackId, Vec<TrackId>> = HashMap::new();
     let mut roots = Vec::new();
     for track in &s.tracks {
-        match parent_of(s, track.id) {
-            Some(parent) => children.entry(parent).or_default().push(track.id),
+        match parents.get(&track.id) {
+            Some(parent) => children.entry(*parent).or_default().push(track.id),
             None => roots.push(track.id),
         }
     }
@@ -105,16 +118,16 @@ pub fn normalize_folder_order(s: &mut Session) -> bool {
 /// part of it.
 pub(crate) fn moved_with(s: &Session, order: &[TrackId], tracks: &[TrackId]) -> Vec<TrackId> {
     let picked: HashSet<TrackId> = tracks.iter().copied().collect();
+    let parents = parent_links(s);
     let mut moved = Vec::new();
-    let mut head: Option<TrackId> = None;
-    for id in order {
-        if head.is_some_and(|h| is_inside(s, *id, h)) {
-            moved.push(*id);
-        } else if picked.contains(id) {
-            head = Some(*id);
-            moved.push(*id);
+    let mut i = 0;
+    while let Some(id) = order.get(i) {
+        if picked.contains(id) {
+            let end = i + 1 + block_len(&parents, *id, order.get(i + 1..).unwrap_or_default());
+            moved.extend_from_slice(order.get(i..end).unwrap_or_default());
+            i = end;
         } else {
-            head = None;
+            i += 1;
         }
     }
     moved

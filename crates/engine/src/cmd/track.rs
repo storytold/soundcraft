@@ -969,7 +969,8 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let order = crate::folders::folder_order(s);
     let moved = crate::folders::moved_with(s, &order, &picked);
     let carried: std::collections::HashSet<TrackId> = moved.iter().copied().collect();
-    let parent = |id: TrackId| crate::folders::parent_of(s, id);
+    let parents = crate::folders::parent_links(s);
+    let parent = |id: TrackId| parents.get(&id).copied();
     // The moved tracks whose folder can change: those not carried inside another moved block.
     let heads: Vec<TrackId> = moved.iter().filter(|id| !parent(**id).is_some_and(|f| carried.contains(&f))).copied().collect();
     let rest: Vec<TrackId> = order.iter().filter(|id| !carried.contains(id)).copied().collect();
@@ -988,7 +989,7 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
             let (first, last) = match folder {
                 Some(f) => {
                     let start = rest.iter().position(|id| *id == f).map_or(0, |i| i + 1);
-                    (start, start + rest.iter().skip(start).take_while(|id| in_folder(s, **id, f)).count())
+                    (start, start + crate::folders::block_len(&parents, f, rest.get(start..).unwrap_or_default()))
                 }
                 None => (0, rest.len()),
             };
