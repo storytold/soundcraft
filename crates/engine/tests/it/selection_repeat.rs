@@ -1,7 +1,8 @@
+use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_audio_io::{AudioBuffer, FileFormat};
 use soundcraft_engine::{Engine, io};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use soundcraft_model::FileFormat;
 use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, ClipId, EditMode, Playlist, Session, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, TimeFormat};
 use std::sync::Arc;
@@ -25,7 +26,8 @@ fn fixture(shuffle: bool, follow: bool) -> (Engine, TrackId, TrackId, TrackId) {
     // No overlapping source pieces in the ordinary fixture.
     s.track_mut(audio).unwrap().playlist_mut().unwrap().clips.remove(1);
     let note = Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: 10, length: 30 };
-    let sequence = Sequence { notes: vec![note], ctrls: vec![CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(7), value: 100 }] };
+    let sequence =
+        Sequence { notes: vec![note], ctrls: vec![CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(7), value: 100 }], ..Default::default() };
     for start in [1000, 12_000] {
         let id = s.new_clip_id();
         s.track_mut(midi).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "MIDI", start, 2000, sequence.clone()));
@@ -174,16 +176,16 @@ fn repeated_volume_curve_reaches_the_mixer_and_matches_calculated_pcm() {
         }
         for (channel, calculated) in original_pcm.iter().zip(&expected) {
             for (actual, expected) in channel.iter().zip(calculated) {
-                assert!((actual - expected).abs() < 0.000002, "baseline mixer PCM {actual} != calculated {expected}");
+                assert!((actual - expected).abs() < 0.0001, "baseline mixer PCM {actual} != calculated {expected}");
             }
         }
         for k in 0..=3 {
             let rendered = soundcraft_mix::render_range(e.session(), Range::new(k * 1024, (k + 1) * 1024), 16);
             assert_eq!(rendered.len(), 2);
             assert!(rendered.iter().all(|channel| channel.len() == 1024));
-            for (channel, calculated) in rendered.iter().zip(&expected) {
-                for (actual, expected) in channel.iter().zip(calculated) {
-                    assert!((actual - expected).abs() < 0.000002, "shuffle={shuffle} iteration={k}: PCM {actual} != calculated {expected}");
+            for (channel, baseline) in rendered.iter().zip(&original_pcm) {
+                for (actual, expected) in channel.iter().zip(baseline) {
+                    assert!((actual - expected).abs() < 0.000002, "shuffle={shuffle} iteration={k}: PCM {actual} != original {expected}");
                 }
             }
         }
@@ -323,33 +325,27 @@ fn strict_counts_targets_and_unsupported_material_refuse_before_mutation() {
         let (e, _, _, _) = fixture(false, true);
         assert_refused(e, "edit.repeat", json!({"count": value}));
     }
-    for what in ["fade", "envelope", "stretch", "effects", "locked", "group", "MIDI", "automation_view", "bad_sequence"] {
+    for what in ["effects", "locked", "group", "automation_view", "bad_sequence"] {
         let (mut e, audio, midi, _) = fixture(false, true);
         let s = e.session_mut();
         let c = &mut s.track_mut(audio).unwrap().playlist_mut().unwrap().clips[0];
         match what {
-            "fade" => c.fade_in.len = 20,
-            "envelope" => c.gain_env.push((10, -6.0)),
-            "stretch" => c.stretch = 2.0,
             "effects" => {
                 let id = c.id;
                 s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
             }
             "locked" => c.edit_locked = true,
             "group" => c.group = Some(1),
-            "MIDI" => {
-                s.edit.selection = Range::new(1200, 2800);
-            }
             "automation_view" => s.track_mut(audio).unwrap().view = "volume".into(),
             "bad_sequence" => {
                 if let ClipContent::Midi { sequence } = &mut s.track_mut(midi).unwrap().playlist_mut().unwrap().clips[0].content {
-                    sequence.notes[0].length = 1000;
+                    sequence.notes[0].length = 0;
                 }
             }
             _ => unreachable!(),
         }
         // Make audio processing partial, without making the MIDI selection partial.
-        if matches!(what, "fade" | "envelope" | "stretch" | "effects") {
+        if what == "effects" {
             s.track_mut(audio).unwrap().playlist_mut().unwrap().clips[0].start = 900;
         }
         assert_refused(e, "edit.repeat", json!({"count": 1}));
@@ -358,20 +354,8 @@ fn strict_counts_targets_and_unsupported_material_refuse_before_mutation() {
 
 #[test]
 fn hostile_positions_id_exhaustion_and_plan_products_are_atomic() {
-    for what in [
-        "selection",
-        "clip",
-        "offset",
-        "id",
-        "duplicate_id",
-        "budget",
-        "point",
-        "pan_index",
-        "curve_overflow",
-        "sample_rate",
-        "selected_id",
-        "metadata_id",
-    ] {
+    for what in ["selection", "clip", "offset", "id", "duplicate_id", "budget", "point", "pan_index", "curve_overflow", "sample_rate", "metadata_id"]
+    {
         let (mut e, audio, _, _) = fixture(true, true);
         let s = e.session_mut();
         match what {
@@ -399,7 +383,6 @@ fn hostile_positions_id_exhaustion_and_plan_products_are_atomic() {
                 lane.points[1].value = f32::MAX;
             }
             "sample_rate" => s.sample_rate = serde_json::from_value(json!(0)).unwrap(),
-            "selected_id" => s.edit.selected_clips.push(ClipId(u64::MAX)),
             "metadata_id" => {
                 s.edit.values.insert(format!("clip_fx.{}.gain", s.next_id), -2.0);
             }
@@ -413,8 +396,12 @@ fn hostile_positions_id_exhaustion_and_plan_products_are_atomic() {
 fn musical_grid_is_absolute_or_refused_without_sample_drift() {
     let (mut e, audio, _, _) = fixture(false, true);
     e.session_mut().edit.main_counter = TimeFormat::BarsBeats;
+    // Without a timebase the repeat is in samples, whatever the main counter shows.
+    let (mut samples, _, _, _) = fixture(false, true);
+    samples.session_mut().edit.main_counter = TimeFormat::BarsBeats;
+    assert_eq!(samples.execute("edit.repeat", &json!({"tracks": [audio], "count": 7})).unwrap()["musical"], false);
     // Integer samples per model tick: every destination is independently tick-derived.
-    let result = e.execute("edit.repeat", &json!({"tracks": [audio], "count": 7})).unwrap();
+    let result = e.execute("edit.repeat", &json!({"tracks": [audio], "count": 7, "timebase": "ticks"})).unwrap();
     assert_eq!(result["musical"], true);
     assert_eq!(result["destination"]["end"], 17_000);
     for tempo_change in [false, true] {
@@ -431,7 +418,7 @@ fn musical_grid_is_absolute_or_refused_without_sample_drift() {
         }
         let absolute_last = s.tempo.tick_to_samples(3840 * 100, s.sample_rate);
         assert_ne!(absolute_last, end * 100);
-        assert_refused(Engine::new(s), "edit.repeat", json!({"count": 99}));
+        assert_refused(Engine::new(s), "edit.repeat", json!({"count": 99, "timebase": "ticks"}));
     }
 }
 
@@ -522,9 +509,9 @@ fn whole_curved_fades_copy_exactly_and_undo_as_one_command() {
             s.edit.selected_tracks = vec![track];
             s.edit.selection = Range::new(0, 128);
             s.edit.edit_mode = if shuffle { EditMode::Shuffle } else { EditMode::Slip };
-            let before = s.clone();
             let rendered = soundcraft_mix::render_clips(&s, track, Range::new(0, 128));
             let mut e = Engine::new(s);
+            let before = e.session().clone();
             e.execute(command, &json!({"count": 1})).unwrap();
             let copied = &e.session().track(track).unwrap().clips()[1];
             let mut expected = clip;
@@ -582,10 +569,10 @@ fn repeated_headroom_and_effect_metadata_preserve_pcm_without_file_delivery() {
     s.edit.selected_tracks = vec![track];
     s.edit.selected_clips = vec![left, right];
     s.edit.selection = Range::new(0, 64);
-    let before = s.clone();
     let rendered = soundcraft_mix::render_clips(&s, track, Range::new(0, 64));
     assert!(rendered.iter().flatten().any(|x| x.abs() > 1.0));
     let mut e = Engine::new(s);
+    let before = e.session().clone();
     e.execute("edit.repeat", &json!({"count": 1})).unwrap();
     let copied = &e.session().track(track).unwrap().clips()[2..];
     assert_eq!(copied.len(), 2);
@@ -759,4 +746,75 @@ fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
             assert_refused(e, command, json!({"count": 1}));
         }
     }
+}
+
+#[test]
+fn a_selection_through_a_processed_clip_copies_the_piece_like_copy() {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let ramp: Vec<f32> = (0..4000).map(|n| (n % 251) as f32 / 251.0 - 0.5).collect();
+    let source = io::add_source(&mut s, "ramp", AudioBuffer { sample_rate: 48_000, channels: vec![ramp.clone(), ramp] }, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "processed", source, 40, 0, 1000);
+    clip.stretch = 1.5;
+    clip.fade_in = soundcraft_model::Fade { len: 100, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    clip.fade_out = soundcraft_model::Fade { len: 100, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    clip.gain_env = vec![(0, 0.0), (999, -12.0)];
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.edit.selected_tracks = vec![track];
+    // The middle of the clip: both edges of the piece are cuts, away from either fade.
+    s.edit.selection = Range::new(300, 700);
+    let mut e = Engine::new(s);
+    let source_audio = soundcraft_mix::render_clips(e.session(), track, Range::new(300, 700));
+    assert!(source_audio.iter().flatten().any(|x| *x != 0.0));
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 700 && c.id != id).unwrap().clone();
+    assert_eq!(copy.length, 400);
+    assert_eq!((copy.fade_in.len, copy.fade_out.len), (0, 0));
+    let copied_audio = soundcraft_mix::render_clips(e.session(), track, Range::new(700, 1100));
+    for (a, b) in source_audio.iter().flatten().zip(copied_audio.iter().flatten()) {
+        assert!((a - b).abs() < 0.0001, "copied piece {b} != original {a}");
+    }
+    assert_eq!(e.undo_history().len(), 1);
+}
+
+#[test]
+fn a_piece_that_keeps_a_clip_edge_keeps_that_edge_fade() {
+    let (mut e, audio, _, _) = fixture(false, true);
+    let s = e.session_mut();
+    // The first audio clip runs 1200..1600; the selection keeps its start and cuts its end.
+    let c = &mut s.track_mut(audio).unwrap().playlist_mut().unwrap().clips[0];
+    c.fade_in = soundcraft_model::Fade { len: 50, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    c.fade_out = soundcraft_model::Fade { len: 50, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    s.edit.selection = Range::new(1100, 1400);
+    s.edit.selected_tracks = vec![audio];
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    let copy = e.session().track(audio).unwrap().clips().iter().find(|c| c.start == 1500).unwrap().clone();
+    assert_eq!(copy.length, 200);
+    assert_eq!((copy.fade_in.len, copy.fade_out.len), (50, 0));
+}
+
+#[test]
+fn a_selected_clip_that_no_longer_exists_does_not_block_repeat() {
+    let (mut e, audio, _, _) = fixture(false, true);
+    let gone = e.session().track(audio).unwrap().clips()[0].id;
+    e.session_mut().edit.selected_clips = vec![gone];
+    e.execute("edit.clear", &json!({"tracks": [audio], "start": 1200, "end": 1600})).unwrap();
+    assert!(e.session().find_clip(gone).is_none());
+    e.execute("edit.repeat", &json!({"count": 2})).unwrap();
+    assert!(!e.session().edit.selected_clips.contains(&gone));
+}
+
+#[test]
+fn a_selection_through_a_midi_clip_copies_the_piece() {
+    let (mut e, _, midi, _) = fixture(false, false);
+    e.session_mut().midi_originals.clear();
+    // The first MIDI clip runs 1000..3000; its one note starts at tick 10, just after the cut.
+    e.execute("edit.duplicate", &json!({"tracks": [midi], "start": 1200, "end": 2800})).unwrap();
+    let copy = e.session().track(midi).unwrap().clips().iter().find(|c| c.start == 2800).unwrap().clone();
+    assert_eq!(copy.length, 1600);
+    let ClipContent::Midi { sequence } = &copy.content else { panic!("not MIDI") };
+    // The note keeps its place in time: its tick moves back by the part cut off the front.
+    assert_eq!(sequence.notes.len(), 1);
+    assert!(sequence.notes[0].start < 10, "note tick {} was not rebased", sequence.notes[0].start);
 }

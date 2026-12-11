@@ -3,7 +3,7 @@
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
-use soundcraft_time::{Range, TimeFormat};
+use soundcraft_time::Range;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TRACKS: usize = 4096;
@@ -131,8 +131,9 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
 fn check_sequence(sequence: &soundcraft_midi::Sequence, ticks: i64) -> Result<()> {
     if sequence.notes.iter().any(|n| {
         n.start < 0
+            || n.start >= ticks
             || n.length <= 0
-            || n.start.checked_add(n.length).is_none_or(|end| end > ticks)
+            || n.start.checked_add(n.length).is_none()
             || n.pitch > 127
             || !(1..=127).contains(&n.velocity)
             || n.release_velocity > 127
@@ -211,29 +212,45 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     if range == c.range() {
         return Ok(());
     }
-    if !c.is_audio()
-        || c.stretch != 1.0
-        || c.fade_in.len != 0
-        || c.fade_out.len != 0
-        || !c.gain_env.is_empty()
-        || s.midi_originals.contains_key(&c.id.0)
-        || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some())
-    {
-        return Err(unsupported("partial MIDI or processed clip fragments cannot be repeated safely"));
+    // Fades, gain lines, stretch and MIDI are trimmed as Copy trims them; per-clip effect,
+    // elastic and saved-performance settings describe the whole clip, so a piece can't carry them.
+    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+        return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be repeated safely"));
     }
     Ok(())
 }
 
-fn fragment(c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
-    let relative = range.start.checked_sub(c.start).filter(|n| *n >= 0).ok_or_else(|| unsupported("fragment offset overflow"))?;
+/// The part of `c` inside `range`, placed at `start`: trimmed as Copy trims a clip (source
+/// offset, stretch, gain line and MIDI follow the trim; a fade at a cut edge is dropped).
+fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
+    if range.is_empty() || range.start < c.start || range.end > c.end() {
+        return Err(unsupported("fragment lies outside its clip"));
+    }
     let mut out = c.clone();
     out.id = id;
-    if let ClipContent::Audio { offset, .. } = &mut out.content {
-        *offset = offset.checked_add(relative).ok_or_else(|| unsupported("fragment source offset overflow"))?;
+    if range.start > out.start {
+        let old = out.start;
+        out.trim_start_to(range.start);
+        crate::edit::rebase_midi_start(&mut out, old, crate::edit::TimeCtx::of(s));
+        out.fade_in = soundcraft_model::Fade::default();
+    }
+    if range.end < out.end() {
+        out.trim_end_to(range.end);
+        out.fade_out = soundcraft_model::Fade::default();
+    }
+    if !out.gain_env.is_empty() && (range.start > c.start || range.end < c.end()) {
+        // Keep the gain at both ends of the piece and drop the points the trim left outside it.
+        let last = out.length.saturating_sub(1);
+        let (first_db, last_db) = (out.env_db_at(0), out.env_db_at(last));
+        out.gain_env.retain(|&(at, _)| (0..out.length).contains(&at));
+        if out.gain_env.first().is_none_or(|&(at, _)| at != 0) {
+            out.gain_env.insert(0, (0, first_db));
+        }
+        if out.gain_env.last().is_none_or(|&(at, _)| at != last) {
+            out.gain_env.push((last, last_db));
+        }
     }
     out.start = start;
-    out.length = range.len();
-    out.sync_point = c.sync_point.checked_sub(relative).ok_or_else(|| unsupported("fragment sync point overflow"))?.clamp(0, out.length);
     Ok(out)
 }
 
@@ -288,10 +305,8 @@ fn boundaries(s: &Session, p: &Value, range: Range, count: usize) -> Result<(Vec
         Some(Value::String(v)) if v == "samples" => false,
         Some(Value::String(v)) if v == "ticks" => true,
         Some(_) => return Err(cmd::bad("selection repeat", "timebase must be samples or ticks")),
-        None => {
-            s.edit.main_counter == TimeFormat::BarsBeats
-                || ["start", "end"].iter().any(|key| p.get(key).and_then(Value::as_str).is_some_and(|v| v.starts_with("bars") || v.contains('|')))
-        }
+        // Samples unless asked: callers that don't pass a timebase keep their behaviour.
+        None => false,
     };
     let mut positions = Vec::with_capacity(count + 1);
     if !musical {
@@ -396,8 +411,8 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
     })
 }
 
-fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
-    let s = e.session();
+/// Parameter shape and position text, checked before anything is read from the session.
+fn check_params(s: &Session, p: &Value, kind: Kind) -> Result<()> {
     if !p.is_object() {
         return Err(cmd::bad(kind.id(), "parameters must be an object"));
     }
@@ -407,36 +422,26 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     if p.get("tracks").is_some_and(|v| !v.is_array()) || ["indices", "notes", "clip", "clips"].iter().any(|key| p.get(key).is_some()) {
         return Err(cmd::bad(kind.id(), "use an arrangement track/time range, not a note/clip-index selection"));
     }
-    let count = count(kind, p)?;
-    validate_tempo(s)?;
     for key in ["start", "end", "length"] {
-        if let Some(text) = p.get(key).and_then(Value::as_str) {
-            if text.len() > 256 {
-                return Err(cmd::bad(kind.id(), "position text exceeds 256 bytes"));
-            }
-            let body =
-                text.split_once(':').filter(|(prefix, _)| soundcraft_time::TimeFormat::from_id(prefix).is_some()).map_or(text, |(_, body)| body);
-            if body.split(['|', '.', ' ']).filter_map(|part| part.parse::<i64>().ok()).any(|n| !(-cmd::MAX_POSITION..=cmd::MAX_POSITION).contains(&n))
-            {
-                return Err(cmd::bad(kind.id(), "position component exceeds the supported bound"));
-            }
+        let Some(text) = p.get(key).and_then(Value::as_str) else { continue };
+        if text.len() > 256 {
+            return Err(cmd::bad(kind.id(), "position text exceeds 256 bytes"));
+        }
+        let body = text.split_once(':').filter(|(prefix, _)| soundcraft_time::TimeFormat::from_id(prefix).is_some()).map_or(text, |(_, body)| body);
+        if body.split(['|', '.', ' ']).filter_map(|part| part.parse::<i64>().ok()).any(|n| !(-cmd::MAX_POSITION..=cmd::MAX_POSITION).contains(&n)) {
+            return Err(cmd::bad(kind.id(), "position component exceeds the supported bound"));
         }
     }
-    let range = cmd::range_param(e, kind.id(), p)?;
-    if range.is_empty() || range.start < 0 || range.end > cmd::MAX_POSITION {
-        return Err(cmd::bad(kind.id(), "selection must be a nonempty supported nonnegative range"));
-    }
-    let (positions, musical) = boundaries(s, p, range, count)?;
-    let final_end = positions.last().copied().ok_or_else(|| unsupported("no destination"))?;
-    let destination = Range::new(range.end, final_end);
-    let shuffle = s.edit.edit_mode == EditMode::Shuffle;
-    let follow = s.edit.automation_follows_edit;
-    let mut targets = cmd::tracks_required(e, kind.id(), p)?;
-    targets.sort();
-    targets.dedup();
-    if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
-        return Err(unsupported("target or metadata limit exceeded"));
-    }
+    Ok(())
+}
+
+/// Every clip identity in the document, and the first identity the plan may hand out.
+struct Inventory {
+    all_ids: BTreeSet<ClipId>,
+    first_id: u64,
+}
+
+fn inventory(s: &Session) -> Result<Inventory> {
     let mut all_ids = BTreeSet::new();
     let mut max_clip_id = 0;
     let mut max_other_id = 0;
@@ -450,13 +455,11 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     }
     for t in &s.tracks {
         max_other_id = max_other_id.max(t.id.0);
-        for playlist in &t.playlists {
-            for c in &playlist.clips {
-                if all_ids.len() >= MAX_CLIPS || !all_ids.insert(c.id) || c.id.0 == 0 {
-                    return Err(unsupported("too many clips or ambiguous clip identities"));
-                }
-                max_clip_id = max_clip_id.max(c.id.0).max(c.loop_id.unwrap_or(0));
+        for c in t.playlists.iter().flat_map(|playlist| &playlist.clips) {
+            if all_ids.len() >= MAX_CLIPS || !all_ids.insert(c.id) || c.id.0 == 0 {
+                return Err(unsupported("too many clips or ambiguous clip identities"));
             }
+            max_clip_id = max_clip_id.max(c.id.0).max(c.loop_id.unwrap_or(0));
         }
     }
     if s.sources.len().saturating_add(s.videos.len()).saturating_add(s.busses.len()).saturating_add(s.markers.len()).saturating_add(s.groups.len())
@@ -464,27 +467,222 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     {
         return Err(unsupported("document identity inventory exceeds 100000 entries"));
     }
-    if s.edit.selected_clips.iter().any(|id| !all_ids.contains(id)) {
-        return Err(unsupported("selected clip identity is not present in the document"));
-    }
-    for id in s
+    let others = s
         .sources
         .iter()
         .map(|x| x.id.0)
         .chain(s.videos.iter().map(|x| x.id.0))
         .chain(s.busses.iter().map(|x| x.id.0))
         .chain(s.markers.iter().map(|x| x.id.0))
-        .chain(s.groups.iter().map(|x| x.id.0))
-    {
-        max_other_id = max_other_id.max(id);
-    }
-    for id in s.edit.values.keys().chain(s.edit.flags.iter()).filter_map(|key| metadata_owner(key)).chain(s.midi_originals.keys().copied()) {
-        max_clip_id = max_clip_id.max(id);
-    }
+        .chain(s.groups.iter().map(|x| x.id.0));
+    max_other_id = others.fold(max_other_id, u64::max);
+    let owners = s.edit.values.keys().chain(s.edit.flags.iter()).filter_map(|key| metadata_owner(key)).chain(s.midi_originals.keys().copied());
+    max_clip_id = owners.fold(max_clip_id, u64::max);
     if s.next_id == 0 || s.next_id <= max_clip_id {
         return Err(unsupported("next clip identity collides with the document"));
     }
     let first_id = s.next_id.max(max_other_id.checked_add(1).ok_or_else(|| unsupported("document identity space exhausted"))?);
+    Ok(Inventory { all_ids, first_id })
+}
+
+/// Where one plan copies from and to.
+#[derive(Clone, Copy)]
+struct Span {
+    range: Range,
+    destination: Range,
+    count: usize,
+    shuffle: bool,
+}
+
+fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
+    if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument)
+        || !matches!(track.view.as_str(), "waveform" | "blocks" | "clips" | "notes")
+    {
+        return Err(unsupported("only audio/MIDI master-view arrangement selections are supported"));
+    }
+    if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {
+        return Err(unsupported("MIDI Grabber note selection requires a separate merge policy"));
+    }
+    if track.kind.is_midi() && s.tempo.tempos().len() != 1 {
+        return Err(unsupported("MIDI repeat across tempo changes requires event remapping"));
+    }
+    Ok(())
+}
+
+/// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
+fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+    let Span { range, destination, count, shuffle } = span;
+    let end = c
+        .start
+        .checked_add(c.length)
+        .filter(|end| c.start >= 0 && c.length > 0 && *end <= cmd::MAX_POSITION)
+        .ok_or_else(|| unsupported("invalid destination clip timing"))?;
+    let (points, bytes, metadata) = clip_cost(s, c)?;
+    budget.charge(2, points.saturating_mul(2), bytes.saturating_mul(2), metadata.saturating_mul(2), 1)?;
+    if let Some(piece) = c.range().intersect(&range) {
+        check_fragment(s, c, piece)?;
+        budget.charge(1, points, bytes, metadata, count)?;
+    }
+    let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
+    if !touched {
+        return Ok(());
+    }
+    check_clip(s, c)?;
+    if shuffle && c.start >= destination.start {
+        add(c.start, destination.len())?;
+        add(end, destination.len())?;
+        return Ok(());
+    }
+    if c.start < destination.start {
+        check_fragment(s, c, Range::new(c.start, destination.start))?;
+    }
+    if shuffle || end > destination.end {
+        let start = if shuffle { destination.start } else { destination.end };
+        check_fragment(s, c, Range::new(start, end))?;
+        if shuffle {
+            add(end, destination.len())?;
+        }
+    }
+    Ok(())
+}
+
+fn cost_lane(lane: &AutomationLane, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+    let destination = span.destination;
+    if matches!(lane.param, soundcraft_model::AutoParam::Pan(index) if index > 1)
+        || matches!(&lane.param, soundcraft_model::AutoParam::Plugin { param, .. } if param.len() > 4096)
+        || (!matches!(lane.param, soundcraft_model::AutoParam::Mute | soundcraft_model::AutoParam::SendMute(_))
+            && lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| !(b.value - a.value).is_finite())))
+    {
+        return Err(unsupported("automation parameter or interpolation exceeds the supported bounds"));
+    }
+    if lane.points.iter().any(|p| p.at < 0 || p.at > cmd::MAX_POSITION || !p.value.is_finite())
+        || lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.at >= b.at))
+    {
+        return Err(unsupported("automation points must be finite and uniquely ordered"));
+    }
+    if span.shuffle {
+        for point in lane.points.iter().filter(|p| p.at >= destination.start && p.at < limit) {
+            if add(point.at, destination.len())? >= limit {
+                return Err(unsupported("automation would cross a locked clip boundary"));
+            }
+        }
+    }
+    let new_points =
+        lane.points.len().checked_add(3).and_then(|n| n.checked_mul(span.count + 1)).ok_or_else(|| unsupported("automation count overflow"))?;
+    budget.charge(0, new_points, new_points.saturating_mul(64).saturating_add(lane.param.label().len()), 0, 1)
+}
+
+/// The existing clip `c` after the destination is cleared (Slip) or opened (Shuffle).
+fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, plan: &mut Plan, clips: &mut Vec<Clip>) -> Result<()> {
+    let destination = span.destination;
+    if span.shuffle {
+        if c.end() <= destination.start || c.start >= limit {
+            clips.push(c.clone());
+        } else if c.start >= destination.start {
+            let mut moved = c.clone();
+            moved.start = add(c.start, destination.len())?;
+            check_clip(s, &moved)?;
+            clips.push(moved);
+        } else {
+            clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+            let fresh = ids.take()?;
+            clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh)?);
+            plan.mappings.push((c.id, fresh));
+        }
+        return Ok(());
+    }
+    if !c.range().overlaps(&destination) {
+        clips.push(c.clone());
+        return Ok(());
+    }
+    let left = c.start < destination.start;
+    let right = c.end() > destination.end;
+    if left {
+        clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
+    }
+    if right {
+        let retained = if left { ids.take()? } else { c.id };
+        clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained)?);
+        if retained != c.id {
+            plan.mappings.push((c.id, retained));
+        }
+    }
+    if !left && !right {
+        plan.removed.insert(c.id);
+    }
+    Ok(())
+}
+
+/// The copies of the part of `c` inside the selection, one at each destination position.
+fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut Ids, plan: &mut Plan, clips: &mut Vec<Clip>) -> Result<Vec<ClipId>> {
+    let mut copied_ids = Vec::new();
+    let Some(piece) = c.range().intersect(&span.range) else { return Ok(copied_ids) };
+    for at in positions.iter().take(span.count) {
+        let fresh = ids.take()?;
+        let start = add(*at, piece.start - span.range.start)?;
+        add(start, piece.len())?;
+        let copied = fragment(s, c, piece, start, fresh)?;
+        check_clip(s, &copied)?;
+        if let Some(original) = s.midi_originals.get(&c.id.0) {
+            let ticks = s
+                .tempo
+                .samples_to_ticks(copied.end(), s.sample_rate)
+                .checked_sub(s.tempo.samples_to_ticks(copied.start, s.sample_rate))
+                .ok_or_else(|| unsupported("copied performance timing overflow"))?;
+            check_sequence(original, ticks)?;
+        }
+        clips.push(copied);
+        plan.mappings.push((c.id, fresh));
+        copied_ids.push(fresh);
+        plan.copies += 1;
+    }
+    Ok(copied_ids)
+}
+
+/// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
+fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
+    for (old, new) in &plan.mappings {
+        for (key, value) in &s.edit.values {
+            if let Some(template) = metadata_suffix(key, *old) {
+                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), *value));
+            }
+        }
+        for key in &s.edit.flags {
+            if let Some(template) = metadata_suffix(key, *old) {
+                plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
+            }
+        }
+        if let Some(sequence) = s.midi_originals.get(&old.0) {
+            plan.performances.push((new.0, sequence.clone()));
+        }
+    }
+    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(s.edit.values.len()).saturating_add(s.edit.flags.len()) > MAX_METADATA {
+        return Err(unsupported("resulting clip metadata exceeds 65536 entries"));
+    }
+    Ok(())
+}
+
+fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
+    let s = e.session();
+    check_params(s, p, kind)?;
+    let count = count(kind, p)?;
+    validate_tempo(s)?;
+    let range = cmd::range_param(e, kind.id(), p)?;
+    if range.is_empty() || range.start < 0 || range.end > cmd::MAX_POSITION {
+        return Err(cmd::bad(kind.id(), "selection must be a nonempty supported nonnegative range"));
+    }
+    let (positions, musical) = boundaries(s, p, range, count)?;
+    let final_end = positions.last().copied().ok_or_else(|| unsupported("no destination"))?;
+    let destination = Range::new(range.end, final_end);
+    let span = Span { range, destination, count, shuffle: s.edit.edit_mode == EditMode::Shuffle };
+    let follow = s.edit.automation_follows_edit;
+    let mut targets = cmd::tracks_required(e, kind.id(), p)?;
+    targets.sort();
+    targets.dedup();
+    if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
+        return Err(unsupported("target or metadata limit exceeded"));
+    }
+    let Inventory { all_ids, first_id } = inventory(s)?;
     let scans = targets
         .iter()
         .filter_map(|id| s.track(*id))
@@ -499,80 +697,16 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     // Cost the entire plan before cloning clip sequences, envelopes or metadata.
     for id in &targets {
         let track = s.track(*id).ok_or_else(|| unsupported("target disappeared"))?;
-        if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument)
-            || !matches!(track.view.as_str(), "waveform" | "blocks" | "clips" | "notes")
-        {
-            return Err(unsupported("only audio/MIDI master-view arrangement selections are supported"));
-        }
-        if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {
-            return Err(unsupported("MIDI Grabber note selection requires a separate merge policy"));
-        }
-        if track.kind.is_midi() && s.tempo.tempos().len() != 1 {
-            return Err(unsupported("MIDI repeat across tempo changes requires event remapping"));
-        }
+        check_target(s, track)?;
         let playlist = track.playlist().ok_or_else(|| unsupported("target has no active playlist"))?;
-        let limit = if shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
+        let limit = if span.shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
         shuffle_limits.insert(*id, limit);
         for c in &playlist.clips {
-            let end = c
-                .start
-                .checked_add(c.length)
-                .filter(|end| c.start >= 0 && c.length > 0 && *end <= cmd::MAX_POSITION)
-                .ok_or_else(|| unsupported("invalid destination clip timing"))?;
-            let (points, bytes, metadata) = clip_cost(s, c)?;
-            budget.charge(2, points.saturating_mul(2), bytes.saturating_mul(2), metadata.saturating_mul(2), 1)?;
-            if let Some(piece) = c.range().intersect(&range) {
-                check_fragment(s, c, piece)?;
-                budget.charge(1, points, bytes, metadata, count)?;
-            }
-            let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
-            if touched {
-                check_clip(s, c)?;
-                if shuffle && c.start >= destination.start {
-                    add(c.start, destination.len())?;
-                    add(end, destination.len())?;
-                } else if c.start < destination.start || (!shuffle && end > destination.end) {
-                    if c.start < destination.start {
-                        check_fragment(s, c, Range::new(c.start, destination.start))?;
-                    }
-                    if shuffle || end > destination.end {
-                        let start = if shuffle { destination.start } else { destination.end };
-                        check_fragment(s, c, Range::new(start, end))?;
-                        if shuffle {
-                            add(end, destination.len())?;
-                        }
-                    }
-                }
-            }
+            cost_clip(s, c, span, limit, &mut budget)?;
         }
         if follow {
             for lane in &track.automation {
-                if matches!(lane.param, soundcraft_model::AutoParam::Pan(index) if index > 1)
-                    || matches!(&lane.param, soundcraft_model::AutoParam::Plugin { param, .. } if param.len() > 4096)
-                    || (!matches!(lane.param, soundcraft_model::AutoParam::Mute | soundcraft_model::AutoParam::SendMute(_))
-                        && lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| !(b.value - a.value).is_finite())))
-                {
-                    return Err(unsupported("automation parameter or interpolation exceeds the supported bounds"));
-                }
-                if lane.points.iter().any(|p| p.at < 0 || p.at > cmd::MAX_POSITION || !p.value.is_finite())
-                    || lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.at >= b.at))
-                {
-                    return Err(unsupported("automation points must be finite and uniquely ordered"));
-                }
-                if shuffle {
-                    for point in lane.points.iter().filter(|p| p.at >= destination.start && p.at < limit) {
-                        if add(point.at, destination.len())? >= limit {
-                            return Err(unsupported("automation would cross a locked clip boundary"));
-                        }
-                    }
-                }
-                let new_points = lane
-                    .points
-                    .len()
-                    .checked_add(3)
-                    .and_then(|n| n.checked_mul(count + 1))
-                    .ok_or_else(|| unsupported("automation count overflow"))?;
-                budget.charge(0, new_points, new_points.saturating_mul(64).saturating_add(lane.param.label().len()), 0, 1)?;
+                cost_lane(lane, span, limit, &mut budget)?;
             }
         }
     }
@@ -604,102 +738,32 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
         for c in track.clips() {
-            if shuffle {
-                if c.end() <= destination.start || c.start >= limit {
-                    clips.push(c.clone());
-                } else if c.start >= destination.start {
-                    let mut moved = c.clone();
-                    moved.start = add(c.start, destination.len())?;
-                    check_clip(s, &moved)?;
-                    clips.push(moved);
-                } else {
-                    clips.push(fragment(c, Range::new(c.start, destination.start), c.start, c.id)?);
-                    let fresh = ids.take()?;
-                    clips.push(fragment(c, Range::new(destination.start, c.end()), destination.end, fresh)?);
-                    plan.mappings.push((c.id, fresh));
-                }
-            } else if !c.range().overlaps(&destination) {
-                clips.push(c.clone());
-            } else {
-                let left = c.start < destination.start;
-                let right = c.end() > destination.end;
-                if left {
-                    clips.push(fragment(c, Range::new(c.start, destination.start), c.start, c.id)?);
-                }
-                if right {
-                    let retained = if left { ids.take()? } else { c.id };
-                    clips.push(fragment(c, Range::new(destination.end, c.end()), destination.end, retained)?);
-                    if retained != c.id {
-                        plan.mappings.push((c.id, retained));
-                    }
-                }
-                if !left && !right {
-                    plan.removed.insert(c.id);
-                }
-            }
+            place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
         }
         for c in track.clips() {
-            let Some(piece) = c.range().intersect(&range) else { continue };
-            for at in positions.iter().take(count) {
-                let fresh = ids.take()?;
-                let start = add(*at, piece.start - range.start)?;
-                add(start, piece.len())?;
-                let copied = fragment(c, piece, start, fresh)?;
-                check_clip(s, &copied)?;
-                if let Some(original) = s.midi_originals.get(&c.id.0) {
-                    let ticks = s
-                        .tempo
-                        .samples_to_ticks(copied.end(), s.sample_rate)
-                        .checked_sub(s.tempo.samples_to_ticks(copied.start, s.sample_rate))
-                        .ok_or_else(|| unsupported("copied performance timing overflow"))?;
-                    check_sequence(original, ticks)?;
-                }
-                clips.push(copied);
-                plan.mappings.push((c.id, fresh));
-                copied_ids.push(fresh);
-                plan.copies += 1;
-            }
+            copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
         let automation = if follow {
-            Some(track.automation.iter().map(|l| lane_plan(l, range, destination, count, shuffle, limit)).collect::<Result<Vec<_>>>()?)
+            Some(track.automation.iter().map(|l| lane_plan(l, range, destination, count, span.shuffle, limit)).collect::<Result<Vec<_>>>()?)
         } else {
             None
         };
         plan.tracks.push(TrackPlan { id, clips, automation });
     }
-    for (old, new) in &plan.mappings {
-        for (key, value) in &s.edit.values {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), *value));
-            }
-        }
-        for key in &s.edit.flags {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
-            }
-        }
-        if let Some(sequence) = s.midi_originals.get(&old.0) {
-            plan.performances.push((new.0, sequence.clone()));
-        }
-    }
-    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(s.edit.values.len()).saturating_add(s.edit.flags.len()) > MAX_METADATA {
-        return Err(unsupported("resulting clip metadata exceeds 65536 entries"));
-    }
+    map_metadata(s, &mut plan)?;
     plan.next_id = ids.next;
     plan.selection = match kind {
         Kind::Duplicate => destination,
         Kind::Repeat => s.edit.selection,
         Kind::Extend => Range::new(range.start, destination.end),
     };
+    // A selected clip that no longer exists (another edit removed it) is dropped, not an error.
+    let kept = s.edit.selected_clips.iter().filter(|id| all_ids.contains(id) && !plan.removed.contains(id)).copied();
     plan.selected_clips = match kind {
         Kind::Duplicate => copied_ids,
-        Kind::Repeat => s.edit.selected_clips.iter().filter(|id| !plan.removed.contains(id)).copied().collect(),
-        Kind::Extend => {
-            let mut selected: BTreeSet<_> = s.edit.selected_clips.iter().filter(|id| !plan.removed.contains(id)).copied().collect();
-            selected.extend(copied_ids);
-            selected.into_iter().collect()
-        }
+        Kind::Repeat => kept.collect(),
+        Kind::Extend => kept.chain(copied_ids).collect::<BTreeSet<_>>().into_iter().collect(),
     };
     Ok(plan)
 }

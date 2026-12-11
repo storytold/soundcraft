@@ -1,6 +1,6 @@
 # Selection Duplicate and Repeat
 
-Last reviewed: 2026-10-14. Last updated: 2026-10-14.
+Last reviewed: 2026-12-11. Last updated: 2026-12-11.
 
 `edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
 once and prepare a bounded immutable plan before changing the document. Each repetition uses
@@ -26,7 +26,8 @@ tracks and alternate playlists are preserved.
 
 Duplicate selects the copied range and its new clip IDs. Duplicate and Extend includes the
 original range and the copy, retaining surviving selected IDs and adding copied IDs. Repeat
-preserves the previous edit selection and surviving selected IDs. Linked timeline selection
+preserves the previous edit selection and surviving selected IDs. A selected ID whose clip an
+earlier edit removed is dropped from the selection rather than refusing the operation. Linked timeline selection
 follows the resulting edit selection. A successful operation is one Undo/Redo step.
 
 ## Automation and clip identity
@@ -48,8 +49,11 @@ settings rather than a running effect's internal state. New IDs are reserved abo
 identities within the plan, without changing the live session during preflight. A cursor overlapping
 existing clip, per-clip processing or live loop identities is refused.
 
-Partial material is limited to safe plain-audio fragments. Processed partial clips, partial MIDI,
-locked or grouped material that would be copied, split or moved, and touched loop identities are
+A selection or destination edge that cuts through a clip copies or keeps the piece the way Copy
+does: the source offset, stretch, gain line and MIDI follow the trim, a fade on a kept clip edge
+stays, and a fade at the cut is dropped. A piece of a clip that carries per-clip effect, elastic,
+pitch/tempo settings or a saved MIDI performance is refused, because those settings describe the
+whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
 refused atomically. Loop identities are not copied or split because that would change the meaning
 of a later Unloop operation. Invalid timing, processing values, identities and unsupported
 destination fragments are also rejected.
@@ -60,14 +64,14 @@ existing paths.
 
 ## Musical placement
 
-`timebase: "samples"` explicitly selects exact sample spacing; `timebase: "ticks"` requests
-musical placement. With no explicit timebase, a Bars|Beats main counter or explicit musical
-boundaries requests musical placement.
+`timebase: "samples"` selects exact sample spacing; `timebase: "ticks"` requests musical
+placement. With no timebase the placement is in samples, as it was before this command took a
+timebase, whatever the main counter shows.
 
 Musical copies are placed from absolute original tick boundaries. The supported case has one
 constant tempo, exactly round-tripping selection boundaries and equal sample widths at every
-iteration. Fractional-width or variable-tempo mappings are rejected before mutation. Whole MIDI
-notes, controllers and saved performances must fit their positive clip tick spans. Note-index
+iteration. Fractional-width or variable-tempo mappings are rejected before mutation. MIDI notes
+and controllers must start inside their clip; a note may run past the clip end, which stops it. Note-index
 selection and MIDI Grabber merging require a separate policy.
 
 ## Bounds and verification
@@ -89,4 +93,5 @@ originals store, file-delivery path, repository-wide contributor rule or UI impl
 
 ## Revision history
 
+- 2026-12-11: Samples by default; pieces of faded, stretched, gain-lined and MIDI clips copy like Copy; removed selected clips no longer block Repeat.
 - 2026-10-14: Document immutable arrangement duplication, supported material and bounded refusal policies.
