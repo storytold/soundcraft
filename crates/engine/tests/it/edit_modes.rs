@@ -525,12 +525,14 @@ fn undo_and_redo_leave_the_view_alone() {
     run(&mut e, "view.zoom_in", json!({}));
     run(&mut e, "view.scroll", json!({"by_px": 300}));
     run(&mut e, "view.zoom_toggle", json!({}));
-    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone());
-    assert_ne!(view.0, before, "the view changed after the edit");
+    // The view: zoom and scroll, and the zoom and scroll Zoom Toggle goes back to.
+    let view = |e: &Engine| (e.session().edit.zoom, e.session().edit.zoom_toggle.as_ref().map(|z| (z.samples_per_px, z.scroll)));
+    let kept = view(&e);
+    assert_ne!(kept.0, before, "the view changed after the edit");
     let cut = clips(&e, t);
     for step in [Engine::undo, Engine::redo] {
         assert!(step(&mut e));
-        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone()), view);
+        assert_eq!(view(&e), kept);
     }
     assert_eq!(clips(&e, t), cut, "redo brought the cut back");
     // A height change the user made is still an edit that undoes.
@@ -598,6 +600,35 @@ fn undo_across_two_zoom_toggle_rounds_restores_each_saved_height() {
     assert_eq!(height(&e), fitted, "undo brought back the height before the Large edit");
     assert!(e.undo());
     assert_eq!(height(&e), start, "undo brought back the height before the Small edit");
+}
+
+#[test]
+fn zoom_toggle_off_after_undo_does_not_redo_an_undone_height() {
+    let (mut e, t, _) = engine("slip");
+    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "small"}));
+    let small = height(&e);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert!(e.undo());
+    assert_eq!(height(&e), small, "undo reverted the Large edit");
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert_eq!(height(&e), small, "turning the toggle off did not set Large again");
+}
+
+#[test]
+fn zoom_toggle_off_after_redo_puts_a_recreated_track_back() {
+    let (mut e, ..) = engine("slip");
+    let made = new_track(&mut e);
+    let height = |e: &Engine| e.session().track(made).map(|t| t.height);
+    let before = height(&e);
+    run(&mut e, "edit.select", json!({"tracks": [made.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert!(e.undo());
+    assert!(e.redo());
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert_eq!(height(&e), before, "turning the toggle off put the height back");
 }
 
 #[test]

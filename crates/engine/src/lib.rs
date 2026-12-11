@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, TrackId, ZoomState, ZoomToggle};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -433,21 +433,22 @@ impl Engine {
         }
     }
 
-    /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
-    /// they are now. Track heights are part of the document and undo as they always have.
+    /// Undo and Redo revert edits, not the view: the zoom and scroll stay as they are now, and so
+    /// does whether Zoom Toggle is on and the zoom and scroll it goes back to. Track heights,
+    /// including the ones Zoom Toggle remembers, follow the restored document as before.
     fn keep_view(&mut self, from: &Session) {
+        let back = from.edit.zoom_toggle.as_ref().map(|now| ZoomToggle {
+            samples_per_px: now.samples_per_px,
+            scroll: now.scroll,
+            heights: self.doc.edit.zoom_toggle.as_ref().map(|z| z.heights.clone()).unwrap_or_default(),
+        });
         let ed = &self.doc.edit;
-        if ed.zoom == from.edit.zoom && ed.zoom_toggle == from.edit.zoom_toggle {
+        if ed.zoom == from.edit.zoom && ed.zoom_toggle == back {
             return;
         }
         let doc = Arc::make_mut(&mut self.doc);
         doc.edit.zoom = from.edit.zoom;
-        doc.edit.zoom_toggle = from.edit.zoom_toggle.clone();
-        // A track the restored document lacks may get its id again; the kept memory must not
-        // size that new track when Zoom Toggle goes back.
-        if let Some(z) = &mut doc.edit.zoom_toggle {
-            z.heights.retain(|(id, _)| doc.tracks.iter().any(|t| t.id == *id));
-        }
+        doc.edit.zoom_toggle = back;
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
