@@ -230,26 +230,14 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
-/// A compact close/delete button whose cross is painted, not typeset.
+/// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
-/// U+2715 is missing from egui 0.37's bundled proportional face (and from the shared fallback set
-/// until the symbol font lands), so this control must not depend on a text glyph. `label` is both
-/// the accessible name and the tooltip.
+/// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is both the accessible
+/// name and the tooltip.
 pub fn close_button(ui: &mut Ui, label: &str) -> Response {
-    let t = Tokens::current();
+    use craft_ui::contract::{Props as _, Show as _};
     let label = crate::localization::text(label);
-    let size = Vec2::splat(ui.spacing().interact_size.y.max(14.0));
-    let style = IconButtonStyle {
-        normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: Stroke::NONE, icon: t.text_dim },
-        hovered: ButtonVisuals { fill: t.button_hi, stroke: Stroke::new(1.0, t.button_border), icon: t.text },
-        pressed: Some(ButtonVisuals { fill: shade(t.button_hi, -0.1), stroke: Stroke::new(1.0, t.button_border), icon: t.text }),
-        selected: ButtonVisuals { fill: t.button, stroke: Stroke::new(1.0, t.button_border), icon: t.text },
-        corner_radius: CornerRadius::same(3),
-        focus_stroke: Stroke::new(1.0, t.accent),
-    };
-    IconButton::new(label, size, &style)
-        .show(ui, |ui, r, tint| icons::draw(ui.painter(), r.shrink(size.x * 0.28), "close", tint))
-        .on_hover_text(label)
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(label.to_owned()).tooltip(label.to_owned()).show(ui).response
 }
 
 /// Square text toggle used for S / M / I / record etc.
@@ -922,22 +910,57 @@ mod tests {
         (h, at)
     }
 
-    /// Close/delete controls are painted crosses with an accessible name, not a glyph that depends
-    /// on a font family covering U+2715.
+    /// A harness with the craft-ui runtime installed, as the app has it.
+    fn runtime<'a, S>(app: impl FnMut(&mut egui::Ui, &mut S) + 'a, state: S) -> Harness<'a, S> {
+        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(app, state)
+    }
+
+    /// Close/delete controls are drawn crosses named by their action, not a glyph that depends on a font family
+    /// covering U+2715; a click runs the action once.
     #[test]
     fn a_close_button_is_a_named_clickable_icon() {
-        let mut h = Harness::new_ui_state(
-            |ui, clicked: &mut bool| {
+        let mut h = runtime(
+            |ui, clicks: &mut u32| {
                 if super::close_button(ui, "Delete marker").clicked() {
-                    *clicked = true;
+                    *clicks += 1;
                 }
             },
-            false,
+            0,
         );
         h.run();
+        assert!(h.query_by_label("close").is_none(), "the icon's own name is not what a screen reader hears");
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker").click();
         h.run();
-        assert!(*h.state(), "the painted close control dispatches its command");
+        assert_eq!(*h.state(), 1, "one click runs the action once");
+    }
+
+    /// Tab reaches each close button in turn, moving egui's focus, and Space or Enter runs the focused one only.
+    #[test]
+    fn close_buttons_work_from_the_keyboard() {
+        use egui_kittest::kittest::NodeT;
+        let mut h = runtime(
+            |ui, hit: &mut Vec<&'static str>| {
+                for name in ["Delete marker", "Delete note"] {
+                    if super::close_button(ui, name).clicked() {
+                        hit.push(name);
+                    }
+                }
+            },
+            Vec::new(),
+        );
+        h.run();
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker").accesskit_node().is_focused());
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(*h.state(), ["Delete marker"], "Space runs the focused button only");
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete note").accesskit_node().is_focused(), "Tab moves on");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), ["Delete marker", "Delete note"]);
     }
 
     /// The compact visible label of a selector is an abbreviation; the full meaning it shows on
