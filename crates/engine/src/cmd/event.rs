@@ -3,7 +3,7 @@ use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_select
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::ops::{DurationOp, HumanizeOptions, QuantizeOptions, VelocityOp};
+use soundcraft_midi::ops::{ClipEnd, DurationOp, HumanizeOptions, QuantizeOptions, VelocityOp};
 use soundcraft_model::{ClipContent, ClipId, MarkerKind};
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -321,11 +321,10 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
 const HUMANIZE: &str = "event.humanize";
 
 /// Humanizes `clip`'s `notes` as `event.humanize` does (the `indices` notes, or all of them),
-/// without re-sorting; returns the indices it changed. Notes stay where the clip, ending at
-/// `clip_end`, plays them ([`HumanizeOptions::clip_end`]). The seed mixes the requested `seed`, the
-/// clip and the notes, so the same state and parameters give the same result, applying again
-/// gives a new one, and copies of a clip differ.
-fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams, clip_end: Option<i64>) -> Vec<usize> {
+/// without re-sorting; returns the indices it changed. Notes stay where the clip plays them
+/// (`clip_end`). The seed mixes the requested `seed`, the clip and the notes, so the same state and
+/// parameters give the same result, applying again gives a new one, and copies of a clip differ.
+fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams, clip_end: Option<ClipEnd>) -> Vec<usize> {
     let targets: Vec<usize> = match &hp.indices {
         Some(idx) => idx.iter().copied().filter(|&i| i < notes.len()).collect(),
         None => (0..notes.len()).collect(),
@@ -388,15 +387,17 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
 }
 
-/// The first start, in ticks into the clip `clip`, at which a note no longer plays: playback drops
-/// a note whose note-on, moved by its track's MIDI delay, falls at or after the clip's end. Found
-/// in samples, since a clip can end between ticks. `None` if the clip is gone, or if it plays a
-/// note at every start or at none.
-fn playing_end(s: &soundcraft_model::Session, clip: ClipId) -> Option<i64> {
+/// Where the clip `clip` stops playing its notes. Its first start, in ticks into the clip, at which
+/// a note no longer plays: playback drops a note whose note-on, moved by its track's MIDI delay,
+/// falls at or after the clip's end. Found in samples, since a clip can end between ticks. With
+/// the track's duration setting, by which playback scales lengths before it cuts note-offs at
+/// the clip's end. `None` if the clip is gone, or if it plays a note at every start or at none.
+fn playing_end(s: &soundcraft_model::Session, clip: ClipId) -> Option<ClipEnd> {
     let (t, c) = s.find_clip(clip)?;
     let (sr, end) = (s.sample_rate, c.end());
     let base = s.tempo.samples_to_ticks(c.start, sr);
-    let delay = super::track_more::rtp_of(s, t).delay_ticks;
+    let rtp = super::track_more::rtp_of(s, t);
+    let delay = rtp.delay_ticks;
     let plays = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), sr) < end;
     // From the clip's end in ticks, widen in doubling steps until one side plays and the other
     // doesn't, then halve the gap. Playback time only grows with the tick.
@@ -430,7 +431,7 @@ fn playing_end(s: &soundcraft_model::Session, clip: ClipId) -> Option<i64> {
             hi = mid;
         }
     }
-    Some(hi)
+    Some(ClipEnd { at: hi, length_scale: rtp.duration_pct / 100.0 })
 }
 
 /// The random seed for one clip's humanize: `seed`, the clip and its notes mixed together
@@ -788,27 +789,30 @@ mod tests {
     }
 
     /// Humanize keeps a note where its clip plays it: before the clip's end, where playback puts
-    /// the note-on with the track's MIDI delay, and whole, not cut short by the end.
+    /// the note-on with the track's MIDI delay, and whole, at the length the track's duration
+    /// setting plays it, not cut short by the end.
     #[test]
     fn humanize_keeps_notes_where_their_clip_plays_them() {
-        for delay in [0i64, 480] {
+        for (delay, duration) in [(0i64, 100i64), (480, 100), (0, 200)] {
             let mut e = crate::Engine::default();
             let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].clone();
-            // One bar at 120 BPM: the clip ends at tick 1920, and the note plays 60 ticks before it.
+            // One bar at 120 BPM: the clip ends at tick 1920, and the note plays until 20 ticks before it.
             let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
-            let start = 1860 - delay;
+            let played = 40 * duration / 100;
+            let start = 1900 - played - delay;
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 40})).unwrap();
-            e.execute("event.midi_rtp", &json!({"track": track, "delay": delay})).unwrap();
+            e.execute("event.midi_rtp", &json!({"track": track, "delay": delay, "duration": duration})).unwrap();
             let mut moved = false;
             for seed in 0..40 {
                 e.execute("event.humanize", &json!({"clips": [clip], "timing": 120, "seed": seed})).unwrap();
                 let note = notes_of(&mut e, clip)[0].clone();
                 let (now, length) = (note["start"].as_i64().unwrap(), note["length"].as_i64().unwrap());
-                assert!(now + delay < 1920, "delay {delay}: humanize moved the note to {now}, where it doesn't play");
-                assert!(now + length + delay <= 1920 && length == 40, "delay {delay}: the clip's end cuts the note short: {note}");
+                let case = format!("delay {delay}, duration {duration}%");
+                assert!(now + delay < 1920, "{case}: humanize moved the note to {now}, where it doesn't play");
+                assert!(now + delay + played <= 1920 && length == 40, "{case}: the clip's end cuts the note short: {note}");
                 moved |= now != start;
             }
-            assert!(moved, "delay {delay}: the note never moved");
+            assert!(moved, "delay {delay}, duration {duration}%: the note never moved");
         }
     }
 

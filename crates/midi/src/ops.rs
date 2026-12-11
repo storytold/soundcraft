@@ -211,11 +211,44 @@ pub struct HumanizeOptions {
     pub timing: i64,
     /// Fraction of each note's own length, 0..=1. Lengths stay >= 1 tick.
     pub duration: f32,
-    /// Where the notes' clip ends: the first start at which it no longer plays a note. A note that
-    /// ended by then still does, moved earlier rather than cut short where its length allows; one
-    /// that only started before it still does; one that starts at or after it is not moved later.
-    /// `None`: no limit.
-    pub clip_end: Option<i64>,
+    /// Where the notes' clip stops playing them. `None`: no limit.
+    pub clip_end: Option<ClipEnd>,
+}
+
+/// Where a clip stops playing its notes, for [`HumanizeOptions::clip_end`]. A note that played
+/// whole still does, moved earlier rather than cut short where its length allows; one that only
+/// started inside the clip still starts inside it; one that started at or after its end still
+/// does, and is not moved later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipEnd {
+    /// The first start at which the clip no longer plays a note. A note-off after it is cut there.
+    pub at: i64,
+    /// What playback multiplies each length by before it cuts the note-off (a track's duration
+    /// setting, say), truncating to at least 1 tick. 1.0 plays lengths as written.
+    pub length_scale: f64,
+}
+
+impl ClipEnd {
+    /// How long playback holds a note of `length` ticks.
+    fn played(&self, length: i64) -> i64 {
+        let scale = if self.length_scale.is_finite() && self.length_scale > 0.0 { self.length_scale } else { 1.0 };
+        ((length as f64 * scale) as i64).max(1)
+    }
+
+    /// The longest length up to `length` that playback holds for no more than `room` ticks; at
+    /// least 1.
+    fn longest_within(&self, length: i64, room: i64) -> i64 {
+        let (mut lo, mut hi) = (1, length.max(1));
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if self.played(mid) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
 }
 
 /// Seed offsets that give timing and duration their own random streams, so switching one property
@@ -230,8 +263,9 @@ const DURATION_STREAM: u64 = 0x0D0A_710E_0000_0003;
 /// Two notes of the same pitch and channel that did not overlap before never overlap after, so a
 /// note-off never cuts the next note-on short: each changed note stays inside the span from the
 /// middle of the gap before it to the middle of the gap after it, which the untouched notes also
-/// bound. A note moved towards that limit is shortened rather than let through. Notes that already
-/// overlap a same-key neighbour (stacked duplicates, say) get no limit from it.
+/// bound. A note moves only as far as it still fits there at its length; one made longer than
+/// fits is cut at the limit, never below its old length. Notes that already overlap a same-key
+/// note (stacked duplicates, say) get no limit from it.
 pub fn humanize(notes: &mut [Note], targets: Option<&[usize]>, opts: &HumanizeOptions, seed: u64) {
     let picked = match targets {
         None => vec![true; notes.len()],
@@ -272,9 +306,10 @@ pub fn humanize(notes: &mut [Note], targets: Option<&[usize]>, opts: &HumanizeOp
             length = round_i64(n.length as f64 * (1.0 + len_rng.next_signed() * duration)).max(1);
         }
         let (lo, hi) = windows.get(i).copied().unwrap_or((i64::MIN, i64::MAX));
-        let last_start = hi.saturating_sub(1);
-        start = if lo <= last_start { start.clamp(lo, last_start) } else { n.start };
-        if let Some(clip_end) = opts.clip_end {
+        // Only as late as the note still fits at its old length, or its new one if shorter.
+        let latest = hi.saturating_sub(length.min(n.length).max(1));
+        start = if lo <= latest { start.clamp(lo, latest) } else { n.start };
+        if let Some(clip_end) = &opts.clip_end {
             (start, length) = inside_clip(n, start, length, clip_end);
         }
         let end = start.saturating_add(length).min(hi);
@@ -283,46 +318,51 @@ pub fn humanize(notes: &mut [Note], targets: Option<&[usize]>, opts: &HumanizeOp
     }
 }
 
-/// `start` and `length` for the note `n`, kept where its clip, ending at `clip_end`, plays it as
-/// before: see [`HumanizeOptions::clip_end`]. Neither start is later than `n`'s own, or than
-/// `start`, so the bounds [`humanize`] has already applied still hold.
-fn inside_clip(n: &Note, start: i64, length: i64, clip_end: i64) -> (i64, i64) {
-    if n.start >= clip_end {
-        return (start.min(n.start), length);
+/// `start` and `length` for the note `n`, kept where its clip plays it as before: see [`ClipEnd`].
+/// The start lies between `start` and `n`'s own, and the length is no longer than `length`, so the
+/// bounds [`humanize`] has already applied still hold.
+fn inside_clip(n: &Note, start: i64, length: i64, clip: &ClipEnd) -> (i64, i64) {
+    if n.start >= clip.at {
+        return (start.min(n.start).max(clip.at), length);
     }
-    let last = clip_end.saturating_sub(1);
-    if n.end() > clip_end {
-        return (start.min(last), length);
+    if n.start.saturating_add(clip.played(n.length)) > clip.at {
+        return (start.min(clip.at.saturating_sub(1)), length);
     }
-    // It ended inside the clip: keep its new length if it fits after its old start, else cut it.
-    let start = start.min(clip_end.saturating_sub(length).max(n.start));
-    (start, length.min(clip_end.saturating_sub(start)).max(1))
+    // It played whole: keep its new length if that fits after its old start, else cut it.
+    let start = start.min(clip.at.saturating_sub(clip.played(length)).max(n.start));
+    (start, clip.longest_within(length, clip.at.saturating_sub(start)))
 }
 
 /// For each note, the span `(earliest start, latest end)` it may occupy without reaching a note of
-/// the same pitch and channel it does not already overlap: the middle of the gap before it to the
-/// middle of the gap after it. Unbounded sides are `i64::MIN` / `i64::MAX`.
+/// the same pitch and channel it does not already overlap: from the middle of the gap after the
+/// latest such note that ends before it starts, to the middle of the gap before the earliest one
+/// that starts after it ends. Unbounded sides are `i64::MIN` / `i64::MAX`.
 fn same_key_windows(notes: &[Note]) -> Vec<(i64, i64)> {
     let mut windows = vec![(i64::MIN, i64::MAX); notes.len()];
-    let mut order: Vec<usize> = (0..notes.len()).collect();
-    order.sort_by_key(|&i| notes.get(i).map(|n| (n.channel, n.pitch, n.start)));
-    for pair in order.windows(2) {
-        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else { continue };
-        let (Some(na), Some(nb)) = (notes.get(a), notes.get(b)) else { continue };
-        let (end, next) = (na.end(), nb.start);
-        if na.channel != nb.channel || na.pitch != nb.pitch || end > next {
-            continue;
-        }
-        // Between `end` and `next`, so it fits in an i64.
-        let middle = ((i128::from(end) + i128::from(next)) / 2) as i64;
-        if let Some(w) = windows.get_mut(a) {
-            w.1 = w.1.min(middle);
-        }
-        if let Some(w) = windows.get_mut(b) {
-            w.0 = w.0.max(middle);
+    let mut by_start: Vec<(u8, u8, i64, usize)> = notes.iter().enumerate().map(|(i, n)| (n.channel, n.pitch, n.start, i)).collect();
+    by_start.sort_unstable();
+    for key in by_start.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let mut by_end: Vec<(i64, usize)> = key.iter().filter_map(|&(.., i)| notes.get(i).map(|n| (n.end(), i))).collect();
+        by_end.sort_unstable();
+        for &(.., i) in key {
+            let (Some(n), Some(w)) = (notes.get(i), windows.get_mut(i)) else { continue };
+            let after = key.partition_point(|&(_, _, start, _)| start < n.end());
+            if let Some(&(_, _, next, _)) = key.get(after..).and_then(|k| k.iter().find(|&&(.., j)| j != i)) {
+                w.1 = middle(n.end(), next);
+            }
+            let before = by_end.partition_point(|&(end, _)| end <= n.start);
+            if let Some(&(previous, _)) = by_end.get(..before).and_then(|k| k.iter().rev().find(|&&(_, j)| j != i)) {
+                w.0 = middle(previous, n.start);
+            }
         }
     }
     windows
+}
+
+/// The tick halfway from `a` to `b`.
+fn middle(a: i64, b: i64) -> i64 {
+    // Between `a` and `b`, so it fits in an i64.
+    ((i128::from(a) + i128::from(b)) / 2) as i64
 }
 
 /// Duration change for [`change_duration`]. Lengths are always kept >= 1 tick.

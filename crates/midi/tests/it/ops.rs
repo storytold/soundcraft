@@ -220,6 +220,15 @@ fn humanize_leaves_what_it_was_not_asked_to_change() {
     assert_ne!(v, base);
     assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.velocity == b.velocity), "duration only");
 
+    // Repeats of one key with gaps smaller than the timing: they move, but keep their lengths.
+    let line: Vec<Note> = (0..16).map(|i| n(42, i * 120, 100)).collect();
+    for seed in 0..10 {
+        let mut v = line.clone();
+        humanize(&mut v, None, &HumanizeOptions { timing: 60, ..Default::default() }, seed);
+        assert_ne!(v, line, "seed {seed}: nothing moved");
+        assert!(line.iter().zip(&v).all(|(a, b)| a.length == b.length && a.velocity == b.velocity), "seed {seed}: timing only: {v:?}");
+    }
+
     let mut v = base.clone();
     humanize(&mut v, Some(&[3, 5, 999]), &HumanizeOptions { velocity: 30, timing: 60, duration: 0.5, ..Default::default() }, 1);
     for (i, (a, b)) in base.iter().zip(&v).enumerate() {
@@ -251,26 +260,49 @@ fn humanize_never_makes_repeated_notes_of_one_pitch_overlap() {
 }
 
 #[test]
-fn humanize_keeps_notes_where_their_clip_plays_them() {
-    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it.
-    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30)];
-    let opts = HumanizeOptions { timing: 120, clip_end: Some(1000), ..Default::default() };
-    let mut earlier = false;
+fn humanize_keeps_same_key_notes_apart_past_an_overlapping_one() {
+    // One key: Z, then A overlapped by B, which holds C. Z, A and C are clear of each other, and Z
+    // of B; only the overlaps A-B and B-C were there before, so only they may be there after.
+    let base = vec![n(42, 0, 10), n(42, 30, 10), n(42, 35, 25), n(42, 42, 10)];
+    let apart = |a: &Note, b: &Note| a.end() <= b.start || b.end() <= a.start;
     for seed in 0..40 {
         let mut v = base.clone();
-        humanize(&mut v, None, &opts, seed);
-        for (a, b) in base.iter().zip(&v) {
-            if a.end() <= 1000 {
-                assert!(b.end() <= 1000 && b.length == a.length, "{a:?} was cut short or moved past the clip's end: {b:?}");
-            } else if a.start < 1000 {
-                assert!(b.start < 1000, "{a:?} now starts past the clip's end: {b:?}");
-            } else {
-                assert!(b.start <= a.start, "{a:?}, already past the clip's end, moved later: {b:?}");
+        humanize(&mut v, None, &HumanizeOptions { timing: 40, duration: 1.0, ..Default::default() }, seed);
+        for i in 0..base.len() {
+            for j in i + 1..base.len() {
+                if apart(&base[i], &base[j]) {
+                    assert!(apart(&v[i], &v[j]), "seed {seed}: {:?} now overlaps {:?}", v[i], v[j]);
+                }
             }
-            earlier |= b.start < a.start;
         }
     }
-    assert!(earlier, "notes still move earlier");
+}
+
+#[test]
+fn humanize_keeps_notes_where_their_clip_plays_them() {
+    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it; as
+    // written, and played at twice their length (a track's duration setting).
+    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30)];
+    for scale in [1.0, 2.0] {
+        let played_end = |x: &Note| x.start + (x.length as f64 * scale) as i64;
+        let opts = HumanizeOptions { timing: 120, clip_end: Some(ClipEnd { at: 1000, length_scale: scale }), ..Default::default() };
+        let mut earlier = false;
+        for seed in 0..40 {
+            let mut v = base.clone();
+            humanize(&mut v, None, &opts, seed);
+            for (a, b) in base.iter().zip(&v) {
+                if played_end(a) <= 1000 {
+                    assert!(played_end(b) <= 1000 && b.length == a.length, "scale {scale}: {a:?} was cut short or moved past the clip's end: {b:?}");
+                } else if a.start < 1000 {
+                    assert!(b.start < 1000, "scale {scale}: {a:?} now starts past the clip's end: {b:?}");
+                } else {
+                    assert!((1000..=a.start).contains(&b.start), "scale {scale}: {a:?}, past the clip's end, moved later or into it: {b:?}");
+                }
+                earlier |= b.start < a.start;
+            }
+        }
+        assert!(earlier, "scale {scale}: notes still move earlier");
+    }
 }
 
 #[test]
