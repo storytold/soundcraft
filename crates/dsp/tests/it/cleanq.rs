@@ -237,6 +237,27 @@ fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
 }
 
 #[test]
+fn freeing_the_soloed_band_lets_every_band_play() {
+    // Band 1 a narrow 1 kHz bell, band 2 a 100 Hz shelf; band 1 soloed hides 100 Hz.
+    let mut p = cleanq(&[
+        ("b01_on", 2.0),
+        ("b01_freq", 1000.0),
+        ("b01_q", 4.0),
+        ("b02_on", 2.0),
+        ("b02_type", 1.0),
+        ("b02_freq", 100.0),
+        ("b02_gain", 6.0),
+        ("solo", 1.0),
+    ]);
+    assert!(gain_db(p.as_mut(), 100.0, 0.25) < -20.0, "100 Hz is outside the solo");
+    // Band 1 freed (the off state any path can set) with the solo left on it.
+    assert!(p.set_param("b01_on", 0.0));
+    let mut both = cleanq(&[("b02_on", 2.0), ("b02_type", 1.0), ("b02_freq", 100.0), ("b02_gain", 6.0)]);
+    let (freed, want) = (gain_db(p.as_mut(), 100.0, 0.25), gain_db(both.as_mut(), 100.0, 0.25));
+    assert!((freed - want).abs() < 0.1, "band 2 plays as if nothing were soloed: {freed} dB, not {want} dB");
+}
+
+#[test]
 fn output_gain_reaches_every_channel_of_a_surround_strip() {
     let mut p = create("cleanq").unwrap();
     p.prepare(SR, 512, 6);

@@ -644,3 +644,18 @@ fn deleting_a_soloed_band_ends_its_solo() {
     click_at(&mut h, at, PointerButton::Secondary);
     assert_eq!(params(&h, track)["solo"], 0.0);
 }
+
+#[test]
+fn a_band_added_where_a_soloed_band_was_freed_is_not_soloed() {
+    let (mut h, track) = harness();
+    // Band 2 soloed, then freed by a command: the solo is left on the free slot.
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_on": 2.0, "solo": 2.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_on": 0.0}})).unwrap();
+    h.run_steps(1);
+    h.get_by_label("Add a Low Cut").click();
+    h.run_steps(3);
+    let p = params(&h, track);
+    assert_eq!(p["b02_on"], 2.0, "the new band took the free slot");
+    assert_eq!(p["solo"], 0.0, "without the old band's solo");
+}

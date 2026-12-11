@@ -2,6 +2,7 @@
 
 mod bounce;
 mod clap_e2e;
+mod cleanq_solo;
 mod commit_multichannel;
 mod consolidate_selection;
 mod current_feet_frames_position;

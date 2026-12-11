@@ -371,7 +371,8 @@ fn end_gesture(app: &mut SoundApp) {
 }
 
 /// Adds a band of `kind` at `hz` and `gain` in the first free slot: Q 1, Stereo, 12 dB/oct, active,
-/// and selects it. Nothing when all 24 are in use.
+/// and selects it. Nothing when all 24 are in use. A solo left on the free slot (its band freed by
+/// a command) is no solo, so the new band doesn't inherit it.
 fn add_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, kind: i32, hz: f64, gain: f64) -> Option<usize> {
     let Some(slot) = cx.first_free() else {
         st.message = Some((tr("All 24 bands are in use").to_string(), 0.0));
@@ -388,7 +389,9 @@ fn add_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, kind: i32, hz: f64, ga
         (bp(slot, cq::F_DYN), 0.0),
         (bp(slot, cq::F_ON), q::ON_ACTIVE as f32),
     ];
-    params(app, cx, &list);
+    let stale = choice(pv(cx.ins, "solo")) == slot as i32 + 1;
+    let solo = [("solo", 0.0)];
+    params(app, cx, &[&list[..], if stale { &solo[..] } else { &[] }].concat());
     select(st, Some(slot));
     st.focus_node = Some(slot);
     Some(slot)
