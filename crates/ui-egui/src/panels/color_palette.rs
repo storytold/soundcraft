@@ -204,9 +204,11 @@ fn selected_track_color(app: &SoundApp) -> Option<[u8; 3]> {
 }
 
 /// The clips a Shift click with "Apply to" Tracks colours, as `clip.color` picks them: the selected clips, or else
-/// those the edit selection touches on the selected tracks.
+/// those the edit selection touches on the selected tracks. A selected clip that no longer exists is left out, as
+/// `clip.color` skips it, so an empty list means nothing to colour.
 fn shift_clips(app: &SoundApp) -> Vec<ClipId> {
-    soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}))
+    let s = app.engine.session();
+    soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().filter(|c| s.find_clip(*c).is_some()).collect()
 }
 
 /// The colour of what the palette colours now.

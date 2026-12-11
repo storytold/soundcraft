@@ -387,3 +387,33 @@ fn clip_list_chip_skips_a_selected_clip_that_is_gone() {
     h.run_steps(2);
     assert!(h.query_by_role_and_label(Role::Image, "Current color #0A141E").is_some(), "the chip shows the clip that is still there");
 }
+
+/// Hold is not saved with the UI settings, but an unrelated `ui.set` leaves it and its colour alone.
+#[test]
+fn hold_survives_an_unrelated_ui_set() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let app = h.state_mut();
+    app.run("window.color_palette_hold", serde_json::json!({"value": true})).unwrap();
+    let held = app.ui.color_palette_held;
+    assert_eq!(held, app.engine.session().track(keys).map(|t| t.color), "Hold took the track's colour");
+    app.run("ui.set", serde_json::json!({"show_transport": true})).unwrap();
+    assert!(app.ui.color_palette_hold, "Hold stays on");
+    assert_eq!(app.ui.color_palette_held, held, "and keeps its colour");
+}
+
+/// A selected clip that no longer exists is no clip to colour: Shift clicks with only that selected leave Hold alone
+/// and say so, as with nothing selected.
+#[test]
+fn shift_clicks_with_only_a_missing_clip_leave_the_hold_alone() {
+    let (mut h, _) = palette_open_on("Keys");
+    click(&mut h, "Hold Color");
+    click(&mut h, "Color 2, row 2");
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![soundcraft_model::ClipId(u64::MAX)];
+    h.state_mut().ui.status.clear();
+    h.run_steps(2);
+    shift_click(&mut h, "Default");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "Default coloured nothing, so the hold stays");
+    assert!(!h.state().ui.status.is_empty(), "and the status bar says why");
+    shift_click(&mut h, "Color 5, row 1");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "neither did the swatch");
+}
