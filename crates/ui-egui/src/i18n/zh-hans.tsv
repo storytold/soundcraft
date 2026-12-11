@@ -1440,8 +1440,3 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
-	Delete the track "{name}"?	要删除轨道“{name}”吗？
-	Delete {n} tracks ({names})?	要删除 {n} 个轨道（{names}）吗？
-	{names} and {n} more	{names} 等另外 {n} 个
-	 The tracks inside the folder stay in the session.	 文件夹中的轨道仍保留在会话中。
-	The tracks changed since Delete was chosen; nothing was deleted.	选择“删除”后轨道已发生变化；未删除任何内容。
