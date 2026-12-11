@@ -830,22 +830,27 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                    // The form is taller than a short window: it scrolls, and OK below it stays in
+                    // view (room is left for the title bar and the OK row).
+                    let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                    egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::localization::text("Name"));
+                            crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                        });
+                        ui.horizontal(|ui| {
+                            crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
+                            crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
+                        });
+                        ui.label(crate::localization::text("Tracks"));
+                        egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
+                            for (_, n, on) in members.iter_mut() {
+                                crate::widgets::checkbox(ui, on, n.as_str());
+                            }
+                        });
+                        group_attribute_boxes(ui, attributes);
+                        group_attribute_presets(app, ui, attributes);
                     });
-                    ui.horizontal(|ui| {
-                        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
-                        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
-                    });
-                    ui.label(crate::localization::text("Tracks"));
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for (_, n, on) in members.iter_mut() {
-                            crate::widgets::checkbox(ui, on, n.as_str());
-                        }
-                    });
-                    group_attribute_boxes(ui, attributes);
-                    group_attribute_presets(app, ui, attributes);
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter, any) {

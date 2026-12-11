@@ -287,3 +287,57 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(untitled && !clash, "saved: {untitled}, refused: {clash}");
 }
+
+/// In a short window the group dialog keeps OK in view, and its attributes and preset controls
+/// scroll into view instead of falling off the bottom.
+#[test]
+fn group_dialog_fits_a_short_window() {
+    const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-short-{}", std::process::id()));
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let ok = h.get_by_role_and_label(Role::Button, "OK").rect();
+    assert!(ok.bottom() <= SIZE.y && ok.top() >= 0.0, "OK is in view: {ok:?}");
+    // Wheel events go through the app's input hook, as a window's would.
+    let step = |h: &mut Harness<'_, SoundApp>| {
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    };
+    // Over the form, just below its Name field.
+    let over = h.get_by_role_and_label(Role::TextInput, "Name").rect().center_bottom() + vec2(0.0, 12.0);
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let save = h.get_by_role_and_label(Role::Button, "Save preset").rect();
+    assert!(save.bottom() <= SIZE.y, "scrolling brings Save preset into view: {save:?}");
+    let ok = h.get_by_role_and_label(Role::Button, "OK").rect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok.bottom() <= SIZE.y && ok.top() >= 0.0, "OK stays in view: {ok:?}");
+}
