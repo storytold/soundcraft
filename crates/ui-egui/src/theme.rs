@@ -411,7 +411,7 @@ impl Tokens {
         slot_mark: Color32::from_rgb(92, 95, 102),
     };
 
-    /// The active palette, resolved from SoundCraft's built-in craft-theme definition ([`builtin_theme`]).
+    /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
     pub fn current() -> Tokens {
         RESOLVED[usize::from(is_light())]
     }
@@ -637,6 +637,45 @@ mod tests {
         let theme = builtin_theme();
         assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
         assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+    }
+
+    #[test]
+    fn mapped_fields_are_read_from_the_resolved_theme() {
+        // Resolution starts from the tables, so the parity test above would still pass if a field stopped being
+        // read from craft-theme. This list is kept apart from `SEMANTIC` on purpose: pin each token to a colour no
+        // table uses and check the field follows it, in both modes.
+        let expected: [(ColorToken, fn(&Tokens) -> Color32); 16] = [
+            (ColorToken::SurfaceBackground, |t| t.window_bg),
+            (ColorToken::SurfacePanel, |t| t.panel_bg),
+            (ColorToken::SurfaceRaised, |t| t.panel_bg2),
+            (ColorToken::SurfaceChrome, |t| t.toolbar_bg),
+            (ColorToken::SurfaceLane, |t| t.playlist_bg),
+            (ColorToken::SurfaceSunken, |t| t.slot_bg),
+            (ColorToken::SurfaceControl, |t| t.button),
+            (ColorToken::StateHover, |t| t.button_hi),
+            (ColorToken::StateSelected, |t| t.row_selected),
+            (ColorToken::LineBorder, |t| t.border),
+            (ColorToken::LineControlEdge, |t| t.button_border),
+            (ColorToken::TextNormal, |t| t.text),
+            (ColorToken::TextMuted, |t| t.text_dim),
+            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::OverlayGrid, |t| t.grid_line),
+            (ColorToken::OverlayCaret, |t| t.insertion),
+        ];
+        let marker = |i: usize, mode: Mode| {
+            let i = u8::try_from(i).unwrap_or(u8::MAX);
+            Rgba([1 + i * 13, if mode == Mode::Light { 3 } else { 251 }, 255 - i * 7, 255])
+        };
+        let pins = |mode| -> Pins { expected.iter().enumerate().map(|(i, (token, _))| (*token, marker(i, mode))).collect() };
+        let mut theme = builtin_theme();
+        theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
+        for mode in [Mode::Dark, Mode::Light] {
+            let resolved = resolve_tokens(&theme, mode);
+            for (i, (token, field)) in expected.iter().enumerate() {
+                let [r, g, b, _] = marker(i, mode).0;
+                assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
+            }
+        }
     }
 
     #[test]
