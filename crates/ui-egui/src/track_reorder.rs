@@ -94,3 +94,73 @@ pub(crate) fn update(
     ctx.request_repaint();
     Some(next)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, RawInput};
+
+    #[test]
+    fn same_viewport_release_uses_the_originating_tracks_pane_gap() -> soundcraft_engine::Result<()> {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 6}))?;
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let before = order(&app);
+        assert_eq!(before.len(), 6);
+        let undo_before = app.engine.undo_history().len();
+        let source = before[2];
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
+        let drop = pos2(250.0, 35.0);
+        let input = |pressed| RawInput {
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 150.0))),
+            events: vec![
+                Event::PointerMoved(drop),
+                Event::PointerButton { pos: drop, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let edit = Rect::from_min_max(pos2(0.0, 0.0), pos2(160.0, 65.0));
+        let mix = Rect::from_min_max(pos2(200.0, 0.0), pos2(360.0, 65.0));
+        let rows = |first_center| {
+            before.iter().copied().enumerate().map(move |(index, id)| {
+                let center = first_center + index as f32 * 20.0;
+                (id, center - 8.0, center + 8.0)
+            })
+        };
+
+        ctx.run_ui(input(true), |ui| {
+            assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
+            DragAndDrop::set_payload(
+                ui.ctx(),
+                TrackDrag { track: source, view: View::Tracks(MainWindow::Mix), viewport_id: ViewportId::ROOT, document: app.doc_epoch },
+            );
+        })
+        .textures_delta
+        .clear();
+
+        ctx.run_ui(input(false), |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(ctx.viewport_id(), ViewportId::ROOT);
+            assert!(ctx.input(|i| i.pointer.button_released(PointerButton::Primary)));
+            // At this Y, Edit would insert before track 2, while Mix inserts before track 5.
+            assert_eq!(update(&mut app, ctx, View::Tracks(MainWindow::Edit), edit, rows(20.0), (0.0, 80.0)), None);
+            assert!(DragAndDrop::payload::<TrackDrag>(ctx).is_some());
+            assert_eq!(order(&app), before);
+            assert_eq!(app.engine.undo_history().len(), undo_before);
+
+            assert_eq!(update(&mut app, ctx, View::Tracks(MainWindow::Mix), mix, rows(-40.0), (60.0, 80.0)), None);
+            assert!(DragAndDrop::payload::<TrackDrag>(ctx).is_none());
+            assert_eq!(order(&app), [before[0], before[1], before[3], source, before[4], before[5]]);
+            assert_eq!(app.engine.undo_history().len(), undo_before + 1);
+        })
+        .textures_delta
+        .clear();
+
+        assert!(app.engine.undo());
+        assert_eq!(order(&app), before);
+        assert_eq!(app.engine.undo_history().len(), undo_before);
+        Ok(())
+    }
+}
