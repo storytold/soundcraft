@@ -18,41 +18,48 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>) -> String {
-    match pic {
-        Some((_, Err(why), ..)) => why.clone(),
-        Some((k, ..)) => match app.video.info(*k) {
-            Some(Ok(i)) => format!("{}x{}  {:.3} fps  {}", i.width, i.height, i.frame_rate, i.codec_detail),
-            Some(Err(e)) => e.clone(),
-            None => "opening…".into(),
+/// The clip under the playhead: its movie, the movie's path or why it has none, and where in it to look.
+type Picture = (MovieKey, Result<String, String>, f64, f64);
+
+/// What the window says in place of the picture when it has no frame to show: the track is offline, the movie
+/// cannot be opened or read, or the frame could not be decoded. `None` while there is a frame, or nothing to say.
+fn surface_message(app: &SoundApp, pic: Option<&Picture>, on: bool) -> Option<String> {
+    if !on {
+        return Some(crate::localization::text("Video Track Offline").to_string());
+    }
+    let why = match pic? {
+        (_, Err(why), ..) => why.clone(),
+        (k, ..) if app.video.current(*k).is_some() => return None,
+        (k, ..) => match app.video.current_error(*k) {
+            Some(e) => e.to_string(),
+            None => app.video.info(*k)?.as_ref().err()?.clone(),
         },
+    };
+    Some(crate::localization::text(&why).to_string())
+}
+
+/// The window's status line: the message shown in place of the picture, whole (the picture may only have
+/// room for part of it), otherwise the movie's size, rate and codec.
+fn video_status_text(app: &SoundApp, pic: Option<&Picture>, on: bool) -> String {
+    if let Some(message) = surface_message(app, pic, on) {
+        return message;
+    }
+    match pic.map(|(k, ..)| app.video.info(*k)) {
+        Some(Some(Ok(i))) => format!("{}x{}  {:.3} fps  {}", i.width, i.height, i.frame_rate, i.codec_detail),
+        Some(Some(Err(e))) => e.clone(),
+        Some(None) => "opening…".into(),
         None => String::new(),
     }
 }
 
-fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>, on: bool) {
-    let msg = if !on {
-        Some(crate::localization::text("Video Track Offline").to_string())
-    } else {
-        match pic {
-            None => None,
-            Some((_, Err(why), ..)) => Some(crate::localization::text(why).to_string()),
-            Some((k, ..)) => match (app.video.current(*k), app.video.current_error(*k)) {
-                (Some(tex), _) => {
-                    painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    None
-                }
-                (None, Some(e)) => Some(crate::localization::text(e).to_string()),
-                (None, None) => match app.video.info(*k) {
-                    Some(Err(e)) => Some(crate::localization::text(e).to_string()),
-                    _ => None,
-                },
-            },
-        }
-    };
-    if let Some(m) = msg {
+fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&Picture>, on: bool) {
+    if let Some(m) = surface_message(app, pic, on) {
         let galley = message_galley(painter, m, img.size());
         painter.galley(pos2(img.center().x, img.center().y - galley.size().y / 2.0), galley, Color32::from_gray(170));
+    } else if let Some((k, ..)) = pic
+        && let Some(tex) = app.video.current(*k)
+    {
+        painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
 }
 
@@ -118,7 +125,7 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
                 // One line beside the checkbox: what does not fit is cut with an ellipsis and shown in full on
                 // hover. A reason the picture cannot be shown is also written out, wrapped, where the picture goes.
-                let text = video_status_text(app, pic.as_ref());
+                let text = video_status_text(app, pic.as_ref(), on);
                 status_line(ui, text);
             });
             let avail = ui.available_rect_before_wrap();
@@ -253,7 +260,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MESSAGE_MARGIN, message_galley, status_line, strip_position, thumb_xs};
+    use super::{MESSAGE_MARGIN, message_galley, status_line, strip_position, surface_message, thumb_xs, video_status_text};
     use egui::vec2;
 
     #[test]
@@ -363,5 +370,24 @@ mod tests {
         h.key_press(egui::Key::Tab);
         h.run_steps(3);
         assert_eq!(h.query_all_by_label("opening…").count(), 1, "a line that fits is not a Tab stop");
+    }
+
+    /// The status line says what the picture says, whole: a small picture may only have room for part of it.
+    #[test]
+    fn the_status_line_carries_the_message_shown_in_place_of_the_picture() {
+        use crate::video_track::MovieKey;
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Offline, with no clip at the playhead.
+        let offline = surface_message(&app, None, false);
+        assert_eq!(offline.as_deref(), Some("Video Track Offline"));
+        assert_eq!(Some(video_status_text(&app, None, false)), offline);
+        // A clip whose movie cannot be shown.
+        let why = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let pic = (MovieKey(soundcraft_model::SourceId(1), 0), Err(why.to_string()), 0.0, 24.0);
+        assert_eq!(surface_message(&app, Some(&pic), true).as_deref(), Some(why));
+        assert_eq!(video_status_text(&app, Some(&pic), true), why);
+        // Online with nothing at the playhead: an empty picture and an empty line.
+        assert_eq!(surface_message(&app, None, true), None);
+        assert_eq!(video_status_text(&app, None, true), "");
     }
 }
