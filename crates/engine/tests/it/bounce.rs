@@ -228,3 +228,68 @@ fn demo_bounce_levels_are_pinned() {
         assert!(g.iter().zip(pin).all(|(v, p)| (v - f32::from_bits(p)).abs() < 1e-3), "{got:?}");
     }
 }
+
+/// The loudness a playback engine measures while it plays a range (issue #1633) is the loudness
+/// the bounce of that range reports, whatever the device's block size.
+#[test]
+fn loudness_measured_while_playing_matches_the_bounce_report() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let s = e.session();
+    let dir = scratch("bounce-live-loudness");
+    let r = Range::new(s.sample_rate.samples(10.0), s.sample_rate.samples(16.0));
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let mut bounce = Bounce::new(e.session_arc(), &dir.join("Mix.wav"), r, &opts, None, false, false).unwrap();
+    let done = loop {
+        if let Some(done) = bounce.step(|| false).unwrap() {
+            break done;
+        }
+    };
+    assert!(done.lufs > -60.0 && done.true_peak_db > -60.0, "the range is not silent: {} LUFS, {} dBTP", done.lufs, done.true_peak_db);
+    for block in [64usize, 480, 512] {
+        let mut live = soundcraft_mix::MixEngine::new(s.sample_rate.as_f64() as f32, 512);
+        live.measure_loudness(true);
+        let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(s)];
+        let mut pos = r.start;
+        while pos < r.end {
+            let n = block.min(usize::try_from(r.end - pos).unwrap());
+            live.render(s, pos, n, &mut out);
+            pos += n as i64;
+        }
+        let l = live.main_loudness;
+        assert!((l.integrated_lufs - done.lufs).abs() < 0.05, "block {block}: integrated {} against the bounce's {}", l.integrated_lufs, done.lufs);
+        assert!(
+            (l.true_peak_db - done.true_peak_db).abs() < 0.05,
+            "block {block}: true peak {} against the bounce's {}",
+            l.true_peak_db,
+            done.true_peak_db
+        );
+        assert!(l.max_momentary_lufs >= l.momentary_lufs && l.short_term_lufs > -60.0, "{l:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A main format with as many channels in another layout (7.1.2 to 5.1.4) is another programme: the live
+/// measurement starts again, as it does when the channel count changes.
+#[test]
+fn loudness_starts_again_when_the_main_format_changes_at_the_same_channel_count() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("setup.main_format", &serde_json::json!({"format": "7.1.2"})).unwrap();
+    let rate = e.session().sample_rate;
+    let mut live = soundcraft_mix::MixEngine::new(rate.as_f64() as f32, 512);
+    live.measure_loudness(true);
+    let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(e.session())];
+    assert_eq!(out.len(), 10);
+    let mut pos = rate.samples(10.0);
+    for _ in 0..100 {
+        live.render(e.session(), pos, 512, &mut out);
+        pos += 512;
+    }
+    assert!(live.main_loudness.integrated_lufs > -60.0, "{:?}", live.main_loudness);
+    // An edit that keeps the format keeps the measurement.
+    live.sync(e.session());
+    assert!(live.main_loudness.integrated_lufs > -60.0);
+    e.execute("setup.main_format", &serde_json::json!({"format": "5.1.4"})).unwrap();
+    assert_eq!(soundcraft_mix::main_channels(e.session()), 10);
+    live.sync(e.session());
+    assert_eq!(live.main_loudness, soundcraft_mix::Loudness::default());
+}

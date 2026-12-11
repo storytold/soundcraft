@@ -27,6 +27,7 @@ mod idle;
 mod import_browse;
 mod key_families;
 mod long_menu_scroll;
+mod loudness_window;
 mod marker_dialog;
 mod menu_search;
 mod midi_double_click;

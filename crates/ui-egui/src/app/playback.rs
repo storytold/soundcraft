@@ -436,7 +436,10 @@ impl SoundApp {
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);
+                        // Another document is another programme.
+                        p.reset_loudness();
                     }
+                    self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
