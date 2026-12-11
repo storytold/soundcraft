@@ -655,10 +655,19 @@ fn name_key(k: &str) -> u64 {
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
 /// When the map's names differ from the cached ones (another insert's map now on this instance),
-/// every value is sent afresh; the cache only grows its allocation when the map does.
+/// every value is sent afresh, and a parameter the old map set that the new one lacks goes back to
+/// the plugin's default; the cache only grows its allocation when the map does.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
     let same = slot.applied.len() == ins.params.len() && ins.params.keys().zip(&slot.applied).all(|(k, (n, _))| name_key(k) == *n);
     if !same {
+        for pi in slot.plugin.info().params {
+            if !ins.params.contains_key(pi.id) && slot.applied.iter().any(|(n, _)| *n == name_key(pi.id)) {
+                slot.plugin.set_param(pi.id, pi.default);
+                if pi.id == crate::AUDITION_PARAM {
+                    slot.solo_sent = Some(pi.default);
+                }
+            }
+        }
         slot.applied.clear();
         slot.applied.extend(ins.params.keys().map(|k| (name_key(k), f32::NAN)));
     }
@@ -829,6 +838,29 @@ mod apply_params_tests {
         let sent = sets.lock().unwrap().clone();
         assert!(sent.contains(&(crate::AUDITION_PARAM.to_string(), 1.0)), "{sent:?}");
         assert!(sent.contains(&("b01_on".to_string(), 2.0)), "every value afresh: {sent:?}");
+    }
+
+    #[test]
+    fn a_parameter_the_incoming_map_lacks_goes_back_to_its_default() {
+        // Swapped onto one instance: +12 dB output gain stored, then a map without output gain.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut a = Insert::new("cleanq");
+        a.params.insert("b01_on".into(), 2.0);
+        a.params.insert("output_gain".into(), 12.0);
+        let mut b = Insert::new("cleanq");
+        b.params.insert("b01_on".into(), 2.0);
+        b.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder_of("cleanq");
+        apply_params(&mut slot, &a, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        let gain = sets.lock().unwrap().iter().filter(|(k, _)| k == "output_gain").map(|(_, v)| *v).next_back();
+        assert_eq!(gain, Some(0.0), "the +12 dB trim does not survive the swap");
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        assert!(sets.lock().unwrap().is_empty(), "then nothing more: {:?}", sets.lock().unwrap());
     }
 
     #[test]
