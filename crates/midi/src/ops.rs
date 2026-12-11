@@ -221,8 +221,15 @@ pub struct HumanizeOptions {
 /// does, and is not moved later.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipEnd {
-    /// The first start at which the clip no longer plays a note. A note-off after it is cut there.
+    /// The first start at which the clip no longer plays a note.
     pub at: i64,
+    /// The latest note-off the clip plays where it falls; a later one is cut short. `at - 1` when
+    /// the clip ends between ticks, since a note-off on `at` then falls after its end.
+    pub last_off: i64,
+    /// The earliest start playback gives a note: one written before it starts there, and its
+    /// note-off moves with it. 0 with no MIDI delay (playback starts no note before the clip
+    /// does); `d` with a delay of `-d` ticks.
+    pub first_on: i64,
     /// What playback multiplies each length by before it cuts the note-off (a track's duration
     /// setting, say), truncating to at least 1 tick. 1.0 plays lengths as written.
     pub length_scale: f64,
@@ -233,6 +240,11 @@ impl ClipEnd {
     fn played(&self, length: i64) -> i64 {
         let scale = if self.length_scale.is_finite() && self.length_scale > 0.0 { self.length_scale } else { 1.0 };
         ((length as f64 * scale) as i64).max(1)
+    }
+
+    /// Where playback starts a note written at `start`.
+    fn onset(&self, start: i64) -> i64 {
+        start.max(self.first_on)
     }
 
     /// The longest length up to `length` that playback holds for no more than `room` ticks; at
@@ -325,12 +337,13 @@ fn inside_clip(n: &Note, start: i64, length: i64, clip: &ClipEnd) -> (i64, i64) 
     if n.start >= clip.at {
         return (start.min(n.start).max(clip.at), length);
     }
-    if n.start.saturating_add(clip.played(n.length)) > clip.at {
+    if clip.onset(n.start).saturating_add(clip.played(n.length)) > clip.last_off {
         return (start.min(clip.at.saturating_sub(1)), length);
     }
-    // It played whole: keep its new length if that fits after its old start, else cut it.
-    let start = start.min(clip.at.saturating_sub(clip.played(length)).max(n.start));
-    (start, clip.longest_within(length, clip.at.saturating_sub(start)))
+    // It played whole, so it still does: no later than its new length fits (or its old start), and
+    // cut to fit from where playback then starts it.
+    let start = start.min(clip.last_off.saturating_sub(clip.played(length)).max(n.start));
+    (start, clip.longest_within(length, clip.last_off.saturating_sub(clip.onset(start))))
 }
 
 /// For each note, the span `(earliest start, latest end)` it may occupy without reaching a note of

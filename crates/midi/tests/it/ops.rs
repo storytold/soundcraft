@@ -280,28 +280,35 @@ fn humanize_keeps_same_key_notes_apart_past_an_overlapping_one() {
 
 #[test]
 fn humanize_keeps_notes_where_their_clip_plays_them() {
-    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it; as
-    // written, and played at twice their length (a track's duration setting).
-    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30)];
-    for scale in [1.0, 2.0] {
-        let played_end = |x: &Note| x.start + (x.length as f64 * scale) as i64;
-        let opts = HumanizeOptions { timing: 120, clip_end: Some(ClipEnd { at: 1000, length_scale: scale }), ..Default::default() };
-        let mut earlier = false;
-        for seed in 0..40 {
-            let mut v = base.clone();
-            humanize(&mut v, None, &opts, seed);
-            for (a, b) in base.iter().zip(&v) {
-                if played_end(a) <= 1000 {
-                    assert!(played_end(b) <= 1000 && b.length == a.length, "scale {scale}: {a:?} was cut short or moved past the clip's end: {b:?}");
-                } else if a.start < 1000 {
-                    assert!(b.start < 1000, "scale {scale}: {a:?} now starts past the clip's end: {b:?}");
-                } else {
-                    assert!((1000..=a.start).contains(&b.start), "scale {scale}: {a:?}, past the clip's end, moved later or into it: {b:?}");
+    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it, and
+    // one held from the start. Moved, or lengthened and shortened: as written; played at twice
+    // their length (a track's duration setting); with the clip ending between ticks, so a note-off
+    // on tick 1000 is cut; and with notes before tick 100 started there (a negative MIDI delay).
+    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30), n(67, 0, 880), n(69, 959, 40)];
+    let end = ClipEnd { at: 1000, last_off: 1000, first_on: 0, length_scale: 1.0 };
+    for clip_end in [end, ClipEnd { length_scale: 2.0, ..end }, ClipEnd { last_off: 999, ..end }, ClipEnd { first_on: 100, ..end }] {
+        let played_end = |x: &Note| x.start.max(clip_end.first_on) + (x.length as f64 * clip_end.length_scale) as i64;
+        for (timing, duration) in [(120, 0.0), (0, 1.0)] {
+            let case = format!("{clip_end:?}, timing {timing}, duration {duration}");
+            let opts = HumanizeOptions { timing, duration, clip_end: Some(clip_end), ..Default::default() };
+            let mut earlier = false;
+            for seed in 0..40 {
+                let mut v = base.clone();
+                humanize(&mut v, None, &opts, seed);
+                for (a, b) in base.iter().zip(&v) {
+                    if played_end(a) <= clip_end.last_off {
+                        assert!(played_end(b) <= clip_end.last_off, "{case}: the clip's end now cuts {a:?} short: {b:?}");
+                        assert!(duration > 0.0 || b.length == a.length, "{case}: moving {a:?} changed its length: {b:?}");
+                    } else if a.start < clip_end.at {
+                        assert!(b.start < clip_end.at, "{case}: {a:?} now starts past the clip's end: {b:?}");
+                    } else {
+                        assert!((clip_end.at..=a.start).contains(&b.start), "{case}: {a:?}, past the clip's end, moved later or into it: {b:?}");
+                    }
+                    earlier |= b.start < a.start;
                 }
-                earlier |= b.start < a.start;
             }
+            assert!(duration > 0.0 || earlier, "{case}: notes still move earlier");
         }
-        assert!(earlier, "scale {scale}: notes still move earlier");
     }
 }
 
