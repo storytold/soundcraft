@@ -5,7 +5,7 @@ use craft_audio::{AudioBuffer, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
+use soundcraft_time::{Range, SampleRate, Samples};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -316,8 +316,12 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
     }))
 }
 
+fn bounce_error(message: &str) -> EngineError {
+    EngineError::BadParams("file.bounce_mix".into(), message.into())
+}
+
 /// A bounce of the main mix, or of one bus, over a range, written to its file block by block so no
-/// bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
+/// session-rate bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
@@ -325,6 +329,14 @@ pub struct Bounce {
     path: PathBuf,
     part: PathBuf,
     range: Range,
+    sample_rate: SampleRate,
+    frames: usize,
+    source_frames: usize,
+    /// Converted deliveries retain one bounded folded render, then convert exactly once.
+    delivery: Option<Vec<Vec<f32>>>,
+    conversion: Option<soundcraft_dsp::offline::DeliveryResampler>,
+    delivered: Option<Vec<Vec<f32>>>,
+    delivered_at: usize,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
     normalize: bool,
@@ -347,8 +359,11 @@ pub struct Bounce {
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
 /// samples since midnight (`bext` TimeReference; 0 before midnight).
-fn time_stamp(s: &Session, at: Samples) -> craft_audio::BwfInfo {
-    let time_reference = u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0);
+fn time_stamp(s: &Session, at: Samples, rate: SampleRate) -> craft_audio::BwfInfo {
+    let source = u128::from(u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0));
+    let session_hz = u128::from(s.sample_rate.hz().max(1));
+    let scaled = (source * u128::from(rate.hz()) + session_hz / 2) / session_hz;
+    let time_reference = u64::try_from(scaled).unwrap_or(u64::MAX);
     craft_audio::BwfInfo::default().with_time_reference(time_reference)
 }
 
@@ -359,6 +374,14 @@ pub struct Bounced {
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
+}
+
+/// Settings for the delivered mix; rendering and plugins stay at the session rate.
+#[derive(Debug, Clone, Copy)]
+pub struct BounceDelivery {
+    pub sample_rate: SampleRate,
+    pub normalize: bool,
+    pub fold_stereo: bool,
 }
 
 impl Bounce {
@@ -374,42 +397,73 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
-        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-            return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
+        let sample_rate = s.sample_rate;
+        Self::new_at_rate(s, path, r, opts, bus, BounceDelivery { sample_rate, normalize, fold_stereo })
+    }
+
+    /// An independently selected delivery rate. Equal rates use the existing incremental path;
+    /// differing rates use a bounded planar conversion.
+    pub fn new_at_rate(s: Arc<Session>, path: &Path, r: Range, opts: &EncodeOptions, bus: Option<BusId>, delivery: BounceDelivery) -> Result<Bounce> {
+        let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
+        let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
+        let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        if layout_channels != channels {
+            return Err(bounce_error("bounce layout differs from its planned channel count"));
         }
-        let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        let converting = sample_rate != s.sample_rate;
         let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
         let part = path.with_file_name(format!("{name}.part"));
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         crate::file_access::check_write(&part).map_err(EngineError::Io)?;
-        // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
-        // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
+        let delivery = if converting {
+            let mut buffer = Vec::with_capacity(channels);
+            for _ in 0..channels {
+                let mut channel = Vec::new();
+                channel.try_reserve_exact(source_frames).map_err(|_| bounce_error("cannot allocate the planned conversion source buffer"))?;
+                buffer.push(channel);
+            }
+            Some(buffer)
+        } else {
+            None
+        };
+        // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
         let mut opts = opts.clone();
-        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
-        // The speakers of the format's channels (none for Ambisonics), for the WAV speaker mask.
+        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
         let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
+        let mut owns_part = false;
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
-            enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
+            let out = Out::create(&part)?;
+            owns_part = matches!(&out, Out::File(_));
+            let enc = craft_audio::FileEncoder::new(out, opts, sample_rate.hz(), wide)?;
+            enc.check_room(u64::try_from(frames).unwrap_or(u64::MAX))?;
             Ok(enc)
         })()
         .map_err(|err| {
-            let _ = std::fs::remove_file(&part);
+            if owns_part {
+                let _ = std::fs::remove_file(&part);
+            }
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
         let reads = soundcraft_mix::read_failures_by_source(&s);
-        let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        let meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
             path: path.to_path_buf(),
             part,
             range: r,
+            sample_rate,
+            frames,
+            source_frames,
+            delivery,
+            conversion: None,
+            delivered: None,
+            delivered_at: 0,
             bus,
             fold,
             normalize,
-            measuring: normalize,
+            measuring: normalize && !converting,
             render,
             block: Vec::new(),
             done: 0,
@@ -423,6 +477,14 @@ impl Bounce {
         })
     }
 
+    pub fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -434,6 +496,15 @@ impl Bounce {
     /// How far along the bounce is, from 0 to 1.
     pub fn progress(&self) -> f32 {
         let pass = (self.done as f64 / self.range.len().max(1) as f64).min(1.0) as f32;
+        if self.delivery.is_some() {
+            return pass * 0.35;
+        }
+        if let Some(conversion) = &self.conversion {
+            return 0.35 + conversion.progress() * 0.5;
+        }
+        if self.delivered.is_some() {
+            return 0.85 + (self.delivered_at as f64 / self.frames as f64) as f32 * 0.15;
+        }
         match (self.normalize, self.measuring) {
             (false, _) => pass,
             (true, true) => pass / 2.0,
@@ -456,44 +527,82 @@ impl Bounce {
 
     fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
         loop {
-            match self.render.next_block(&self.session) {
-                Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, self.gain);
-                    // Over what was rendered, not only the range: a plugin's latency flush reads past
-                    // its end, and those samples shape the audio inside it.
-                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
-                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
-                    }
-                    self.done += n;
-                    if !self.measuring {
-                        // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
-                        // infinities to +-1, so the report must describe what it writes.
-                        for v in self.block.iter_mut().flatten() {
-                            *v = if v.is_nan() {
-                                0.0
-                            } else if self.integer || v.is_infinite() {
-                                v.clamp(-1.0, 1.0)
-                            } else {
-                                *v
-                            };
+            if let Some(conversion) = &mut self.conversion {
+                if conversion.step().map_err(bounce_error)? {
+                    let conversion = self.conversion.take().ok_or_else(|| bounce_error("missing conversion state"))?;
+                    let peak = conversion.peak();
+                    self.gain = if self.normalize && peak > 0.0 { soundcraft_dsp::db_to_gain(-0.1) / peak } else { 1.0 };
+                    self.delivered = Some(conversion.finish().map_err(bounce_error)?);
+                }
+            } else if let Some(delivered) = &self.delivered {
+                let end = self.delivered_at.saturating_add(1024).min(self.frames);
+                let n = end.saturating_sub(self.delivered_at);
+                self.block.resize_with(delivered.len(), Vec::new);
+                for (block, channel) in self.block.iter_mut().zip(delivered) {
+                    block.clear();
+                    block.extend(channel.iter().skip(self.delivered_at).take(n).map(|sample| sample * self.gain));
+                }
+                self.delivered_at = end;
+                self.write_delivery_block(n)?;
+                if self.delivered_at == self.frames {
+                    return self.finish().map(Some);
+                }
+            } else {
+                match self.render.next_block(&self.session) {
+                    Some((chunk, n)) => {
+                        fill(&mut self.block, chunk, n, self.fold, self.gain);
+                        // Latency compensation can read beyond the requested range.
+                        if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                            return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                        }
+                        if let Some(delivery) = &mut self.delivery {
+                            if self.block.len() != delivery.len()
+                                || self.block.iter().any(|channel| channel.len() != n)
+                                || self.done.checked_add(n).is_none_or(|done| done > self.source_frames)
+                            {
+                                return Err(bounce_error("renderer did not deliver the planned channel/frame shape"));
+                            }
+                            for (target, channel) in delivery.iter_mut().zip(&self.block) {
+                                target.try_reserve(n).map_err(|_| bounce_error("cannot allocate the planned conversion source buffer"))?;
+                                target.extend_from_slice(channel);
+                            }
+                            self.done += n;
+                            if !more() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        self.done += n;
+                        if self.measuring {
+                            self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+                        } else {
+                            self.write_delivery_block(n)?;
                         }
                     }
-                    self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
-                    if !self.measuring {
-                        self.meter.process(&self.block, n);
-                        if let Some(enc) = &mut self.enc {
-                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
+                    None if self.delivery.is_some() => {
+                        let source = self.delivery.take().ok_or_else(|| bounce_error("missing conversion source buffer"))?;
+                        if source.iter().any(|channel| channel.len() != self.source_frames) {
+                            return Err(bounce_error("renderer did not deliver the complete requested frame shape"));
                         }
+                        self.conversion = Some(
+                            soundcraft_dsp::offline::DeliveryResampler::new(
+                                source,
+                                self.session.sample_rate.hz(),
+                                self.sample_rate.hz(),
+                                self.frames,
+                            )
+                            .map_err(bounce_error)?,
+                        );
                     }
+                    None if self.measuring => {
+                        self.gain = if self.peak > 0.0 { soundcraft_dsp::db_to_gain(-0.1) / self.peak } else { 1.0 };
+                        self.peak = 0.0;
+                        self.done = 0;
+                        self.measuring = false;
+                        self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    }
+                    None => return self.finish().map(Some),
                 }
-                None if self.measuring => {
-                    self.gain = if self.peak > 0.0 { soundcraft_dsp::db_to_gain(-0.1) / self.peak } else { 1.0 };
-                    self.peak = 0.0;
-                    self.done = 0;
-                    self.measuring = false;
-                    self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
-                }
-                None => return self.finish().map(Some),
             }
             if !more() {
                 return Ok(None);
@@ -508,6 +617,25 @@ impl Bounce {
                 return Ok(done);
             }
         }
+    }
+
+    fn write_delivery_block(&mut self, n: usize) -> Result<()> {
+        // Match the written PCM: integer output clips, while float keeps finite headroom.
+        for v in self.block.iter_mut().flatten() {
+            *v = if v.is_nan() {
+                0.0
+            } else if self.integer || v.is_infinite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                *v
+            };
+        }
+        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        self.meter.process(&self.block, n);
+        if let Some(enc) = &mut self.enc {
+            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<Bounced> {
@@ -528,7 +656,9 @@ impl Drop for Bounce {
     /// Removes the part file unless the bounce completed (which renamed it).
     fn drop(&mut self) {
         drop(self.enc.take());
-        let _ = std::fs::remove_file(&self.part);
+        if cfg!(not(target_arch = "wasm32")) {
+            let _ = std::fs::remove_file(&self.part);
+        }
     }
 }
 
@@ -600,6 +730,70 @@ impl std::io::Seek for Out {
 }
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
+
+fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
+    if rate == s.sample_rate {
+        // The original streaming constructor also permits an empty render. Keep its behavior
+        // independent of the stricter, explicitly selected delivery-buffer plan below.
+        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
+            return Err(bounce_error("bounces are limited to 4 hours"));
+        }
+        let (_, channels, _) = bounce_layout(s, bus, fold);
+        let frames = usize::try_from(r.len()).unwrap_or(0);
+        return Ok((frames, frames, channels));
+    }
+    // Session deserialization can supply the private rate wrapper without calling its constructor.
+    if SampleRate::new(s.sample_rate.hz()).is_err() || SampleRate::new(rate.hz()).is_err() {
+        return Err(bounce_error("session and delivery sample rates must be within 8000..768000 Hz"));
+    }
+    let length =
+        r.end.checked_sub(r.start).filter(|len| *len > 0).ok_or_else(|| bounce_error("bounce range must have a positive, non-overflowing length"))?;
+    if length > s.sample_rate.samples(4.0 * 3600.0) {
+        return Err(bounce_error("bounces are limited to 4 hours"));
+    }
+    let render_channels = match bus {
+        Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
+        None => {
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
+                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            }
+            soundcraft_mix::main_channels(s)
+        }
+    };
+    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
+        return Err(bounce_error("bounce rendering supports at most 16 channels"));
+    }
+    let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
+    let channels = if fold && render_channels > 2 { 2 } else { render_channels };
+    // Integer round-to-nearest (half upward), not a saturated float cast. u128 keeps every
+    // input-rate/output-rate product exact on native and WASM platforms.
+    let numerator = (source_frames as u128)
+        .checked_mul(u128::from(rate.hz()))
+        .and_then(|n| n.checked_add(u128::from(s.sample_rate.hz() / 2)))
+        .ok_or_else(|| bounce_error("bounce conversion length overflow"))?;
+    let frames =
+        usize::try_from(numerator / u128::from(s.sample_rate.hz())).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
+    if frames == 0 {
+        return Err(bounce_error("bounce converts to zero output frames; select a longer range"));
+    }
+    if rate != s.sample_rate && frames.checked_mul(channels).is_none_or(|n| n > soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES) {
+        return Err(bounce_error("bounce exceeds the sample-rate conversion allocation limit"));
+    }
+    let cap = soundcraft_mix::MAX_RENDER_SAMPLES;
+    let samples = |frames: usize, channels: usize| {
+        frames.checked_mul(channels).filter(|n| *n <= cap).ok_or_else(|| bounce_error("bounce exceeds the offline buffer allocation limit"))
+    };
+    // The renderer uses at least a stereo working path, including mono bus delivery.
+    let rendered = samples(source_frames, render_channels.max(2))?;
+    let delivered = samples(frames, channels)?;
+    let folded = if channels != render_channels { samples(source_frames, channels)? } else { 0 };
+    let render_live = rendered.checked_add(folded);
+    let conversion_live = if rate != s.sample_rate { samples(source_frames, channels)?.checked_add(delivered) } else { Some(delivered) };
+    if render_live.is_none_or(|n| n > cap) || conversion_live.is_none_or(|n| n > cap) {
+        return Err(bounce_error("bounce exceeds the offline buffer allocation limit"));
+    }
+    Ok((source_frames, frames, channels))
+}
 
 /// The format, channel count and fold-down source of a bounce of the main mix or `bus`: every
 /// channel (a mono or stereo main mix as stereo), or an ITU stereo fold-down of a surround source

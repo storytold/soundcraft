@@ -5,5 +5,6 @@ mod fuzz;
 mod offline_meters;
 mod offline_normalize;
 mod plugins;
+mod resample_delivery;
 mod speed_ramp;
 mod transients;
