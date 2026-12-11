@@ -405,8 +405,11 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
-    let response =
-        if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+    let response = if catalog::is_placeholder(&n.path) || NOT_AVAILABLE_YET.contains(&n.path.as_str()) {
+        response.on_disabled_hover_text(crate::localization::text("Not available yet."))
+    } else {
+        response
+    };
     if response.clicked()
         && let Some(id) = id
     {
@@ -414,6 +417,15 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
         ui.close();
     }
 }
+
+/// Engine commands that only store state for a feature that isn't implemented yet. The GUI offers
+/// none of them (no menu, control or Search row), so nothing claims an effect it doesn't have
+/// (AGENTS.md rule 15); scripts still reach them and are told so. Remove one when its feature lands.
+pub const NOT_IMPLEMENTED: &[&str] = &["track.object"];
+
+/// Menu leaves kept, disabled, for a feature that isn't implemented yet: they say so on hover, as
+/// the catalog's placeholders do.
+const NOT_AVAILABLE_YET: &[&str] = &["View > Mix Window Views > Object"];
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
 pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {

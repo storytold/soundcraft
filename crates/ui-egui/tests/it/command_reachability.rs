@@ -4,7 +4,7 @@
 //! never get a MIDI clip).
 
 use soundcraft_engine::{catalog, cmd::command_specs};
-use soundcraft_ui_egui::menus::{self, MenuNode};
+use soundcraft_ui_egui::menus::{self, MenuNode, NOT_IMPLEMENTED};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -33,10 +33,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "transport.status",
     "video.offset",
 ];
-
-/// Commands that store state for a feature that isn't implemented yet, kept off the GUI on purpose so
-/// no control claims an effect it doesn't have (AGENTS.md rule 15). Remove one when its feature lands.
-const NOT_IMPLEMENTED: &[&str] = &["track.object"];
 
 fn ui_source() -> String {
     fn walk(dir: &Path, out: &mut String) {
@@ -81,11 +77,13 @@ fn every_command_has_a_ui_path() {
         if !c.journal || c.view {
             continue;
         }
-        let reached = in_menus.contains(c.id) || c.shortcut.is_some() || src.contains(&format!("\"{}\"", c.id));
+        // The UI source names these ids in its own `NOT_IMPLEMENTED` list, so only the menus and
+        // shortcuts are checked here; Search is checked in `palette`.
         if NOT_IMPLEMENTED.contains(&c.id) {
-            assert!(!reached, "{} isn't implemented, but the GUI offers it", c.id);
+            assert!(!in_menus.contains(c.id) && c.shortcut.is_none(), "{} isn't implemented, but the GUI offers it", c.id);
             continue;
         }
+        let reached = in_menus.contains(c.id) || c.shortcut.is_some() || src.contains(&format!("\"{}\"", c.id));
         let known = KNOWN_UNREACHED.contains(&c.id);
         if !reached && !known {
             unreached.push(c.id);

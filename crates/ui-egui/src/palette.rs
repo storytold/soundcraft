@@ -28,9 +28,10 @@ struct Command {
     shortcut: Option<&'static str>,
 }
 
-/// The engine commands, then the UI commands; an id listed twice keeps its first row.
+/// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
 fn commands() -> Vec<Command> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().copied().collect();
     let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
     let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
@@ -107,5 +108,21 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         crate::menus::invoke_menu(app, &command.id, &path);
         // After the command: picking Window › Search toggles the flag, and the palette must still close.
         app.ui.show_search = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Search lists no command whose feature isn't implemented, so none runs as though it worked.
+    #[test]
+    fn search_leaves_out_unimplemented_commands() {
+        let listed: Vec<&str> = commands().iter().map(|c| c.id).collect();
+        assert!(!listed.is_empty());
+        for id in crate::menus::NOT_IMPLEMENTED {
+            assert!(soundcraft_engine::find_command(id).is_some(), "{id} is still a command");
+            assert!(!listed.contains(id), "Search offers {id}");
+        }
     }
 }
