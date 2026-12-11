@@ -74,7 +74,8 @@ fn instrument_slot_is_named_by_the_plugin_it_shows() {
 }
 
 /// A hosted instrument's slot opens its plugin on a click and its menu on a right-click; from the
-/// keyboard, Shift+F10 or the Menu key opens that menu too.
+/// keyboard, Shift+F10 or the Menu key opens that menu too, and Escape closes it with the slot
+/// focused again, so the keys work a second time.
 #[test]
 fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
     // The menu lists the built-in instruments under this entry.
@@ -83,6 +84,8 @@ fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
         let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
+        // A hosted plugin no scan has found: the app's floating windows would drop its plugin window
+        // as unresolved, so only the Mix window is drawn, and an opened window stays in the list.
         engine.session_mut().track_mut(seq).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test.hosted"));
         let mut app = SoundApp::new(engine, None, Services::default());
         app.run("window.mix", json!({})).unwrap();
@@ -93,7 +96,7 @@ fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
             .build_ui_state(
                 |ui, app: &mut SoundApp| {
                     app.logic(ui.ctx());
-                    app.ui(ui);
+                    soundcraft_ui_egui::mix_window::show(app, ui);
                 },
                 app,
             );
@@ -101,9 +104,14 @@ fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
         assert!(h.query_by_label(search).is_none(), "the menu starts closed");
         h.get_by_label_contains("Instrument for Seq").focus();
         h.run_steps(2);
-        h.key_press_modifiers(key.0, key.1);
-        h.run_steps(3);
-        assert!(h.query_by_label(search).is_some(), "{key:?} opens the instrument menu");
-        assert!(h.state().ui.plugin_windows.is_empty(), "{key:?} doesn't open the plugin window");
+        for round in 0..2 {
+            h.key_press_modifiers(key.0, key.1);
+            h.run_steps(3);
+            assert!(h.query_by_label(search).is_some(), "{key:?} opens the instrument menu (round {round})");
+            assert!(h.state().ui.plugin_windows.is_empty(), "{key:?} doesn't open the plugin window");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(h.query_by_label(search).is_none(), "Escape closes the menu");
+        }
     }
 }

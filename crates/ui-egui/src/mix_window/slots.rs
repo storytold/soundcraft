@@ -42,9 +42,24 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         egui::Popup::menu(&menu_resp)
     };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    // Read before the menu runs, which may take the key.
+    let escape = by_key && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape_id = resp.id.with("menu-by-key-escape");
+    if escape {
+        ui.ctx().data_mut(|d| d.insert_temp(escape_id, true));
+    }
     let shown = popup.show(|ui| instrument_menu(app, ui, id));
     if by_key && shown.is_none() {
+        // Escape gives the keyboard back to the slot, so its keys work again; a click elsewhere keeps
+        // the focus where it went.
+        let escaped = ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id)).unwrap_or(false);
+        if escaped {
+            resp.request_focus();
+        }
         ui.ctx().data_mut(|d| d.remove::<bool>(by_key_id));
+    } else if !escape {
+        // An Escape the menu kept open (it cleared the search) counts no longer.
+        ui.ctx().data_mut(|d| d.remove::<bool>(escape_id));
     }
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
 }
