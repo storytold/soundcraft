@@ -15,10 +15,13 @@ path = "src/main.rs"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 soundcraft-engine = { workspace = true }
-soundcraft-ui-egui = { workspace = true }
+craft-audio.workspace = true
+soundcraft-ui-egui.workspace = true
+# The page command API (storytold/craft-libs#413): window.soundcraft over the control channel.
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "33da5638d0064983fb747f023e9b7e7e5aec3ada", version = "0.1.0" }
 soundcraft-playback = { workspace = true }
 soundcraft-model = { workspace = true }
-egui = { workspace = true }
+egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 log = { workspace = true }
 serde_json = { workspace = true }
 rfd = { workspace = true }
