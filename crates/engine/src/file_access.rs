@@ -117,8 +117,12 @@ impl AutomationRoots {
         // the write roots, as a write is in `check`: a folder on a share no write root is on is
         // never reached by a write anyway.
         let folders: Vec<&Path> = next.write.iter().map(|r| r.resolved.as_path()).collect();
-        let denied = resolve(dir, &folders).unwrap_or_else(|_| dir.to_path_buf());
-        next.no_write.push(denied);
+        match resolve(dir, &folders) {
+            Ok(denied) => next.no_write.push(denied),
+            // The settings folder can't be resolved, so no exclusion could be compared with a
+            // write: fail closed and grant no writes at all, rather than store it unresolved.
+            Err(_) => next.write.clear(),
+        }
         Arc::new(next)
     }
 
@@ -575,6 +579,24 @@ fn lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings folder that can't be resolved (here the empty path) grants no writes at all,
+    /// instead of being kept unresolved where no write would match it. Reads are unchanged.
+    #[test]
+    fn an_unresolvable_settings_folder_denies_every_write() {
+        let (base, roots) = folders("settings-unresolvable");
+        let guarded = AutomationRoots::denying_writes_in(&roots, Path::new(""));
+        let e = guarded.check(s(base.join("out/new.scraft")), Access::Write).unwrap_err();
+        assert!(e.contains("write authority is absent"), "{e}");
+        assert_eq!(guarded.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
+        // A settings folder that resolves still only denies writes inside it.
+        let settings = base.join("out/settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        let guarded = AutomationRoots::denying_writes_in(&roots, &settings);
+        assert_eq!(guarded.check(s(base.join("out/new.scraft")), Access::Write), Ok(()));
+        assert!(guarded.check(s(settings.join("agents.json")), Access::Write).is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     /// A fresh folder holding `in` (read root), `out` (write root) and `outside`.
     fn folders(name: &str) -> (PathBuf, Arc<AutomationRoots>) {
