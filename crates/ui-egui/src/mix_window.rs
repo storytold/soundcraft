@@ -133,9 +133,13 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let scroll_to = app.mix_scroll_into_view.take();
     // Strips fill the window's height, but never less than their controls need, so a window too short for them
     // scrolls down to the bottom row rather than cutting it off. How tall a strip's body must be depends on the
-    // sections the Mix shows, so it is measured as the strips are drawn and used from the next frame on.
+    // sections the Mix shows, so it is measured as the strips are drawn and used from the next frame on. The room the
+    // colour bands and deep frames' lines take round the controls is known now, so it is added afresh every frame:
+    // showing Track Color makes room for its bands in the frame that first paints them.
     let body_id = ui.scope_id().with("mix_strip_body");
-    let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
+    let measured = ui.ctx().data(|d| d.get_temp::<f32>(body_id));
+    let around = 2.0 * deep_top + if color { 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H } else { 0.0 };
+    let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
     let tall = ui.available_height() < body;
     egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
         // Every strip is the window's height when that leaves room for a strip as tall as they needed last frame.
@@ -149,8 +153,8 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 .map(|((id, chain), sides)| strip(app, ui, *id, (chain, *sides), scroll_to == Some(*id), deep_top, h))
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
-            let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
-            if (needed - body).abs() > 0.5 {
+            let needed = drawn.iter().map(|d| d.1).fold(0.0, f32::max);
+            if measured.is_none_or(|m| (needed - m).abs() > 0.5) {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
                 ui.ctx().request_repaint();
             }
@@ -495,7 +499,7 @@ fn strip(
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    let needed = y - column.min.y + MIN_FADER_H + cx.foot_h() + foot_band + deep_top;
+    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.

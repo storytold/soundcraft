@@ -449,6 +449,30 @@ fn a_fader_never_runs_into_its_volume_readout() {
     }
 }
 
+/// Turning Track Color on in a short Mix makes room for its bands in the very frame it shows them: no fader runs into
+/// its volume readout while the strips wait to be measured again.
+#[test]
+fn showing_track_color_never_runs_a_fader_into_its_readout() {
+    let mut h = mix_sized(560.0);
+    h.state_mut().run("view.mix_section", json!({"section": "color"})).unwrap();
+    h.run_steps(6);
+    assert!(!h.state().ui.mix_views.iter().any(|v| v == "color"), "Track Color is hidden");
+    h.state_mut().run("view.mix_section", json!({"section": "color"})).unwrap();
+    h.step();
+    assert!(h.state().ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown");
+    for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
+        let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
+        let readout = h
+            .root()
+            .children_recursive()
+            .filter(|n| n.accesskit_node().label().is_none())
+            .filter_map(|n| n.accesskit_node().bounding_box())
+            .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
+            .expect("the volume readout");
+        assert!(f64::from(fader.max.y) <= readout.y0, "{track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+    }
+}
+
 /// The comments box sits in the middle of what is painted down its strip's sides, as far from the line on its left
 /// (the strip's edge, or a frame's line) as from the one on its right: on a strip outside any folder, on a folder's
 /// first strip and on members ending frames one and two folders deep, wide and narrow. At two pixels to the point,
