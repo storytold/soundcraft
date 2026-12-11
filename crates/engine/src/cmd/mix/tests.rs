@@ -896,11 +896,24 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     assert!(saved.is_err(), "a file outside the read root is not written over");
     assert_eq!(std::fs::read(dir.join("hidden.json")).unwrap(), b"keep me");
 
-    // A save that fails partway keeps the preset it was replacing.
+    // Files already at the names a save writes through first are someone else's: kept as they are.
     save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
-    std::fs::create_dir_all(dir.join("Vox_Lead.json.tmp").join("blocker")).unwrap();
+    let temps: Vec<_> = crate::io::temp_names(&dir.join("Vox_Lead.json")).collect();
+    std::fs::write(dir.join("Vox_Lead.json.tmp"), b"not ours").unwrap();
+    std::fs::write(&temps[0], b"not ours either").unwrap();
+    save(&mut e, "Vox_Lead", &["volume"], true).unwrap();
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]));
+    assert_eq!(std::fs::read(dir.join("Vox_Lead.json.tmp")).unwrap(), b"not ours");
+    assert_eq!(std::fs::read(&temps[0]).unwrap(), b"not ours either");
+
+    // A save that fails partway (here: every name it could write through is taken) keeps the
+    // preset it was replacing.
+    for t in &temps[1..] {
+        std::fs::create_dir_all(t).unwrap();
+    }
     assert!(save(&mut e, "Vox_Lead", &["pan"], true).is_err(), "the new preset could not be written");
-    assert_eq!(loaded(&mut e)["attributes"], json!(["mute"]), "the old preset is whole");
+    assert_eq!(loaded(&mut e)["attributes"], json!(["volume"]), "the old preset is whole");
+    assert_eq!(std::fs::read(&temps[0]).unwrap(), b"not ours either");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

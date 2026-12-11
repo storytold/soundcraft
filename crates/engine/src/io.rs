@@ -1059,9 +1059,30 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         }
         _ => {}
     }
-    let mut tmp = file.clone().into_os_string();
-    tmp.push(".tmp");
-    replace_file(Path::new(&tmp), &file, bytes)
+    for tmp in temp_names(&file) {
+        crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
+        // Only a name nothing holds yet is used; an entry already there, even a link, is never
+        // opened or removed. Only the file this save made is cleaned up.
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
+        };
+        let written = std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all());
+        drop(f);
+        return replace_with(&tmp, &file, written);
+    }
+    Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
+}
+
+/// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
+pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let (file, pid) = (file.to_path_buf(), std::process::id());
+    (0..8).map(move |n| {
+        let mut name = file.clone().into_os_string();
+        name.push(format!(".{pid}-{n}.part"));
+        PathBuf::from(name)
+    })
 }
 
 /// Keep the original file and its security metadata. Refuse hard links before truncation: a
