@@ -9,9 +9,11 @@ The clipboard is not used as temporary repeat state.
 
 ## Placement and selection
 
-Targets are audio, MIDI or instrument tracks in supported arrangement views, using their active
-playlists. Track targets are deduplicated. Repeat accepts an integer count from 1 through 999;
-integral JSON floats are accepted for compatibility with the existing dialog. Invalid types,
+Targets are audio, MIDI or instrument tracks in supported arrangement views (for MIDI: notes,
+blocks or regions), using their active playlists. Track targets are deduplicated; selected rows that
+hold no clips, such as folders, are skipped, and the edit is refused when no track that holds clips
+is selected. Repeat accepts an integer count from 1 through 999; integral JSON floats are accepted,
+and the Repeat dialog only offers whole counts in that range. Invalid types,
 fractions and out-of-range counts are rejected before document mutation.
 
 In Slip, the entire destination time range is replaced, including copied silence. Existing
@@ -40,7 +42,7 @@ the barrier stay fixed, with an anchor preserving the original curve from that b
 A preceding point that would move to or beyond the barrier is refused before mutation. The moved
 curve is pinned just before the barrier at the value it had there before it moved, so moved material
 hears the same automation it heard before, instead of a ramp squeezed toward the barrier. Empty lanes
-stay empty, and lane enabled states are retained. With the option disabled, automation lane objects
+stay empty (and cost nothing toward the event limit), and lane enabled states are retained. With the option disabled, automation lane objects
 remain unchanged in either edit mode.
 
 Whole valid clips preserve their stored audio/MIDI content, gain, fades, envelopes, stretch and
@@ -54,7 +56,9 @@ existing clip, per-clip processing or live loop identities is refused.
 A selection or destination edge that cuts through a clip copies or keeps the piece the way Copy
 does: the source offset, stretch, gain line and MIDI follow the trim, a fade on a kept clip edge
 stays, and a fade at the cut is dropped. MIDI notes, controllers and SysEx that start after the
-piece stay with the part left behind, as those before it do. A piece of a clip that carries per-clip effect, elastic,
+piece stay with the part left behind, as those before it do; which events belong to a piece is
+measured on the source piece, before it moves. A whole MIDI clip is copied with all its events,
+including any a trim left hidden past its end. A piece of a clip that carries per-clip effect, elastic,
 pitch/tempo settings or a saved MIDI performance is refused, because those settings describe the
 whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
 refused atomically. Loop identities are not copied or split because that would change the meaning
@@ -96,6 +100,7 @@ originals store, file-delivery path, repository-wide contributor rule or UI impl
 
 ## Revision history
 
+- 2026-12-11 (third round): Hidden MIDI events no longer block a copy and pieces pick events at the source; folders in the selection are skipped; MIDI Regions view allowed; empty lanes cost no events; the Repeat dialog takes whole counts.
 - 2026-12-11 (second round): A MIDI piece drops events after its end; Shuffle keeps the automation moved material hears; SysEx counts toward the plan limits.
 - 2026-12-11: Samples by default; pieces of faded, stretched, gain-lined and MIDI clips copy like Copy; removed selected clips no longer block Repeat.
 - 2026-10-14: Document immutable arrangement duplication, supported material and bounded refusal policies.
