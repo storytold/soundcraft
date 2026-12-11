@@ -72,51 +72,61 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
 /// A note from a reference track, in ticks from the edited clip's start, cut to the edited clip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RefNote {
-    color: [u8; 3],
+    /// Its track's colour, kept visible on the roll.
+    ink: Color32,
     start: i64,
     length: i64,
     pitch: u8,
 }
 
-/// The notes of the reference tracks' MIDI clips that sound inside the edited clip
-/// (`edited` on `edited_track`, starting at `base_tick` and `len_ticks` long), placed at their own
-/// time. The edited track adds nothing: its notes are the ones being edited.
-fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> Vec<RefNote> {
-    let Some((_, clip)) = s.find_clip(edited) else { return Vec::new() };
-    let range = clip.range();
-    let sr = s.sample_rate;
-    let mut out = Vec::new();
-    for id in soundcraft_engine::cmd::midi_reference_tracks(s) {
-        let Some(track) = s.track(id).filter(|t| t.id != edited_track) else { continue };
-        for other in track.clips().iter().filter(|c| c.range().overlaps(&range)) {
-            let ClipContent::Midi { sequence } = &other.content else { continue };
-            let start = s.tempo.samples_to_ticks(other.start, sr);
-            let own_len = s.tempo.samples_to_ticks(other.end(), sr).saturating_sub(start);
-            let offset = start.saturating_sub(base_tick);
-            for n in &sequence.notes {
-                // Cut to the other clip, then to the edited one.
-                let from = n.start.max(0).saturating_add(offset).max(0);
-                let to = n.start.saturating_add(n.length).min(own_len).saturating_add(offset).min(len_ticks);
-                if to > from {
-                    out.push(RefNote { color: track.color, start: from, length: to - from, pitch: n.pitch });
-                }
-            }
-        }
-    }
-    out
+/// A reference track's colour, lightened where needed to keep `REFERENCE_CONTRAST` against the roll.
+fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
+    let bg = craft_theme::Rgba::rgb(ROW_WHITE.r(), ROW_WHITE.g(), ROW_WHITE.b());
+    let craft_theme::Rgba([r, g, b, _]) = craft_theme::ensure_contrast(craft_theme::Rgba::rgb(r, g, b), bg, REFERENCE_CONTRAST);
+    Color32::from_rgb(r, g, b)
 }
 
-/// Reference notes: outlines in their track's colour, kept visible on the roll, over a faint fill,
-/// so they read as different from the edited notes' solid fill without relying on colour.
-fn draw_reference_notes(painter: &egui::Painter, g: &Roll<'_>, notes: &[RefNote]) {
-    let bg = craft_theme::Rgba::rgb(ROW_WHITE.r(), ROW_WHITE.g(), ROW_WHITE.b());
-    for n in notes {
-        let [r, gr, b] = n.color;
-        let craft_theme::Rgba([r, gr, b, _]) = craft_theme::ensure_contrast(craft_theme::Rgba::rgb(r, gr, b), bg, REFERENCE_CONTRAST);
-        let ink = Color32::from_rgb(r, gr, b);
+/// The notes of the reference tracks' MIDI clips that sound inside the edited clip
+/// (`edited` on `edited_track`, starting at `base_tick` and `len_ticks` long), placed at their own
+/// time. The edited track adds nothing: its notes are the ones being edited. They are drawn every
+/// frame, so they are yielded one by one rather than collected, and each track's ink is worked out
+/// once.
+fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> impl Iterator<Item = RefNote> + '_ {
+    let range = s.find_clip(edited).map(|(_, c)| c.range());
+    let sr = s.sample_rate;
+    let clips = soundcraft_engine::cmd::midi_reference_tracks(s)
+        .into_iter()
+        .filter_map(move |id| s.track(id).filter(|t| t.id != edited_track))
+        .flat_map(move |track| {
+            let ink = reference_ink(track.color);
+            track.clips().iter().filter(move |c| range.is_some_and(|r| c.range().overlaps(&r))).map(move |c| (ink, c))
+        });
+    clips.flat_map(move |(ink, other)| {
+        let notes = match &other.content {
+            ClipContent::Midi { sequence } => sequence.notes.as_slice(),
+            _ => &[],
+        };
+        let start = s.tempo.samples_to_ticks(other.start, sr);
+        let own_len = s.tempo.samples_to_ticks(other.end(), sr).saturating_sub(start);
+        let offset = start.saturating_sub(base_tick);
+        notes.iter().filter_map(move |n| {
+            // Cut to the other clip, then to the edited one.
+            let from = n.start.max(0).saturating_add(offset).max(0);
+            let to = n.start.saturating_add(n.length).min(own_len).saturating_add(offset).min(len_ticks);
+            (to > from).then_some(RefNote { ink, start: from, length: to - from, pitch: n.pitch })
+        })
+    })
+}
+
+/// Reference notes on the rows in view: outlines in their track's ink over a faint fill, so they
+/// read as different from the edited notes' solid fill without relying on colour. The roll always
+/// spans the whole edited clip, which the notes are already cut to, so only rows need culling.
+fn draw_reference_notes(painter: &egui::Painter, g: &Roll<'_>, notes: impl Iterator<Item = RefNote>) {
+    let rows = g.visible_pitches();
+    for n in notes.filter(|n| rows.contains(&i32::from(n.pitch))) {
         let y = g.y_of(i32::from(n.pitch));
         let rect = Rect::from_min_max(pos2(g.x_of(n.start), y + 1.0), pos2(g.x_of(n.start + n.length).max(g.x_of(n.start) + 3.0), y + ROW_H - 1.0));
-        painter.rect(rect, 2.0, ink.gamma_multiply(0.2), Stroke::new(1.5, ink), StrokeKind::Inside);
+        painter.rect(rect, 2.0, n.ink.gamma_multiply(0.2), Stroke::new(1.5, n.ink), StrokeKind::Inside);
     }
 }
 
@@ -150,6 +160,11 @@ impl Roll<'_> {
 
     fn pitch_at(&self, y: f32) -> i32 {
         127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+    }
+
+    /// The pitches whose rows are at least partly in view.
+    fn visible_pitches(&self) -> std::ops::RangeInclusive<i32> {
+        self.pitch_at(self.roll.max.y)..=self.pitch_at(self.roll.min.y)
     }
 
     /// The note under `pos` and whether `pos` is on its resize edge.
@@ -231,7 +246,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Other tracks' notes behind the edited ones; they take no part in editing.
-    draw_reference_notes(&painter, &g, &reference_notes(&s, cid, track, base_tick, len_ticks));
+    draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
@@ -618,9 +633,9 @@ mod tests {
         e.execute("midi.note_add", &json!({"clip": edited.0, "pitch": 48, "start_ticks": 0})).unwrap();
         let s = e.session();
         let (base, len) = (s.tempo.samples_to_ticks(bar, sr), 8 * q);
-        assert!(reference_notes(s, edited, keys, base, len).is_empty(), "no reference tracks yet");
+        assert!(reference_notes(s, edited, keys, base, len).next().is_none(), "no reference tracks yet");
         e.execute("midi.reference_tracks", &json!({"tracks": [pad.0, keys.0]})).unwrap();
-        let notes = reference_notes(e.session(), edited, keys, base, len);
+        let notes: Vec<_> = reference_notes(e.session(), edited, keys, base, len).collect();
         // Only Pad's notes: Keys is the edited track. The bar-1 and bar-4 notes fall outside.
         assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [64, 67]);
         for n in &notes {
