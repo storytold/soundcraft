@@ -11,9 +11,9 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
         found |= t.id == id;
         if !found {
-            top += track_height(t) + 1.0;
+            top += track_height(&app.engine, t) + 1.0;
         }
-        total += track_height(t) + 1.0;
+        total += track_height(&app.engine, t) + 1.0;
     }
     if found {
         let l = &mut app.edit_layout;
@@ -93,7 +93,9 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
             let content_top = l.rows.first().map_or(0.0, |(_, r)| r[1]);
-            if let Some((_, r)) = l.rows.iter().find(|(id, _)| z.heights.iter().any(|(t, _)| t.0 == *id)) {
+            // Sessions saved by earlier versions list the fitted tracks in `heights`.
+            let fitted = |id: u64| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| t.0 == id);
+            if let Some((_, r)) = l.rows.iter().find(|(id, _)| fitted(*id)) {
                 l.scroll_y = r[1] - content_top;
             }
         }

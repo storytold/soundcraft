@@ -67,13 +67,13 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if eresp.drag_started() {
-        ui.data_mut(|d| d.insert_temp(eresp.id, track.height));
+        ui.data_mut(|d| d.insert_temp(eresp.id, app.engine.shown_height(track)));
     }
     if eresp.dragged()
         && let Some(p) = ui.ctx().pointer_latest_pos()
         && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| o.y != p.y)
     {
-        let start = ui.data(|d| d.get_temp::<TrackHeight>(eresp.id)).unwrap_or(track.height);
+        let start = ui.data(|d| d.get_temp::<TrackHeight>(eresp.id)).unwrap_or_else(|| app.engine.shown_height(track));
         let want = start.points() + p.y - origin.y;
         let m = ui.input(|i| i.modifiers);
         let best = if m.command {
@@ -83,7 +83,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         };
         let s = app.engine.session();
         let tracks = height_targets(s, m, &[id]);
-        if tracks.iter().any(|t| s.track(TrackId(*t)).is_some_and(|tr| tr.height != best)) {
+        if tracks.iter().any(|t| s.track(TrackId(*t)).is_some_and(|tr| app.engine.shown_height(tr) != best)) {
             let _ = app.engine.execute_merged("track.height", &json!({"tracks": tracks, "height": best.points()}), &format!("track_height:{}", id.0));
             ui.ctx().request_repaint();
         }

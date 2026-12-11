@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -237,6 +237,30 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The heights Zoom Toggle fits tracks to (see `shown_height`).
+    pub(crate) zoom_fit: ZoomFit,
+}
+
+/// Track heights Zoom Toggle shows in place of each track's own height. They are view state, like
+/// the zoom and scroll: kept outside the document, so Undo and Redo never put them back, and never
+/// saved. A height the user sets on a track ends its fit.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ZoomFit {
+    /// The fitted heights shown now.
+    pub(crate) shown: Vec<(TrackId, TrackHeight)>,
+    /// The fitted heights before the round that is on, which turning it off shows again.
+    pub(crate) before: Vec<(TrackId, TrackHeight)>,
+    /// The tracks the round that is on fitted.
+    pub(crate) round: Vec<TrackId>,
+}
+
+impl ZoomFit {
+    /// A height set by hand replaces the fit, now and after the round that is on.
+    pub(crate) fn release(&mut self, tracks: &[TrackId]) {
+        self.shown.retain(|(id, _)| !tracks.contains(id));
+        self.before.retain(|(id, _)| !tracks.contains(id));
+        self.round.retain(|id| !tracks.contains(id));
+    }
 }
 
 impl Default for Engine {
@@ -278,6 +302,7 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            zoom_fit: ZoomFit::default(),
         }
     }
 
@@ -306,6 +331,16 @@ impl Engine {
 
     pub fn session(&self) -> &Session {
         &self.doc
+    }
+
+    /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
+    pub fn shown_height(&self, t: &Track) -> TrackHeight {
+        self.zoom_fit.shown.iter().find(|(id, _)| *id == t.id).map_or(t.height, |(_, h)| *h)
+    }
+
+    /// The tracks the Zoom Toggle round that is on fitted.
+    pub fn zoom_toggle_tracks(&self) -> &[TrackId] {
+        &self.zoom_fit.round
     }
 
     pub fn session_arc(&self) -> Arc<Session> {
@@ -344,6 +379,7 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
+        self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
     }
@@ -393,7 +429,7 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, zoom, scroll and live input flags.
+    /// Restore the previous document while retaining current edit mode, view and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
@@ -406,7 +442,7 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, zoom, scroll and live input flags.
+    /// Restore the next document while retaining current edit mode, view and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
@@ -433,17 +469,18 @@ impl Engine {
         }
     }
 
-    /// Undo and Redo revert edits, not the view: the horizontal zoom and scroll stay as they are
-    /// now. Everything else (track heights, Zoom Toggle, waveform zoom, zoom presets) follows the
-    /// restored document as before.
+    /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll and Zoom Toggle
+    /// (with the heights it fitted, which live outside the document) stay as they are now. Track
+    /// heights, the waveform zoom and zoom presets follow the restored document.
     fn keep_view(&mut self, from: &Session) {
-        let (now, then) = (&from.edit.zoom, &self.doc.edit.zoom);
-        if now.samples_per_px == then.samples_per_px && now.scroll == then.scroll {
+        let (now, then) = (&from.edit, &self.doc.edit);
+        if now.zoom.samples_per_px == then.zoom.samples_per_px && now.zoom.scroll == then.zoom.scroll && now.zoom_toggle == then.zoom_toggle {
             return;
         }
-        let zoom = &mut Arc::make_mut(&mut self.doc).edit.zoom;
-        zoom.samples_per_px = now.samples_per_px;
-        zoom.scroll = now.scroll;
+        let ed = &mut Arc::make_mut(&mut self.doc).edit;
+        ed.zoom.samples_per_px = now.zoom.samples_per_px;
+        ed.zoom.scroll = now.zoom.scroll;
+        ed.zoom_toggle.clone_from(&now.zoom_toggle);
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
