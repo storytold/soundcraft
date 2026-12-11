@@ -220,6 +220,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A track preset names its sampler's sample by file, not by this session's source id: in another
+    /// session it finds the same file, or says the sample is missing instead of keeping a stale id.
+    #[test]
+    fn a_preset_sampler_finds_its_sample_or_says_it_is_missing() {
+        let d = dir("preset");
+        let (wav, other) = (d.join("tone.wav"), d.join("other.wav"));
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        tone_wav(&other, 220.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let midi = |e: &mut Engine| {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            e.session().tracks.last().unwrap().id
+        };
+        let mut a = Engine::default();
+        let t = midi(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let sample = |e: &Engine, t: TrackId| {
+            let id = e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample)?;
+            e.session().sources.iter().find(|s| s.id == id).map(|s| s.name.clone())
+        };
+        // Another session whose pool holds a different file, then the same one.
+        let mut b = Engine::default();
+        let u = midi(&mut b);
+        b.execute("mix.sampler_load", &json!({"track": u.0, "path": other.to_string_lossy()})).unwrap();
+        let v = midi(&mut b);
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [v.0]})).unwrap();
+        assert_eq!(b.session().track(v).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
+        assert_eq!(sample(&b, v), None, "no other file stands in for the preset's sample");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "the result says the sample is missing: {r}");
+        b.execute("mix.sampler_load", &json!({"track": u.0, "path": wav.to_string_lossy()})).unwrap();
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [v.0]})).unwrap();
+        assert_eq!(sample(&b, v).as_deref(), Some("tone"), "the same file in this session is found: {r}");
+        assert!(r.get("missing_samples").is_none(), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn loads_dropped_bytes_as_one_undo_step() {
         let d = dir("bytes");
