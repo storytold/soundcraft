@@ -106,8 +106,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
         "Delete" => "Excluir",
-        "{name} clip light" => "Indicador de clipe de {name}",
-        "Clipped: click to clear the clip lights" => "Clipou: clique para limpar os indicadores de clipe",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
         "DESTINATION" => "DESTINO",
