@@ -27,8 +27,9 @@ use crate::localization::text as tr;
 use crate::theme::{CleanQColours, Tokens, bold, regular};
 use widgets::{Btn, button};
 
-/// The editor's size, as the original lays it out.
-pub(super) const SIZE: Vec2 = vec2(1010.0, 560.0);
+/// The editor's size: the original's width, and the height the window's parameter list used to take
+/// given to the graph.
+pub(super) const SIZE: Vec2 = vec2(1010.0, 660.0);
 
 const FREQ_MIN: f64 = 10.0;
 const FREQ_MAX: f64 = 30_000.0;

@@ -71,10 +71,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                 }
                 match info.view() {
-                    // CleanQ's own editor; its parameter list stays below it.
+                    // CleanQ's own editor, alone: its top bar, graph and band cards reach every
+                    // parameter (and `mix.insert_params` does headlessly), so no generic list.
                     Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
                         super::cleanq_editor::editor(app, ui, tid, slot, &ins);
-                        ui.add_space(4.0);
+                        return;
                     }
                     // The response with a node per band; the parameter list stays below it.
                     Some(soundcraft_dsp::PluginView::Eq(view)) if !instrument && !soundcraft_mix::is_third_party(&ins.plugin) => {

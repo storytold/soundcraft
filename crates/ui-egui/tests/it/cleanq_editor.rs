@@ -684,3 +684,21 @@ fn a_sweep_never_restores_a_solo_onto_a_band_added_after_its_band_was_freed() {
     assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
     assert_eq!(params(&h, track)["solo"], 0.0, "not the new band 1");
 }
+
+/// CleanQ's window is its editor alone: the generic parameter rows other plugins show (Output,
+/// Phase Invert, Solo Band, the per-band list) are not drawn under it. Another plugin keeps them.
+#[test]
+fn the_window_shows_only_the_editor() {
+    let (mut h, track) = harness();
+    let other = SLOT - 1;
+    h.state_mut().engine.execute("mix.insert", &json!({"track": track.0, "slot": other, "plugin": "auto_pan"})).unwrap();
+    h.state_mut().ui.plugin_windows.push((track, other));
+    h.run_steps(3);
+    // `get_by` also fails unless exactly one such window is open.
+    let rows_in = |h: &Harness<'_, SoundApp>, name: &str| {
+        let w = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.ends_with(name)));
+        ["Output", "Phase Invert", "Solo Band", "Band 1 Freq"].into_iter().filter(|l| w.query_by_label(l).is_some()).count()
+    };
+    assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
+    assert!(rows_in(&h, "Auto Pan") > 0, "another plugin's window keeps its parameter list");
+}
