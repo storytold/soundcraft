@@ -917,3 +917,23 @@ fn midi_events_inside_the_source_piece_stay_in_its_copy() {
         assert_eq!(copy_notes(&e, midi, 1000), vec![tick], "clip length {length}");
     }
 }
+
+#[test]
+fn a_selected_folder_is_skipped_and_a_folder_alone_is_refused() {
+    // Select All selects folders too; they hold no clips, so the edit goes on without them.
+    let (mut plain, audio, midi, _) = fixture(false, false);
+    plain.execute("edit.duplicate", &json!({})).unwrap();
+    let (mut e, _, _, _) = fixture(false, false);
+    let folder = e.session_mut().add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    e.session_mut().edit.selected_tracks.push(folder);
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    // Clip ids may differ (the folder takes an id); positions and content must not.
+    let shape = |e: &Engine, id| e.session().track(id).unwrap().clips().iter().map(|c| (c.start, c.length, c.content.clone())).collect::<Vec<_>>();
+    for id in [audio, midi] {
+        assert_eq!(shape(&e, id), shape(&plain, id));
+    }
+    let (mut alone, _, _, _) = fixture(false, false);
+    let folder = alone.session_mut().add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    alone.session_mut().edit.selected_tracks = vec![folder];
+    assert_refused(alone, "edit.duplicate", json!({}));
+}

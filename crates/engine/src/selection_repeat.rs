@@ -691,6 +691,11 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     let mut targets = cmd::tracks_required(e, kind.id(), p)?;
     targets.sort();
     targets.dedup();
+    // Rows that hold no clips (folders, auxes, VCAs; Select All selects them) have nothing to repeat.
+    targets.retain(|id| s.track(*id).is_none_or(|t| t.kind.has_playlist()));
+    if targets.is_empty() {
+        return Err(unsupported("no selected track holds clips to repeat"));
+    }
     if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
         return Err(unsupported("target or metadata limit exceeded"));
     }
