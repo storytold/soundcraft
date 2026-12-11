@@ -2414,34 +2414,70 @@ fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
     partly_selected_clip_case(true);
 }
 
-/// A selection narrower than a point still gets an edge on its track, in the middle of the view
-/// and where it straddles either edge of the view, with a line in each tone so it reads on a
-/// bright clip as well as on the lane.
+/// A narrow selection still gets an edge on its track, in the middle of the view and where it
+/// straddles either edge of the view, with a line in each tone so it reads on a bright clip as
+/// well as on the lane: narrower than a point, and too narrow for an inner line on each side.
 #[test]
-fn a_selection_narrower_than_a_point_still_shows_its_edge() {
+fn a_narrow_selection_still_shows_its_edge_in_both_tones() {
     let mut h = harness(1);
     h.state_mut().engine.session_mut().edit.zoom.scroll = 480_000;
     h.run_steps(2);
     let tl = timeline(&h);
-    for (place, x) in [("middle", tl.center().x), ("left edge", tl.min.x), ("right edge", tl.max.x)] {
-        let s = h.state().engine.session();
-        let spp = s.edit.zoom.samples_per_px;
-        assert!(spp > 4.0, "the test needs more than four samples per point");
-        let at = sample_at(s, tl, x);
-        let quarter = (spp / 4.0) as Samples;
-        let id = s.tracks[0].id.0;
-        h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at - quarter, "end": at + quarter})).unwrap();
-        h.run_steps(2);
-        let lane = row(&h, 0);
-        let shown = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
-        let outer: Vec<Pos2> = edge_lines(&h).into_iter().filter(shown).collect();
-        assert!(!outer.is_empty(), "{place}: a selection narrower than a point draws an edge on its track");
-        let inner = edge_lines_in(&h, Tokens::current().selection_edge_inner);
-        assert!(
-            inner.iter().any(|p| shown(p) && outer.iter().any(|o| (o.x - p.x).abs() <= 1.5)),
-            "{place}: the narrow edge has a line in the other tone beside it"
-        );
+    for width in [0.5, 2.0, 2.5, 3.0] {
+        for (place, x) in [("middle", tl.center().x), ("left edge", tl.min.x), ("right edge", tl.max.x)] {
+            let s = h.state().engine.session();
+            let spp = s.edit.zoom.samples_per_px;
+            assert!(spp > 4.0, "the test needs more than four samples per point");
+            let at = sample_at(s, tl, x);
+            let half = (spp * width / 2.0) as Samples;
+            let id = s.tracks[0].id.0;
+            h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at - half, "end": at + half})).unwrap();
+            h.run_steps(2);
+            let lane = row(&h, 0);
+            let shown = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
+            let outer: Vec<Pos2> = edge_lines(&h).into_iter().filter(shown).collect();
+            assert!(!outer.is_empty(), "{place}, {width} pt: a narrow selection draws an edge on its track");
+            let inner = edge_lines_in(&h, Tokens::current().selection_edge_inner);
+            assert!(
+                inner.iter().any(|p| shown(p) && outer.iter().any(|o| (o.x - p.x).abs() <= 1.5)),
+                "{place}, {width} pt: the narrow edge has a line in the other tone beside it"
+            );
+        }
     }
+}
+
+/// With Clip Transparency on, a selected clip's see-through body over its lane is what shows:
+/// the waveform keeps 4.5:1 on that, even for a black clip on the dark theme's dark lane.
+#[test]
+fn with_transparency_a_selected_clips_waveform_reads_on_what_shows() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.flags.insert("view.clip.transparency".into());
+    let mut h = harness_with(engine);
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 50.0);
+    let s = h.state_mut().engine.session_mut();
+    let tid = s.find_clip(clip.id).unwrap().0;
+    for c in s.track_mut(tid).and_then(Track::playlist_mut).unwrap().clips.iter_mut() {
+        if c.id == clip.id {
+            c.color = Some([0, 0, 0]);
+        }
+    }
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": clip.start, "end": clip.end()})).unwrap();
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
+    let track = s.track(tid).unwrap();
+    let (_, lane_bg) = crate::theme::track_backgrounds(track.color, true, h.state().ui.track_tint);
+    let wave = clip_colors([0, 0, 0], true).2;
+    let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
+    let body = h.output().shapes.iter().find_map(|c| match &c.shape {
+        Shape::Rect(b) if b.fill.a() > 0 && near(b.rect, r) => Some(b.fill),
+        _ => None,
+    });
+    let body = body.expect("the selected clip's body is drawn");
+    assert!(body.a() < 255, "the body is see-through with Clip Transparency on: {body:?}");
+    let shows = crate::theme::composite(body, lane_bg);
+    let ratio = contrast(shows, wave);
+    assert!(ratio >= 4.5, "waveform {wave:?} on {shows:?} ({body:?} over {lane_bg:?}) is only {ratio:.2}:1");
 }
 
 /// A note too short to see is drawn 2 points wide; when that carries it across the selection's

@@ -112,7 +112,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         if !clip.range().overlaps(&view) {
             continue;
         }
-        draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, clip, cut_of(clip), auto_view.is_some());
+        draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane, backdrop: lane_bg }, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, track, tl, lane);
@@ -152,13 +152,14 @@ pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -
 }
 
 /// A 1 px edge around the selection on one lane, and a 1 px line of the opposite tone just inside
-/// it, so it reads against the lane and against the brightest clip body alike. A selection
-/// narrower than its edge still gets a 1 px line; a side scrolled out of view is left open.
+/// it, so it reads against the lane and against the brightest clip body alike. A selection too
+/// narrow for both lines on each side gets one line in each tone instead; a side scrolled out of
+/// view is left open.
 fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
     let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
-    if b - a < 2.0 {
-        // Too narrow on screen for two sides: a line in each tone side by side, so one of them
-        // reads on any clip colour, kept inside the lane at its edges.
+    if b - a <= 3.0 {
+        // Too narrow on screen for an outer and an inner line on each side: a line in each tone
+        // side by side, so one of them reads on any clip colour, kept inside the lane at its edges.
         let x = ((a + b) / 2.0).clamp(lane.min.x + 0.5, lane.max.x - 1.5);
         let ys = lane.min.y + 0.5..=lane.max.y - 0.5;
         painter.vline(x, ys.clone(), Stroke::new(1.0, t.selection_edge));
@@ -238,7 +239,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             );
         }
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, cut_of(c), false);
+            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane, backdrop: t.playlist_lane }, c, cut_of(c), false);
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);

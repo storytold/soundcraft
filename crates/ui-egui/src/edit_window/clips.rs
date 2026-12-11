@@ -5,6 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use crate::theme::selected_body_over;
 use std::sync::Arc;
 
 /// The outline of the Strip Silence rectangles.
@@ -169,6 +170,8 @@ pub(super) struct ClipLane<'a> {
     pub(super) sorted: bool,
     pub(super) tl: Rect,
     pub(super) lane: Rect,
+    /// The lane's fill, which shows through clips drawn with transparency.
+    pub(super) backdrop: Color32,
 }
 
 /// Where and in what colours one clip is drawn, shared by the parts of `draw_clip`.
@@ -205,7 +208,7 @@ fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
-    let ClipLane { app, painter, s, track, tl, lane, .. } = *cl;
+    let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
     // The time selection counts on a selected track only.
@@ -219,7 +222,13 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
             body = body.gamma_multiply(0.45);
             wave = Color32::from_rgb(70, 70, 70);
         }
-        let body = if s.edit.flag("view.clip.transparency") { body.gamma_multiply(0.55) } else { body };
+        // See-through, a selected body is lifted against the lane under it, so its waveform
+        // still reads on what shows.
+        let body = match s.edit.flag("view.clip.transparency") {
+            true if selected && !greyed => selected_body_over(color, backdrop, CLIP_TRANSPARENCY),
+            true => body.gamma_multiply(CLIP_TRANSPARENCY),
+            false => body,
+        };
         (body, wave)
     };
     // The body is the whole clip: the name is a small pill drawn over it (see `draw_clip_pills`).
@@ -270,6 +279,9 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     draw_fades(cl, clip, &g);
     draw_clip_overlays(cl, clip, &g);
 }
+
+/// How opaque a clip body is with Clip Transparency on.
+const CLIP_TRANSPARENCY: f32 = 0.55;
 
 /// The clip's filled body and outline. With a cut on the right, the single line between the two
 /// clips is drawn by the next one.

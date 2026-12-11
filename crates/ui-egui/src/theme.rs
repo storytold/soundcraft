@@ -476,7 +476,7 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
     };
     let bar = shade(0.9);
     if selected {
-        return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE), bar, SELECTED_WAVE);
+        return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, |c| c), bar, SELECTED_WAVE);
     }
     if is_light() {
         // A paler body and a waveform in a deep shade of the clip's own colour.
@@ -501,23 +501,38 @@ fn relative_luminance(c: Color32) -> f32 {
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
 
-/// `rgb`, mixed toward white just enough to reach `floor` relative luminance; brighter colours are kept.
-fn lift_to_luminance(rgb: [u8; 3], floor: f32) -> Color32 {
-    let base = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    if relative_luminance(base) >= floor {
-        return base;
-    }
+/// `rgb`, mixed toward white just enough that `shown` of it reaches `floor` relative luminance;
+/// colours already bright enough are kept. `shown` is how the body looks once painted.
+fn lift_to_luminance(rgb: [u8; 3], floor: f32, shown: impl Fn(Color32) -> Color32) -> Color32 {
     let mix = |k: f32| {
         let t = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * k).round() as u8;
         Color32::from_rgb(t(rgb[0]), t(rgb[1]), t(rgb[2]))
     };
+    if relative_luminance(shown(mix(0.0))) >= floor {
+        return mix(0.0);
+    }
     // Luminance rises with the mix: halve toward the least mix that reaches the floor.
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        if relative_luminance(mix(mid)) >= floor { hi = mid } else { lo = mid }
+        if relative_luminance(shown(mix(mid))) >= floor { hi = mid } else { lo = mid }
     }
     mix(hi)
+}
+
+/// The body of a selected clip drawn see-through at `alpha` over `backdrop`, ready to paint
+/// (premultiplied): lifted so that what shows, the body over the backdrop, keeps
+/// `SELECTED_WAVE` at 4.5:1.
+pub fn selected_body_over(rgb: [u8; 3], backdrop: Color32, alpha: f32) -> Color32 {
+    let over = |c: Color32| composite(c.gamma_multiply(alpha), backdrop);
+    lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, over).gamma_multiply(alpha)
+}
+
+/// `top` (premultiplied) painted over the opaque `under`, blended as the painter blends.
+pub fn composite(top: Color32, under: Color32) -> Color32 {
+    let k = 1.0 - f32::from(top.a()) / 255.0;
+    let ch = |t: u8, u: u8| (f32::from(t) + f32::from(u) * k).round().min(255.0) as u8;
+    Color32::from_rgb(ch(top.r(), under.r()), ch(top.g(), under.g()), ch(top.b(), under.b()))
 }
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
