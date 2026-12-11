@@ -170,7 +170,8 @@ fn analysed(s: &Session, t: TrackId, around: Range) -> Vec<Samples> {
     if let Some(a) = ANALYSED.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|a| same(a)) {
         return a.hits.clone();
     }
-    let hits = crate::io::transients_in(s, t, around, 0.5);
+    // A streamed source that could not be read gives no stops, and is not kept, so it is read again.
+    let Ok(hits) = crate::io::transients_in(s, t, around, 0.5) else { return Vec::new() };
     let mut kept = ANALYSED.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.len() >= CACHE_LIMIT {
         kept.remove(0);

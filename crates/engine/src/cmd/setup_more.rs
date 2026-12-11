@@ -505,7 +505,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
     // A Sampler's sample is session audio too.
     needed.extend(picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)));
-    needed.sort_by_key(|x| x.0);
+    let samples: Vec<SourceId> = picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
     let mut reader = crate::io::SourceReader::new(e, sr);
@@ -515,13 +516,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
-        let read = reader.read(&mut ns, Path::new(&path));
+        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
         if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
             Ok(audio) => {
-                ns.frames = audio.buffer.frames() as u64;
+                ns.frames = soundcraft_mix::source_frames(&audio) as u64;
                 ns.sample_rate = sr;
                 // A linked file stays linked; other audio is copied into this session on Save.
                 ns.unsaved = !crate::io::linked(&ns);
