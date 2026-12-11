@@ -475,9 +475,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
         }
         out.push(nt.id);
-        // After the original's last member, so a duplicated folder doesn't split it from them.
-        let after = s.tracks.iter().rposition(|track| in_folder(s, track.id, t)).map_or(idx, |last| last.max(idx)) + 1;
-        s.tracks.insert(after.min(s.tracks.len()), nt);
+        // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
+        s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out}))
@@ -611,10 +610,9 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A new folder made among another folder's members sits at the top level; `Engine::execute`
+    // then moves it after that folder's remaining members.
     place_under(s, fid, &tracks);
-    // A new folder made among another folder's members sits at the top level: keep that folder's
-    // remaining members together after it.
-    crate::folders::normalize_folder_order(s);
     Ok(json!({"folder": fid, "bus": bus}))
 }
 

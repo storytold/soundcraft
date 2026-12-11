@@ -344,3 +344,25 @@ fn tracks_must_be_a_list() {
     assert!(e.execute("track.move", &json!({"tracks": "T3", "to": 0})).is_err());
     assert!(Arc::ptr_eq(&doc, &e.session_arc()), "a refused move changes nothing");
 }
+
+#[test]
+fn a_track_a_command_adds_among_a_folders_members_keeps_the_folder_whole() {
+    let mut e = Engine::default();
+    for (name, kind) in [("A", "midi"), ("B", "midi"), ("Y", "audio")] {
+        e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["A", "B"], "name": "F"})).unwrap();
+    // Extract MIDI puts its top-level track just after A, between A and B.
+    e.execute("track.extract_midi", &json!({"tracks": ["A"]})).unwrap();
+    assert_blocks_whole(&e);
+    assert_eq!(parent(&e, "A MIDI"), None);
+
+    // So a drop names the same place in the UI and the engine: A and Y dropped above A close up
+    // there, inside F.
+    let picked = [id(&e, "A"), id(&e, "Y")];
+    let to = drop_index(e.session(), &picked, index(&e, "A")).expect("the drop changes the order");
+    e.execute("track.move", &json!({"tracks": ["A", "Y"], "to": to})).unwrap();
+    assert!(before(&e, "F", "A") && before(&e, "A", "Y") && before(&e, "Y", "B"), "{:?}", names(&e));
+    assert_eq!([parent(&e, "A"), parent(&e, "Y")], [Some("F".into()), Some("F".into())]);
+    assert_blocks_whole(&e);
+}

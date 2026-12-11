@@ -78,6 +78,17 @@ pub(crate) fn apply_order(s: &mut Session, order: &[TrackId]) {
     s.tracks.sort_by_key(|track| rank.get(&track.id).copied().unwrap_or(usize::MAX));
 }
 
+/// Whether the track order or any folder link differs between two documents: a cheap test, with no
+/// allocation, for whether the folder order needs checking after a command.
+pub(crate) fn tracks_changed(before: &Session, after: &Session) -> bool {
+    before.tracks.len() != after.tracks.len() || before.tracks.iter().zip(&after.tracks).any(|(a, b)| a.id != b.id || a.folder != b.folder)
+}
+
+/// Whether every folder's descendants directly follow it.
+pub(crate) fn in_folder_order(s: &Session) -> bool {
+    s.tracks.iter().map(|track| track.id).eq(folder_order(s))
+}
+
 /// Pull each folder's members to directly after it, keeping their relative order. Returns whether
 /// the order changed.
 pub fn normalize_folder_order(s: &mut Session) -> bool {
