@@ -488,8 +488,12 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     if frames > 0 {
         if let Level::Fixed(db) = volume {
             if let Some(previous) = strip.fader_db.filter(|p| *p != db && p.is_finite() && db.is_finite()) {
-                let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
-                volume = Level::Ramp { from: pos, to, start: previous, end: db };
+                // A one-frame block has no room for a ramp, so the new level applies at once;
+                // a ramp with from == to would keep the old level for that frame.
+                if frames > 1 {
+                    let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
+                    volume = Level::Ramp { from: pos, to, start: previous, end: db };
+                }
             }
             strip.fader_db = Some(db);
         } else {

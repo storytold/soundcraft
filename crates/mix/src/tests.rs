@@ -1991,6 +1991,21 @@ fn an_empty_block_keeps_a_pending_fader_ramp() {
 }
 
 #[test]
+fn a_fader_move_before_a_one_frame_block_takes_effect_in_that_frame() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    mixer.render(&s, 0, 512, &mut out);
+    let quiet = out[0][511] * db_to_gain(-12.0);
+    s.track_mut(t).unwrap().mixer.volume_db = -12.0;
+    mixer.render(&s, 512, 1, &mut out);
+    assert!((out[0][0] - quiet).abs() < 1e-5, "the one frame is at the new level: {}", out[0][0]);
+    // The next block holds the new level rather than ramping again or stepping.
+    mixer.render(&s, 513, 512, &mut out);
+    assert!(out[0].iter().all(|x| (x - quiet).abs() < 1e-5), "{}", out[0][0]);
+}
+
+#[test]
 fn a_fader_moved_before_a_seek_starts_at_its_new_level() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let mut mixer = MixEngine::new(48_000.0, 512);
