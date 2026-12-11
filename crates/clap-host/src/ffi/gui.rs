@@ -1,5 +1,6 @@
 use super::events::ostream_write;
 use super::host::HostState;
+use super::sizer::{GuiSizer, SizeTarget};
 use super::{
     Arc, CStr, CString, Mutex, Ordering, PoisonError, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_state, clap_window, hostwin,
 };
@@ -48,6 +49,11 @@ pub(super) struct GuiInner {
     pub(super) visible: bool,
     /// The host window of an embedded editor (`None` for floating editors).
     pub(super) window: Option<hostwin::HostWindow>,
+    /// Negotiates user resizes of `window` (`None` for floating editors).
+    pub(super) sizer: Option<Arc<GuiSizer>>,
+    /// The editor was closed while the plugin was inside a call negotiating a user resize: its
+    /// GUI is destroyed once that call returns (by the next `idle`).
+    pub(super) closing: bool,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -61,6 +67,18 @@ pub(super) struct GuiInner {
 /// Every such call happens under this lock, and the instance clears `alive` (destroying any GUI)
 /// under the same lock before it destroys the plugin, so a handle can never call into a destroyed
 /// plugin.
+/// What an instance's drop leaves for later when `kill` cannot destroy the GUI at once: the rest
+/// of its teardown (GUI, then plugin), which runs
+pub(super) enum Defer {
+    /// on this (main) thread, once the resize negotiation it is inside returns;
+    Negotiation(Arc<GuiSizer>),
+    /// on the main thread, which owns the GUI (the instance was dropped on another thread);
+    MainThread(hostwin::Poster),
+    /// never: the main thread can't be reached (X11, or a floating GUI on Windows), so
+    /// the plugin is leaked with its GUI rather than destroyed under it.
+    Leak,
+}
+
 pub(crate) struct GuiLink {
     pub(super) inner: Mutex<GuiInner>,
     pub(super) host: Arc<HostState>,
@@ -77,6 +95,8 @@ impl Default for GuiLink {
                 created: false,
                 visible: false,
                 window: None,
+                sizer: None,
+                closing: false,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -92,7 +112,7 @@ impl Default for GuiLink {
 unsafe impl Send for GuiInner {}
 
 impl GuiLink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -116,7 +136,25 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        if !g.alive {
+            return Err("the plugin instance is gone".into());
+        }
+        if g.closing {
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
+        }
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
+        // The user closed the editor (its host window, or the plugin's floating window) since the
+        // last `idle`: free it and open a fresh one rather than reviving a closed window.
+        if g.created && (g.window.as_ref().is_some_and(|w| !w.is_visible()) || self.host.gui_closed.swap(false, Ordering::Relaxed)) {
+            self.host.gui_destroyed.store(false, Ordering::Relaxed);
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
+        }
         if g.created {
             if let Some(show) = vt.show {
                 // SAFETY: live plugin with a created GUI; main thread (checked).
@@ -136,7 +174,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
                 return self.open_embedded(&mut g, vt, api, title);
             }
-            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
+            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS, Windows and X11 (Linux, BSDs) only".into());
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
@@ -179,8 +217,10 @@ impl GuiLink {
             return Err("the plugin could not create its editor".into());
         }
         g.created = true;
-        if let Some(f) = vt.set_scale {
-            // SAFETY: live plugin with a created GUI.
+        if !cfg!(target_os = "macos")
+            && let Some(f) = vt.set_scale
+        {
+            // SAFETY: live plugin with a created GUI. (Cocoa uses logical pixels: not called.)
             unsafe { f(g.plugin, 1.0) };
         }
         let (mut w, mut h) = (640u32, 480u32);
@@ -216,14 +256,52 @@ impl GuiLink {
             GuiLink::destroy(g);
             return Err("the plugin could not show its editor".into());
         }
-        if let Some(win) = &g.window {
+        // The window follows `can_resize`: a sizing border, with user resizes negotiated through
+        // `adjust_size` and `set_size`.
+        // SAFETY: live plugin with a created, parented GUI; main thread.
+        let resizable = vt.can_resize.is_some_and(|f| unsafe { f(g.plugin) });
+        let sizer = Arc::new(GuiSizer::new(w, h));
+        let target = SizeTarget {
+            #[cfg(any(windows, target_os = "macos", test))]
+            plugin: g.plugin,
+            #[cfg(any(windows, target_os = "macos", test))]
+            adjust_size: vt.adjust_size,
+            #[cfg(any(windows, target_os = "macos", test))]
+            set_size: vt.set_size,
+        };
+        sizer.set_target(Some(target), resizable);
+        if let Some(win) = &mut g.window {
+            win.set_sizer(&sizer);
+            // The frame change of the new sizing border is not a user resize: the window gives
+            // the client area back to the plugin's size, with nothing negotiated meanwhile.
+            let _applying = sizer.applying();
+            win.set_resizable(resizable);
             win.raise();
         }
+        g.sizer = Some(sizer);
         g.visible = true;
         Ok(())
     }
 
+    /// Closes the editor: destroys its GUI, or, when this thread is inside a call into the plugin
+    /// negotiating a user resize (a plugin pumping a nested event loop in `adjust_size`), cuts
+    /// the plugin off from resizes now and leaves the destroy to `idle`, once that call returned.
+    fn close_gui(g: &mut GuiInner) {
+        if let Some(s) = g.sizer.as_ref().filter(|s| s.negotiating_here()) {
+            s.set_target(None, false);
+            g.closing = true;
+            g.visible = false;
+            return;
+        }
+        GuiLink::destroy(g);
+    }
+
     fn destroy(g: &mut GuiInner) {
+        g.closing = false;
+        // No more user resizes reach the plugin once its GUI is going.
+        if let Some(s) = g.sizer.take() {
+            s.set_target(None, false);
+        }
         if g.created
             && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
         {
@@ -259,12 +337,16 @@ impl GuiLink {
         if !on_main_thread() {
             return;
         }
-        GuiLink::destroy(&mut self.lock());
+        let mut g = self.lock();
+        // Once the instance is gone its GUI is the teardown's to destroy (see `kill`).
+        if g.alive {
+            GuiLink::close_gui(&mut g);
+        }
     }
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
-        g.alive && g.created && g.visible && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
+        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
     }
 
     /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
@@ -286,7 +368,9 @@ impl GuiLink {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         self.dispatch(&g);
-        if g.created {
+        if g.closing {
+            GuiLink::close_gui(&mut g);
+        } else if g.created {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
             // the transport keeps the queue busy (#1447)
             if let Some(w) = &g.window {
@@ -297,7 +381,12 @@ impl GuiLink {
                 && let Some(win) = &g.window
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
+                // The window notifications this resize causes are not user resizes.
+                let _applying = g.sizer.as_ref().map(|s| s.applying());
                 hostwin::resize(win.raw(), f64::from(w), f64::from(h));
+                if let Some(s) = &g.sizer {
+                    s.set_last(w, h);
+                }
                 if let Some(f) = GuiLink::vt(&g).and_then(|v| v.set_size) {
                     // SAFETY: live plugin with a created embedded GUI, main thread.
                     unsafe { f(g.plugin, w, h) };
@@ -305,11 +394,11 @@ impl GuiLink {
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
                 // The user closed the embedded editor's host window: free the editor.
-                GuiLink::destroy(&mut g);
+                GuiLink::close_gui(&mut g);
             } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
                 // The user closed the floating window (or the plugin lost its GUI): free it.
                 self.host.gui_destroyed.store(false, Ordering::Relaxed);
-                GuiLink::destroy(&mut g);
+                GuiLink::close_gui(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
                 if self.host.gui_show.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.show
@@ -333,22 +422,56 @@ impl GuiLink {
         out
     }
 
-    /// Called by the instance before it destroys the plugin.
-    pub(super) fn kill(&self) {
+    /// Called by the instance before it destroys the plugin. Returns the sizer when this thread is
+    /// inside a call into the plugin negotiating a user resize (the instance dropped from a nested
+    /// event loop the plugin pumps in `adjust_size`): nothing may be destroyed until that call
+    /// returns, so the instance hands its teardown to the sizer, which calls `finish_kill` first.
+    pub(super) fn kill(&self) -> Option<Defer> {
         let mut g = self.lock();
+        if g.created
+            && on_main_thread()
+            && let Some(s) = g.sizer.clone().filter(|s| s.negotiating_here())
+        {
+            // Cut off from resizes now (applied when the call returns); handles refuse from here.
+            s.set_target(None, false);
+            g.visible = false;
+            g.alive = false;
+            return Some(Defer::Negotiation(s));
+        }
+        if g.created && !on_main_thread() {
+            // `clap.gui` is main-thread only and the plugin must outlive its GUI, so the whole
+            // teardown goes to the main thread (or nowhere). Handles refuse from here. Nothing
+            // here waits for the sizer's lock: the main thread may hold it inside `adjust_size`
+            // and then wait for this one.
+            g.visible = false;
+            g.alive = false;
+            // Through the host window, or (macOS) straight to the main queue for a floating GUI.
+            let poster = g.window.as_ref().and_then(hostwin::HostWindow::poster).or_else(hostwin::main_poster);
+            return Some(poster.map_or(Defer::Leak, Defer::MainThread));
+        }
         if g.created {
-            if on_main_thread() {
-                GuiLink::destroy(&mut g);
-            } else {
-                log::warn!("clap: editor still open while its plugin is destroyed off the main thread");
-                g.created = false;
-                // Window calls are main-thread only: leave the host window rather than crash.
-                g.window = None;
-            }
+            GuiLink::destroy(&mut g);
         }
         g.alive = false;
         #[cfg(all(unix, not(target_os = "macos")))]
         self.host.run_loop.clear();
+        None
+    }
+
+    /// The editor's sizer when this thread is inside a call into the plugin negotiating a user
+    /// resize (nothing may be destroyed until it returns).
+    pub(super) fn negotiating_sizer(&self) -> Option<Arc<GuiSizer>> {
+        self.lock().sizer.clone().filter(|s| s.negotiating_here())
+    }
+
+    /// The rest of a `kill` that had to wait (see there): destroys the GUI, then its window.
+    /// Main thread, plugin still alive (the instance's remains destroy it right after).
+    pub(super) fn finish_kill(&self) {
+        let mut g = self.lock();
+        // `vt` reads the plugin only while `alive`: the plugin is, until the caller destroys it.
+        g.alive = true;
+        GuiLink::destroy(&mut g);
+        g.alive = false;
     }
 
     /// Calls the plugin back for its ready descriptors and due timers (main thread, under the
@@ -377,5 +500,91 @@ impl GuiLink {
                 }
             }
         }
+    }
+}
+
+// Not on macOS: there the link's main-thread check is the process's real main thread, which a
+// unit test never runs on (libtest's harness owns it), so `close` and `idle` would return at once.
+// The deferral is the same code on every platform; the sizer tests run everywhere.
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::super::clap_plugin_gui;
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// The editor link the fake plugin closes from inside `adjust_size`.
+    static LINK: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
+    static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    /// `DESTROYS` as `adjust_size` returns.
+    static DESTROYS_IN_ADJUST: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// A plugin that pumps a nested event loop in `adjust_size`, in which the user closes the
+    /// editor.
+    unsafe extern "C" fn closing_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        if let Some(link) = LINK.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            link.close();
+        }
+        DESTROYS_IN_ADJUST.store(DESTROYS.load(Ordering::Relaxed), Ordering::Relaxed);
+        true
+    }
+
+    unsafe extern "C" fn accept_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn count_destroy(_p: *const clap_plugin) {
+        DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    static GUI: clap_plugin_gui = clap_plugin_gui {
+        is_api_supported: None,
+        get_preferred_api: None,
+        create: None,
+        destroy: Some(count_destroy),
+        set_scale: None,
+        get_size: None,
+        can_resize: None,
+        get_resize_hints: None,
+        adjust_size: Some(closing_adjust),
+        set_size: Some(accept_size),
+        set_parent: None,
+        set_transient: None,
+        suggest_title: None,
+        show: None,
+        hide: None,
+    };
+
+    #[test]
+    fn a_close_during_adjust_size_waits_for_it_to_return() {
+        // `clap.gui` calls are main-thread only, and the link checks.
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+                let link = Arc::new(GuiLink::default());
+                let sizer = Arc::new(GuiSizer::new(400, 300));
+                let target = SizeTarget { plugin, adjust_size: GUI.adjust_size, set_size: GUI.set_size };
+                sizer.set_target(Some(target), true);
+                {
+                    let mut g = link.lock();
+                    g.plugin = plugin;
+                    g.gui = &GUI;
+                    g.alive = true;
+                    g.created = true;
+                    g.visible = true;
+                    g.sizer = Some(sizer.clone());
+                }
+                *LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
+                sizer.user_resized(500.0, 350.0, |_, _| {});
+                assert_eq!(DESTROYS_IN_ADJUST.load(Ordering::Relaxed), 0, "the GUI was destroyed under adjust_size");
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                link.idle();
+                assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
+                link.idle();
+                assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
     }
 }

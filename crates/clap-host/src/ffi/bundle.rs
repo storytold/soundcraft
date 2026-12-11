@@ -199,7 +199,7 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             created: true,
-            _host: host,
+            _host: Some(host),
             state,
             _bundle: self.clone(),
         };
@@ -230,6 +230,8 @@ impl Bundle {
                 created: false,
                 visible: false,
                 window: None,
+                sizer: None,
+                closing: false,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -238,6 +240,19 @@ impl Bundle {
             host: Arc::clone(&inst.state),
         });
         Ok(inst)
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+impl Bundle {
+    /// A bundle with no plugins over a system library: for instance tests with fake plugins.
+    pub(super) fn stub() -> Arc<Bundle> {
+        static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: None, deinit: None, get_factory: None };
+        // SAFETY: kernel32 is loaded in every Windows process; loading it again runs no
+        // initialiser.
+        let lib = unsafe { libloading::Library::new("kernel32.dll") }.expect("kernel32");
+        Arc::new(Bundle { entry: &ENTRY, factory: std::ptr::null(), _lib: lib })
     }
 }
 

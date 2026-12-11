@@ -1,8 +1,82 @@
+use super::sizer::ViewSizer;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2::runtime::ProtocolObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::ffi::{c_char, c_void};
+use std::sync::Arc;
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `ResizeDelegate` implements no
+    // `Drop` (its ivar, an `Arc`, is dropped by objc2 when the object is deallocated).
+    // No `#[name]`: objc2 then generates a crate- and version-specific name and reuses an
+    // already registered class of that name (e.g. a second copy of this crate in the process)
+    // instead of panicking.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Arc<ViewSizer>]
+    struct ResizeDelegate;
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for ResizeDelegate {}
+
+    // SAFETY: the methods below match the NSWindowDelegate selectors' signatures.
+    unsafe impl NSWindowDelegate for ResizeDelegate {
+        /// Live user resizes: the window only ever takes a size the view accepts.
+        #[unsafe(method(windowWillResize:toSize:))]
+        fn window_will_resize(&self, sender: &NSWindow, frame_size: NSSize) -> NSSize {
+            // Our own reference: the sizer stays alive even if the plugin closes the editor
+            // from a nested event loop during this call.
+            let sizer = self.ivars().clone();
+            constrained_frame(&sizer, sender, NSRect::new(NSPoint::new(0.0, 0.0), frame_size)).size
+        }
+
+        /// The zoom button: zoom to the largest size the view accepts within the default
+        /// (screen) frame, keeping the window's top edge.
+        #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
+        fn window_standard_frame(&self, window: &NSWindow, default_frame: NSRect) -> NSRect {
+            let sizer = self.ivars().clone();
+            let mut frame = constrained_frame(&sizer, window, default_frame);
+            frame.origin.y = default_frame.origin.y + default_frame.size.height - frame.size.height;
+            frame
+        }
+
+        /// Every completed resize (drags, zoom): settles on a constrained size and tells the
+        /// view. Resizes the host applies itself are ignored by the sizer.
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, notification: &NSNotification) {
+            let sizer = self.ivars().clone();
+            let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) else { return };
+            let Some(view) = window.contentView() else { return };
+            let size = view.frame().size;
+            sizer.user_resized(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
+        }
+    }
+);
+
+/// `frame` with its content size constrained by the view (unchanged when nothing is
+/// negotiated); the origin stays.
+fn constrained_frame(sizer: &ViewSizer, window: &NSWindow, frame: NSRect) -> NSRect {
+    let content = window.contentRectForFrameRect(frame);
+    match sizer.constrain(content.size.width, content.size.height) {
+        Some((w, h)) => {
+            let size = window.frameRectForContentRect(NSRect::new(content.origin, NSSize::new(w, h))).size;
+            NSRect::new(frame.origin, size)
+        }
+        None => frame,
+    }
+}
+
+impl ResizeDelegate {
+    fn new(mtm: MainThreadMarker, sizer: Arc<ViewSizer>) -> Retained<ResizeDelegate> {
+        let this = ResizeDelegate::alloc(mtm).set_ivars(sizer);
+        // SAFETY: `init` of NSObject on a freshly allocated instance whose ivars are set.
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeNSView);
 
@@ -14,10 +88,12 @@ pub fn on_main_thread() -> bool {
 /// the plugin view's parent. Holds one retain of the window; main thread only.
 pub struct HostWindow {
     window: *mut NSWindow,
+    /// The window's delegate (one retain; the window only keeps a weak reference), or null.
+    delegate: *mut ResizeDelegate,
 }
 
-// SAFETY: the pointer is only dereferenced on the main thread (every method checks
-// `MainThreadMarker`); the struct merely carries the retain between threads' locks.
+// SAFETY: the pointers are only dereferenced on the main thread (every method checks
+// `MainThreadMarker`); the struct merely carries the retains between threads' locks.
 unsafe impl Send for HostWindow {}
 
 impl HostWindow {
@@ -47,7 +123,38 @@ impl HostWindow {
         window.setExcludedFromWindowsMenu(true);
         window.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle);
         window.center();
-        Ok(HostWindow { window: Retained::into_raw(window) })
+        Ok(HostWindow { window: Retained::into_raw(window), delegate: std::ptr::null_mut() })
+    }
+
+    /// Routes the window's resizes through `sizer` (an `NSWindowDelegate`). Once per window.
+    pub fn set_sizer(&mut self, sizer: &Arc<ViewSizer>) {
+        let (Some(mtm), Some(w)) = (MainThreadMarker::new(), self.get()) else { return };
+        if !self.delegate.is_null() {
+            return;
+        }
+        let delegate = ResizeDelegate::new(mtm, sizer.clone());
+        w.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        self.delegate = Retained::into_raw(delegate);
+    }
+
+    /// Gives the window a resize handle (the view said `canResize`), or takes it away.
+    pub fn set_resizable(&self, resizable: bool) {
+        let Some(w) = self.get() else { return };
+        let style = w.styleMask();
+        let style = if resizable { style | NSWindowStyleMask::Resizable } else { style & !NSWindowStyleMask::Resizable };
+        if style == w.styleMask() {
+            return;
+        }
+        let size = w.contentView().map(|v| v.frame().size);
+        w.setStyleMask(style);
+        // A resizable window gets a zoom button; keep it out of full screen (the editor is a
+        // transient panel, and the sizer would fight a full-screen size the view refuses).
+        if resizable {
+            w.setCollectionBehavior(w.collectionBehavior() | NSWindowCollectionBehavior::FullScreenNone);
+        }
+        if let Some(size) = size {
+            w.setContentSize(size);
+        }
     }
 
     /// The raw window pointer (for the plug frame's resizes).
@@ -75,12 +182,20 @@ impl HostWindow {
 
     pub fn close(self) {
         if let Some(w) = self.get() {
+            w.setDelegate(None);
             w.orderOut(None);
             w.close();
         }
         if MainThreadMarker::new().is_some() {
             // SAFETY: balances the retain taken in `new`; nothing uses the pointer after this.
             drop(unsafe { Retained::from_raw(self.window) });
+            // SAFETY: null, or balances the retain taken in `set_sizer`; the window no longer
+            // refers to it (delegate cleared above).
+            if let Some(d) = unsafe { Retained::from_raw(self.delegate) } {
+                // Released when the event loop's autorelease pool drains, not now: `close` may
+                // run inside one of the delegate's own methods (a plugin pumping a nested loop).
+                let _ = Retained::autorelease_ptr(d);
+            }
         }
     }
 }

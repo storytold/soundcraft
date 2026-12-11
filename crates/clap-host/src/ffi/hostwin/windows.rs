@@ -1,15 +1,19 @@
+#[cfg(test)]
+use super::sizer::SizeTarget;
+use super::sizer::{GuiSizer, sizing_rect};
 use clap_sys::ext::gui::clap_window_handle;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GWL_STYLE, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WM_QUIT, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const SUPPORTED: bool = true;
@@ -25,11 +29,102 @@ fn wide(s: &str) -> Vec<u16> {
 
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
+/// The sizer stored in the window's user data by `set_sizer` (one `Arc` reference, released
+/// on `WM_NCDESTROY`), borrowed for one message.
+fn window_sizer(hwnd: HWND) -> Option<Arc<GuiSizer>> {
+    // SAFETY: `hwnd` is the window the procedure was called for; its user data is 0 or a
+    // pointer from `Arc::into_raw`, kept alive until `WM_NCDESTROY` (the last message).
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const GuiSizer;
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: as above; this message takes a reference of its own, so the sizer outlives it
+    // even when a plugin destroys the window from a nested event loop meanwhile.
+    unsafe { Arc::increment_strong_count(p) };
+    // SAFETY: balances the increment just made.
+    Some(unsafe { Arc::from_raw(p) })
+}
+
+/// The window's frame (outer minus client size), measured: right at any monitor's DPI, unlike
+/// `AdjustWindowRectEx` (system DPI). `None` when the window can't be measured.
+fn frame_size(hwnd: HWND) -> Option<(i32, i32)> {
+    let (mut w, mut c) = (RECT { left: 0, top: 0, right: 0, bottom: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    // SAFETY: a window of this thread (or a stale handle, which fails); both rects are writable.
+    if unsafe { GetWindowRect(hwnd, &mut w) } == 0 || unsafe { GetClientRect(hwnd, &mut c) } == 0 {
+        return None;
+    }
+    let fw = w.right.saturating_sub(w.left).saturating_sub(c.right.saturating_sub(c.left));
+    let fh = w.bottom.saturating_sub(w.top).saturating_sub(c.bottom.saturating_sub(c.top));
+    Some((fw.max(0), fh.max(0)))
+}
+
+/// Outer size for a client area of `w`×`h`: measured frame, else `AdjustWindowRectEx`.
+fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
+    match frame_size(hwnd) {
+        Some((fw, fh)) => ((w as i32).saturating_add(fw), (h as i32).saturating_add(fh)),
+        None => {
+            // SAFETY: a window of this thread; style values are only read.
+            let (style, ex) = unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) };
+            outer_size(style, ex, w, h)
+        }
+    }
+}
+
+/// Work for the main thread, from [`Poster::post`].
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Posted by [`Poster::post`]: `lparam` is a leaked `Box<MainJob>` for the window's thread to run.
+const WM_RUN_LATER: u32 = WM_APP + 1;
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_CLOSE {
-        // SAFETY: `hwnd` is the window this procedure was called for.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
-        return 0;
+    match msg {
+        WM_CLOSE => {
+            // The editor is closed from now on, though the link destroys it only at its next
+            // `idle`: no resize reaches the plugin meanwhile (deferred to the end of the call
+            // when this close runs inside one, as `GuiLink::close` does).
+            if let Some(s) = window_sizer(hwnd) {
+                s.set_target(None, false);
+            }
+            // SAFETY: `hwnd` is the window this procedure was called for.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return 0;
+        }
+        WM_RUN_LATER => {
+            // SAFETY: `lparam` is the box `Poster::post` leaked for exactly this message.
+            let job = unsafe { Box::from_raw(lparam as *mut MainJob) };
+            // It may destroy this very window: nothing of it is used after.
+            job();
+            return 0;
+        }
+        // Live user resizes: keep the dragged edges at a size the plugin accepts.
+        WM_SIZING => {
+            // SAFETY: for WM_SIZING, `lparam` points to the window's writable drag rect.
+            if let (Some(s), Some(r), Some((fw, fh))) = (window_sizer(hwnd), unsafe { (lparam as *mut RECT).as_mut() }, frame_size(hwnd)) {
+                let (w, h) = (r.right.saturating_sub(r.left).saturating_sub(fw), r.bottom.saturating_sub(r.top).saturating_sub(fh));
+                if let Some((cw, ch)) = s.constrain(f64::from(w.max(1)), f64::from(h.max(1))) {
+                    let (ow, oh) = ((cw as i32).saturating_add(fw), (ch as i32).saturating_add(fh));
+                    (r.left, r.top, r.right, r.bottom) = sizing_rect(wparam, (r.left, r.top, r.right, r.bottom), (ow, oh));
+                    return 1;
+                }
+            }
+        }
+        // Every completed resize: settle on the adjusted size and tell the plugin.
+        WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
+            if let Some(s) = window_sizer(hwnd) {
+                let (w, h) = (f64::from((lparam & 0xFFFF) as u16), f64::from(((lparam >> 16) & 0xFFFF) as u16));
+                s.user_resized(w, h, |cw, ch| resize(hwnd, cw, ch));
+            }
+        }
+        WM_NCDESTROY => {
+            // SAFETY: the window's last message: take the user data back and release the
+            // `Arc` reference `set_sizer` stored there; nothing reads it afterwards.
+            let p = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const GuiSizer;
+            if !p.is_null() {
+                // SAFETY: `p` came from `Arc::into_raw` in `set_sizer`, released exactly once.
+                drop(unsafe { Arc::from_raw(p) });
+            }
+        }
+        _ => {}
     }
     // SAFETY: default handling of a message for the window it was sent to.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -118,12 +213,50 @@ impl HostWindow {
         if hwnd.is_null() {
             return Err("cannot create the editor window".into());
         }
+        // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
+        resize(hwnd, w, h);
         Ok(HostWindow { hwnd })
     }
 
     /// The window handle (for resizes).
     pub fn raw(&self) -> *mut c_void {
         self.hwnd
+    }
+
+    /// Routes the window's resizes through `sizer` (the window procedure reads it from the
+    /// window's user data). Once per window.
+    pub fn set_sizer(&mut self, sizer: &Arc<GuiSizer>) {
+        let Some(h) = self.live() else { return };
+        if window_sizer(h).is_some() {
+            return;
+        }
+        let p = Arc::into_raw(sizer.clone());
+        // SAFETY: a live window of this thread; the pointer stays valid until `WM_NCDESTROY`
+        // releases it.
+        unsafe { SetWindowLongPtrW(h, GWLP_USERDATA, p as _) };
+    }
+
+    /// Gives the window a sizing border (the plugin said `can_resize`), or takes it away,
+    /// keeping the client size.
+    pub fn set_resizable(&self, resizable: bool) {
+        let Some(h) = self.live() else { return };
+        // SAFETY: a live window of this thread; the style is only read.
+        if ((unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME) != 0) == resizable {
+            return;
+        }
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        // SAFETY: as above; only the sizing-border bit of the style changes.
+        unsafe {
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let style = if resizable { style | WS_THICKFRAME } else { style & !WS_THICKFRAME };
+            SetWindowLongPtrW(h, GWL_STYLE, style as _);
+        }
+        // SAFETY: as above; the frame is recomputed for the new style, nothing else changes.
+        unsafe { SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) };
+        // The new frame took room from the client area: give it back.
+        resize(h, f64::from(c.right), f64::from(c.bottom));
     }
 
     /// The `HWND` the plugin creates its child window in.
@@ -168,6 +301,30 @@ impl HostWindow {
             unsafe { DestroyWindow(h) };
         }
     }
+
+    /// Reaches the window's own (main) thread from any thread.
+    pub fn poster(&self) -> Option<Poster> {
+        Some(Poster(self.hwnd as usize))
+    }
+}
+
+/// Runs work on a host window's (main) thread, from any thread: for an instance dropped
+/// elsewhere with its editor open.
+pub struct Poster(usize);
+
+impl Poster {
+    /// Queues `job` for the window's thread, which runs it when it next reads its messages; `Err`
+    /// gives it back when it can't be posted (the window is gone). A job posted to a window that
+    /// is destroyed before it runs is never run (leaked).
+    pub fn post(self, job: MainJob) -> Result<(), MainJob> {
+        let raw = Box::into_raw(Box::new(job));
+        // SAFETY: posting accepts any handle; on success the window procedure takes the box back.
+        if unsafe { PostMessageW(self.0 as HWND, WM_RUN_LATER, 0, raw as LPARAM) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: not posted, so the box is still ours.
+        Err(*unsafe { Box::from_raw(raw) })
+    }
 }
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
@@ -176,10 +333,8 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
         return;
     }
-    // SAFETY: a live window of this thread; style values are read, not changed.
-    let (style, ex) = unsafe { (GetWindowLongPtrW(window, GWL_STYLE) as u32, GetWindowLongPtrW(window, GWL_EXSTYLE) as u32) };
-    let (ow, oh) = outer_size(style, ex, w, h);
-    // SAFETY: as above; only the size changes.
+    let (ow, oh) = outer_for(window, w, h);
+    // SAFETY: a live window of this thread; only the size changes.
     unsafe { SetWindowPos(window, std::ptr::null_mut(), 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
@@ -205,14 +360,190 @@ fn pump_timers() {
     }
 }
 
+/// Reaches the main thread with no host window to go through (Windows posts through a host window).
+pub fn main_poster() -> Option<Poster> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, SetTimer};
+
+    /// Work posted from another thread runs on the window's own thread once that reads its
+    /// messages, not before; it may destroy the window it came through.
+    #[test]
+    fn work_posted_from_another_thread_runs_on_the_windows_thread() {
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let mut w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            let sizer = Arc::new(GuiSizer::new(200, 100));
+            w.set_sizer(&sizer);
+            let h = w.raw();
+            let ran = Arc::new(std::sync::Mutex::new(None::<String>));
+            let (p, r) = (w.poster().expect("poster"), ran.clone());
+            // The job takes the window with it (as an instance's teardown does) and closes it.
+            let window = std::sync::Mutex::new(Some(SendWindow(w)));
+            let job: MainJob = Box::new(move || {
+                *r.lock().expect("lock") = std::thread::current().name().map(str::to_string);
+                if let Some(SendWindow(w)) = window.lock().expect("lock").take() {
+                    w.close();
+                }
+            });
+            std::thread::spawn(move || assert!(p.post(job).is_ok(), "posted")).join().expect("other thread");
+            assert!(ran.lock().expect("lock").is_none(), "ran before the window's thread read its messages");
+            // SAFETY: a zeroed `MSG` is a valid out-parameter.
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: reads and dispatches this thread's queued messages into a local.
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                // SAFETY: a message just read for this thread.
+                unsafe { DispatchMessageW(&msg) };
+            }
+            assert_eq!(ran.lock().expect("lock").as_deref(), Some("main"), "not run on the window's thread");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(h) }, 0, "never destroyed");
+            assert_eq!(Arc::strong_count(&sizer), 1, "the window kept its sizer");
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
+
+    /// Moves a host window into a job for its own thread (only that thread touches it).
+    struct SendWindow(HostWindow);
+    // SAFETY: the window is only used by the job, which runs on the window's own thread.
+    unsafe impl Send for SendWindow {}
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Accepts 200..=800 × 100..=600.
+    unsafe extern "C" fn clamp_adjust(_p: *const super::super::clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w = (*w).clamp(200, 800);
+            *h = (*h).clamp(100, 600);
+        }
+        true
+    }
+
+    /// `set_size` calls of the window test's fake plugin.
+    static TOLD: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_set_size(_p: *const super::super::clap_plugin, w: u32, h: u32) -> bool {
+        TOLD.lock().unwrap().push((w, h));
+        true
+    }
+
+    fn client(h: HWND) -> (i32, i32) {
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        (c.right, c.bottom)
+    }
+
+    /// The window procedure routes resizes through the sizer in the window's user data: a
+    /// sizing border that keeps the client size, drags shaped by `adjust_size`, a finished
+    /// resize told with `set_size`, and the user data's reference released when the window goes.
+    #[test]
+    fn the_window_negotiates_user_resizes_and_releases_its_sizer() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let mut window = HostWindow::new("resize test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                assert_eq!(client(h), (320, 240), "the client area has the plugin's size");
+                let sizer = Arc::new(GuiSizer::new(320, 240));
+                let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(clamp_adjust), set_size: Some(record_set_size) };
+                sizer.set_target(Some(target), true);
+                window.set_sizer(&sizer);
+                assert_eq!(Arc::strong_count(&sizer), 2, "the window holds one reference");
+                {
+                    let _applying = sizer.applying();
+                    window.set_resizable(true);
+                }
+                // SAFETY: a live window of this thread; the style is only read.
+                assert_ne!(unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME, 0, "a sizing border");
+                assert_eq!(client(h), (320, 240), "the border did not take room from the plugin");
+                assert!(TOLD.lock().unwrap().is_empty(), "the border change was not a user resize");
+
+                // A drag of the bottom-right corner to a client area the plugin refuses.
+                let (fw, fh) = frame_size(h).expect("frame");
+                let mut r = RECT { left: 100, top: 100, right: 100 + 50 + fw, bottom: 100 + 5000 + fh };
+                // SAFETY: WM_SIZING to our own window with a writable rect, as Windows sends it.
+                let handled = unsafe { SendMessageW(h, WM_SIZING, 8, &mut r as *mut RECT as LPARAM) };
+                assert_eq!(handled, 1);
+                assert_eq!((r.left, r.top, r.right - r.left - fw, r.bottom - r.top - fh), (100, 100, 200, 600), "adjust_size shaped the drag");
+
+                // A finished resize: the plugin is told, the window snaps to its adjusted size.
+                // SAFETY: WM_SIZE to our own window, with the client size packed as Windows does.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (1000 | (50 << 16)) as LPARAM) };
+                assert_eq!(*TOLD.lock().unwrap(), vec![(800, 100)]);
+                assert_eq!(client(h), (800, 100));
+
+                window.close();
+                assert_eq!(Arc::strong_count(&sizer), 1, "WM_NCDESTROY released the window's reference");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// The window the closing `adjust_size` below sends its close to.
+    static CLOSE_TARGET: AtomicUsize = AtomicUsize::new(0);
+    /// `set_size` calls reaching the plugin of the close-in-adjust window test.
+    static TOLD_AFTER_CLOSE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Delivers the title-bar close to its window from inside the call, the way a plugin
+    /// pumping a nested message loop in `adjust_size` can, then shrinks the proposal.
+    unsafe extern "C" fn closing_adjust(_p: *const super::super::clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: a live window of this thread, recorded by the test before the resize.
+        unsafe { SendMessageW(CLOSE_TARGET.load(Ordering::Relaxed) as HWND, WM_CLOSE, 0, 0) };
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w = (*w).min(400);
+            *h = (*h).min(300);
+        }
+        true
+    }
+
+    unsafe extern "C" fn record_set_size_after_close(_p: *const super::super::clap_plugin, w: u32, h: u32) -> bool {
+        TOLD_AFTER_CLOSE.lock().unwrap().push((w, h));
+        true
+    }
+
+    /// The user closing the window (Windows only hides it until the link's next `idle`) takes
+    /// the plugin off resizes at once, even when the close arrives from inside its
+    /// `adjust_size`: no `set_size` follows and the hidden window keeps its size.
+    #[test]
+    fn a_title_bar_close_during_adjust_size_stops_the_resize() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let mut window = HostWindow::new("close test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                CLOSE_TARGET.store(h as usize, Ordering::Relaxed);
+                let sizer = Arc::new(GuiSizer::new(320, 240));
+                let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(closing_adjust), set_size: Some(record_set_size_after_close) };
+                sizer.set_target(Some(target), true);
+                window.set_sizer(&sizer);
+                {
+                    let _applying = sizer.applying();
+                    window.set_resizable(true);
+                }
+                // SAFETY: WM_SIZE to our own window, with the client size packed as Windows does.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (1000 | (900 << 16)) as LPARAM) };
+                assert!(!window.is_visible(), "the close hid the window");
+                assert!(TOLD_AFTER_CLOSE.lock().unwrap().is_empty(), "set_size reached the closed editor");
+                assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
+                // A later resize of the hidden window reaches nothing either.
+                // SAFETY: as above.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (500 | (400 << 16)) as LPARAM) };
+                assert!(TOLD_AFTER_CLOSE.lock().unwrap().is_empty(), "set_size reached the closed editor");
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
 
     unsafe extern "system" fn on_timer(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
         FIRED.fetch_add(1, Ordering::Relaxed);

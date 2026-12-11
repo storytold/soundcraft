@@ -1,0 +1,292 @@
+use super::sizer::GuiSizer;
+use clap_sys::ext::gui::clap_window_handle;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const SUPPORTED: bool = true;
+
+/// The delegate's state: the sizer, and whether the user closed the window.
+struct Ivars {
+    sizer: Arc<GuiSizer>,
+    closed: Arc<AtomicBool>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `ResizeDelegate` implements no
+    // `Drop` (its ivars, two `Arc`s, are dropped by objc2 when the object is deallocated).
+    // No `#[name]`: objc2 then generates a crate- and version-specific name and reuses an
+    // already registered class of that name (e.g. a second copy of this crate in the process)
+    // instead of panicking, and never collides with the VST3 host's delegate class.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct ResizeDelegate;
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for ResizeDelegate {}
+
+    // SAFETY: the methods below match the NSWindowDelegate selectors' signatures.
+    unsafe impl NSWindowDelegate for ResizeDelegate {
+        /// Live user resizes: the window only ever takes a size the plugin accepts.
+        #[unsafe(method(windowWillResize:toSize:))]
+        fn window_will_resize(&self, sender: &NSWindow, frame_size: NSSize) -> NSSize {
+            // Our own reference: the sizer stays alive even if the plugin closes the editor
+            // from a nested event loop during this call.
+            let sizer = self.ivars().sizer.clone();
+            constrained_frame(&sizer, sender, NSRect::new(NSPoint::new(0.0, 0.0), frame_size)).size
+        }
+
+        /// The zoom button: zoom to the largest size the plugin accepts within the default
+        /// (screen) frame, keeping the window's top edge.
+        #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
+        fn window_standard_frame(&self, window: &NSWindow, default_frame: NSRect) -> NSRect {
+            let sizer = self.ivars().sizer.clone();
+            let mut frame = constrained_frame(&sizer, window, default_frame);
+            frame.origin.y = default_frame.origin.y + default_frame.size.height - frame.size.height;
+            frame
+        }
+
+        /// Every completed resize (drags, zoom): settles on an adjusted size and tells the
+        /// plugin (`set_size`). Resizes the host applies itself are ignored by the sizer.
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, notification: &NSNotification) {
+            let sizer = self.ivars().sizer.clone();
+            let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) else { return };
+            let Some(view) = window.contentView() else { return };
+            let size = view.frame().size;
+            sizer.user_resized(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
+        }
+
+        /// The user closed the window (the host's own `close` clears the delegate first).
+        /// Tracked here rather than read from `isVisible`, which is also false while the app
+        /// is inactive and AppKit has hidden the window (`hidesOnDeactivate`).
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.ivars().closed.store(true, Ordering::Relaxed);
+        }
+    }
+);
+
+/// `frame` with its content size adjusted by the plugin (unchanged when nothing is
+/// negotiated); the origin stays.
+fn constrained_frame(sizer: &GuiSizer, window: &NSWindow, frame: NSRect) -> NSRect {
+    let content = window.contentRectForFrameRect(frame);
+    match sizer.constrain(content.size.width, content.size.height) {
+        Some((w, h)) => {
+            let size = window.frameRectForContentRect(NSRect::new(content.origin, NSSize::new(w, h))).size;
+            NSRect::new(frame.origin, size)
+        }
+        None => frame,
+    }
+}
+
+impl ResizeDelegate {
+    fn new(mtm: MainThreadMarker, sizer: Arc<GuiSizer>, closed: Arc<AtomicBool>) -> Retained<ResizeDelegate> {
+        let this = ResizeDelegate::alloc(mtm).set_ivars(Ivars { sizer, closed });
+        // SAFETY: `init` of NSObject on a freshly allocated instance whose ivars are set.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// An `NSWindow` (titled, closable, floating above the app's windows) whose content view is
+/// the plugin GUI's parent. Holds one retain of the window; main thread only.
+pub struct HostWindow {
+    window: *mut NSWindow,
+    /// The window's delegate (one retain; the window only keeps a weak reference), or null.
+    delegate: *mut ResizeDelegate,
+    /// Set by the delegate when the user closes the window.
+    closed: Arc<AtomicBool>,
+}
+
+// SAFETY: the pointers are only dereferenced on the main thread (every method checks
+// `MainThreadMarker`); the struct merely carries the retains between threads' locks.
+unsafe impl Send for HostWindow {}
+
+impl HostWindow {
+    fn get(&self) -> Option<&NSWindow> {
+        MainThreadMarker::new()?;
+        // SAFETY: we hold a retain of this window (from `new`) until `close`.
+        unsafe { self.window.as_ref() }
+    }
+
+    pub fn new(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| "plugin editors must be opened on the main thread".to_string())?;
+        let _app = NSApplication::sharedApplication(mtm);
+        let rect = NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h));
+        // Plugin editors are transient windows. In particular they must not be minimizable:
+        // minimized NSWindows become persistent thumbnails in the macOS Dock.
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        // SAFETY: a freshly allocated window on the main thread; valid rect and style.
+        let window =
+            unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) };
+        // SAFETY: we keep our own retain and release it in `close`, so AppKit must not
+        // release the window when the user closes it.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&NSString::from_str(title));
+        window.setLevel(NSFloatingWindowLevel);
+        window.setHidesOnDeactivate(true);
+        window.setExcludedFromWindowsMenu(true);
+        window.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle);
+        window.center();
+        if window.contentView().is_none() {
+            window.close();
+            return Err("the editor window has no view to attach to".into());
+        }
+        Ok(HostWindow { window: Retained::into_raw(window), delegate: std::ptr::null_mut(), closed: Arc::new(AtomicBool::new(false)) })
+    }
+
+    /// The raw window pointer (for resizes).
+    pub fn raw(&self) -> *mut c_void {
+        self.window.cast()
+    }
+
+    /// Routes the window's resizes through `sizer` (an `NSWindowDelegate`). Once per window.
+    pub fn set_sizer(&mut self, sizer: &Arc<GuiSizer>) {
+        let (Some(mtm), Some(w)) = (MainThreadMarker::new(), self.get()) else { return };
+        if !self.delegate.is_null() {
+            return;
+        }
+        let delegate = ResizeDelegate::new(mtm, sizer.clone(), self.closed.clone());
+        w.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        self.delegate = Retained::into_raw(delegate);
+    }
+
+    /// Gives the window a resize handle (the plugin said `can_resize`), or takes it away,
+    /// keeping the content size.
+    pub fn set_resizable(&self, resizable: bool) {
+        let Some(w) = self.get() else { return };
+        let style = w.styleMask();
+        let style = if resizable { style | NSWindowStyleMask::Resizable } else { style & !NSWindowStyleMask::Resizable };
+        if style == w.styleMask() {
+            return;
+        }
+        let size = w.contentView().map(|v| v.frame().size);
+        w.setStyleMask(style);
+        // A resizable window gets a zoom button; keep it out of full screen (the editor is a
+        // transient panel, and the sizer would fight a full-screen size the plugin refuses).
+        if resizable {
+            w.setCollectionBehavior(w.collectionBehavior() | NSWindowCollectionBehavior::FullScreenNone);
+        }
+        if let Some(size) = size {
+            w.setContentSize(size);
+        }
+    }
+
+    /// The content view (`NSView*`) the plugin adds its view to; null when unavailable.
+    pub fn parent(&self) -> *mut c_void {
+        self.get().and_then(|w| w.contentView()).map_or(std::ptr::null_mut(), |v| Retained::as_ptr(&v).cast_mut().cast())
+    }
+
+    /// The window as the plugin's Cocoa parent.
+    pub fn handle(&self) -> clap_window_handle {
+        clap_window_handle { cocoa: self.parent() }
+    }
+
+    pub fn raise(&self) {
+        if let Some(w) = self.get() {
+            w.makeKeyAndOrderFront(None);
+        }
+    }
+
+    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+    pub fn service(&self) {}
+
+    /// The window is open: not closed by the user. (Before the delegate is set, the window's
+    /// own visibility.)
+    pub fn is_visible(&self) -> bool {
+        self.get().is_some_and(|w| if self.delegate.is_null() { w.isVisible() } else { !self.closed.load(Ordering::Relaxed) })
+    }
+
+    /// Reaches the main thread from any thread.
+    pub fn poster(&self) -> Option<Poster> {
+        main_poster()
+    }
+
+    pub fn close(self) {
+        if let Some(w) = self.get() {
+            w.setDelegate(None);
+            w.orderOut(None);
+            w.close();
+        }
+        if MainThreadMarker::new().is_some() {
+            // SAFETY: balances the retain taken in `new`; nothing uses the pointer after this.
+            if let Some(w) = unsafe { Retained::from_raw(self.window) } {
+                // Released when the autorelease pool drains, as the delegate below: `close` may
+                // run inside one of this window's delegate calls (an instance dropped from a
+                // nested loop in `adjust_size` is torn down when that call returns).
+                let _ = Retained::autorelease_ptr(w);
+            }
+            // SAFETY: null, or balances the retain taken in `set_sizer`; the window no longer
+            // refers to it (delegate cleared above).
+            if let Some(d) = unsafe { Retained::from_raw(self.delegate) } {
+                // Released when the event loop's autorelease pool drains, not now: `close` may
+                // run inside one of the delegate's own methods (a plugin pumping a nested loop).
+                let _ = Retained::autorelease_ptr(d);
+            }
+        }
+    }
+}
+
+/// Work for the main thread, from [`Poster::post`].
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Runs work on the main thread, from any thread: for an instance dropped elsewhere with its
+/// editor open.
+pub struct Poster;
+
+/// Reaches the main thread with no window to go through (the main queue needs none): for a
+/// floating editor.
+pub fn main_poster() -> Option<Poster> {
+    Some(Poster)
+}
+
+impl Poster {
+    /// Queues `job` on the main queue, which runs it on the main thread from the run loop.
+    pub fn post(self, job: MainJob) -> Result<(), MainJob> {
+        let context = Box::into_raw(Box::new(job)).cast::<c_void>();
+        // SAFETY: the main queue is a static of libSystem; `run_boxed` takes the box back
+        // exactly once, on the main thread.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_boxed) };
+        Ok(())
+    }
+}
+
+// libdispatch (part of libSystem): the main queue runs its work on the main thread, from the app's
+// run loop.
+#[repr(C)]
+struct DispatchQueue {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    /// The main queue (`dispatch_get_main_queue()` is a macro for its address).
+    static _dispatch_main_q: DispatchQueue;
+    fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
+}
+
+/// Runs on the main queue: the job `Poster::post` boxed, in its own autorelease pool (what it
+/// closes is autoreleased).
+unsafe extern "C" fn run_boxed(context: *mut c_void) {
+    // SAFETY: `context` is the `Box<MainJob>` `Poster::post` leaked for exactly this call.
+    let job = unsafe { Box::from_raw(context.cast::<MainJob>()) };
+    objc2::rc::autoreleasepool(|_| job());
+}
+
+/// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.
+pub fn resize(window: *mut c_void, w: f64, h: f64) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: null or a window the editor link keeps retained while the GUI is embedded.
+    if let Some(win) = unsafe { window.cast::<NSWindow>().as_ref() } {
+        win.setContentSize(NSSize::new(w, h));
+    }
+}

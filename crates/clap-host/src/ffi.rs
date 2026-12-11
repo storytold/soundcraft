@@ -46,7 +46,7 @@ use soundcraft_dsp::Transport;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod bundle;
@@ -61,6 +61,8 @@ mod instance;
 /// at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates embedded editors' host-window resizes with the plugin.
+mod sizer;
 
 pub(crate) use bundle::Bundle;
 pub(crate) use events::Event;
@@ -126,8 +128,16 @@ mod hostwin;
 #[path = "ffi/hostwin/x11.rs"]
 mod hostwin;
 
+/// The macOS host window for embedded editors: a floating, transient `NSWindow` whose content view
+/// is the `NSView` the plugin adds its GUI's view to. Closing it only orders it out; the editor
+/// link notices in `idle`, destroys the GUI, then closes the window. Modelled on the VST3 host's
+/// window (same behaviour, `GuiSizer` in place of its `ViewSizer`).
+#[cfg(target_os = "macos")]
+#[path = "ffi/hostwin/macos.rs"]
+mod hostwin;
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+#[cfg(not(any(windows, target_os = "macos", all(unix, not(target_os = "macos")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
 
