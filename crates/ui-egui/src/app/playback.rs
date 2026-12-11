@@ -32,6 +32,11 @@ impl SoundApp {
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
+            // One round for both places: a second call would replace the first one's cues.
+            match looped {
+                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
+                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
+            }
             p.play(from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
@@ -144,9 +149,13 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.record_heard_lag = 0;
         if already_playing {
-            // Punch in on the fly at the current playhead.
+            // Punch in on the fly at the current playhead. The player hears it one output
+            // latency later: MIDI played from the press on is heard from that much before it.
             self.record_start = self.position();
+            let rate = self.engine.session().sample_rate.hz();
+            self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
             self.plan_recording(takes, None);
             return;
@@ -285,8 +294,9 @@ impl SoundApp {
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
+        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
         let (midi_range, midi_kind) =
-            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
+            super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
@@ -449,6 +459,7 @@ impl SoundApp {
                     if self.is_playing() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
+                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {
@@ -484,20 +495,30 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Locate(at) => {
-                    if let Some(p) = &self.player {
-                        p.locate(at);
-                    }
                     if self.is_playing() {
+                        if self.player.is_some() {
+                            // One round for both places, so the loop start keeps the destination's cue.
+                            match self.play_loop.filter(|looped| looped.start != at) {
+                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                            }
+                        }
                         if let Some(sim) = &mut self.sim {
                             sim.0 = at;
                         }
                         self.last_write_at = i64::MIN;
                     }
+                    if let Some(p) = &self.player {
+                        p.locate(at);
+                    }
                     self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
+                    // A range plays once and stops at its end; an insertion point plays on from
+                    // there, as Play does.
                     let sel = self.engine.session().edit.selection;
-                    self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
+                    let end = (!sel.is_empty()).then_some(sel.end);
+                    self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
@@ -529,7 +550,7 @@ impl SoundApp {
             let snap = &self.meter_snapshot;
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
-                feed_meter(d, m.peak, m.gain_reduction_db, dt);
+                feed_meter(d, m.peak, &m.peaks, m.gain_reduction_db, dt);
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -537,8 +558,7 @@ impl SoundApp {
                     }
                 }
             }
-            let main = snap.main.peak;
-            feed_meter(&mut self.main_meter, main, 0.0, dt);
+            feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
                 self.stop_play();
             }
@@ -558,9 +578,9 @@ impl SoundApp {
         }
         if !self.meters_live() {
             for d in self.meters.values_mut() {
-                feed_meter(d, [0.0, 0.0], 0.0, dt);
+                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
-            feed_meter(&mut self.main_meter, [0.0, 0.0], 0.0, dt);
+            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }

@@ -15,7 +15,7 @@ pub fn media_online(s: &Session) -> (bool, bool) {
             let Some(loaded) = s.pool.get(*source).filter(|_| audio.contains(source)) else { return false };
             let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { return false };
             let last = *offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
-            clip.length > 0 && *offset >= 0 && last < loaded.frames() as f64
+            clip.length > 0 && *offset >= 0 && last < soundcraft_mix::source_frames(loaded) as f64
         }
         ClipContent::Video { source, offset } => {
             video.get(source).is_some_and(|video| video_clip_in_bounds(clip, *offset, video, s.sample_rate.hz()))
@@ -40,8 +40,8 @@ pub(crate) fn audio_source_online(s: &Session, source: soundcraft_model::SourceI
     s.pool.get(source).is_some_and(|loaded| {
         loaded.buffer.sample_rate == s.sample_rate.hz()
             && !loaded.buffer.channels.is_empty()
-            && loaded.frames() > 0
-            && loaded.buffer.channels.iter().all(|channel| channel.len() == loaded.frames())
+            && soundcraft_mix::source_frames(loaded) > 0
+            && (soundcraft_mix::streamed(loaded).is_some() || loaded.buffer.channels.iter().all(|channel| channel.len() == loaded.frames()))
     })
 }
 

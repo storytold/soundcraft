@@ -610,6 +610,7 @@
 	Delete Group	删除编组
 	Delete Unused...	删除未使用项...
 	Device default	设备默认
+	Device default ({} samples)	设备默认（{} 个采样）
 	Discard	放弃
 	Don't Save	不保存
 	Double-click to import audio/MIDI at the insertion point or open a session.	双击可在插入点导入音频/MIDI，或打开会话。
@@ -693,6 +694,9 @@
 	Remove from Folder	从文件夹中移除
 	Remove send	移除发送
 	Remove	移除
+	Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.	移除会删除循环迭代并保留源片段。展平会将每个循环迭代保留为单独的片段。
+	Flatten	展平
+	Unloop	取消循环
 	Rename bus…	重命名总线…
 	Renders and AudioSuite processes run to completion before returning.	渲染与 AudioSuite 处理会执行完毕后再返回。
 	Reopen the audio devices with these settings	使用这些设置重新打开音频设备
@@ -865,6 +869,8 @@ automation	trim	微调
 	bpm	BPM
 	no insert	无插入
 	new bus...	新建总线...
+	new mono bus	新建单声道总线
+	new stereo bus	新建立体声总线
 	OK	确定
 	Replace	替换
 	Revert “{name}” to its last saved version? Your changes will be lost.	将“{name}”恢复到上次保存的版本？你的更改将丢失。
@@ -1421,6 +1427,19 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	AI Agents	AI 代理
+	Let AI agents use this window	允许 AI 代理使用此窗口
+	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
+	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	AAF with embedded audio	带内嵌音频的 AAF
+	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
+	Copy full sources when saving	保存时复制完整源文件
+	Clips retain all available audio before and after each edit.	每个片段都保留剪辑点前后的全部可用音频。
+	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。
+	Cannot import: {}	无法导入：{}
+	Multichannel	多声道
+	Unspecified	未指定
+	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
 
 # Counter/status English source fallbacks; translation is pending.
 counter-status English fallback	All audio clips and referenced movies are available.	All audio clips and referenced movies are available.
@@ -1437,3 +1456,30 @@ counter-status English fallback	Main counter format	Main counter format
 counter-status English fallback	Renders and offline processing run to completion before returning.	Renders and offline processing run to completion before returning.
 counter-status English fallback	Session Media Health	Session Media Health
 counter-status English fallback	Sub counter format	Sub counter format
+
+# Existing upstream translations retained when regenerating the catalog.
+upstream catalog	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+upstream catalog	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+upstream catalog	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+upstream catalog	From {start} to {end}.	从 {start} 到 {end}。
+upstream catalog	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
+upstream catalog	{name} clip preview	{name} 片段预览
+upstream catalog	Marker	标记
+upstream catalog	Color	颜色
+upstream catalog	No color	无颜色
+upstream catalog	Original color	原始颜色
+upstream catalog	Ruler	标尺
+upstream catalog	Red	红色
+upstream catalog	Orange	橙色
+upstream catalog	Yellow	黄色
+upstream catalog	Green	绿色
+upstream catalog	Teal	青色
+upstream catalog	Blue	蓝色
+upstream catalog	Purple	紫色
+upstream catalog	Pink	粉色
+upstream catalog	Another memory location already has this number.	另一个记忆位置已使用此编号。
+upstream catalog	The start is not a position.	起点不是有效位置。
+upstream catalog	The end is not a position.	终点不是有效位置。
+upstream catalog	The end is before the start.	终点在起点之前。
+upstream catalog	{} folder	{} 文件夹
+upstream catalog	{} folder: {}	{} 文件夹：{}

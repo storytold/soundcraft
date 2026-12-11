@@ -49,11 +49,12 @@ fn check_audio_clip(
     if audio.buffer.sample_rate != ctx.session_sample_rate {
         add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
     }
-    if audio.buffer.channels.is_empty() || audio.frames() == 0 {
+    let frames = soundcraft_mix::source_frames(audio);
+    if audio.buffer.channels.is_empty() || frames == 0 {
         add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
         return;
     }
-    if audio.buffer.channels.iter().any(|channel| channel.len() != audio.frames()) {
+    if soundcraft_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
         add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
     }
     if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
@@ -62,7 +63,7 @@ fn check_audio_clip(
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     // Match the mixer's last requested source sample, including elastic playback.
     let last = offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
-    if offset < 0 || last >= audio.frames() as f64 {
+    if offset < 0 || last >= frames as f64 {
         add("source_bounds", "Clip extends outside the loaded audio; part will be silent. Trim the clip or replace its source.");
     }
 }
@@ -194,6 +195,46 @@ mod tests {
         assert_eq!(status["session_online"], false);
         let expected_timeline = e.session().tracks.iter().flat_map(|track| track.clips()).all(|clip| clip.source() != Some(id));
         assert_eq!(status["timeline_online"], expected_timeline);
+    }
+
+    /// Streamed audio stays online without resident samples; clip bounds still use the full file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn streamed_audio_status_and_health_agree_on_source_bounds() {
+        let mut e = Engine::default();
+        let sample_rate = e.session().sample_rate.hz();
+        let audio = AudioBuffer::new(sample_rate, 1, 100);
+        let path = std::env::temp_dir().join(format!("soundcraft-media-status-stream-{}.wav", std::process::id()));
+        let bytes = craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let streamed = soundcraft_mix::open_streamed(&path, sample_rate, 0).unwrap().expect("PCM file streams");
+        assert_eq!(streamed.frames(), 0, "the samples stay on disk");
+        let source = crate::io::add_source(e.session_mut(), "Streamed", audio, None, soundcraft_model::FileFormat::Wav);
+        e.session_mut().pool.insert(source, streamed);
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(1), "Streamed", source, 0, 0, 100));
+        let before = e.session_arc();
+        let revision = e.revision;
+        let status = e.execute("session.media_status", &json!({})).unwrap();
+        assert_eq!(status["timeline_online"], true);
+        assert_eq!(status["session_online"], true);
+        assert_eq!(check(&mut e)["healthy"], true);
+        assert_eq!(*e.session(), *before, "queries preserve the document");
+        assert_eq!(e.revision, revision);
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips[0].length += 1;
+        let status = e.execute("session.media_status", &json!({})).unwrap();
+        assert_eq!(status["timeline_online"], false);
+        assert_eq!(status["session_online"], false);
+        assert!(check(&mut e)["issues"].as_array().unwrap().iter().any(|issue| issue["code"] == "source_bounds"));
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.clear();
+        assert_eq!(e.execute("session.media_status", &json!({})).unwrap()["session_online"], true, "an unreferenced stream is still available");
+        assert_eq!(check(&mut e)["healthy"], true);
+        e.session_mut().pool.remove(source);
+        assert_eq!(e.execute("session.media_status", &json!({})).unwrap()["session_online"], false);
+        assert!(check(&mut e)["issues"].as_array().unwrap().iter().any(|issue| issue["code"] == "unavailable_audio_source"));
+        drop(before);
+        drop(e);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Every video clip that makes media status unavailable has an actionable report entry.

@@ -296,7 +296,23 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
     };
     let name = str_param(p, "name").map(str::to_string);
     let ticks = str_param(p, "timebase").map(|t| t == "ticks");
-    let instrument = str_param(p, "instrument").map(str::to_string);
+    // A missing instrument asks for the default; an explicit value must be a string plugin id,
+    // even before a non-instrument row ignores it, so a number is not silently treated as absent.
+    let instrument = match p.get("instrument") {
+        None => None,
+        Some(value) => {
+            let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
+            if kind == TrackKind::Instrument {
+                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", format!("unknown plugin `{id}`")))?;
+                if !info.is_instrument {
+                    return Err(bad("track.new", format!("`{id}` is not an instrument")));
+                }
+                Some(info.id.to_string())
+            } else {
+                None
+            }
+        }
+    };
     let s = e.session_mut();
     let mut ids = Vec::new();
     for _ in 0..count {
@@ -458,8 +474,65 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SPLIT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+fn split_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_SPLIT_BUDGET.with(std::cell::Cell::get) {
+        return n;
+    }
+    crate::io::MAX_IMPORT_SAMPLES
+}
+#[cfg(test)]
+pub(crate) struct SplitBudget;
+#[cfg(test)]
+impl SplitBudget {
+    pub(crate) fn set(samples: usize) -> SplitBudget {
+        TEST_SPLIT_BUDGET.with(|l| l.set(Some(samples)));
+        SplitBudget
+    }
+}
+#[cfg(test)]
+impl Drop for SplitBudget {
+    fn drop(&mut self) {
+        TEST_SPLIT_BUDGET.with(|l| l.set(None));
+    }
+}
+fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
+    let id = "track.split_into_mono";
+    let budget = split_budget();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for t in tracks {
+        let Some(src) = s.track(*t) else { continue };
+        if src.channels() < 2 || src.kind != TrackKind::Audio {
+            continue;
+        }
+        for ch in 0..src.channels() {
+            for c in src.clips() {
+                let ClipContent::Audio { source, .. } = &c.content else { continue };
+                let Some(audio) = s.pool.get(*source) else { continue };
+                let channels = audio.buffer.channels.len();
+                if channels < 2 || !seen.insert((*source, ch % channels)) {
+                    continue;
+                }
+                let frames = soundcraft_mix::source_frames(audio);
+                let decode = if soundcraft_mix::streamed(audio).is_some() { frames.saturating_mul(channels) } else { 0 };
+                let peak = total.saturating_add(decode).saturating_add(frames);
+                total = total.saturating_add(frames);
+                if peak > budget {
+                    return Err(bad(id, "split would copy too much audio"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
+    split_preflight(e.session(), &tracks)?;
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -494,11 +567,12 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
+                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
                             let samples =
-                                audio.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
                             copied_samples = copied_samples
                                 .checked_add(samples.len())
-                                .filter(|&n| n <= crate::io::MAX_IMPORT_SAMPLES)
+                                .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
@@ -1325,5 +1399,31 @@ mod tests {
         assert!(!e.session().track(inactive).unwrap().frozen);
         e.execute("track.freeze_all", &json!({})).unwrap();
         assert!(!e.session().track(audio).unwrap().frozen);
+    }
+
+    #[test]
+    fn new_instrument_track_validates_the_instrument_id() {
+        let mut e = Engine::default();
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": "no.such.plugin"})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": "eq_7band"})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // An explicit non-string is malformed, not a request for the default.
+        assert!(e.execute("track.new", &json!({"kind": "instrument", "instrument": 42})).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // In a batch, a malformed second row rolls the first row back too.
+        let batch = json!({"rows": [
+            {"kind": "instrument", "instrument": "drum_synth"},
+            {"kind": "instrument", "instrument": 42},
+        ]});
+        assert!(e.execute("track.new", &batch).is_err());
+        assert_eq!(e.session().tracks.len(), 0);
+        // Omitted still asks for the default instrument.
+        let r = e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let id = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "subtractive_synth");
+        let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
+        let id = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
     }
 }
