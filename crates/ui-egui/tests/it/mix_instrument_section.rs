@@ -36,6 +36,7 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     for track in ["Keys", "Seq"] {
         assert!(h.query_by_label(&format!("Instrument for {track}")).is_some(), "{track}'s strip has an instrument slot");
     }
+    assert!(h.query_by_label("Insert A for Synth").is_some(), "the instrument-insert strip shows that insert in its Instrument section");
     for track in ["Vox", "Verb"] {
         assert!(h.query_by_label(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
     }

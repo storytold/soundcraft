@@ -1,6 +1,6 @@
 //! The built-in Sampler's sample: `mix.sampler_load` decodes an audio file (WAV, AIFF, FLAC, MP3,
 //! OGG, anything `file.import_audio` reads) into a session source, resampled to the session rate,
-//! and makes it the sample an instrument track's Sampler plays; `mix.sampler_clear` removes it.
+//! and makes it the sample an instrument or MIDI track's Sampler plays; `mix.sampler_clear` removes it.
 //! The source is saved in `Audio Files/` with the session like any other audio, so a session that
 //! uses a sample reopens with it. Sampler parameters (root note, key range, ADSR, loop…) are set
 //! with `mix.instrument_param`, or all at once with `params` here.
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Sampler Sample",
             [],
             None,
-            "{track?, path, params?: {root_note, key_low, key_high, attack, loop_mode, …}}: an instrument track plays the file through the built-in Sampler (made its instrument if it is not already) → {track, source, name, frames, channels, sample_rate}",
+            "{track?, path, params?: {root_note, key_low, key_high, attack, loop_mode, …}}: an instrument or MIDI track plays the file through the built-in Sampler (made its instrument if it is not already) → {track, source, name, frames, channels, sample_rate}",
             has_selection,
             load
         ),
@@ -31,11 +31,17 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The instrument track a sampler command acts on.
+/// Whether track `t` plays an instrument from its notes, so a Sampler on it is heard: an
+/// instrument or MIDI track.
+fn hosts_sampler(e: &Engine, t: TrackId) -> bool {
+    e.session().track(t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// The instrument or MIDI track a sampler command acts on.
 fn instrument_track(e: &Engine, id: &str, p: &Value) -> Result<TrackId> {
     let t = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad(id, "only instrument tracks have a sampler"));
+    if !hosts_sampler(e, t) {
+        return Err(bad(id, "only instrument and MIDI tracks have a sampler"));
     }
     Ok(t)
 }
@@ -65,8 +71,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
 /// already; `values` are sampler parameters to set. Fails before touching the session.
 pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path: Option<&str>, values: Vec<(String, f32)>) -> Result<Value> {
     let id = "mix.sampler_load";
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad(id, "only instrument tracks have a sampler"));
+    if !hosts_sampler(e, t) {
+        return Err(bad(id, "only instrument and MIDI tracks have a sampler"));
     }
     let info = soundcraft_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
     let ext = Path::new(name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -194,6 +200,23 @@ mod tests {
         assert_eq!(back.plugin, "subtractive_synth");
         assert!(back.sample.is_none());
         assert!(e.session().sources.is_empty(), "undo removes the source too");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_midi_track_plays_its_sampler() {
+        let d = dir("midi");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 2.0, 1);
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        add_notes(&mut e, t, &[(60, 0, 1)]);
+        let before = peak(&render(&e, 1)[0]);
+        e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        assert_eq!(e.session().track(t).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
+        assert!(peak(&render(&e, 1)[0]) > before + 0.05, "the note plays the sample: {before}");
+        e.execute("mix.sampler_clear", &json!({"track": t.0})).unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 
