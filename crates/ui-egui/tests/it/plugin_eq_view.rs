@@ -89,7 +89,7 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
 fn a_pass_filter_node_moves_only_its_frequency() {
     let (mut h, track) = harness();
     let before = params(&h, track);
-    drag(&mut h, "1 HPF", vec2(80.0, -80.0));
+    drag(&mut h, "1 HPF, Off", vec2(80.0, -80.0));
     assert_eq!(changed(&before, &params(&h, track)), vec!["hpf_freq"]);
 }
 
@@ -132,4 +132,69 @@ fn the_wheel_over_a_clicked_node_turns_its_q() {
     h.run_steps(2);
     let after = params(&h, track);
     assert_eq!(changed(&before, &after), vec!["high_mid_q"]);
+}
+
+/// One wheel notch where the pointer is.
+fn wheel(h: &mut Harness<'_, SoundApp>) {
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(2);
+}
+
+/// Clicks the node named `label` without moving it.
+fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
+    let at = node(h, label).center();
+    move_to(h, at);
+    pointer(h, at, true);
+    pointer(h, at, false);
+}
+
+/// A drag held at a band's end changes nothing, so it leaves no undo step behind.
+#[test]
+fn a_drag_held_at_a_bands_end_adds_no_undo_step() {
+    let (mut h, track) = harness();
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"hpf_freq": 2000.0}})).unwrap();
+    h.run_steps(2);
+    let before = params(&h, track);
+    let steps = h.state().engine.undo_history().len();
+    drag(&mut h, "1 HPF, Off", vec2(80.0, 0.0));
+    assert!(changed(&before, &params(&h, track)).is_empty());
+    assert_eq!(h.state().engine.undo_history().len(), steps, "{:?}", h.state().engine.undo_history());
+}
+
+/// Turns of the wheel over one node are one undo step until the pointer leaves it.
+#[test]
+fn leaving_a_node_ends_its_wheel_undo_step() {
+    let (mut h, track) = harness();
+    let steps = h.state().engine.undo_history().len();
+    click(&mut h, "5 HMF");
+    wheel(&mut h);
+    wheel(&mut h);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "two notches in a row are one step");
+    let away = node(&h, "5 HMF").center() + vec2(0.0, 200.0);
+    move_to(&mut h, away);
+    h.run_steps(2);
+    click(&mut h, "5 HMF");
+    wheel(&mut h);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 2);
+    h.state_mut().engine.undo();
+    let once = params(&h, track)["high_mid_q"];
+    h.state_mut().engine.undo();
+    assert!(params(&h, track)["high_mid_q"] < once, "the first step's notches stay apart from the second's");
+}
+
+/// A band's switch shows in its node's name, not only in the ring's shade.
+#[test]
+fn a_switched_off_band_says_so_in_its_name() {
+    let (mut h, track) = harness();
+    assert!(h.query_by_role_and_label(Role::Group, "1 HPF, Off").is_some());
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"hpf_on": 1.0}})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Group, "1 HPF").is_some(), "the switched-on band drops the word");
+    assert!(h.query_by_role_and_label(Role::Group, "1 HPF, Off").is_none());
 }

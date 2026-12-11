@@ -45,12 +45,13 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             let has_gain = band.has_gain(info, &params);
             let gain = band.gain.filter(|_| has_gain).map_or(0.0, |g| f64::from(value(g)));
             let at: NodeValue = [Mixed::Same(f64::from(value(band.freq))), Mixed::Same(gain)];
-            // The band's number leads its name, so a band is told apart by more than its colour or place.
+            // The band's number leads its name, so a band is told apart by more than its colour or place,
+            // and a switched-off band says so, so its state is more than the ring's shade.
             let label = crate::localization::text(band.label);
             let label = if view.bands.len() > 1 { format!("{} {label}", n + 1) } else { label.to_string() };
-            let node = PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside))
-                .on(band.is_on(info, &params))
-                .step(1.0, 0.1);
+            let on = band.is_on(info, &params);
+            let label = if on { label } else { format!("{label}, {}", crate::localization::text("Off")) };
+            let node = PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside)).on(on).step(1.0, 0.1);
             if has_gain { node } else { node.fixed_y() }
         })
         .collect();
@@ -66,15 +67,39 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .curve(curve)
         .nodes(nodes)
         .show(ui);
+    let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
     let changes: Vec<(&EqBand, Change)> =
         view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|c| (band, c))).collect();
     for (band, change) in changes {
-        let merge = format!("eq_node:{}:{slot}:{}:{}", tid.0, band.freq, change.what);
-        let _ = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge);
+        // A change that sets nothing (a drag held at a band's end) is no edit: it only closes the step.
+        if !change.params.is_empty() {
+            // The wheel's turns are one step for as long as the pointer stays on the node.
+            let run = if change.what == "q" { wheeled } else { 0 };
+            let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
+            let _ = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge);
+        }
         if change.ends {
             app.engine.end_merge();
         }
     }
+}
+
+/// The count of the wheel's runs over this equalizer's nodes: a run lasts while the pointer stays on
+/// the node the wheel last turned, so turns after the pointer left are an undo step of their own.
+fn wheel_run(ui: &Ui, key: (TrackId, usize), view: &EqView, nodes: &[NodeOutput]) -> u64 {
+    let id = egui::Id::unique(("eq_wheel", key.0.0, key.1));
+    let (mut on, mut run) = ui.data(|d| d.get_temp::<(Option<&'static str>, u64)>(id)).unwrap_or_default();
+    for (band, out) in view.bands.iter().zip(nodes) {
+        if on == Some(band.freq) && !out.edit.response.contains_pointer() {
+            on = None;
+            run += 1;
+        }
+        if out.wheel != 0 {
+            on = Some(band.freq);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (on, run)));
+    run
 }
 
 /// The parameters one node changes in one pass, and whether that ends its undo step.
@@ -97,7 +122,7 @@ fn change(info: &PluginInfo, band: &EqBand, params: &[(&str, f32)], out: &NodeOu
         }
         // A key step is a step of its own; a drag is one step until it ends.
         let ends = out.edit.events.ended().is_some();
-        return (!set.is_empty() || ends).then_some(Change { params: set, what: "move", ends });
+        return Some(Change { params: set, what: "move", ends });
     }
     if out.wheel != 0
         && let Some(q) = band.q
