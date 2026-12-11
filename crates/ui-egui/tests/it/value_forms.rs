@@ -164,24 +164,63 @@ fn fades_picks_a_shape_and_runs_by_keyboard_alone() {
     assert_ne!(h.state().engine.undo_label().map(str::to_owned), undo, "Enter ran edit.fades_create");
 }
 
+/// The notes (pitch, start tick) of MIDI clip `id`.
+fn notes(app: &SoundApp, id: soundcraft_model::ClipId) -> Vec<(u8, i64)> {
+    match &app.engine.session().find_clip(id).expect("the clip").1.content {
+        soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| (n.pitch, n.start)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[test]
-fn quantize_strength_runs_with_the_typed_percentage_from_the_keyboard() {
+fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard() {
+    let grid = soundcraft_time::TICKS_PER_QUARTER / 4; // the command's default grid, a sixteenth
+    let mut clip = None;
     let mut h = harness(|app| {
-        app.run("edit.select_all", serde_json::json!({})).unwrap();
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip with notes");
+        // Put its first note 40 ticks after a grid line: full strength would move it back 40, half strength 20.
+        let start = notes(app, id)[0].1 / grid * grid + 40;
+        app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         menus::invoke_menu(app, "event.quantize", "Event > Quantize strength");
+        clip = Some(id);
     });
+    let id = clip.unwrap();
     assert_eq!(h.state().dialogs.open_name(), Some("number"));
     let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
     assert!(shown.contains('%'), "the field shows its unit: {shown:?}");
     assert!(h.ctx.text_edit_focused(), "the field has the keyboard when the dialog opens");
+    let before = notes(h.state(), id);
+    let off = *before.iter().find(|(_, s)| s % grid == 40).expect("the off-grid note");
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text("50".into()));
     h.run_steps(2);
-    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Number { value, .. }) if *value == 50.0), "the typed strength is the dialog's value");
-    let undo = h.state().engine.undo_label().map(str::to_owned);
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), None, "Enter closes Quantize strength");
-    assert_ne!(h.state().engine.undo_label().map(str::to_owned), undo, "Enter ran event.quantize");
+    let after = notes(h.state(), id);
+    assert!(after.contains(&(off.0, off.1 - 20)), "50% moves the note halfway to the grid: {off:?} -> {after:?}");
+    assert!(!after.contains(&off), "the note did not stay off the grid: {after:?}");
+}
+
+#[test]
+fn alt_click_on_cancel_still_cancels() {
+    let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
+    let undo = h.state().engine.can_undo();
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Button, "Reset").is_none(), "holding Alt does not turn Cancel into Reset");
+    h.get_by_role_and_label(Role::Button, "Cancel").click_modifiers(Modifiers::ALT);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "Alt-click on Cancel closes the dialog");
+    assert_eq!(h.state().engine.can_undo(), undo, "nothing ran");
 }
 
 #[test]

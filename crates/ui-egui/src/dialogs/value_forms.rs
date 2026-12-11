@@ -102,6 +102,8 @@ pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
         // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
         .ok_label(crate::localization::text("OK").to_owned().into())
         .cancel_label(crate::localization::text("Cancel").to_owned().into())
+        // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
+        .alt_resets(false)
         .show(ui);
     store(d, &values);
     if let Some(result) = out.result {
