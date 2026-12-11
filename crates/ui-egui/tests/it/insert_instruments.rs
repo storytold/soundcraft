@@ -1,6 +1,6 @@
-//! #2337: an instrument track's insert menu also offers the instruments, in a group of their own;
-//! picking one loads it as the track's instrument and shows the Instrument section. Tracks that
-//! host no instrument keep the effects-only menu.
+//! #2337: an instrument or MIDI track's insert menu also offers the instruments, in a group of
+//! their own; picking one loads it as the track's instrument and shows the Instrument section.
+//! Tracks that host no instrument keep the effects-only menu.
 
 use egui::vec2;
 use egui_kittest::Harness;
@@ -37,26 +37,28 @@ fn other_instrument(h: &Harness<SoundApp>) -> &'static soundcraft_dsp::PluginInf
 }
 
 #[test]
-fn an_instrument_tracks_insert_menu_loads_an_instrument() {
-    let mut h = harness("instrument");
-    let pick = other_instrument(&h);
-    assert!(!h.state().ui.mix_views.iter().any(|v| v == "instruments"), "the Instrument section starts hidden");
-    open_insert_menu(&mut h);
-    h.get_by_label("Instruments").hover();
-    h.run_steps(3);
-    h.get_by_label("Built-in").hover();
-    h.run_steps(3);
-    h.get_by_label(pick.name).click();
-    h.run_steps(3);
-    let track = &h.state().engine.session().tracks[0];
-    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(pick.id), "loaded as the track's instrument");
-    assert!(track.mixer.inserts.iter().all(Option::is_none), "not placed in the insert slot");
-    assert!(h.state().ui.mix_views.iter().any(|v| v == "instruments"), "the Instrument section is shown");
+fn an_instrument_or_midi_tracks_insert_menu_loads_an_instrument() {
+    for kind in ["instrument", "midi"] {
+        let mut h = harness(kind);
+        let pick = other_instrument(&h);
+        assert!(!h.state().ui.mix_views.iter().any(|v| v == "instruments"), "the Instrument section starts hidden");
+        open_insert_menu(&mut h);
+        h.get_by_label("Instruments").hover();
+        h.run_steps(3);
+        h.get_by_label("Built-in").hover();
+        h.run_steps(3);
+        h.get_by_label(pick.name).click();
+        h.run_steps(3);
+        let track = &h.state().engine.session().tracks[0];
+        assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(pick.id), "{kind}: loaded as the track's instrument");
+        assert!(track.mixer.inserts.iter().all(Option::is_none), "{kind}: not placed in the insert slot");
+        assert!(h.state().ui.mix_views.iter().any(|v| v == "instruments"), "{kind}: the Instrument section is shown");
+    }
 }
 
 #[test]
-fn searching_an_instrument_tracks_insert_menu_finds_instruments() {
-    let mut h = harness("instrument");
+fn searching_a_midi_tracks_insert_menu_finds_instruments() {
+    let mut h = harness("midi");
     let pick = other_instrument(&h);
     open_insert_menu(&mut h);
     h.event(egui::Event::Text(pick.name.into()));
@@ -70,7 +72,7 @@ fn searching_an_instrument_tracks_insert_menu_finds_instruments() {
 
 #[test]
 fn tracks_without_an_instrument_keep_the_effects_menu() {
-    for kind in ["audio", "midi", "aux"] {
+    for kind in ["audio", "aux"] {
         let mut h = harness(kind);
         open_insert_menu(&mut h);
         assert!(h.query_by_label("Instruments").is_none(), "a {kind} track's insert menu lists no instruments");

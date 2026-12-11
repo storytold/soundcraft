@@ -1,11 +1,11 @@
 use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format. On an instrument track it also
-/// offers the instruments, in a group of their own: picking one loads it as the track's
+/// Bypass and removal and the plugins by category and format. On an instrument or MIDI track it
+/// also offers the instruments, in a group of their own: picking one loads it as the track's
 /// instrument, as the Instrument section does.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
-    let hosts_instrument = app.engine.session().track(id).is_some_and(|t| t.kind == TrackKind::Instrument);
+    let hosts_instrument = app.engine.session().track(id).is_some_and(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi));
     let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
     if search.typing() {
         let kinds: &[bool] = if hosts_instrument { &[false, true] } else { &[false] };
