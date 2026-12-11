@@ -284,7 +284,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",
         "This plugin has no editor of its own, or it is not loaded" => "Este plugin não tem editor próprio ou não está carregado",
-        "Click to replace the plugin" => "Clique para substituir o plugin",
         "Threshold dB" => "Limiar (dB)",
         "Time Operations" => "Operações de tempo",
         "Time Scale" => "Escala de tempo",
@@ -1026,7 +1025,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Instrument for {}" => "Instrumento de {}",
         "Insert {} for {}" => "Insert {} para {}",
-        "Replace Insert {} for {}" => "Substituir insert {} para {}",
         "Group for {}" => "Grupo da faixa {}",
         "{} folder" => "{} (pasta)",
         "{} folder: {}" => "{} (pasta): {}",
