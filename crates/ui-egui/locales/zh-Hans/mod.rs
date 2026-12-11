@@ -907,6 +907,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Rulers" => "标尺",
         "S A-E" => "送 A-E",
         "S F-J" => "送 F-J",
+        "S, Solo: Clear All Solos" => "S，独奏：取消全部独奏",
         "S-Curve" => "S 曲线",
         "S-Curve..." => "S 曲线...",
         "SENDS A-E" => "发送 A-E",
