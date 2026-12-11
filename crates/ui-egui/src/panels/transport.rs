@@ -6,7 +6,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    egui::Window::new(crate::localization::text("Transport"))
+    let shown = egui::Window::new(crate::localization::text("Transport"))
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
@@ -100,6 +100,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 );
             }
         });
+    super::escape::window(ctx, &shown, &mut open);
     app.ui.show_transport = open;
 }
 
@@ -108,7 +109,7 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Big Counter"))
+    let shown = egui::Window::new(crate::localization::text("Big Counter"))
         .id(egui::Id::unique("Big Counter"))
         .open(&mut open)
         .default_size(vec2(520.0, 110.0))
@@ -120,5 +121,6 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
             ui.painter().rect_filled(r, 4.0, t.big_counter_bg);
             ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), t.counter_text);
         });
+    super::escape::window(ctx, &shown, &mut open);
     app.ui.show_big_counter = open;
 }

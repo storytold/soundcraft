@@ -144,6 +144,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 });
             });
+        super::escape::window(ctx, &shown, &mut open);
         if let Some(w) = shown
             && instrument
             && ins.plugin == crate::sampler_window::SAMPLER
