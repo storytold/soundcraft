@@ -282,7 +282,13 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     for clip in t.clips() {
-        if clip.muted || !clip.is_audio() || !clip.range().overlaps(&block) {
+        if clip.muted || !clip.is_audio() {
+            continue;
+        }
+        if !clip.range().overlaps(&block) {
+            if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
+                crate::stream::hint_upcoming(s, clip);
+            }
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
