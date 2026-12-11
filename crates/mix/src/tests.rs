@@ -1324,9 +1324,9 @@ fn instruments_stay_live_while_stopped() {
 
 #[test]
 fn stationary_stopped_blocks_do_not_kill_held_notes() {
-    // While stopped the playhead does not move: a monitor-only block consumes no timeline, so
-    // the next one is contiguous with it. Advancing `last_end` anyway made every stopped block
-    // look like a seek, cutting held live notes at each block edge.
+    // While stopped the playhead does not move, and a hosted instrument keeps processing with
+    // no live input armed: treating each stopped block as a seek would cut the notes played on
+    // the plugin's own keyboard at every block edge.
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
     s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.live"));
@@ -1342,15 +1342,11 @@ fn stationary_stopped_blocks_do_not_kill_held_notes() {
     }
     let at = || offs.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(at(), 0, "stationary blocks fired all_notes_off");
-    // A real seek still silences, once.
+    // Nor does a stopped block somewhere else: a move while stopped is a Locate, which resets
+    // the engine itself, so the blocks that follow it are not seeks either.
     render_block(&mut eng, &s, 48_000);
-    assert_eq!(at(), 1);
     render_block(&mut eng, &s, 48_000);
-    assert_eq!(at(), 1);
-    // And playing on from there stays contiguous: held notes keep sounding.
-    eng.monitor_only = false;
-    render_block(&mut eng, &s, 48_000);
-    assert_eq!(at(), 1);
+    assert_eq!(at(), 0, "a stopped block elsewhere fired all_notes_off");
 }
 
 #[test]

@@ -3,7 +3,7 @@ use super::{
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
     SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, instrument_live_while_stopped, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
 /// How the audio output is doing, for the UI.
@@ -869,14 +869,12 @@ impl AudioState {
     }
 }
 
-/// While stopped the callback stays silent unless something listens live: an audio input
-/// (armed or input-monitored track, with an input device present) or a hosted instrument,
-/// which keeps processing so its own keyboard and editor respond (#1600).
+/// While stopped the callback stays silent unless something listens live (besides a MIDI
+/// keyboard, checked by the caller): an audio input (an armed or input-monitored track, with an
+/// input device present) or a hosted instrument, which keeps processing so its own keyboard and
+/// editor respond (#1600).
 pub(crate) fn audible_while_stopped(s: &Session, input_present: bool) -> bool {
-    (input_present && s.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
-        || s.tracks.iter().any(|t| {
-            matches!(t.kind, soundcraft_model::TrackKind::Instrument | soundcraft_model::TrackKind::Midi) && t.instrument.is_some() && !t.inactive
-        })
+    (input_present && s.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)) || s.tracks.iter().any(instrument_live_while_stopped)
 }
 
 /// A port that the bit at place `bit` of a lost-ports mask ([`midi_port_bit`]) stands for. The

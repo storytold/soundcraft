@@ -55,7 +55,7 @@
 //! what was lost. A key that is still down stays silent until it is played again.
 
 use soundcraft_dsp::Plugin;
-use soundcraft_model::{MidiInput, Track};
+use soundcraft_model::{MidiInput, Track, TrackKind};
 use std::sync::OnceLock;
 
 /// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
@@ -113,6 +113,17 @@ impl MidiPorts {
 /// Whether a track plays live MIDI input: record-enabled or input-monitored.
 pub fn midi_thru(t: &Track) -> bool {
     !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor)
+}
+
+/// Whether a track's instrument keeps processing while the transport is stopped even without
+/// live MIDI input: a hosted third-party (CLAP, VST3 or Audio Unit) plugin on an active instrument or MIDI track. Such a
+/// plugin's own on-screen keyboard and editor only respond while its processor runs (#1600).
+/// A built-in instrument has neither; it plays while stopped only through live input
+/// ([`midi_thru`]), so a session of built-ins keeps the stopped callback idle.
+pub fn instrument_live_while_stopped(t: &Track) -> bool {
+    !t.inactive
+        && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
+        && t.instrument.as_ref().is_some_and(|i| crate::instances::is_third_party(&i.plugin))
 }
 
 /// The bit of `port` in [`crate::MixEngine::midi_lost`]. Ports without an index of their own

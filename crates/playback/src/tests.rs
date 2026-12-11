@@ -752,12 +752,19 @@ fn an_instrument_keeps_the_stopped_callback_live() {
     // An inactive instrument does not.
     s.track_mut(t).unwrap().inactive = true;
     assert!(!super::callback::audible_while_stopped(&s, false));
+    // Nor a built-in one: it has no keyboard or editor of its own and plays live only through a
+    // MIDI keyboard, so a session of built-ins keeps the stopped callback idle.
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+    assert!(!super::callback::audible_while_stopped(&s, false));
 }
 
 #[test]
 fn stopping_discards_unread_playback_frames() {
-    // A fill smaller than BLOCK leaves playback audio in `pending`; a live instrument keeps
-    // the stopped output on, so those leftovers would play out after Stop without a clear.
+    // A callback one frame longer than BLOCK renders two blocks and reads one frame of the
+    // second, leaving BLOCK - 1 frames of playback in `pending`. A live hosted instrument keeps
+    // the stopped output on, so without clearing them on Stop those frames would play out.
     use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -776,10 +783,11 @@ fn stopping_discards_unread_playback_frames() {
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-    let mut out = vec![0.0f32; 2 * 128];
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.1), "playback is silent?");
     tx.send(Cmd::Stop).unwrap();
+    let mut out = vec![0.0f32; 2 * (BLOCK - 1)];
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| *x == 0.0), "stopped output carried playback leftovers");
 }
