@@ -616,6 +616,36 @@ fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_po
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 1000), "the point marker the dialog showed");
 }
 
+/// A track marker's full editor is reachable from the keyboard: the row's Edit button takes the focus and Enter
+/// opens the memory-location dialog for that marker, not the ruler's.
+#[test]
+fn enter_on_a_track_markers_edit_button_opens_its_full_editor() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    let track = app.engine.session().tracks[0].id.0;
+    app.run("markers.add", json!({"name": "Owner", "at": 48000, "track": track})).unwrap();
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let marker = app.engine.session().markers.iter().find(|m| m.name == "Owner").map(|m| (m.id, m.number)).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "nothing is open until the row's Edit is used");
+    enter_on(&mut h, Role::Button, &format!("Edit #{} Owner", marker.1));
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"), "Enter on Edit opens the full editor");
+    // The dialog edits the track marker the row names, so changing its time keeps its owner.
+    assert!(h.query_all_by_role_and_label(Role::TextInput, "Start").count() > 0, "the dialog shows the marker's start");
+    press(&mut h, Key::Escape);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let same = h.state().engine.session().markers.iter().any(|m| m.id == marker.0 && m.name == "Owner");
+    assert!(same, "Escape leaves the marker as it was");
+}
+
 /// A name typed into a Memory Locations row and then typed back is not kept: a rename made
 /// elsewhere afterwards shows in the row, and leaving the field doesn't undo it.
 #[test]
