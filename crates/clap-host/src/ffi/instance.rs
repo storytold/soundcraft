@@ -139,6 +139,12 @@ unsafe impl Send for Remains {}
 impl Remains {
     /// The rest of `Instance::drop`: GUI, then processing and activation, then the plugin.
     fn finish(self) {
+        // Posted from another thread, this can be read by a nested event loop the plugin pumps
+        // inside a resize call on this thread: wait for that call to return.
+        if let Some(sizer) = self.gui.negotiating_sizer() {
+            sizer.after_negotiation(Box::new(move || self.finish()));
+            return;
+        }
         self.gui.finish_kill();
         // SAFETY: `plugin` is the live instance taken from the dropped `Instance` (non-null,
         // destroyed only here, below).
@@ -667,6 +673,40 @@ mod tests {
             assert!(threads.iter().all(|t| t == "main"), "torn down on {threads:?}");
             // SAFETY: `IsWindow` accepts any value.
             assert_eq!(unsafe { IsWindow(h) }, 0, "the host window outlived its instance");
+        });
+    }
+
+    /// The instance the plugin's `adjust_size` below hands to another thread to drop.
+    static DROP_OFF_THREAD_IN_ADJUST: Mutex<Option<Instance>> = Mutex::new(None);
+
+    /// Has the instance dropped on another thread meanwhile, then pumps this thread's messages,
+    /// as a plugin running a nested message loop in `adjust_size` does: that loop reads the
+    /// teardown the drop posted.
+    unsafe extern "C" fn pumping_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        let inst = DROP_OFF_THREAD_IN_ADJUST.lock().unwrap_or_else(PoisonError::into_inner).take();
+        std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
+        pump();
+        event("adjust_size returned");
+        true
+    }
+
+    static PUMPING_GUI: clap_plugin_gui = clap_plugin_gui { adjust_size: Some(pumping_adjust), ..GUI };
+
+    /// An instance dropped off the main thread while the main thread is inside its plugin's
+    /// `adjust_size`: a nested message loop there picks up the posted teardown, which must still
+    /// wait for the call to return (GUI, then plugin, after it).
+    #[test]
+    fn a_posted_teardown_read_during_adjust_size_waits_for_it_to_return() {
+        on_main(|| {
+            let window = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            let sizer = Arc::new(GuiSizer::new(200, 100));
+            let inst = instance(Some(window), Some(sizer.clone()));
+            inst.gui.lock().gui = &PUMPING_GUI;
+            let target = SizeTarget { plugin: inst.plugin, adjust_size: PUMPING_GUI.adjust_size, set_size: PUMPING_GUI.set_size };
+            sizer.set_target(Some(target), true);
+            *DROP_OFF_THREAD_IN_ADJUST.lock().unwrap_or_else(PoisonError::into_inner) = Some(inst);
+            sizer.user_resized(300.0, 200.0, |_, _| {});
+            assert_eq!(events(), ["adjust_size returned", "gui destroyed", "plugin destroyed"], "torn down under adjust_size");
         });
     }
 

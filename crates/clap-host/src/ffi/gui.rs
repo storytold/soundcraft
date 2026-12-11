@@ -458,6 +458,12 @@ impl GuiLink {
         None
     }
 
+    /// The editor's sizer when this thread is inside a call into the plugin negotiating a user
+    /// resize (nothing may be destroyed until it returns).
+    pub(super) fn negotiating_sizer(&self) -> Option<Arc<GuiSizer>> {
+        self.lock().sizer.clone().filter(|s| s.negotiating_here())
+    }
+
     /// The rest of a `kill` that had to wait (see there): destroys the GUI, then its window.
     /// Main thread, plugin still alive (the instance's remains destroy it right after).
     pub(super) fn finish_kill(&self) {
