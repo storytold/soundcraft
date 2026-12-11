@@ -323,6 +323,13 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
         None => ChannelFormat::Stereo,
     };
+    // A rename to the name the path already has changes nothing. It returns before `session_mut`,
+    // which would record an Undo step and clear Redo.
+    if let Some(to) = new_name.as_deref()
+        && renames_to_own_name(e.session(), action, &name, to)
+    {
+        return Ok(io_state(e.session()));
+    }
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -382,6 +389,22 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
     Ok(io_state(s))
+}
+
+/// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other
+/// path holding that name in any case. The path is found as the rename finds it.
+fn renames_to_own_name(s: &Session, action: &str, name: &str, to: &str) -> bool {
+    match action {
+        "rename_bus" => {
+            let bus = s.busses.iter().find(|b| b.name == name).or_else(|| s.bus_by_name(name));
+            bus.is_some_and(|bus| bus.name == to && !s.busses.iter().any(|b| b.id != bus.id && b.name.eq_ignore_ascii_case(to)))
+        }
+        "rename_output" => {
+            let at = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(name));
+            at.is_some_and(|at| s.outputs[at].name == to && !s.outputs.iter().enumerate().any(|(i, o)| i != at && o.name.eq_ignore_ascii_case(to)))
+        }
+        _ => false,
+    }
 }
 
 fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -610,6 +633,29 @@ mod tests {
         assert!(e.session().edit.flag("options.midi_thru"));
         e.execute("options.midi_thru", &json!({"value": false})).unwrap();
         assert!(!e.session().edit.flag("options.midi_thru"));
+    }
+
+    /// Renaming a bus or an output to the name it already has changes nothing, so it adds no
+    /// Undo step and keeps what Redo would bring back.
+    #[test]
+    fn an_unchanged_rename_leaves_undo_and_redo_alone() {
+        let mut e = Engine::default();
+        let io = |e: &mut Engine, p: Value| e.execute("setup.io", &p).unwrap();
+        io(&mut e, json!({"action": "create_bus", "name": "Drums"}));
+        io(&mut e, json!({"action": "create_output", "name": "Monitor"}));
+        io(&mut e, json!({"action": "create_bus", "name": "Spare"}));
+        assert!(e.undo());
+        assert!(e.can_redo());
+        let label = e.undo_label().map(str::to_string);
+        io(&mut e, json!({"action": "rename_bus", "name": "Drums", "new_name": "Drums"}));
+        io(&mut e, json!({"action": "rename_output", "name": "Monitor", "new_name": "Monitor"}));
+        assert!(e.can_redo(), "an unchanged rename keeps Redo");
+        assert_eq!(e.undo_label().map(str::to_string), label, "an unchanged rename adds no Undo step");
+        // A change of case is a change, and is undoable.
+        io(&mut e, json!({"action": "rename_bus", "name": "Drums", "new_name": "DRUMS"}));
+        assert!(!e.can_redo());
+        assert!(e.undo());
+        assert!(e.session().busses.iter().any(|b| b.name == "Drums"));
     }
 
     #[test]
