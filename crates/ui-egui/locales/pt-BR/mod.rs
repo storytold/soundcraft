@@ -532,6 +532,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Dynamic Transport" => "Transporte dinâmico",
         "Dynamics" => "Dinâmica",
         "EQ" => "Equalização",
+        "Frequency response" => "Resposta de frequência",
         "EQ Curve" => "Curva de equalização",
         "EQ3 1-Band" => "EQ3 de 1 banda",
         "EQ3 7-Band" => "EQ3 de 7 bandas",
