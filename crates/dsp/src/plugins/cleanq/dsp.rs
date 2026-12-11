@@ -415,12 +415,26 @@ fn matched(kind: Matched, w0: f64, q: f64, a: f64) -> Option<[f64; 5]> {
     let b2_ = (mag2(w0) * (big_a0 * p0 + big_a1 * p1 + big_a2 * p2) - b0_ * p0 - b1_ * p1) / p2;
     let (s0, s1) = (b0_.max(0.0).sqrt(), b1_.max(0.0).sqrt());
     let w = 0.5 * (s0 + s1);
-    let b0 = 0.5 * (w + (w * w + b2_).max(0.0).sqrt());
+    // A negative discriminant means no real zeros meet all three gains (a deep, narrow cut high
+    // up): the bilinear design, exact at the centre, is used instead.
+    let disc = w * w + b2_;
+    if disc < 0.0 {
+        return None;
+    }
+    let b0 = 0.5 * (w + disc.sqrt());
     if b0.abs() < 1e-12 {
         return None;
     }
     let out = [b0, 0.5 * (s0 - s1), -b2_ / (4.0 * b0), a1, a2];
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    if !out.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Rounding can still leave the centre short when the constraints barely fit; keep the design
+    // only where it lands on the analog gain there.
+    let [b0, b1, b2, a1, a2] = out;
+    let got = cascade_mag_db([Coeffs { b0, b1, b2, a1, a2 }].into_iter(), 1, None, w0);
+    let want = 10.0 * mag2(w0).log10();
+    ((got - want).abs() < 0.05).then_some(out)
 }
 
 /// Designs one band: `type_` from the `TYPE_*` table, `order` from [`slope_to_order`] (used by
@@ -1254,6 +1268,27 @@ mod tests {
         }
         let d = unpack_dyn(pack_dyn(&DynFields { threshold_db: -24.0, range_db: -6.0 }));
         assert_eq!((d.threshold_db, d.range_db), (-24.0, -6.0));
+    }
+
+    #[test]
+    fn bells_and_shelves_reach_their_gain_at_the_centre_however_high() {
+        // A deep, narrow cut high up (−30 dB, 15 kHz, Q 4 at 48 kHz) has no matched design that
+        // meets every constraint; it must still cut by what was asked rather than by about half.
+        for fs in [44100.0, 48000.0, 96000.0] {
+            for f in [100.0, 1000.0, 8000.0, 15000.0, 19000.0] {
+                for q in [0.1, 0.7, 4.0, 18.0, 40.0] {
+                    for g in [-30.0, -12.0, -3.0, 3.0, 12.0, 30.0] {
+                        let w = 2.0 * PI * f / fs;
+                        let bell = magnitude_db(&design_filter(TYPE_BELL, 1, f, g, q, fs), w);
+                        assert!((bell - g).abs() < 0.1, "bell {g} dB at {f} Hz, Q {q}, {fs} Hz: {bell}");
+                        for t in [TYPE_LOW_SHELF, TYPE_HIGH_SHELF] {
+                            let shelf = magnitude_db(&design_filter(t, 1, f, g, q, fs), w);
+                            assert!((shelf - g / 2.0).abs() < 0.1, "shelf {t} {g} dB at {f} Hz, Q {q}, {fs} Hz: {shelf}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

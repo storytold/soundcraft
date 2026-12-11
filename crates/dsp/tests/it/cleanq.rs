@@ -150,6 +150,34 @@ fn a_dynamic_band_cuts_over_its_threshold_and_not_under() {
 }
 
 #[test]
+fn a_bad_input_sample_does_not_poison_the_bands() {
+    // A bell and a dynamic bell, both active: one NaN or infinite input sample, then the EQ must
+    // sound as before within a second rather than stay silent.
+    let bands = [
+        ("b01_on", 2.0),
+        ("b01_type", 0.0),
+        ("b01_freq", 1000.0),
+        ("b01_gain", 6.0),
+        ("b02_on", 2.0),
+        ("b02_type", 0.0),
+        ("b02_freq", 300.0),
+        ("b02_dyn", 1.0),
+        ("b02_range", -6.0),
+    ];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut p = cleanq(&bands);
+        let src = tone(1000.0, 0.25, 96_000);
+        let mut io = vec![src.clone(), src.clone()];
+        io[0][1000] = bad;
+        io[1][1000] = bad;
+        run(p.as_mut(), &mut io, 256);
+        assert!(io.iter().flatten().all(|v| v.is_finite()), "{bad}");
+        let heard = db(rms(&io[0][48_000..]) / rms(&src[48_000..]));
+        assert!((heard - 6.0).abs() < 0.3, "after a {bad} sample: {heard} dB");
+    }
+}
+
+#[test]
 fn stacked_boosts_and_hostile_values_stay_finite() {
     // 24 high shelves at +30 dB overflow f32 (+720 dB): the output is silenced, not infinite.
     let mut p = cleanq(&[]);

@@ -79,7 +79,9 @@ macro_rules! cleanq_params {
                 choice(concat!("b", $tag, "_type"), concat!("Band ", $num, " Type"), &TYPE_CHOICES, 0),
                 choice(concat!("b", $tag, "_place"), concat!("Band ", $num, " Place"), &PLACE_CHOICES, 0),
                 choice(concat!("b", $tag, "_slope"), concat!("Band ", $num, " Slope"), &SLOPE_CHOICES, 1),
-                toggle(concat!("b", $tag, "_dyn"), concat!("Band ", $num, " Dynamic"), false),
+                // Only bells and shelves move with the input; the name says so, since the cuts,
+                // notch and band pass take the switch but stay static.
+                toggle(concat!("b", $tag, "_dyn"), concat!("Band ", $num, " Dynamic (Bell, Shelf)"), false),
                 log(concat!("b", $tag, "_freq"), concat!("Band ", $num, " Freq"), 10.0, 20_000.0, 1000.0, Unit::Hz),
                 lin(concat!("b", $tag, "_gain"), concat!("Band ", $num, " Gain"), -30.0, 30.0, 0.0, Unit::Db),
                 log(concat!("b", $tag, "_q"), concat!("Band ", $num, " Q"), 0.025, 40.0, 1.0, Unit::None),
@@ -161,16 +163,20 @@ fn mode_fields(f: &impl Fn(usize) -> f32) -> dsp::ModeFields {
     dsp::ModeFields { on: field(f(F_ON)), type_: field(f(F_TYPE)), place: field(f(F_PLACE)), slope: field(f(F_SLOPE)), dyn_: f(F_DYN) >= 0.5 }
 }
 
-/// Output the engine pushed past the `f32` range (24 stacked +30 dB shelves) becomes silence
-/// rather than an infinity in the mix.
-fn flush_non_finite(io: &mut [Vec<f32>], nc: usize, frames: usize) {
+/// Sets every non-finite sample to 0 and says whether there was one. On the way in, a NaN or
+/// infinite sample would otherwise stay in the filters' state for good; on the way out, output
+/// pushed past the `f32` range (24 stacked +30 dB shelves) becomes silence, not an infinity.
+fn flush_non_finite(io: &mut [Vec<f32>], nc: usize, frames: usize) -> bool {
+    let mut found = false;
     for ch in io.iter_mut().take(nc) {
         for v in ch.iter_mut().take(frames) {
             if !v.is_finite() {
                 *v = 0.0;
+                found = true;
             }
         }
     }
+    found
 }
 
 // ---------------------------------------------------------------- the curve, for drawing
@@ -226,6 +232,8 @@ pub struct CleanQ {
     dsp: Box<CleanQDsp>,
     last_pushed: [f32; dsp::NUM_PARAMS],
     force_push: bool,
+    /// A parameter was set since the last push; an idle EQ skips the packing.
+    dirty: bool,
     channels: usize,
     sample_rate: f64,
     /// It has processed audio: `prepare` and `reset` are then live resets ([`CleanQ::live`]);
@@ -246,6 +254,7 @@ impl CleanQ {
             dsp: Box::new(CleanQDsp::new()),
             last_pushed: [0.0; dsp::NUM_PARAMS],
             force_push: true,
+            dirty: true,
             channels: 2,
             sample_rate: 48_000.0,
             processed: false,
@@ -258,6 +267,9 @@ impl CleanQ {
     /// it right after a fresh prepare.
     fn push_params(&mut self) {
         let force = std::mem::replace(&mut self.force_push, false);
+        if !std::mem::replace(&mut self.dirty, false) && !force {
+            return;
+        }
         let p = &self.p;
         let dsp = &mut self.dsp;
         let last = &mut self.last_pushed;
@@ -305,7 +317,9 @@ impl Plugin for CleanQ {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        self.p.set(id, value).is_some()
+        let known = self.p.set(id, value).is_some();
+        self.dirty |= known;
+        known
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -339,8 +353,12 @@ impl Plugin for CleanQ {
         }
         self.processed = true;
         self.push_params();
-        self.dsp.process(io, nc, frames);
         flush_non_finite(io, nc, frames);
+        self.dsp.process(io, nc, frames);
+        if flush_non_finite(io, nc, frames) {
+            // The state may have overflowed with it: start the next block from clean filters.
+            self.dsp.reset_live(self.sample_rate);
+        }
     }
 }
 
