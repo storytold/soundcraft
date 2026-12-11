@@ -165,7 +165,8 @@ impl Location {
             comments: m.comments.clone(),
             ruler: d.ruler,
         });
-        Some(d.with_rulers(s))
+        // A track-owned marker is drawn on its track, regardless of its stored ruler number.
+        Some(if m.track.is_none() { d.with_rulers(s) } else { d })
     }
 
     /// The position typed in field `i` (0 start, 1 end), parsed once; the exact one it opened with
