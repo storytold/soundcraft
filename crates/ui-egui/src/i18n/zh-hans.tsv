@@ -750,10 +750,6 @@
 	Track Height	轨道高度
 	Track options	轨道选项
 	Track tint in the Edit window	编辑窗口中的轨道着色
-	Color {column}, row {row}	颜色 {column}，第 {row} 行
-	Current color	当前颜色
-	Current color {code}	当前颜色 {code}
-	Current color: nothing selected	当前颜色：未选择任何内容
 	Tracks	轨道
 	Transpose	移调
 	Use	使用
