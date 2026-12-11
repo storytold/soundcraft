@@ -83,7 +83,7 @@ link stays. An existing file that is not an input is replaced without asking.
 
 - A flag wins over its variable.
 - An empty variable counts as unset.
-- A bad value is a usage error that names the variable.
+- A bad value for a flag-backed variable is a usage error that names the variable. The control token follows the fallback above.
 - `<subcommand> --help` lists flag-backed variables. The control token has no flag and is documented here instead.
 - The automation roots (`--automation-read-root`, `--automation-write-root`) are flags only. No
   variable grants file access.
