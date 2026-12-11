@@ -5,6 +5,7 @@ use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
+use soundcraft_time::{MAX_POSITION, Samples};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -13,6 +14,10 @@ pub struct OpsState {
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
+    #[serde(skip)]
+    beat_start: String,
+    #[serde(skip)]
+    beat_end: String,
     pub tempo_curve: String,
     pub tempo_start: f64,
     pub tempo_end: f64,
@@ -44,6 +49,8 @@ impl Default for OpsState {
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
+            beat_start: String::new(),
+            beat_end: String::new(),
             tempo_curve: "linear".into(),
             tempo_start: 100.0,
             tempo_end: 120.0,
@@ -88,6 +95,48 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     rtp(app, ctx);
 }
 
+impl OpsState {
+    pub(crate) fn clear_beat_analysis_range(&mut self) {
+        self.beat_start.clear();
+        self.beat_end.clear();
+        self.beat_result.clear();
+    }
+}
+
+/// Read the edited bounds in samples so changing the counter, tempo, or timeline selection
+/// cannot move a captured range.
+fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples, Samples)> {
+    ui.horizontal(|ui| {
+        if ui.button(crate::localization::text("Capture Selection")).clicked() {
+            let selection = app.engine.session().edit.selection;
+            app.ops.beat_start = selection.start.to_string();
+            app.ops.beat_end = selection.end.to_string();
+            app.ops.beat_result.clear();
+        }
+        ui.label(crate::localization::text("Samples"));
+    });
+    for (label, value) in [("Start", &mut app.ops.beat_start), ("End", &mut app.ops.beat_end)] {
+        let changed = ui
+            .horizontal(|ui| {
+                let label = ui.label(crate::localization::text(label));
+                ui.add(egui::TextEdit::singleline(value).desired_width(120.0)).labelled_by(label.id).changed()
+            })
+            .inner;
+        if changed {
+            app.ops.beat_result.clear();
+        }
+    }
+    if let (Ok(start), Ok(end)) = (app.ops.beat_start.trim().parse::<Samples>(), app.ops.beat_end.trim().parse::<Samples>())
+        && start >= 0
+        && end > start
+        && end <= MAX_POSITION
+    {
+        return Some((start, end));
+    }
+    ui.label(crate::localization::text("Enter a start and an end in samples, with the end after the start."));
+    None
+}
+
 /// Beat Analysis window: sensitivity, separate and set-tempo options, Analyze and Apply results, and Identify Beat.
 fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_beat_detective;
@@ -99,19 +148,22 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
         .show(ctx, |ui| {
-            ui.label(crate::localization::text("Analyses the edit selection on the selected tracks."));
+            ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
+            let range = beat_analysis_range(ui, app);
             ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
             crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
             crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
             ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("Analyze")).clicked() {
-                    let r = app.run("event.beat_detective", json!({"sensitivity": app.ops.beat_sensitivity, "separate": false, "set_tempo": false}));
-                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
-                }
-                if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+                let analyze = ui.add_enabled(range.is_some(), egui::Button::new(crate::localization::text("Analyze"))).clicked();
+                let apply =
+                    ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
+                if let Some((start, end)) = range.filter(|_| analyze || apply) {
                     let r = app.run(
                         "event.beat_detective",
-                        json!({"sensitivity": app.ops.beat_sensitivity, "separate": app.ops.beat_separate, "set_tempo": app.ops.beat_set_tempo}),
+                        json!({
+                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
+                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
+                        }),
                     );
                     app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
                 }

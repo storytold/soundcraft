@@ -86,6 +86,8 @@
 	Can't Redo	无法重做
 	Can't Undo	无法撤销
 	Capture...	捕获...
+Beat Analysis	Capture Selection	捕获选区
+Beat Analysis	Enter a start and an end in samples, with the end after the start.	请以采样为单位输入起点和终点，终点必须在起点之后。
 	Cascade	层叠
 	Center Playhead	播放头居中
 	Change Duration...	更改时长...
@@ -564,6 +566,7 @@
 	Add	添加
 	All audio clips have loaded media within source bounds.	所有音频片段已加载的媒体都在源文件范围内。
 	An open-source digital audio workstation from the ArtCraft team.	ArtCraft 团队打造的开源数字音频工作站。
+Beat Analysis	Analyses the captured range on the selected tracks.	分析所选轨道上捕获的范围。
 	Analyses the edit selection on the selected tracks.	分析所选轨道上的编辑选区。
 	Analyze	分析
 	Appearance	外观
