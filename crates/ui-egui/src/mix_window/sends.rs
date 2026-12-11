@@ -765,7 +765,8 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 720.0))),
                 ..Default::default()
             };
-            let output = ctx.run_ui(raw, viewport.viewport_ui_cb);
+            let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
+            output.textures_delta.clear();
             MIX_STATUS_COUNT.set(MIX_STATUS_COUNT.get() + send_statuses(&output).count());
         }
 
@@ -779,7 +780,7 @@ mod tests {
         app.run("window.mix_separate", json!({"value": true})).unwrap();
         let draw = |app: &mut SoundApp, mix_focused| {
             MIX_FOCUSED.set(mix_focused);
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     viewports: send_test_viewports(mix_focused),
                     focused: !mix_focused,
@@ -790,7 +791,9 @@ mod tests {
                     app.logic(ui.ctx());
                     app.ui(ui);
                 },
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         MIX_STATUS_COUNT.set(0);
         for _ in 0..4 {
