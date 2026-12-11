@@ -389,16 +389,19 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut indices = Vec::new();
     for (id, notes, targets, moved) in edits {
-        // Unchanged, the picked notes are still where they were.
-        indices.clone_from(&targets);
         if !moved {
+            // Unchanged, the picked notes are still where they were.
+            indices = targets;
             continue;
         }
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        let edited: Vec<_> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
+        // Only `indices` gets told where its notes went, and finding them scans the clip per note.
+        let edited = hp.indices.is_some().then(|| targets.iter().filter_map(|&i| notes.get(i).copied()).collect::<Vec<_>>());
         sequence.notes = notes;
         sequence.sort();
-        indices = super::midi::positions_after_sort(sequence, &edited);
+        if let Some(edited) = edited {
+            indices = super::midi::positions_after_sort(sequence, &edited);
+        }
     }
     Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
 }
