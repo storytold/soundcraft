@@ -12,13 +12,17 @@ fn harness() -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &serde_json::json!({"name": NAME})).unwrap();
     let app = SoundApp::new(engine, None, Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
@@ -59,4 +63,28 @@ fn a_long_name_shortens_inside_a_narrow_mix_strip_name_plate() {
     h.state_mut().ui.narrow_mix = true;
     h.run_steps(4);
     assert_shortened_inside_plate(&h, "narrow Mix strip");
+}
+
+/// Hovering the plate shows the full name, which is otherwise on screen only in the Tracks list.
+fn assert_hover_shows_the_full_name(h: &mut Harness<SoundApp>, view: &str) {
+    let plate = h.get_by_label(&format!("{NAME} track name")).rect();
+    let before = h.query_all_by_label(NAME).count();
+    h.hover_at(plate.center());
+    h.run_steps(60);
+    assert!(h.query_all_by_label(NAME).count() > before, "{view}: hovering the shortened name shows {NAME:?}");
+}
+
+#[test]
+fn hovering_a_shortened_name_shows_the_full_name_in_the_edit_window() {
+    let mut h = harness();
+    assert_hover_shows_the_full_name(&mut h, "Edit window");
+}
+
+#[test]
+fn hovering_a_shortened_name_shows_the_full_name_in_the_mix_window() {
+    let mut h = harness();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.state_mut().ui.narrow_mix = true;
+    h.run_steps(4);
+    assert_hover_shows_the_full_name(&mut h, "narrow Mix strip");
 }
