@@ -396,7 +396,13 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             readout_style(c.style_mut(), t.counter_text);
             let resp = c
                 .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                .accessible_name(crate::localized_format!("Preamp input trim for {} (dB)", track.name));
+                // Starts with the row's visible label, in the interface language.
+                .accessible_name(format!(
+                    "{}, {}, {} (dB)",
+                    crate::localization::text("PREAMP"),
+                    crate::localization::text("Input Trim"),
+                    track.name
+                ));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
@@ -409,15 +415,18 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
     y
 }
 
-/// A value widget drawn on a readout box: no frame of its own while idle, the value in `text`
-/// in the readout's font. Hover and focus keep egui's outline, so the keyboard focus stays visible.
+/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
+/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
+/// focus stays visible.
 fn readout_style(style: &mut egui::Style, text: Color32) {
     style.override_font_id = Some(regular(9.0));
     style.visuals.override_text_color = Some(text);
-    let idle = &mut style.visuals.widgets.inactive;
-    idle.bg_fill = Color32::TRANSPARENT;
-    idle.weak_bg_fill = Color32::TRANSPARENT;
-    idle.bg_stroke = Stroke::NONE;
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    w.inactive.bg_stroke = Stroke::NONE;
     style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
