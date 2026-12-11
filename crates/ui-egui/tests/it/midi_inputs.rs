@@ -224,8 +224,38 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     arm(&mut h, synth, true);
     h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
     h.state_mut().midi_inputs.as_mut().unwrap().rescan();
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    h.state_mut().ui.show_transport = false;
+    let edit = soundcraft_ui_egui::framework::session_view_id(true);
+    h.ctx.memory_mut(|memory| memory.request_focus(edit));
+    h.step();
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    let refusal = "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)";
+    let polite_refusal = |h: &Harness<'_, SoundApp>| {
+        let mut nodes = h.query_all_by_label(refusal).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite));
+        let node = nodes.next().map(|node| {
+            assert_eq!(node.role(), Role::Label);
+            assert!(!node.accesskit_node().is_hidden());
+            node.accesskit_node().locate().0
+        });
+        assert!(nodes.next().is_none(), "the refusal has at most one polite node");
+        node
+    };
+    assert_eq!(polite_refusal(&h), None, "the refusal must appear only after Record");
+
+    h.key_down(Key::F12);
+    h.step();
     assert!(!h.state().engine.transport.recording);
-    assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
+    assert_eq!(h.state().ui.status, refusal);
+    let status = polite_refusal(&h).expect("Record publishes the refusal as readable polite text");
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    h.key_up(Key::F12);
+    // The consumer tree may receive the same node again. Its ID and polite text must stay
+    // unchanged while idle, so there is no second text transition.
+    for _ in 0..4 {
+        h.step();
+        assert_eq!(polite_refusal(&h), Some(status));
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+    }
 }
