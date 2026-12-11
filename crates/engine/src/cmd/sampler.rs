@@ -257,6 +257,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A saved session moves its sources to its own `Audio Files/` folder, under names it picks.
+    /// A preset still finds its sample after that, and two sessions with different audio under the
+    /// same file name don't stand in for each other.
+    #[test]
+    fn a_preset_sample_is_the_same_audio_not_the_same_file_name() {
+        let d = dir("preset-saved");
+        let (one, two) = (d.join("one"), d.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        tone_wav(&one.join("tone.wav"), 440.0, 48_000, 0.5, 1);
+        tone_wav(&two.join("tone.wav"), 220.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let with_sample = |wav: &std::path::Path| {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id;
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            (e, t)
+        };
+        let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        // Saved before the session: the session save renames the source's file.
+        let (mut a, t) = with_sample(&one.join("tone.wav"));
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        a.execute("session.save_as", &json!({"path": one.join("A.scraft").to_string_lossy()})).unwrap();
+        let fresh = a.session().tracks.last().unwrap().id;
+        let r = a.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&a, fresh), sample(&a, t), "the same audio, under its new file: {r}");
+        // Saved after: its file is now `Audio Files/...`, a name another session can use for other audio.
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let (mut b, u) = with_sample(&two.join("tone.wav"));
+        b.execute("session.save_as", &json!({"path": two.join("B.scraft").to_string_lossy()})).unwrap();
+        let path_of = |e: &Engine, t: TrackId| e.session().sources.iter().find(|x| Some(x.id) == sample(e, t)).map(|x| x.path.clone());
+        assert_eq!(path_of(&a, t), path_of(&b, u), "both sessions keep their sample under the same name");
+        let fresh = b.session().tracks.last().unwrap().id;
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&b, fresh), None, "other audio under the same name doesn't stand in: {r}");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn loads_dropped_bytes_as_one_undo_step() {
         let d = dir("bytes");

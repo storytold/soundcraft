@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's file in this session, else `missing_samples` and `warning` say to load it again",
+            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again",
             has_selection,
             load_preset
         ),
@@ -268,10 +268,14 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
-    // A sampler's sample is a source of this session: the preset names its file, which another
-    // session can look up.
-    let sample = tr.instrument.as_ref().and_then(|i| i.sample).and_then(|id| e.session().sources.iter().find(|x| x.id == id));
-    let sample = sample.map(|x| json!({"name": x.name, "path": x.path}));
+    // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
+    // its audio, which another session (or this one, after a save renames the file) can look up.
+    let s = e.session();
+    let sample = tr.instrument.as_ref().and_then(|i| i.sample).and_then(|id| Some((s.sources.iter().find(|x| x.id == id)?, s.pool.get(id)?)));
+    let sample = sample.map(|(x, audio)| {
+        let b = &audio.buffer;
+        json!({"name": x.name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)})
+    });
     let preset = json!({
         "format": PRESET_FORMAT,
         "version": 1,
@@ -306,15 +310,20 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
     // A preset from a track that hosts an instrument gives its instrument, or its lack of one.
     let gives_instrument = matches!(v.get("kind").and_then(Value::as_str), Some("instrument" | "midi")) || instrument.is_some();
-    // The sampler's sample was a source of the session that saved the preset: find the same file here,
-    // or play nothing and say so, rather than whatever source holds that id in this session.
+    // The sampler's sample was a source of the session that saved the preset: find the same audio
+    // here, or play nothing and say so, rather than whatever source holds that id or file name here.
     let mut missing = Vec::new();
     if let Some(ins) = instrument.as_mut().filter(|i| i.sample.is_some()) {
-        let file = v.get("sample").and_then(|x| x.get("path")).and_then(Value::as_str);
-        ins.sample = file.and_then(|f| e.session().sources.iter().find(|x| x.path == f)).map(|x| x.id);
+        let saved = v.get("sample");
+        let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
+        let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        ins.sample = match (want, size("frames"), size("channels")) {
+            (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
+            _ => None,
+        };
         if ins.sample.is_none() {
             let name = v.get("sample").and_then(|x| x.get("name")).and_then(Value::as_str);
-            missing.push(name.or(file).unwrap_or("sample").to_string());
+            missing.push(name.unwrap_or("sample").to_string());
         }
     }
     let s = e.session_mut();
@@ -343,6 +352,37 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let note = format!("the sampler's sample isn't in this session: load {} again", missing.join(", "));
     Ok(json!({"tracks": tracks, "missing_samples": missing, "warning": note}))
+}
+
+/// A fingerprint of decoded audio, the same in any session that holds the same samples: its rate,
+/// channel count, length and every sample (FNV-1a, 64-bit, as hex).
+fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(&sample_rate.to_le_bytes());
+    eat(&(channels.len() as u64).to_le_bytes());
+    for ch in channels {
+        eat(&(ch.len() as u64).to_le_bytes());
+        for x in ch {
+            eat(&x.to_bits().to_le_bytes());
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// The source in `s` whose audio, decoded and in the pool, has fingerprint `want`. Only audio of
+/// the same length and channel count is fingerprinted, so a long session isn't read through.
+fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels: usize) -> Option<soundcraft_model::SourceId> {
+    s.sources
+        .iter()
+        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
+        .filter(|(_, a)| a.buffer.frames() == frames && a.buffer.channels.len() == channels)
+        .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
+        .map(|(id, _)| id)
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {
