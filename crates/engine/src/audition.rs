@@ -3,14 +3,26 @@
 //! nothing journaled, saved or autosaved. Playback plays them over the insert's stored `solo`
 //! ([`soundcraft_mix::Audition`]).
 //!
-//! The session gives inserts no identity of their own, so an audition follows its insert by
-//! content: after any change it stays on its slot while the same insert is there, moves to the one
-//! slot that now holds that exact insert (a moved insert), and is dropped otherwise (removed or
-//! replaced).
+//! The session gives inserts no identity of their own, so an audition stays on its slot. It moves
+//! only with `mix.insert_move`, and lasts through a change only while its slot holds the same
+//! insert, or one a parameter or bypass command edited in place. Anything else that touches the
+//! slot (removing, replacing, Undo or Redo changing it) ends it: an edit can't be told from a
+//! replacement there, and a released button ends it anyway.
 
 use crate::Engine;
 use soundcraft_mix::{Audition, Auditions, MAX_AUDITIONS};
 use soundcraft_model::{Insert, Session, TrackId};
+
+/// One audition and the id its start returned, so whoever started it can stop exactly it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Held {
+    id: u64,
+    track: TrackId,
+    slot: usize,
+    band: f32,
+    /// The slot it held before the command running now moved it.
+    moved_from: Option<usize>,
+}
 
 fn insert(s: &Session, track: TrackId, slot: usize) -> Option<&Insert> {
     s.track(track)?.mixer.inserts.get(slot)?.as_ref()
@@ -21,7 +33,7 @@ impl Engine {
     pub fn auditions(&self) -> Auditions {
         let mut a = [None; MAX_AUDITIONS];
         for (d, x) in a.iter_mut().zip(&self.auditions) {
-            *d = Some(*x);
+            *d = Some(Audition { track: x.track, slot: x.slot, band: x.band });
         }
         a
     }
@@ -31,47 +43,58 @@ impl Engine {
         self.auditions_rev
     }
 
-    /// Audition `band` on the insert in `slot` of `track`, or stop auditioning it (`None`).
-    pub(crate) fn set_audition(&mut self, track: TrackId, slot: usize, band: Option<f32>) {
-        let before = self.auditions.clone();
+    /// Where the audition `id` plays now, if it still does.
+    pub fn audition_slot(&self, id: u64) -> Option<(TrackId, usize)> {
+        self.auditions.iter().find(|a| a.id == id).map(|a| (a.track, a.slot))
+    }
+
+    /// Audition `band` on the insert in `slot` of `track` (returning its id), or stop auditioning
+    /// it (`None`).
+    pub(crate) fn set_audition(&mut self, track: TrackId, slot: usize, band: Option<f32>) -> Option<u64> {
+        let before = self.auditions.len();
         self.auditions.retain(|a| (a.track, a.slot) != (track, slot));
-        if let Some(band) = band {
+        let mut changed = self.auditions.len() != before;
+        let id = band.map(|band| {
             if self.auditions.len() == MAX_AUDITIONS {
                 self.auditions.remove(0);
             }
-            self.auditions.push(Audition { track, slot, band });
-        }
-        if self.auditions != before {
+            self.next_audition += 1;
+            self.auditions.push(Held { id: self.next_audition, track, slot, band, moved_from: None });
+            changed = true;
+            self.next_audition
+        });
+        if changed {
             self.auditions_rev += 1;
+        }
+        id
+    }
+
+    /// `mix.insert_move` swapped the inserts in `a` and `b` of `track`: their auditions go along.
+    pub(crate) fn swap_auditions(&mut self, track: TrackId, a: usize, b: usize) {
+        for h in self.auditions.iter_mut().filter(|h| h.track == track && (h.slot == a || h.slot == b)) {
+            h.moved_from = Some(h.slot);
+            h.slot = if h.slot == a { b } else { a };
         }
     }
 
-    /// After the document changed from `before`: each audition follows its insert (see the module
-    /// documentation).
-    pub(crate) fn follow_auditions(&mut self, before: &Session) {
+    /// After the document changed from `before`: an audition lasts only while its slot holds the
+    /// same insert, or (`in_place`: a parameter or bypass command) the same plugin edited there.
+    pub(crate) fn follow_auditions(&mut self, before: &Session, in_place: bool) {
         if self.auditions.is_empty() {
             return;
         }
         let doc = std::sync::Arc::clone(&self.doc);
-        let old = self.auditions.clone();
+        let n = self.auditions.len();
+        let moved = self.auditions.iter().any(|a| a.moved_from.is_some());
         self.auditions.retain_mut(|a| {
-            let Some(was) = insert(before, a.track, a.slot) else { return false };
+            let was = insert(before, a.track, a.moved_from.take().unwrap_or(a.slot));
             let here = insert(&doc, a.track, a.slot);
-            if here == Some(was) {
-                return true;
-            }
-            let Some(track) = doc.track(a.track) else { return false };
-            let mut same = track.mixer.inserts.iter().enumerate().filter(|(_, i)| i.as_ref() == Some(was));
-            match (same.next(), same.next()) {
-                (Some((to, _)), None) => {
-                    a.slot = to;
-                    true
-                }
-                // Edited where it stands (a parameter, bypass): the same insert.
-                _ => here.is_some_and(|h| h.plugin == was.plugin),
+            match (was, here) {
+                (Some(w), Some(h)) => w == h || (in_place && w.plugin == h.plugin),
+                _ => false,
             }
         });
-        if self.auditions != old {
+        if moved || self.auditions.len() != n {
             self.auditions_rev += 1;
         }
     }
@@ -157,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn an_audition_follows_its_insert_when_it_moves() {
+    fn an_audition_moves_with_move_insert_only() {
         let (mut e, t) = engine();
         e.execute("mix.insert", &json!({"track": t.0, "slot": 3, "plugin": "cleanq", "params": {"output_gain": -4.0}})).unwrap();
         audition(&mut e, t, 0, Some(2.0));
@@ -165,13 +188,41 @@ mod tests {
         assert_eq!(playing(&e), [(5, 2.0)], "to an empty slot");
         e.execute("mix.insert_move", &json!({"track": t.0, "from": 5, "to": 3})).unwrap();
         assert_eq!(playing(&e), [(3, 2.0)], "swapped with another CleanQ");
+        e.execute("mix.insert_params", &json!({"track": t.0, "slot": 3, "params": {"output_gain": -1.0}})).unwrap();
+        assert_eq!(playing(&e), [(3, 2.0)], "an edit in place keeps it");
         assert!(e.undo());
-        assert_eq!(playing(&e), [(5, 2.0)], "Undo moves it back with its insert");
-        e.execute("mix.insert_params", &json!({"track": t.0, "slot": 5, "params": {"output_gain": -1.0}})).unwrap();
-        assert_eq!(playing(&e), [(5, 2.0)], "an edit keeps it");
-        audition(&mut e, t, 5, None);
+        assert!(playing(&e).is_empty(), "Undo changed its slot: it ends");
+        assert_eq!(stored_solo(&e, t, 3), Some(0.0));
+    }
+
+    #[test]
+    fn an_edit_keeps_an_audition_on_its_own_slot_beside_an_identical_copy() {
+        let (mut e, t) = engine();
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 1, "plugin": "cleanq"})).unwrap();
+        audition(&mut e, t, 0, Some(2.0));
+        e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"output_gain": -3.0}})).unwrap();
+        assert_eq!(playing(&e), [(0, 2.0)], "not the identical copy in slot 1");
+    }
+
+    #[test]
+    fn a_replacement_with_the_same_plugin_ends_the_audition() {
+        let (mut e, t) = engine();
+        audition(&mut e, t, 0, Some(2.0));
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq", "params": {"output_gain": -6.0}})).unwrap();
         assert!(playing(&e).is_empty());
-        assert_eq!(stored_solo(&e, t, 5), Some(0.0));
+    }
+
+    #[test]
+    fn an_audition_is_stopped_by_its_id_wherever_it_moved() {
+        let (mut e, t) = engine();
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 1, "plugin": "cleanq"})).unwrap();
+        audition(&mut e, t, 1, Some(4.0));
+        let id = e.execute("mix.insert_audition", &json!({"track": t.0, "insert": 0, "band": 2})).unwrap()["id"].as_u64().unwrap();
+        e.execute("mix.insert_move", &json!({"track": t.0, "from": 0, "to": 6})).unwrap();
+        assert_eq!(e.audition_slot(id), Some((t, 6)));
+        audition(&mut e, t, 6, None);
+        assert_eq!(e.audition_slot(id), None);
+        assert_eq!(playing(&e), [(1, 4.0)], "the other audition goes on");
     }
 
     #[test]

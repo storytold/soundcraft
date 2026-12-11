@@ -174,8 +174,8 @@ fn band_name(slot: usize) -> String {
 struct Sweep {
     active: bool,
     q: f32,
-    /// What the band and the solo were last frame, to tell whether Undo or Redo touched them.
-    seen: Option<[f32; 6]>,
+    /// The stored solo before the sweep set it, put back when the sweep ends other than by Cut it.
+    solo: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,14 +334,16 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     }
 }
 
-/// Solo `band` (0-based) of this insert for listening, beside the session, or stop (`None`).
+/// Solo `band` (0-based) of this insert for listening, beside the session, or stop what the
+/// editor holds (`None`).
 fn audition(app: &mut SoundApp, cx: &Cx, band: Option<usize>) {
-    let p = json!({"track": cx.tid.0, "insert": cx.slot, "band": band.map(|b| b + 1)});
-    if band.is_some() && !app.held_auditions.contains(&cx.tid) {
-        app.held_auditions.push(cx.tid);
-    }
-    if let Err(e) = app.engine.execute("mix.insert_audition", &p) {
-        app.ui.status = e.to_string();
+    match band {
+        Some(b) => {
+            if let Err(e) = app.hold_audition(cx.tid, cx.slot, b + 1) {
+                app.ui.status = e;
+            }
+        }
+        None => app.release_held_auditions(),
     }
 }
 
@@ -438,7 +440,7 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
         params(app, cx, &[(bp(slot, cq::F_GAIN), -6.0), (bp(slot, cq::F_Q), qv), ("solo", 0.0)]);
     } else {
         sw.active = true;
-        sw.seen = None;
+        sw.solo = pv(cx.ins, "solo");
         sw.q = pv(cx.ins, bp(slot, cq::F_Q));
         params(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
     }
@@ -464,22 +466,36 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;
     }
-    // A sweep is over once Undo or Redo touches its band or the solo, or the parked boost is
-    // edited by hand.
+    // A sweep lasts while its boost stays parked and its band soloed. A hand edit of the gain or Q
+    // ends it and puts the solo back, folded into that edit's gesture when one is open; Undo or
+    // Redo that ends it has put the solo where history had it.
     let moves = app.engine.history_moves();
     let moved = moves != st.moves;
     st.moves = moves;
+    let solo = pv(cx.ins, "solo");
+    let mut restore = None;
     for (slot, sw) in st.sweeps.iter_mut().enumerate() {
         if !sw.active {
             continue;
         }
-        let now =
-            cx.band(slot).map(|b| [b.gain as f32, b.q as f32, b.freq as f32, b.kind as f32, pv(cx.ins, "solo"), f32::from(u8::from(b.active()))]);
-        let parked = now.is_some_and(|n| n[0] == SWEEP_DB && n[1] == SWEEP_Q);
-        if !parked || (moved && sw.seen.is_some() && now != sw.seen) {
+        let swept = (slot + 1) as f32;
+        let parked = cx.band(slot).is_some_and(|b| b.gain as f32 == SWEEP_DB && b.q as f32 == SWEEP_Q);
+        if !parked || solo != swept {
             sw.active = false;
+            if !moved && solo == swept {
+                restore = Some(sw.solo);
+            }
         }
-        sw.seen = now;
+    }
+    if let Some(v) = restore {
+        let p = json!({"track": cx.tid.0, "slot": cx.slot, "params": {"solo": v}});
+        let r = match app.engine.merge_key().map(str::to_owned) {
+            Some(key) => app.engine.execute_merged("mix.insert_params", &p, &key),
+            None => app.engine.execute("mix.insert_params", &p),
+        };
+        if let Err(e) = r {
+            app.ui.status = e.to_string();
+        }
     }
 
     let p = ui.painter_at(ed);

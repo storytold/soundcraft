@@ -546,9 +546,9 @@ pub struct SoundApp {
     last_rev: u64,
     /// The auditions playback was last given (`Engine::auditions_rev`).
     last_audition_rev: u64,
-    /// Tracks a plugin editor started an audition on while a button is down; it stops in the first
-    /// frame with no button down, even if the editor is gone or its insert moved.
-    pub(crate) held_auditions: Vec<TrackId>,
+    /// The auditions a plugin editor started while a button is down (their ids); they stop in the
+    /// first frame with no button down, even if the editor is gone or the insert moved.
+    pub(crate) held_auditions: Vec<u64>,
     /// The plugin windows open last frame, so one that closed stops its audition.
     shown_plugin_windows: Vec<(TrackId, usize)>,
     fonts_ready: bool,

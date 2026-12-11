@@ -232,8 +232,9 @@ pub struct Engine {
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
     /// Bands held soloed for listening, beside the session (see `audition`).
-    auditions: Vec<soundcraft_mix::Audition>,
+    auditions: Vec<audition::Held>,
     auditions_rev: u64,
+    next_audition: u64,
     /// How many times Undo or Redo has moved through history.
     history_moves: u64,
     /// Messages for the UI status line / agents.
@@ -283,6 +284,7 @@ impl Engine {
             merge_hold: None,
             auditions: Vec::new(),
             auditions_rev: 0,
+            next_audition: 0,
             history_moves: 0,
             messages: Vec::new(),
             last_selection: None,
@@ -409,7 +411,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.follow_auditions(&cur);
+        self.follow_auditions(&cur, false);
         self.history_moves += 1;
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -423,7 +425,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.follow_auditions(&cur);
+        self.follow_auditions(&cur, false);
         self.history_moves += 1;
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -523,7 +525,9 @@ impl Engine {
         match result {
             Ok(v) => {
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.follow_auditions(&before);
+                    // Only these edit an insert where it stands; anything else that changed the
+                    // auditioned slot may have replaced it.
+                    self.follow_auditions(&before, matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass"));
                 }
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {

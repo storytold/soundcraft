@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Audition Plugin Band",
             [],
             None,
-            "{track?, insert: slot, band?: 1..} — solo a band for listening, over the stored solo: no Undo step, not saved, follows the insert if it moves. Without `band`, stops",
+            "{track?, insert: slot, band?: 1..} — solo a band for listening, over the stored solo: no Undo step, not saved; moves with Move Insert, ends if the insert is removed or replaced. Without `band`, stops. Returns its `id`",
             has_selection,
             insert_audition
         ),
@@ -510,8 +510,8 @@ fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(b as f32)
         }
     };
-    e.set_audition(t, slot, band);
-    Ok(json!({"auditioning": band}))
+    let id = e.set_audition(t, slot, band);
+    Ok(json!({"auditioning": band, "id": id}))
 }
 
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -521,6 +521,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
+    e.swap_auditions(t, from, to);
     Ok(json!({}))
 }
 

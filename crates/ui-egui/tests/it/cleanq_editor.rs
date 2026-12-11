@@ -588,7 +588,25 @@ fn editing_a_parked_sweep_by_hand_ends_it() {
     h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_gain": 7.0}})).unwrap();
     h.run_steps(3);
     assert!(h.query_by_label("Cut it").is_none(), "the edit ended the sweep");
+    assert_eq!(params(&h, track)["solo"], 0.0, "and put the solo back");
     h.get_by_label("Sweep").click();
     h.run_steps(3);
     assert_eq!(params(&h, track)["b01_gain"], 12.0, "a new sweep, not the cut over the edit");
+}
+
+#[test]
+fn releasing_a_held_solo_leaves_another_audition_on_the_track() {
+    let (mut h, track) = harness();
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": track.0, "slot": 5, "plugin": "cleanq"})).unwrap();
+    e.execute("mix.insert_audition", &json!({"track": track.0, "insert": 5, "band": 3})).unwrap();
+    h.run_steps(1);
+    let at = node(&h, 1).center();
+    move_to(&mut h, at);
+    button(&mut h, at, PointerButton::Primary, true, Modifiers::ALT);
+    assert_eq!(auditioned(&h).len(), 2);
+    button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(auditioned(&h), [(5, 3.0)], "only the editor's own audition ended");
 }

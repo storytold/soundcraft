@@ -469,17 +469,38 @@ impl SoundApp {
 }
 
 impl SoundApp {
+    /// A new player (opened, or reopened on another device) starts with the auditions in force:
+    /// they are not in the session it is given.
+    pub(crate) fn install_player(&mut self, player: soundcraft_playback::Player) {
+        player.set_auditions(self.engine.auditions());
+        self.last_audition_rev = self.engine.auditions_rev();
+        self.player = Some(player);
+    }
+
+    /// Start an audition for a control held down; it stops at [`SoundApp::release_held_auditions`].
+    pub(crate) fn hold_audition(&mut self, track: TrackId, slot: usize, band: usize) -> Result<(), String> {
+        let r = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": track.0, "insert": slot, "band": band}));
+        let id = r.map_err(|e| e.to_string())?.get("id").and_then(serde_json::Value::as_u64);
+        self.held_auditions.extend(id);
+        Ok(())
+    }
+
+    /// Stop exactly the auditions [`SoundApp::hold_audition`] started, wherever their inserts
+    /// moved; any other audition goes on.
+    pub(crate) fn release_held_auditions(&mut self) {
+        for id in std::mem::take(&mut self.held_auditions) {
+            if let Some((t, slot)) = self.engine.audition_slot(id) {
+                let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
+            }
+        }
+    }
+
     /// A plugin window that closed, by any path, stops its insert's audition (a band held soloed
     /// whose window can no longer see the button come up), as does the first frame with no button
     /// down after an editor started one; playback gets the auditions in force.
     fn follow_auditions(&mut self, button_down: bool) {
-        if !button_down && !self.held_auditions.is_empty() {
-            for t in std::mem::take(&mut self.held_auditions) {
-                let slots: Vec<usize> = self.engine.auditions().iter().flatten().filter(|a| a.track == t).map(|a| a.slot).collect();
-                for slot in slots {
-                    let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
-                }
-            }
+        if !button_down {
+            self.release_held_auditions();
         }
         if self.ui.plugin_windows != self.shown_plugin_windows {
             let closed: Vec<(TrackId, usize)> = self.shown_plugin_windows.iter().filter(|w| !self.ui.plugin_windows.contains(w)).copied().collect();
