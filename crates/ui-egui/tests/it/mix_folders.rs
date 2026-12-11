@@ -348,6 +348,28 @@ fn the_folder_button_opens_and_closes_its_folder_from_the_keyboard() {
     assert!(mark_points_down(&h, &button(true)), "opened again, the button shows the open mark");
 }
 
+/// A focused folder button's ring shows whole: nothing painted after it fills any of the band it reaches out
+/// round the button, the volume readout beside it included.
+#[test]
+fn a_focused_folder_buttons_ring_shows_whole() {
+    let mut h = mix();
+    h.get_by_role_and_label(Role::Button, &button(true)).focus();
+    h.run_steps(2);
+    let b = h.get_by_role_and_label(Role::Button, &button(true)).rect();
+    let painted = shapes(&h);
+    let is_ring = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == Color32::TRANSPARENT && r.rect == b.expand(1.0) && r.stroke.width > 0.0);
+    let ring_at = painted.iter().position(is_ring).expect("the focused button's ring");
+    let Shape::Rect(ring) = &painted[ring_at] else { unreachable!() };
+    let outer = ring.rect.expand(ring.stroke.width);
+    for later in &painted[ring_at + 1..] {
+        if let Shape::Rect(r) = later {
+            let over = r.rect.intersect(outer);
+            let covers = r.fill.a() > 0 && over.is_positive() && !b.contains_rect(over);
+            assert!(!covers, "{:?} filled over the ring round {b:?}, painted after it", r.rect);
+        }
+    }
+}
+
 /// Whether the mark painted on the named folder button points down, wider than it is tall (open), rather than right,
 /// taller than it is wide (closed).
 fn mark_points_down(h: &Harness<'_, SoundApp>, name: &str) -> bool {

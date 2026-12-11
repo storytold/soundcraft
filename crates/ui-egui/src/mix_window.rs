@@ -977,12 +977,14 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Volume readout and name, raised over the comments box when it shows.
     let bottom = r.max.y - cx.comments_h();
     let mut vr = Rect::from_min_size(pos2(x0 + 4.0, bottom - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
-    if track.is_folder() {
+    let button_ring = if track.is_folder() {
         // The folder button sits beside the readout, which gives it room.
         let br = Rect::from_min_size(pos2(vr.max.x - FOLDER_BUTTON_W, vr.min.y), vec2(FOLDER_BUTTON_W, vr.height()));
         vr.max.x = br.min.x - 2.0;
-        folder_button(app, ui, track, br, cx.fill);
-    }
+        folder_button(app, ui, track, br, cx.fill)
+    } else {
+        None
+    };
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
         ui,
@@ -998,6 +1000,10 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     );
     if let Some(db) = entered {
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+    }
+    // The folder button's focus ring reaches past the gap to the readout, so it goes on after the readout.
+    if let Some(ring) = button_ring {
+        ui.painter().add(ring);
     }
     let kind = match track.kind {
         TrackKind::Audio => "audio",
@@ -1159,7 +1165,8 @@ const FOLDER_BUTTON_W: f32 = 15.0;
 
 /// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
 /// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
-fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) {
+/// Returns its focus ring, while it has focus, for the caller to paint once the readout beside it is down.
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) -> Option<egui::Shape> {
     let t = Tokens::current();
     let open = track.folder_open;
     let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
@@ -1167,15 +1174,16 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
     crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
-    if resp.has_focus() {
-        // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour.
-        let ring = if contrast(t.accent, strip_bg) >= 3.0 { t.accent } else { t.text };
-        ui.painter().rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, ring), StrokeKind::Outside);
-    }
+    // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour.
+    let ring = resp.has_focus().then(|| {
+        let colour = if contrast(t.accent, strip_bg) >= 3.0 { t.accent } else { t.text };
+        egui::Shape::rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, colour), StrokeKind::Outside)
+    });
     let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
     if resp.on_hover_text(tip).clicked() {
         let _ = app.run("track.folder_toggle", json!({"track": track.id.0}));
     }
+    ring
 }
 
 #[cfg(test)]
