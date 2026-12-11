@@ -756,7 +756,14 @@ mod save_tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&elsewhere, dir.join("Project/Backups")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&elsewhere, dir.join("Project/Backups")).unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_dir(&elsewhere, dir.join("Project/Backups")) {
+            // Without Developer Mode or the right to create links (ERROR_PRIVILEGE_NOT_HELD),
+            // Windows refuses the link, so there is no linked folder to test.
+            assert_eq!(err.raw_os_error(), Some(1314), "could not create the link: {err}");
+            eprintln!("skipped: this account may not create links ({err})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         let path = dir.join("Project/Song.scraft");
         std::fs::write(&path, b"session").unwrap();
         back_up(&path);
