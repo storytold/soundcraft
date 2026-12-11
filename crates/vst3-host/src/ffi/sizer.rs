@@ -196,6 +196,8 @@ impl ViewSizer {
         self.last.store((u64::from(r.right as u32) << 32) | u64::from(r.bottom as u32), Ordering::Relaxed);
     }
 
+    // Read by `user_resized` only.
+    #[cfg(any(target_os = "macos", windows, test))]
     fn last(&self) -> (f64, f64) {
         let v = self.last.load(Ordering::Relaxed);
         (f64::from((v >> 32) as u32), f64::from(v as u32))
