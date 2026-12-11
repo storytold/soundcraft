@@ -907,6 +907,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
+                // A command that did its work but left something undone says so.
+                Ok(ref v) if let Some(w) = v["warning"].as_str() => app.ui.status = w.to_string(),
                 Ok(_) => {}
                 Err(e) => app.ui.status = e,
             }
