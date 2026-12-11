@@ -2360,6 +2360,15 @@ fn partly_selected_clip_case(transparent: bool) {
     assert_ne!(inside, outside, "the covered part is drawn in its selected colours");
     let covered = bodies.iter().find(|(_, fill, _)| *fill == inside[0]).map(|b| b.2).unwrap_or(Rect::NOTHING);
     assert!(covered.min.x >= sx0.max(r.min.x) - 1.0 && covered.max.x <= sx1 + 1.0, "the selected colours stay inside the range: {covered:?}");
+    // The veil keeps to the empty lane: under a translucent clip it would show through.
+    let veil = Tokens::current().selection_veil;
+    for c in shapes {
+        if let Shape::Rect(b) = &c.shape
+            && b.fill == veil
+        {
+            assert!(b.rect.intersect(r).width() <= 1.0, "the veil {:?} lies under the clip {r:?}", b.rect);
+        }
+    }
     // Nothing translucent the height of the lane lies over the clip once its body is down.
     let first = bodies.first().map_or(shapes.len(), |b| b.0);
     for c in &shapes[first..] {
@@ -2380,7 +2389,11 @@ fn partly_selected_clip_case(transparent: bool) {
 
 /// The top end of every vertical line drawn in the selection's edge colour.
 fn edge_lines(h: &Harness<SoundApp>) -> Vec<Pos2> {
-    let edge = Tokens::current().selection_edge;
+    edge_lines_in(h, Tokens::current().selection_edge)
+}
+
+/// The top end of every vertical line drawn in `edge`.
+fn edge_lines_in(h: &Harness<SoundApp>, edge: Color32) -> Vec<Pos2> {
     h.output()
         .shapes
         .iter()
@@ -2402,7 +2415,8 @@ fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
 }
 
 /// A selection narrower than a point still gets an edge on its track, in the middle of the view
-/// and where it straddles either edge of the view.
+/// and where it straddles either edge of the view, with a line in each tone so it reads on a
+/// bright clip as well as on the lane.
 #[test]
 fn a_selection_narrower_than_a_point_still_shows_its_edge() {
     let mut h = harness(1);
@@ -2419,9 +2433,13 @@ fn a_selection_narrower_than_a_point_still_shows_its_edge() {
         h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at - quarter, "end": at + quarter})).unwrap();
         h.run_steps(2);
         let lane = row(&h, 0);
+        let shown = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
+        let outer: Vec<Pos2> = edge_lines(&h).into_iter().filter(shown).collect();
+        assert!(!outer.is_empty(), "{place}: a selection narrower than a point draws an edge on its track");
+        let inner = edge_lines_in(&h, Tokens::current().selection_edge_inner);
         assert!(
-            edge_lines(&h).iter().any(|p| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x)),
-            "{place}: a selection narrower than a point draws an edge on its track"
+            inner.iter().any(|p| shown(p) && outer.iter().any(|o| (o.x - p.x).abs() <= 1.5)),
+            "{place}: the narrow edge has a line in the other tone beside it"
         );
     }
 }

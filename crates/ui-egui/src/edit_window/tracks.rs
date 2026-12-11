@@ -1,5 +1,5 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence};
+use super::clips::{ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
@@ -97,7 +97,16 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
     if let Some(span) = selection_span(&s, track, tl, lane) {
-        draw_selection_veil(&painter, &t, lane, span);
+        draw_selection_veil(
+            &painter,
+            &t,
+            lane,
+            span,
+            track.clips().iter().map(|c| {
+                let r = clip_rect(&s, tl, lane, c);
+                (r.min.x, r.max.x)
+            }),
+        );
     }
     for clip in track.clips() {
         if !clip.range().overlaps(&view) {
@@ -148,9 +157,12 @@ pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -
 fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
     let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
     if b - a < 2.0 {
-        // Too narrow on screen for two sides: one line, kept inside the lane at its edges.
-        let x = ((a + b) / 2.0).clamp(lane.min.x + 0.5, lane.max.x - 0.5);
-        painter.vline(x, lane.min.y + 0.5..=lane.max.y - 0.5, Stroke::new(1.0, t.selection_edge));
+        // Too narrow on screen for two sides: a line in each tone side by side, so one of them
+        // reads on any clip colour, kept inside the lane at its edges.
+        let x = ((a + b) / 2.0).clamp(lane.min.x + 0.5, lane.max.x - 1.5);
+        let ys = lane.min.y + 0.5..=lane.max.y - 0.5;
+        painter.vline(x, ys.clone(), Stroke::new(1.0, t.selection_edge));
+        painter.vline(x + 1.0, ys, Stroke::new(1.0, t.selection_edge_inner));
         return;
     }
     let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
@@ -177,9 +189,20 @@ fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// The neutral veil over the lane inside the selection, drawn under the clips.
-fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
-    painter.rect_filled(Rect::from_x_y_ranges(x0.max(lane.min.x)..=x1.min(lane.max.x), lane.y_range()), 0.0, t.selection_veil);
+/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
+/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
+fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
+    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    let mut spans: Vec<(f32, f32)> = clips.filter(|&(c0, c1)| c1 > a && c0 < b).collect();
+    spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut x = a;
+    for (c0, c1) in spans.into_iter().chain(std::iter::once((b, b))) {
+        let end = c0.min(b);
+        if end > x {
+            painter.rect_filled(Rect::from_x_y_ranges(x..=end, lane.y_range()), 0.0, t.selection_veil);
+        }
+        x = x.max(c1);
+    }
 }
 
 /// Alternate playlists as lanes under the main one; clicking a clip promotes it (comping).
@@ -203,7 +226,16 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         // that range of this take.
         let span = selection_span(&s, track, tl, lane);
         if let Some(span) = span {
-            draw_selection_veil(&painter, &t, lane, span);
+            draw_selection_veil(
+                &painter,
+                &t,
+                lane,
+                span,
+                pl.clips.iter().map(|c| {
+                    let r = clip_rect(&s, tl, lane, c);
+                    (r.min.x, r.max.x)
+                }),
+            );
         }
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
             draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, cut_of(c), false);
