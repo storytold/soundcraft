@@ -375,7 +375,15 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if changed == 0 {
-        return Err(bad(HUMANIZE, "no MIDI notes to humanize: select a MIDI clip or notes"));
+        // Given no clips, it acts on the clips selected or under the edit selection (as
+        // `clip_ids_param` picks them), so that, not a parameter, has no notes. Only `indices`
+        // picks notes: notes selected in an editor are not part of the selection.
+        let given = p.get("clips").and_then(Value::as_array).is_some() || p.get("clip").and_then(Value::as_u64).is_some();
+        return Err(match (&hp.indices, given) {
+            (Some(_), _) => bad(HUMANIZE, "no note at those `indices` of the clip"),
+            (None, true) => bad(HUMANIZE, "no MIDI notes in the given clip or clips"),
+            (None, false) => crate::EngineError::Disabled(HUMANIZE.into(), "no MIDI notes in the selected clips or under the edit selection".into()),
+        });
     }
     Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
 }
@@ -865,6 +873,11 @@ mod tests {
         assert!(e.execute("event.humanize", &json!({"velocity": 0, "timing": 0, "duration": 0})).is_err());
         assert!(e.execute("event.humanize", &json!({"clip": clip, "indices": [], "velocity": 10})).is_err());
         assert!(*e.session() == before);
+        // A selection after the clip: nothing in it to humanize, though no parameter is wrong.
+        let track = e.session().tracks.first().map(|t| t.id.0).unwrap();
+        e.execute("edit.select", &json!({"clips": [], "tracks": [track], "start": 200_000, "end": 300_000})).unwrap();
+        let r = e.execute("event.humanize", &json!({"velocity": 10}));
+        assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
     }
 
     /// Constant replaces the tempo over [start, end) only; the tempo at the old end tick carries on after it.

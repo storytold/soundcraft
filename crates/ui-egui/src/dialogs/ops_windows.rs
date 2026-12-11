@@ -360,11 +360,12 @@ pub(crate) fn humanize_params(ops: &OpsState, target: Option<Value>) -> Option<V
 /// selected MIDI clips. A success moves the seed on, so Undo then Apply gives a new variation, and
 /// is announced rather than written to the status line: the change is in the notes, away from the
 /// focus, and a status-line message would stay after a later Humanize elsewhere or an Undo. A
-/// refusal goes to the status line, as [`SoundApp::run`] reports a command's errors.
+/// refusal goes to the status line until Humanize next succeeds, as [`SoundApp::run`] reports a
+/// command's errors.
 pub(crate) fn apply_humanize(app: &mut SoundApp, ctx: &egui::Context, target: Option<Value>) -> Result<Value, String> {
     let Some(p) = humanize_params(&app.ops, target) else {
         let e = crate::localization::text("Set velocity, timing or duration above 0.").to_string();
-        app.ui.status.clone_from(&e);
+        app.show_command_error("event.humanize", e.clone());
         return Err(e);
     };
     let r = app.run("event.humanize", p);

@@ -142,3 +142,37 @@ fn the_operations_window_reports_its_own_humanize() {
     assert_eq!(announced(&h), ["Humanized 6 notes."], "the window announced its change to the whole clip");
     assert_eq!(h.state().ui.status, status, "a Humanize left a message in the status line");
 }
+
+/// Clicks the one Apply button on screen and lets the app run.
+fn apply(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(3);
+}
+
+/// A refused Humanize in the MIDI Operations window, with nothing selected or every amount at 0,
+/// says why in the status line until Humanize next succeeds, and no longer.
+#[test]
+fn a_refused_humanize_leaves_the_status_line_when_humanize_succeeds() {
+    let (mut h, clip) = harness();
+    h.state_mut().midi.selected.clear();
+    h.state_mut().run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
+    h.state_mut().ops.midi_op = "humanize".into();
+    h.state_mut().ui.show_midi_ops = true;
+    h.run_steps(3);
+    apply(&mut h);
+    assert!(!h.state().ui.status.is_empty(), "the refusal with nothing selected isn't shown");
+    h.state_mut().run("edit.select", json!({"clips": [clip]})).unwrap();
+    h.run_steps(2);
+    apply(&mut h);
+    assert!(h.state().ui.status.is_empty(), "the refusal stayed after Humanize succeeded: {}", h.state().ui.status);
+
+    let ops = &mut h.state_mut().ops;
+    (ops.humanize_velocity, ops.humanize_timing, ops.humanize_duration) = (0, 0, 0);
+    h.run_steps(2);
+    apply(&mut h);
+    assert!(!h.state().ui.status.is_empty(), "the refusal with every amount at 0 isn't shown");
+    h.state_mut().ops.humanize_velocity = 10;
+    h.run_steps(2);
+    apply(&mut h);
+    assert!(h.state().ui.status.is_empty(), "the refusal stayed after Humanize succeeded: {}", h.state().ui.status);
+}

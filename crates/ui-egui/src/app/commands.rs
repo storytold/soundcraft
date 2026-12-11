@@ -1,7 +1,8 @@
 use super::{SoundApp, Value, bounce, menus};
 
 impl SoundApp {
-    /// Run a command; errors go to the status line. Returns the result.
+    /// Run a command; errors go to the status line, and leave it when the same command succeeds.
+    /// Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
@@ -17,6 +18,7 @@ impl SoundApp {
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                self.clear_command_error(id);
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
@@ -40,10 +42,31 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
+                self.show_command_error(id, crate::localization::error_text(&e.to_string()));
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// Shows `text`, why the command `id` failed, in the status line until another message
+    /// replaces it or `id` next succeeds: an error that outlived the cause would say the command
+    /// still fails.
+    pub(crate) fn show_command_error(&mut self, id: &str, text: String) {
+        self.ui.status.clone_from(&text);
+        self.ui.status_error = Some((id.to_owned(), text));
+    }
+
+    /// The command `id` succeeded: takes its error off the status line if the line still shows it.
+    /// Any other message stays.
+    fn clear_command_error(&mut self, id: &str) {
+        if let Some((failed, text)) = &self.ui.status_error
+            && failed == id
+        {
+            if *text == self.ui.status {
+                self.ui.status.clear();
+            }
+            self.ui.status_error = None;
         }
     }
 }
