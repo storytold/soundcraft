@@ -208,3 +208,38 @@ fn the_bounce_dialog_dithers_only_when_dither_is_ticked() {
     assert!(dithered > 0.6, "{dithered}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Opens Bounce Mix at `bit_depth`, presses Normalize, drags onto Dither and lets go. Returns (normalize, dither).
+fn drag_normalize_onto_dither(bit_depth: &str) -> (bool, bool) {
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { bit_depth: depth, .. }) = &mut app.dialogs.open {
+        *depth = bit_depth.into();
+    }
+    h.run_steps(2);
+    let from = h.get_by_label("Normalize to -0.1 dBFS").rect().center();
+    let to = h.get_by_label("Dither (TPDF)").rect().center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(button(from, true));
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(2);
+    h.event(button(to, false));
+    h.run_steps(2);
+    match &h.state().dialogs.open {
+        Some(Dialog::Bounce { normalize, dither, .. }) => (*normalize, *dither),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// #399 in Bounce Mix: a drag from Normalize onto Dither ticks both, as a drag across any column of check boxes does.
+/// At 32-bit float Dither is disabled, and the drag leaves it off.
+#[test]
+fn dragging_from_normalize_onto_dither_ticks_both_unless_dither_is_disabled() {
+    assert_eq!(drag_normalize_onto_dither("24"), (true, true), "Dither takes Normalize's new state");
+    let (_, dither) = drag_normalize_onto_dither("32f");
+    assert!(!dither, "a disabled Dither keeps its value");
+}

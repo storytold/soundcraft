@@ -863,9 +863,18 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[St
 /// Drag-to-set (#399) is craft-ui's toggle sweep: press one box and drag over its neighbours in the same layout, and
 /// each box the pointer passes takes the state the first one switched to. A click, Space or Enter toggles one box.
 /// The response is changed in the pass the box's value changed, by any of these.
+///
+/// The sweep stays within one `Ui`: a box wrapped in its own scope (`add_enabled_ui`, `horizontal`) is out of reach
+/// of a drag from its neighbours. Disable a box with [`checkbox_enabled`] rather than a scope of its own.
 pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    checkbox_enabled(ui, true, on, label)
+}
+
+/// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
+/// reaches it (and passes over it without changing it while disabled).
+pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
     use craft_ui::contract::{Bind, Props as _, Show as _};
-    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).show(ui).response
+    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
 }
 
 #[cfg(test)]
