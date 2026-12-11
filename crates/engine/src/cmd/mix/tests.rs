@@ -550,3 +550,19 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+#[test]
+fn cleanq_bands_are_set_through_the_parameter_commands() {
+    // The tone is about 535 Hz. With every band off CleanQ is transparent; one bell set through
+    // `mix.insert_param`, in units, boosts it by its gain.
+    let (mut e, t) = tone_session(&[]);
+    let dry = rendered(e.session());
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
+    let off = rms_db(&dry, &rendered(e.session()));
+    assert!(off.abs() < 0.1, "every band off: {off} dB");
+    for (param, value) in [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 535.0), ("b01_gain", 12.0)] {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": param, "value": value})).unwrap();
+    }
+    let boosted = rms_db(&dry, &rendered(e.session()));
+    assert!((boosted - 12.0).abs() < 1.0, "a +12 dB bell on the tone: {boosted} dB");
+}

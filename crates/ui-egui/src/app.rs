@@ -112,6 +112,9 @@ impl SoundApp {
             last_rendered_tick: None,
             pending_open: None,
             last_rev: 0,
+            last_audition_rev: 0,
+            held_auditions: Vec::new(),
+            shown_plugin_windows: Vec::new(),
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -125,6 +128,7 @@ impl SoundApp {
             quit_requested: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),
+            keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
@@ -235,12 +239,13 @@ impl SoundApp {
             import::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
+            if !self.wants_keyboard && !keep_merge && self.touched.is_empty() && self.touched_sends.is_empty() {
                 self.engine.end_merge();
             }
         }
@@ -254,6 +259,7 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc());
             }
         }
+        self.follow_auditions(ctx.input(|i| i.pointer.any_down()));
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
@@ -458,6 +464,58 @@ impl SoundApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl SoundApp {
+    /// A new player (opened, or reopened on another device) starts with the auditions in force:
+    /// they are not in the session it is given.
+    pub(crate) fn install_player(&mut self, player: soundcraft_playback::Player) {
+        player.set_auditions(self.engine.auditions());
+        self.last_audition_rev = self.engine.auditions_rev();
+        self.player = Some(player);
+    }
+
+    /// Start an audition for a control held down; it stops at [`SoundApp::release_held_auditions`].
+    pub(crate) fn hold_audition(&mut self, track: TrackId, slot: usize, band: usize) -> Result<(), String> {
+        let r = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": track.0, "insert": slot, "band": band}));
+        let id = r.map_err(|e| e.to_string())?.get("id").and_then(serde_json::Value::as_u64);
+        self.held_auditions.extend(id);
+        Ok(())
+    }
+
+    /// Stop exactly the auditions [`SoundApp::hold_audition`] started, wherever their inserts
+    /// moved; any other audition goes on.
+    pub(crate) fn release_held_auditions(&mut self) {
+        for id in std::mem::take(&mut self.held_auditions) {
+            if let Some((t, slot)) = self.engine.audition_slot(id) {
+                let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
+            }
+        }
+    }
+
+    /// A plugin window that closed, by any path, stops its insert's audition (a band held soloed
+    /// whose window can no longer see the button come up), as does the first frame with no button
+    /// down after an editor started one; playback gets the auditions in force.
+    fn follow_auditions(&mut self, button_down: bool) {
+        if !button_down {
+            self.release_held_auditions();
+        }
+        if self.ui.plugin_windows != self.shown_plugin_windows {
+            let closed: Vec<(TrackId, usize)> = self.shown_plugin_windows.iter().filter(|w| !self.ui.plugin_windows.contains(w)).copied().collect();
+            for (t, slot) in closed {
+                if self.engine.auditions().iter().flatten().any(|a| a.track == t && a.slot == slot) {
+                    let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
+                }
+            }
+            self.shown_plugin_windows.clone_from(&self.ui.plugin_windows);
+        }
+        if self.engine.auditions_rev() != self.last_audition_rev {
+            self.last_audition_rev = self.engine.auditions_rev();
+            if let Some(p) = &self.player {
+                p.set_auditions(self.engine.auditions());
+            }
         }
     }
 }

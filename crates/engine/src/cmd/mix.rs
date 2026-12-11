@@ -108,6 +108,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             insert_params
         ),
+        cmd!(
+            live "mix.insert_audition",
+            "Audition Plugin Band",
+            [],
+            None,
+            "{track?, insert: slot, band?: 1..} — solo a band for listening, over the stored solo: no Undo step, not saved; moves with Move Insert, ends if the insert is removed or replaced. Without `band`, stops. Returns its `id`",
+            has_selection,
+            insert_audition
+        ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
         cmd!(
             "mix.send",
@@ -393,6 +402,8 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
         *sl = Some(ins);
     }
+    // A new insert, even one set like the last: an audition on the slot was the old one's.
+    e.set_audition(t, slot, None);
     Ok(json!({"track": t, "slot": slot, "plugin": info.id}))
 }
 
@@ -478,6 +489,33 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": n}))
 }
 
+/// Solo a band of an insert for listening, beside the session (see `Engine::set_audition`).
+fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_audition";
+    let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let slot = slot_of(p, "insert", INSERT_SLOTS).ok_or_else(|| slot_error(CMD, INSERT_SLOTS))?;
+    let band = match p.get("band") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let ins =
+                e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).ok_or_else(|| bad(CMD, "empty slot"))?;
+            let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad(CMD, "unknown plugin"))?;
+            let solo = info
+                .params
+                .iter()
+                .find(|x| x.id == soundcraft_mix::AUDITION_PARAM)
+                .ok_or_else(|| bad(CMD, format!("`{}` has no bands to audition", info.id)))?;
+            let b = v
+                .as_f64()
+                .filter(|b| b.fract() == 0.0 && *b >= 1.0 && *b <= f64::from(solo.max))
+                .ok_or_else(|| bad(CMD, format!("`band` is 1..{}", solo.max)))?;
+            Some(b as f32)
+        }
+    };
+    let id = e.set_audition(t, slot, band);
+    Ok(json!({"auditioning": band, "id": id}))
+}
+
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
@@ -485,6 +523,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
+    e.swap_auditions(t, from, to);
     Ok(json!({}))
 }
 

@@ -7,9 +7,11 @@ use serde_json::json;
 use soundcraft_model::{ClipId, SourceId};
 
 mod about;
+mod cleanq_editor;
 mod clips;
 mod history;
 mod memory;
+mod plugin_view;
 mod plugins;
 mod tracks;
 mod transport;
