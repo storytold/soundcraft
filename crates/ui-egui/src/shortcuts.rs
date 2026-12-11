@@ -79,6 +79,10 @@ fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
     }
 }
 
+/// Seconds [`clipboard_keys`] waits for the text a paste asked for: the window's clipboard read
+/// gives up within this.
+const PASTE_WAIT: f64 = 3.0;
+
 /// Give this pass's clipboard chords to the widget that wants the keyboard. Call it once per
 /// viewport pass, before any widget.
 ///
@@ -92,18 +96,24 @@ fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
 /// selected label text. The browser sends its own clipboard events, so the web build does nothing.
 ///
 /// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
-/// if a click in the same pass moved the keyboard elsewhere, the paste that arrives is dropped
-/// rather than typed into the other field.
+/// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
+/// on Wayland any time before the read completes), the paste is dropped rather than typed into the
+/// other field. The wait ends with the first paste that arrives, or after [`PASTE_WAIT`].
 pub fn clipboard_keys(ctx: &egui::Context) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
     let pending = egui::Id::unique(("clipboard_keys.paste_for", ctx.viewport_id()));
     let focused = ctx.memory(|m| m.focused());
-    if let Some(target) = ctx.data_mut(|d| d.remove_temp::<Option<egui::Id>>(pending))
-        && target != focused
-    {
-        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+    let now = ctx.input(|i| i.time);
+    if let Some((target, asked)) = ctx.data(|d| d.get_temp::<(Option<egui::Id>, f64)>(pending)) {
+        let arrived = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        if arrived || now - asked > PASTE_WAIT {
+            ctx.data_mut(|d| d.remove_temp::<(Option<egui::Id>, f64)>(pending));
+        }
+        if arrived && target != focused {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+        }
     }
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
     let editing = crate::framework::widget_has_keyboard(ctx);
@@ -129,7 +139,7 @@ pub fn clipboard_keys(ctx: &egui::Context) {
         paste
     });
     if paste {
-        ctx.data_mut(|d| d.insert_temp(pending, focused));
+        ctx.data_mut(|d| d.insert_temp(pending, (focused, now)));
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         ctx.request_repaint();
     }
@@ -828,31 +838,43 @@ mod tests {
     fn a_paste_for_a_field_the_keyboard_left_is_dropped() {
         let ctx = egui::Context::default();
         let (mut a, mut b) = (String::new(), String::new());
-        // One pass over two fields, `a` keeping the keyboard unless `click_b` moves it.
-        let mut pass = |events: Vec<egui::Event>, click_b: bool| {
+        // One pass over two fields; `click` moves the keyboard to field 'a' or 'b' after the input.
+        let mut pass = |events: Vec<egui::Event>, click: Option<char>| {
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 clipboard_keys(ui.ctx());
                 let ra = ui.add(egui::TextEdit::singleline(&mut a));
                 let rb = ui.add(egui::TextEdit::singleline(&mut b));
-                if click_b {
-                    rb.request_focus();
-                } else if ui.ctx().memory(|m| m.focused()).is_none() {
-                    ra.request_focus();
+                match click {
+                    Some('a') => ra.request_focus(),
+                    Some('b') => rb.request_focus(),
+                    _ => {}
                 }
             });
             out.textures_delta.clear();
         };
-        pass(Vec::new(), false);
-        pass(Vec::new(), false);
+        let paste = |text: &str| vec![egui::Event::Paste(text.into())];
+        pass(Vec::new(), Some('a'));
+        pass(Vec::new(), Some('a'));
         // Ctrl+V in `a`, and the window's text arrives in the next pass: `a` gets it.
-        pass(vec![press(Key::V, PC_CTRL)], false);
-        pass(vec![egui::Event::Paste("one".into())], false);
+        pass(vec![press(Key::V, PC_CTRL)], None);
+        pass(paste("one"), None);
         // Ctrl+V in `a`, then a click on `b` in the same pass: the text is for neither field now.
-        pass(vec![press(Key::V, PC_CTRL)], true);
-        pass(vec![egui::Event::Paste("two".into())], false);
+        pass(vec![press(Key::V, PC_CTRL)], Some('b'));
+        pass(paste("two"), None);
+        // Wayland reads the clipboard asynchronously, so the text can arrive passes later: it
+        // still goes to `a` if `a` kept the keyboard, and nowhere if the keyboard moved.
+        pass(Vec::new(), Some('a'));
+        pass(vec![press(Key::V, PC_CTRL)], None);
+        pass(Vec::new(), None);
+        pass(Vec::new(), None);
+        pass(paste("three"), None);
+        pass(vec![press(Key::V, PC_CTRL)], Some('b'));
+        pass(Vec::new(), None);
+        pass(Vec::new(), None);
+        pass(paste("four"), None);
         drop(pass);
-        assert_eq!(a, "one");
-        assert_eq!(b, "", "the paste asked for in the other field");
+        assert_eq!(a, "onethree");
+        assert_eq!(b, "", "the pastes asked for in the other field");
     }
 
     #[test]

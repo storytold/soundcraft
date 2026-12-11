@@ -64,14 +64,21 @@ fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
     let run = |chords: [(Key, Modifiers); 3]| {
         let mut h = harness(false);
         h.ctx.set_os(egui::os::OperatingSystem::Windows);
+        // An edit range over the clip, so Cut and Paste change the session.
+        h.state_mut().run("edit.select", json!({"tracks": ["Keys"], "start": 0, "end": 48_000 * 600})).unwrap();
         for (key, modifiers) in chords {
-            h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            // Released each time: a second Insert press while the first is down is an auto-repeat.
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
             h.step();
         }
         (h.state().engine.session().clone(), h.state().midi.selected.clone())
     };
     let legacy = run([(Key::Insert, ctrl), (Key::Delete, shift), (Key::Insert, shift)]);
     let standard = run([(Key::C, ctrl), (Key::X, ctrl), (Key::V, ctrl)]);
+    let untouched = run([(Key::A, shift); 3]);
+    assert!(standard.0 != untouched.0, "Ctrl+X and Ctrl+V edited the session");
     assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
     assert_eq!(legacy.1, standard.1, "the note selection");
 }
