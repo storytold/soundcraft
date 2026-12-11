@@ -218,6 +218,7 @@ fn embedded_mix_track_reordering_keeps_the_edit_list_still() {
     let (edit_view, edit_before) = r.list_rows(0.0);
     let (mix_view, mix_before) = r.list_rows(720.0);
     assert!(edit_before.len() >= 5 && mix_before.len() >= 5);
+    assert!(edit_view.max.x < mix_view.min.x, "the panes share a viewport but have disjoint horizontal bounds");
     let order = r.order();
     let (source, grab) = mix_before[0];
     let held = pos2(grab.x, mix_view.max.y + 8.0);
@@ -240,13 +241,35 @@ fn embedded_mix_track_reordering_keeps_the_edit_list_still() {
     assert_eq!(r.app.engine.undo_history().len(), undo_before);
     r.assert_drop_marker_inside(mix_view);
 
-    let (anchor, point) = mix_after[mix_after.len() - 2];
-    let drop = point - vec2(0.0, 4.0);
-    assert!(drop.y > edit_view.max.y && !edit_before.iter().any(|(id, _)| *id == anchor));
+    // Let the last queued edge scroll settle before measuring the release gap.
+    r.embedded_tracks_frame(vec![Event::PointerMoved(pos2(grab.x, mix_view.center().y))]);
+    r.embedded_tracks_frame(vec![]);
+    let (mix_view, mix_rows) = r.list_rows(720.0);
+    assert_eq!(r.list_rows(0.0).1, edit_before, "settling the Mix scroll leaves the Edit list alone");
+
+    // Edit is still at the start of the same uniformly spaced, unfiltered track list.
+    // Project its clamped pointer onto that row pitch, including the first offscreen row.
+    assert!(edit_before.iter().zip(&order).all(|((id, _), expected)| id == expected));
+    let edit_first = edit_before[0].1.y;
+    let edit_pitch = edit_before[1].1.y - edit_first;
+    assert!(edit_pitch > 0.0);
+    let (drop, mix_gap) = mix_rows
+        .windows(2)
+        .find_map(|pair| {
+            let (_, above) = pair[0];
+            let (below, next) = pair[1];
+            let y = (above.y + next.y) * 0.5;
+            let edit_y = y.clamp(edit_view.min.y, edit_view.max.y);
+            let edit_gap = (((edit_y - edit_first) / edit_pitch).floor() as isize + 1).clamp(0, order.len() as isize) as usize;
+            let mix_gap = order.iter().position(|id| *id == below).unwrap();
+            (y > mix_view.min.y + 24.0 && y < mix_view.max.y - 24.0 && mix_gap.abs_diff(edit_gap) >= 2).then_some((pos2(next.x, y), mix_gap))
+        })
+        .expect("Mix must have an interior release gap that differs from the Edit pane's clamped gap");
+
+    let source_index = order.iter().position(|id| *id == source).unwrap();
     let mut expected = order.clone();
-    expected.retain(|id| *id != source);
-    let destination = expected.iter().position(|id| *id == anchor).unwrap();
-    expected.insert(destination, source);
+    expected.remove(source_index);
+    expected.insert(mix_gap - usize::from(mix_gap > source_index), source);
     r.embedded_tracks_frame(button(drop, false));
     assert_eq!(r.order(), expected, "only the Mix pane's gap determines the drop");
     assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
