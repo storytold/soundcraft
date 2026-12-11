@@ -60,6 +60,16 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
 /// resolves to, not by its keys.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
+/// Whether a dialog that holds back the shortcuts is open.
+fn dialog_open(app: &SoundApp) -> bool {
+    app.dialogs.open.is_some() || app.ui.show_preferences
+}
+
+/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
+pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
+    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
+}
+
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
@@ -69,7 +79,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // A floating window's controls surrender focus to any key but Enter, Escape and Tab (below), so only a
     // text field in one blocks the shortcuts. Elsewhere any focused widget does: a click or arrow key would
     // reach both the widget and its shortcut.
-    let wants_keys = if floating { ctx.text_edit_focused() } else { ctx.egui_wants_keyboard_input() };
+    let wants_keys = if floating { ctx.text_edit_focused() } else { crate::framework::widget_has_keyboard(ctx) };
     if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;
     }
@@ -79,19 +89,21 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // an event's `repeat` flag from the physical key state, which says nothing about whether that
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
-    let events: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
+    let events: Vec<(Key, Option<Key>, Modifiers, bool)> = ctx.input(|i| {
         i.events
             .iter()
             .enumerate()
             .filter_map(|(index, e)| match e {
-                egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => Some((*key, *modifiers, *repeat && !scripted.contains(&index))),
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                    Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index)))
+                }
                 _ => None,
             })
             .collect()
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    for (key, mods, repeat) in events {
+    for (key, physical, mods, repeat) in events {
         // Enter, Escape and Tab belong to a floating window's own controls. Any other key leaves
         // them, so a focused button or field doesn't also act on it.
         if floating {
@@ -111,19 +123,55 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if fixed(app, key, mods, mac) {
             continue;
         }
-        if let Some(id) = command_for(key, mods, mac) {
-            if crate::menus::invoke_shortcut_dialog(app, id) {
-                continue;
-            }
-            let _ = app.run(id, json!({}));
-        } else if let Some(c) =
-            crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
+        if !registered(app, key, mods, mac)
+            && let Some(base) = shifted_symbol_base(key, physical, mods)
         {
-            let _ = app.run(c.0, json!({}));
+            registered(app, base, mods, mac);
         }
     }
-    // Tab moves the insertion point here, so egui must not also hand focus to the first widget: that would block every shortcut.
-    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+}
+
+/// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
+fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+    if let Some(id) = command_for(key, mods, mac) {
+        if !crate::menus::invoke_shortcut_dialog(app, id) {
+            let _ = app.run(id, json!({}));
+        }
+        true
+    } else if let Some(c) = crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
+    {
+        let _ = app.run(c.0, json!({}));
+        true
+    } else {
+        false
+    }
+}
+
+/// The key a shortcut names for a Shift chord the layout reports by its shifted character. With
+/// Shift held the platform reports the `/` key as `?` (and `\` as `|`, `[` as `{`, ...), so
+/// "Shift+/" never matched a real press, only a scripted one built from the shortcut string. The key's
+/// position (`physical_key`, named after the US layout) gives the key back. Only punctuation: a letter
+/// or digit position must not stand in for a symbol another layout types there.
+fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Option<Key> {
+    let shifted = matches!(key, Key::Questionmark | Key::Pipe | Key::OpenCurlyBracket | Key::CloseCurlyBracket | Key::Colon | Key::Plus);
+    physical.filter(|p| {
+        mods.shift
+            && shifted
+            && matches!(
+                p,
+                Key::Slash
+                    | Key::Backslash
+                    | Key::OpenBracket
+                    | Key::CloseBracket
+                    | Key::Semicolon
+                    | Key::Equals
+                    | Key::Comma
+                    | Key::Period
+                    | Key::Quote
+                    | Key::Minus
+                    | Key::Backtick
+            )
+    })
 }
 
 /// The command a host auto-repeat of this chord runs, if it is one of [`REPEATING`]. A repeat
@@ -162,8 +210,23 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
+        // The add-marker key opens the memory-location dialog; the location is added on its OK.
         Key::Enter if plain => {
-            let _ = app.run("markers.add", json!({}));
+            let _ = crate::menus::invoke_shortcut_dialog(app, "markers.add");
+            true
+        }
+        // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
+        // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
+        // with notes selected: it deletes those.
+        Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
+            if crate::panels::midi_editor::target_clip(app).is_none() {
+                // No MIDI target can consume the notes any more: drop the stale selection.
+                app.midi.selected.clear();
+            }
+            if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
+                return false;
+            }
+            let _ = app.run("edit.clear", json!({}));
             true
         }
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
@@ -194,7 +257,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 if plain => {
+        // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
+        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -329,7 +393,7 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F10 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
@@ -340,8 +404,17 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",
-        Key::F9 => "scrubber",
-        _ => "pencil",
+        // F9.
+        _ => "scrubber",
+    }
+}
+
+/// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
+/// menu bar's, #2164).
+pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
+    match tool {
+        soundcraft_model::Tool::Pencil => Some("Cmd+6"),
+        _ => tool.fkey(),
     }
 }
 
@@ -465,6 +538,17 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
     true
 }
 
+/// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
+/// records its rect only when it draws the body (shortcuts run before the panels draw), and a
+/// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
+/// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
+/// window's Clear there (#1627).
+fn midi_editor_drawn(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
+        && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
+        && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
+}
+
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
 fn piano_roll_has_pointer(app: &SoundApp) -> bool {
     app.ui.show_midi_editor
@@ -489,6 +573,20 @@ pub fn shortcut_label(s: &str, mac: bool) -> String {
         return String::new();
     }
     s.split('+').map(|p| if p == "Cmd" { "Ctrl" } else { p }).collect::<Vec<_>>().join("+")
+}
+
+/// The label shown for a shortcut: the key names are translated, so "Space" can read as the
+/// local name of that key.
+pub fn display_shortcut(s: &str, mac: bool) -> String {
+    shortcut_label(s, mac)
+        .split('+')
+        .map(|part| {
+            let key = format!("key:{part}");
+            let translated = crate::localization::text(&key);
+            if translated == key { part.to_owned() } else { translated.to_owned() }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// Mac Control chords that `fixed` also maps to Ctrl off macOS.
