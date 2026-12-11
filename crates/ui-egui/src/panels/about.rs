@@ -20,15 +20,12 @@ pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
         crate::os_dialog::Size::Free(vec2(820.0, 420.0)),
         |ui| {
             let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
-            ui.horizontal(|ui| {
-                for (i, l) in (0u8..).zip(["About", "Contributors", "Models"]) {
-                    if ui.selectable_label(tab == i, crate::localization::text(l)).clicked() {
-                        tab = i;
-                    }
-                }
-            });
+            let labels = ["About", "Contributors", "Models"].map(|l| egui::RichText::new(crate::localization::text(l)));
+            if let Some(i) = crate::preferences::folder_tabs(ui, "about_tabs", labels, usize::from(tab)) {
+                tab = i as u8;
+            }
             ui.data_mut(|d| d.insert_temp(tab_id, tab));
-            ui.separator();
+            ui.add_space(6.0);
             match tab {
                 1 => crate::credits::contributors_ui(ui),
                 2 => crate::credits::models_ui(ui),
@@ -64,7 +61,8 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(480.0, 360.0));
     if crate::os_dialog::show(ctx, window, crate::localization::text("Session Info"), false, crate::os_dialog::Size::Free(vec2(480.0, 360.0)), |ui| {
         let text = soundcraft_engine::inspect::session_text(&app.engine);
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Fills the window, so the scroll bar sits at its right edge rather than after the text.
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.label(egui::RichText::new(text).font(mono(11.0)));
         });
     }) {

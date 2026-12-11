@@ -1031,31 +1031,37 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 /// page follows them when `agents` is set.
 fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
     let t = Tokens::current();
+    let pages: Vec<_> = PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)).collect();
+    let labels = pages.iter().map(|candidate| {
+        let text = RichText::new(crate::localization::text(candidate.label()));
+        if !search.is_empty() && page_matches(*candidate, search) { text.color(t.meter_yellow) } else { text }
+    });
+    let shown = pages.iter().position(|candidate| candidate == page).unwrap_or(0);
+    if let Some(index) = folder_tabs(ui, "preferences_tabs", labels, shown) {
+        *page = pages[index];
+    }
+}
+
+/// Folder tabs over a page, the shown one open onto it; returns the tab clicked. Tabs wider than the window scroll.
+pub(crate) fn folder_tabs(ui: &mut egui::Ui, salt: &str, labels: impl IntoIterator<Item = RichText>, shown_index: usize) -> Option<usize> {
+    let mut clicked = None;
     let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
     let page_fill = ui.visuals().window_fill;
     let mut shown = None;
     let mut bottom = f32::NAN;
     // Tabs wider than the window scroll; the faded edges show it, a scroll bar would cover the page below.
-    let strip = egui::ScrollArea::horizontal()
-        .id_salt("preferences_tabs")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
+    let strip =
+        egui::ScrollArea::horizontal().id_salt(salt).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                    let hit = page_matches(candidate, search);
-                    let text = if !search.is_empty() && hit {
-                        RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
-                    } else {
-                        RichText::new(crate::localization::text(candidate.label()))
-                    };
-                    let selected = *page == candidate;
+                for (index, text) in labels.into_iter().enumerate() {
+                    let selected = index == shown_index;
                     let galley =
                         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
                     let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), egui::Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, galley.text()));
                     if response.clicked() {
-                        *page = candidate;
+                        clicked = Some(index);
                     }
                     bottom = rect.bottom();
                     // A folder tab: the shown one has the page's colour and opens onto it; the others sit behind.
@@ -1094,6 +1100,7 @@ fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: boo
             ui.painter().hline(full, y, line);
         }
     }
+    clicked
 }
 
 /// Draws one page using its standard two-column section layout.
