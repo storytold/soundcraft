@@ -21,6 +21,9 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// Why the Humanize popup's last Apply failed, shown in the popup until it reopens.
     pub humanize_error: Option<String>,
+    /// Whether the Humanize button had the keyboard focus when its popup opened, so closing the
+    /// popup gives it back. Opened with the mouse, it had none, and Space must stay with the transport.
+    pub humanize_refocus: bool,
 }
 
 impl MidiEditorState {
@@ -335,8 +338,9 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
 /// The Humanize popup under its toolbar button: the shared form, New Variation, and Apply on the
 /// selected notes (or every note in the clip). While it is open it returns a live preview of what
 /// Apply would do, computed by the command's own code without touching the session. Opening it
-/// puts the focus on its first slider; Apply, or Escape (which discards the preview), closes it and
-/// gives the focus back to the button.
+/// puts the focus on its first slider. Apply, or Escape (which discards the preview), closes it and
+/// gives the focus back to the button if the button had it when the popup opened, as from the
+/// keyboard; otherwise no widget keeps the focus, so Space plays rather than reopening the popup.
 fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<soundcraft_midi::Note>> {
     use crate::dialogs::ops_windows::{apply_humanize, humanize_controls, humanize_params};
     let ctx = button.ctx.clone();
@@ -345,6 +349,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
     let opening = button.clicked() && !was_open;
     if opening {
         app.midi.humanize_error = None;
+        app.midi.humanize_refocus = button.has_focus();
     }
     let preview = egui::Popup::from_toggle_button_response(button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -390,7 +395,9 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                         }
                         app.ui.status = crate::localized_format!("Humanized {n} notes.", n = v["notes"]);
                         egui::Popup::close_id(ui.ctx(), popup);
-                        button.request_focus();
+                        if app.midi.humanize_refocus {
+                            button.request_focus();
+                        }
                         return None;
                     }
                     Err(e) => app.midi.humanize_error = Some(e),
@@ -403,7 +410,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
             soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
         })
         .and_then(|r| r.inner);
-    if was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if app.midi.humanize_refocus && was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         button.request_focus();
     }
     preview.filter(|_| egui::Popup::is_id_open(&ctx, popup))

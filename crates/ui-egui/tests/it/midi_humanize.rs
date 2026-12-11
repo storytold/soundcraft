@@ -1,6 +1,6 @@
 //! The MIDI Editor's Humanize popup: the keyboard opens it with the focus inside, its sliders only
 //! preview, Apply changes only the selected notes and closes it, and Escape discards the preview;
-//! either way the focus goes back to its button.
+//! either way the focus goes back to its button, but only if the button had it when it opened.
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -86,4 +86,27 @@ fn escape_discards_the_preview() {
     assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Escape closed the popup");
     assert!(*h.state().engine.session() == session, "nothing was applied");
     assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "the focus is back on the button");
+}
+
+/// Opened with the mouse, the popup leaves the focus nowhere when it closes, by Apply or by
+/// Escape, so Space goes back to the transport instead of reopening it.
+#[test]
+fn space_plays_after_a_popup_opened_by_mouse_closes() {
+    for close in ["Apply", "Escape"] {
+        let (mut h, _) = harness();
+        h.get_by_role_and_label(Role::Button, "Humanize…").click();
+        h.run_steps(3);
+        if close == "Apply" {
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+        } else {
+            h.key_press(Key::Escape);
+        }
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "{close} closed the popup");
+        assert!(!h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "{close} gave the button the focus");
+        h.key_press(Key::Space);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Space after {close} reopened the popup");
+        assert!(h.state().engine.transport.playing, "Space after {close} started playback");
+    }
 }
