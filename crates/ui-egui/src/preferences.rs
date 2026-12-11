@@ -27,6 +27,11 @@ pub enum PreferencesPage {
     Midi,
     Collaboration,
     Synchronization,
+    /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
+    /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
+    /// decides; without it the page's *Let AI agents use this window* lets agents in. Not in [`Self::ALL`]: it has
+    /// no page shortcut.
+    Agents,
 }
 
 /// Controls when optional interface animation and decoration are reduced.
@@ -71,6 +76,54 @@ impl ReduceVisualEffects {
     }
 }
 
+/// The level a send made in the Mix window starts at (Mixing › Sends Default to).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SendsDefault {
+    // Stored and set (`ui.set`) with the same ids as `ui.sends_default` takes.
+    #[default]
+    #[serde(rename = "-inf")]
+    NegativeInfinity,
+    #[serde(rename = "0")]
+    Unity,
+}
+
+impl SendsDefault {
+    pub const ALL: [Self; 2] = [Self::NegativeInfinity, Self::Unity];
+
+    /// Returns the text shown for this level in the preference selector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NegativeInfinity => "−∞ dB",
+            Self::Unity => "0 dB",
+        }
+    }
+
+    /// Returns the stable command and persistence identifier for this level.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::NegativeInfinity => "-inf",
+            Self::Unity => "0",
+        }
+    }
+
+    /// Parses a command or persistence identifier into a default send level.
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "-inf" => Some(Self::NegativeInfinity),
+            "0" => Some(Self::Unity),
+            _ => None,
+        }
+    }
+
+    /// The send level in dB; −∞ is the mixer's -144 dB floor.
+    pub const fn level_db(self) -> f32 {
+        match self {
+            Self::NegativeInfinity => -144.0,
+            Self::Unity => 0.0,
+        }
+    }
+}
+
 impl PreferencesPage {
     pub const ALL: [Self; 9] = [
         Self::Display,
@@ -96,6 +149,7 @@ impl PreferencesPage {
             Self::Midi => "MIDI",
             Self::Collaboration => "Collaboration",
             Self::Synchronization => "Synchronization",
+            Self::Agents => "AI Agents",
         }
     }
 
@@ -111,6 +165,8 @@ impl PreferencesPage {
             Self::Midi => MIDI,
             Self::Collaboration => COLLABORATION,
             Self::Synchronization => SYNCHRONIZATION,
+            // Drawn whole by the shared Agents page (`agents_page`).
+            Self::Agents => &[],
         }
     }
 }
@@ -121,9 +177,11 @@ struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
+    sends_default: SendsDefault,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
+    sends_default_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -133,9 +191,11 @@ impl PreferencesDraft {
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
+            sends_default: app.ui.sends_default,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
+            sends_default_edited: false,
         }
     }
 
@@ -150,6 +210,9 @@ impl PreferencesDraft {
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
         }
+        if !self.sends_default_edited {
+            self.sends_default = app.ui.sends_default;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -157,6 +220,7 @@ impl PreferencesDraft {
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
+        self.sends_default_edited |= self.sends_default != before.sends_default;
     }
 }
 
@@ -189,6 +253,7 @@ enum Control {
     Theme,
     ReduceVisualEffects,
     UndoLevels,
+    SendsDefault,
 }
 
 impl Control {
@@ -204,17 +269,28 @@ impl Control {
             Self::Theme => "UI Theme",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
+            Self::SendsDefault => "Sends Default to",
         }
     }
 
     /// Builds the searchable text from a control's label, value and available choices.
     fn search_text(self) -> String {
+        let both = bilingual;
         match self {
-            Self::Choice(label, value) | Self::Value(label, value) => format!("{label} {value}"),
-            Self::ChoiceOptions(label, value, values) => format!("{label} {value} {}", values.join(" ")),
-            Self::Radios(label, values) => format!("{label} {}", values.join(" ")),
-            Self::ReduceVisualEffects => format!("{} Never Only During Playback Always", self.label()),
-            _ => self.label().to_string(),
+            Self::Choice(label, value) | Self::Value(label, value) => format!("{} {}", both(label), both(value)),
+            Self::ChoiceOptions(label, value, values) => {
+                format!("{} {} {}", both(label), both(value), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" "))
+            }
+            Self::Radios(label, values) => format!("{} {}", both(label), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" ")),
+            Self::ReduceVisualEffects => {
+                let modes = ReduceVisualEffects::ALL.map(|mode| both(mode.label())).join(" ");
+                format!("{} {modes}", both(self.label()))
+            }
+            Self::SendsDefault => {
+                let levels = SendsDefault::ALL.map(|level| both(level.label())).join(" ");
+                format!("{} {levels}", both(self.label()))
+            }
+            _ => both(self.label()),
         }
     }
 }
@@ -426,7 +502,7 @@ const MIXING: &[Section] = &[
     Section {
         title: "Setup",
         controls: &[
-            Control::Value("Sends Default to", "−∞ dB"),
+            Control::SendsDefault,
             Control::Check("Send Pans Default to Follow Main Pan"),
             Control::Check("Use Absolute Pan Linking"),
             Control::Check("Allow Sends to Persist During Low-Latency Monitoring"),
@@ -709,12 +785,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     draft.sync_unedited_from_live(app);
     let draft_before_ui = draft;
     let mut search = std::mem::take(&mut app.preferences.search);
+    let agents_shown = agents_page_shown(app);
     let mut page = app.ui.preferences_page;
+    // A saved AI Agents page while the window doesn't list it shows the first page.
+    if page == PreferencesPage::Agents && !agents_shown {
+        page = PreferencesPage::Display;
+    }
     let mut action = None;
     select_page_from_keyboard(ctx, &mut page);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
     // ownership before drawing so Enter in Search cannot also apply and close the window.
-    let typing = ctx.egui_wants_keyboard_input();
+    let typing = crate::framework::widget_has_keyboard(ctx);
     // egui closes a ComboBox before this window observes Escape, so preserve the previous frame's
     // popup state to keep the same key from also canceling the complete Preferences window.
     let popup_was_open = app.preferences.popup_open;
@@ -728,7 +809,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
     });
 
-    let mut window = egui::Window::new("SoundCraft Preferences")
+    let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
         .id(egui::Id::unique("preferences_window"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -743,25 +824,33 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
-            let search_label = ui.label("Search");
+            let search_label = ui.label(crate::localization::text("Search"));
             let edit = egui::TextEdit::singleline(&mut search)
                 .id(egui::Id::unique("preferences_search"))
-                .hint_text("Type to search preferences")
+                .hint_text(crate::localization::text("Type to search preferences"))
                 .desired_width(f32::INFINITY);
             ui.add(edit).labelled_by(search_label.id);
-            if !search.is_empty() && ui.small_button("Clear").clicked() {
+            if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
                 search.clear();
             }
         });
         ui.add_space(4.0);
-        tabs(ui, &mut page, &search);
+        tabs(ui, &mut page, &search, agents_shown);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
         let body_top = ui.cursor().top();
-        if window_height < PREFERENCES_WINDOW_HEIGHT {
+        if page == PreferencesPage::Agents {
+            // The shared page has no scroller of its own: keep the footer reachable on short screens.
+            egui::ScrollArea::vertical()
+                .id_salt("preferences_agents_body")
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| agents_page(app, ui));
+        } else if window_height < PREFERENCES_WINDOW_HEIGHT {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
@@ -777,10 +866,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.separator();
         ui.horizontal(|ui| {
             ui.add_space(ui.available_width() - 176.0);
-            if ui.add_sized([80.0, 24.0], egui::Button::new("Cancel")).clicked() {
+            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
                 action = Some(Action::Cancel);
             }
-            if ui.add_sized([80.0, 24.0], egui::Button::new("OK").fill(Tokens::current().accent_dark)).clicked() {
+            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark)).clicked() {
                 action = Some(Action::Apply);
             }
         });
@@ -794,7 +883,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     draft.remember_user_edits(draft_before_ui);
     app.preferences.popup_open = ctx.any_popup_open();
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) && !popup_was_open {
+    if crate::framework::escape_pressed(ctx) && !popup_was_open {
         action = Some(Action::Cancel);
     } else if action.is_none() && ctx.input(|i| i.key_pressed(Key::Enter)) && !typing {
         action = Some(Action::Apply);
@@ -808,6 +897,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+            let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
             open = false;
             app.preferences.discard_draft();
         }
@@ -829,15 +919,99 @@ fn preferences_window_height(screen_height: f32) -> f32 {
     (screen_height - PREFERENCES_SCREEN_MARGIN).clamp(PREFERENCES_MIN_HEIGHT, PREFERENCES_WINDOW_HEIGHT)
 }
 
-/// Draws the fixed-order page tabs and highlights pages containing a search match.
-fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str) {
+/// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
+/// `AI-MCP` flag the page names the launcher's switch; without it, it has *Let AI agents use this window* (the
+/// consent), Allow Agent Control and the Control Port.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_shown(app: &SoundApp) -> bool {
+    app.agents().is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_shown(_: &SoundApp) -> bool {
+    false
+}
+
+/// The AI Agents page over the saved agent settings. A change runs `ui.agent_settings`, which saves
+/// it where `soundcraft-cli mcp` reads it, at once: OK and Cancel don't apply to it, and the page
+/// says so.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use craft_automation::agents::AgentSettings;
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const KEY: &str = "agents";
+    let Some(agents) = app.agents() else { return };
+    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
+    let connect_agents = agents.connect_agents();
+    ui.label(
+        RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
+            .color(Tokens::current().text_dim),
+    );
+    ui.add_space(4.0);
+    if !mcp_flag {
+        // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
+        // lets agents into this window, on the Control Port below (0 picks a free one).
+        let mut on = connect_agents;
+        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
+            && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
+        {
+            app.ui.status = e;
+            return;
+        }
+        ui.add_space(4.0);
+    }
+    let mut draft = SettingsDraft::default();
+    if draft.replace(&json!({ KEY: &settings })).is_err() {
+        return;
+    }
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
+    // The shared page says where the link stands only with the flag; without it, a link that can't
+    // serve (a Control Port another program holds, a token file that can't be written) is named
+    // here, in the shared page's words, rather than leaving agents refused without a word.
+    if !mcp_flag
+        && !status.launch_flags
+        && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
+    {
+        let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
+        ui.label(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
+    }
+    if out.browsing.is_some() {
+        // SoundCraft gives the shared page no file service: say so rather than do nothing.
+        app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
+    }
+    if !out.changed {
+        return;
+    }
+    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
+    let params = json!({
+        "allowAgentControl": next.allow_agent_control,
+        "controlPort": next.control_port,
+        "readRoot": next.read_root,
+        "writeRoot": next.write_root,
+        "whenAppClosed": next.when_app_closed,
+    });
+    if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
+        app.ui.status = e;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
+
+/// Draws the fixed-order page tabs and highlights pages containing a search match; the AI Agents
+/// page follows them when `agents` is set.
+fn tabs(ui: &mut egui::Ui, page: &mut PreferencesPage, search: &str, agents: bool) {
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL {
+            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
                 let hit = page_matches(candidate, search);
-                let text =
-                    if !search.is_empty() && hit { RichText::new(candidate.label()).color(t.meter_yellow) } else { RichText::new(candidate.label()) };
+                let text = if !search.is_empty() && hit {
+                    RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
+                } else {
+                    RichText::new(crate::localization::text(candidate.label()))
+                };
                 if ui.selectable_label(*page == candidate, text).clicked() {
                     *page = candidate;
                 }
@@ -889,15 +1063,15 @@ fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search
 /// Draws a section's title and border, including search-match highlighting.
 fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::current();
-    let section_hit = text_matches(section.title, search);
+    let section_hit = text_matches(&bilingual(section.title), search);
     let stroke = if !search.is_empty() && section_hit { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
     egui::Frame::new().fill(t.panel_bg2).stroke(stroke).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_min_width((ui.available_width() - 12.0).max(280.0));
         egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             let title = if !search.is_empty() && section_hit {
-                RichText::new(section.title).strong().color(t.meter_yellow)
+                RichText::new(crate::localization::text(section.title)).strong().color(t.meter_yellow)
             } else {
-                RichText::new(section.title).strong()
+                RichText::new(crate::localization::text(section.title)).strong()
             };
             ui.label(title);
         });
@@ -926,23 +1100,26 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
     let t = Tokens::current();
     let hit = text_matches(&control.search_text(), search);
     let label = |text: &'static str| {
+        let text = crate::localization::text(text);
         if !search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
     };
     let id = ("preference", page, section, index);
     match control {
         Control::Theme => {
-            craft_ui::ComboBox::new(id, label("UI Theme")).selected_text(draft.theme.label()).show_ui(ui, |ui| {
+            egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
                 for mode in ThemeMode::ALL {
-                    ui.selectable_value(&mut draft.theme, mode, mode.label());
+                    ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
                 }
             });
         }
         Control::ReduceVisualEffects => {
-            craft_ui::ComboBox::new(id, label("Reduce Visual Effects")).selected_text(draft.reduce_visual_effects.label()).show_ui(ui, |ui| {
-                for mode in ReduceVisualEffects::ALL {
-                    ui.selectable_value(&mut draft.reduce_visual_effects, mode, mode.label());
-                }
-            });
+            egui::ComboBox::new(id, label("Reduce Visual Effects"))
+                .selected_text(crate::localization::text(draft.reduce_visual_effects.label()))
+                .show_ui(ui, |ui| {
+                    for mode in ReduceVisualEffects::ALL {
+                        ui.selectable_value(&mut draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
+                    }
+                });
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
@@ -950,30 +1127,42 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64));
             });
         }
+        Control::SendsDefault => {
+            egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
+                ui,
+                |ui| {
+                    for level in SendsDefault::ALL {
+                        ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
+                    }
+                },
+            );
+        }
         Control::Check(text) => {
             let mut value = false;
-            ui.add_enabled(false, egui::Checkbox::new(&mut value, label(text))).on_disabled_hover_text("This preference is not available yet.");
+            ui.add_enabled(false, egui::Checkbox::new(&mut value, label(text)))
+                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
             ui.add_enabled_ui(false, |ui| {
-                craft_ui::ComboBox::new(id, label(text)).selected_text(value).show_ui(ui, |_| {});
+                egui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
             })
             .response
-            .on_disabled_hover_text("This preference is not available yet.");
+            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Value(text, value) => {
             ui.add_enabled_ui(false, |ui| {
                 ui.horizontal(|ui| {
                     let caption = ui.label(label(text));
-                    let mut shown = value.to_string();
+                    let mut shown = crate::localization::text(value).to_string();
                     ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0)).labelled_by(caption.id);
                 });
             })
             .response
-            .on_disabled_hover_text("This preference is not available yet.");
+            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Button(text) => {
-            ui.add_enabled(false, egui::Button::new(label(text))).on_disabled_hover_text("This preference is not available yet.");
+            ui.add_enabled(false, egui::Button::new(label(text)))
+                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Radios(text, values) => {
             ui.add_enabled_ui(false, |ui| {
@@ -981,12 +1170,12 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {
                     for (value_index, value) in values.iter().enumerate() {
-                        ui.radio_value(&mut selected, value_index, *value);
+                        ui.radio_value(&mut selected, value_index, crate::localization::text(value));
                     }
                 });
             })
             .response
-            .on_disabled_hover_text("This preference is not available yet.");
+            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
     }
 }
@@ -1015,10 +1204,17 @@ fn page_modifiers(modifiers: Modifiers, mac: bool) -> bool {
 
 /// Reports whether a page title, section or control matches the search terms.
 fn page_matches(page: PreferencesPage, search: &str) -> bool {
-    text_matches(page.label(), search)
+    text_matches(&bilingual(page.label()), search)
         || page.sections().iter().any(|section| {
-            text_matches(section.title, search) || section.controls.iter().copied().any(|control| text_matches(&control.search_text(), search))
+            text_matches(&bilingual(section.title), search)
+                || section.controls.iter().copied().any(|control| text_matches(&control.search_text(), search))
         })
+}
+
+/// A source string followed by its translation, so a search finds either language.
+fn bilingual(source: &str) -> String {
+    let translated = crate::localization::text(source);
+    if translated == source { source.to_owned() } else { format!("{source} {translated}") }
 }
 
 /// Performs a case-insensitive AND match over whitespace-separated search terms.
@@ -1038,11 +1234,74 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use soundcraft_engine::Engine;
 
+    /// Whether a preference value is a plain number or unit amount that needs no translation.
+    fn is_numeric(value: &str) -> bool {
+        value.chars().next().is_none_or(|c| c.is_ascii_digit() || matches!(c, '−' | '-' | '—' | '.' | ' ' | '|'))
+    }
+
+    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
+    /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
+    /// pt-BR catalog lacks is reported here, not a failure.
+    #[test]
+    fn preference_texts_without_a_portuguese_translation_are_reported() {
+        let (mut total, mut missing) = (0usize, Vec::new());
+        let mut check = |text: &str| {
+            if is_numeric(text) {
+                return;
+            }
+            total += 1;
+            if !crate::localization::has_pt_br_entry(text) {
+                missing.push(text.to_owned());
+            }
+        };
+        for page in PreferencesPage::ALL {
+            check(page.label());
+            for section in page.sections() {
+                check(section.title);
+                for control in section.controls {
+                    check(control.label());
+                    match *control {
+                        Control::Choice(_, value) | Control::Value(_, value) => check(value),
+                        Control::ChoiceOptions(_, value, values) => {
+                            check(value);
+                            values.iter().for_each(|v| check(v));
+                        }
+                        Control::Radios(_, values) => values.iter().for_each(|v| check(v)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
+        if !missing.is_empty() {
+            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
+        }
+    }
+
+    #[test]
+    fn preference_search_matches_both_languages() {
+        let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+        let control = Control::Check("Auto Backup");
+        assert!(text_matches(&control.search_text(), crate::localization::Language::PortugueseBrazil.text("Auto Backup")));
+        assert!(text_matches(&control.search_text(), "auto backup"));
+        assert!(!text_matches(&control.search_text(), "mixagem"));
+    }
+
+    #[test]
+    fn sends_default_is_found_by_its_label_and_levels_in_both_languages() {
+        let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+        let text = Control::SendsDefault.search_text();
+        assert!(text_matches(&text, "sends default"), "English label");
+        assert!(text_matches(&text, crate::localization::Language::PortugueseBrazil.text("Sends Default to")), "pt-BR label");
+        assert!(text_matches(&text, "0 dB"), "a level");
+        assert!(!text_matches(&text, "mixagem"));
+    }
+
     /// Creates a complete application harness with Preferences already open.
     fn preferences_harness(size: egui::Vec2) -> Harness<'static, SoundApp> {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.ui.show_preferences = true;
-        Harness::builder().with_size(size).build_ui_state(
+        Harness::builder().with_context_setup(crate::framework::install_headless).with_size(size).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -1069,9 +1328,11 @@ mod tests {
         assert!(app.run("ui.theme", json!({"mode": ThemeMode::Light.id()})).is_ok());
         assert!(app.run("ui.reduce_visual_effects", json!({"mode": "playback"})).is_ok());
         assert!(app.run("ui.undo_levels", json!({"levels": 32})).is_ok());
+        assert!(app.run("ui.sends_default", json!({"level": "0"})).is_ok());
         assert_eq!(app.ui.theme, ThemeMode::Light);
         assert_eq!(app.ui.reduce_visual_effects, ReduceVisualEffects::Playback);
         assert_eq!((app.ui.undo_levels, app.engine.history_limit), (32, 32));
+        assert_eq!(app.ui.sends_default, SendsDefault::Unity);
         assert!(!app.engine.is_dirty());
     }
 
@@ -1085,6 +1346,7 @@ mod tests {
             assert!(app.run("ui.theme", json!({"mode": ThemeMode::Light.id()})).is_ok());
             assert!(app.run("ui.reduce_visual_effects", json!({"mode": "always"})).is_ok());
             assert!(app.run("ui.undo_levels", json!({"levels": 17})).is_ok());
+            assert!(app.run("ui.sends_default", json!({"level": "0"})).is_ok());
         }
         harness.run_steps(2);
         harness.get_by_label("OK").click();
@@ -1094,6 +1356,7 @@ mod tests {
         assert_eq!(app.ui.theme, ThemeMode::Light);
         assert_eq!(app.ui.reduce_visual_effects, ReduceVisualEffects::Always);
         assert_eq!((app.ui.undo_levels, app.engine.history_limit), (17, 17));
+        assert_eq!(app.ui.sends_default, SendsDefault::Unity);
         assert!(!app.ui.show_preferences);
     }
 
@@ -1109,11 +1372,13 @@ mod tests {
         app.ui.theme = ThemeMode::System;
         app.ui.reduce_visual_effects = ReduceVisualEffects::Always;
         app.ui.undo_levels = 17;
+        app.ui.sends_default = SendsDefault::Unity;
         draft.sync_unedited_from_live(&app);
 
         assert_eq!(draft.theme, ThemeMode::Light);
         assert_eq!(draft.reduce_visual_effects, ReduceVisualEffects::Always);
         assert_eq!(draft.undo_levels, 17);
+        assert_eq!(draft.sends_default, SendsDefault::Unity);
     }
 
     /// Command inputs reject unknown modes and bound undo depth safely.
@@ -1296,6 +1561,25 @@ mod tests {
         assert_eq!(harness.state().ui.theme, ThemeMode::Dark);
     }
 
+    /// Choosing 0 dB for Sends Default to applies on OK and is discarded on Cancel (#1423).
+    #[test]
+    fn sends_default_choice_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", SendsDefault::Unity), ("Cancel", SendsDefault::NegativeInfinity)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Mixing;
+            harness.run_steps(4);
+            harness.get_by_value("−∞ dB").click();
+            harness.run_steps(2);
+            harness.get_by_label("0 dB").click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.sends_default, SendsDefault::NegativeInfinity, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
+            assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
     /// Escape closes an open choice popup before it can cancel the complete window.
     #[test]
     fn escape_closes_a_choice_popup_before_preferences() {
@@ -1330,13 +1614,14 @@ mod tests {
     #[test]
     fn soundcraft_menu_opens_preferences_through_the_same_command() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut harness =
+            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
@@ -1350,13 +1635,14 @@ mod tests {
     fn soundcraft_menu_disables_preferences_during_playback() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.engine.transport.playing = true;
-        let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut harness =
+            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);

@@ -35,11 +35,13 @@ fn document_values<'a>(s: &'a Session, navigation: &'a EditState) -> impl Partia
         midi_originals,
         pool,
         folder,
+        room_tone,
     } = s;
     // Tuples implement PartialEq up to twelve elements. These contain only borrowed fields.
     (
         (format_version, name, sample_rate, bit_depth, frame_rate, timecode_start, tempo, key_signatures, sources, videos, busses),
         (outputs, markers, groups, auto_names, edit_values(edit, navigation), next_id, comments, midi_originals, pool, folder),
+        room_tone,
     )
 }
 
@@ -313,8 +315,7 @@ mod tests {
         let track = saved.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let clip = Clip::audio(saved.new_clip_id(), "Clip", SourceId(900), 0, 0, 100);
         saved.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
-        let audio =
-            Arc::new(soundcraft_model::SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]] }));
+        let audio = Arc::new(soundcraft_model::SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]] }));
         saved.pool.insert(SourceId(900), audio);
         check(&saved, &saved.clone(), true, "shared decoded audio");
         let mut doc = saved.clone();
@@ -323,6 +324,9 @@ mod tests {
         let mut doc = saved.clone();
         doc.pool.remove(SourceId(900));
         check(&saved, &doc, false, "decoded audio removed");
+        let mut doc = saved.clone();
+        doc.room_tone = Some(soundcraft_model::RoomTone { source: SourceId(900), offset: 0, length: 10, gain_db: 0.0 });
+        check(&saved, &doc, false, "session room tone");
         let mut doc = saved.clone();
         doc.folder = Some(std::path::PathBuf::from("session"));
         check(&saved, &doc, false, "session folder");
