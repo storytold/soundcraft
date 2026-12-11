@@ -2071,6 +2071,34 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
         format!("Collapsed folder. Clips play at these times. {names}")
     };
 
+    let assert_marker = |h: &Harness<SoundApp>, id, expected| {
+        let row = folder_row(h, id);
+        let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
+        let markers: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(text) = &shape.shape else { return None };
+                let digits = text.galley.text().strip_prefix('+')?;
+                if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return None;
+                }
+                let glyphs = text.visual_bounding_rect();
+                lane.contains(glyphs.center()).then_some((text.galley.text(), glyphs, shape.clip_rect))
+            })
+            .collect();
+        if let Some(expected) = expected {
+            let [(label, glyphs, clip)] = markers.as_slice() else { panic!("expected one folder overflow marker: {markers:?}") };
+            assert_eq!(*label, expected);
+            let visible = lane.intersect(*clip);
+            assert!(visible.contains_rect(*glyphs));
+            assert!(glyphs.center().x > visible.center().x);
+        } else {
+            assert!(markers.is_empty(), "{markers:?}");
+        }
+    };
+
     let assert_blocks = |h: &Harness<SoundApp>, id, expected: &[(usize, Samples, Samples)]| {
         let painted = blocks(h, id);
         assert_eq!(painted.len(), expected.len());
@@ -2095,6 +2123,7 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
         [("Direct", 10_000, 33_000), ("Nested audio", 18_000, 26_000), ("Other direct", right - 8_000, right), ("Fourth member", 65_000, 71_000)];
     assert_blocks(&h, parent, &parent_preview);
     assert_preview(&h, "Parent", &times(&h, &parent_names));
+    assert_marker(&h, parent, None);
     assert!(h.query_by_role_and_label(Role::Image, "Nested clip preview").is_none());
     assert!(h.query_by_role_and_label(Role::Image, "Outside clip preview").is_none());
     assert!(row_ids(&h).contains(&outside));
@@ -2106,9 +2135,10 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
 
     h.state_mut().run("track.height", json!({"tracks": [parent.0], "height": 16.0})).unwrap();
     h.run_steps(2);
-    // A short folder fits only the first three rows, for both paint and the description.
+    // A short folder fits only the first three rows. The fourth is named and counted separately.
     assert_blocks(&h, parent, &parent_preview[..3]);
-    assert_preview(&h, "Parent", &times(&h, &parent_names[..3]));
+    assert_preview(&h, "Parent", &format!("{}\nPreview rows not shown (1): Fourth member.", times(&h, &parent_names[..3])));
+    assert_marker(&h, parent, Some("+1"));
     let point = blocks(&h, parent)[1].1.center();
     click(&mut h, point);
     assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
@@ -2119,12 +2149,36 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     (zoom.scroll, zoom.samples_per_px) = (60_000, 8.0);
     h.run_steps(2);
     assert!(blocks(&h, parent).is_empty());
-    assert_preview(&h, "Parent", "Collapsed folder. Clips in view are on hidden preview rows. Direct: None\nNested audio: None\nOther direct: None");
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. Clips in view are on hidden preview rows. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (1): Fourth member.",
+    );
+    assert_marker(&h, parent, Some("+1"));
+
+    // Both omitted rows count even when neither has a clip in the horizontal view.
+    let session = h.state_mut().engine.session_mut();
+    let fifth = session.add_track(TrackKind::Audio, channel, Some("Fifth member"));
+    let far_clip = test_clip(session.new_clip_id().0, right + 40_000, 4_000);
+    let track = session.track_mut(fifth).unwrap();
+    track.folder = Some(parent);
+    track.playlist_mut().unwrap().clips.push(far_clip);
+    session.edit.zoom.scroll = 40_000;
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. No clips in view. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (2): Fourth member, Fifth member.",
+    );
+    assert_marker(&h, parent, Some("+2"));
+
     let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
     (zoom.scroll, zoom.samples_per_px) = original_zoom;
 
     toggle(&mut h, parent);
     assert!(blocks(&h, parent).is_empty());
+    assert_marker(&h, parent, None);
     assert_blocks(&h, nested, &nested_preview);
     toggle(&mut h, nested);
     assert!(row_ids(&h).contains(&deep));

@@ -172,19 +172,24 @@ struct FolderPreviewRow<'a> {
     band: Rect,
 }
 
-/// Lay out once for paint and the passive accessibility description. Size from the unclipped lane
-/// so scrolling past its edges does not change which members fit.
-fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> Vec<FolderPreviewRow<'a>> {
+struct FolderPreview<'a> {
+    rows: Vec<FolderPreviewRow<'a>>,
+    omitted: &'a [FolderTrackSpans],
+}
+
+/// Size from the unclipped lane so scrolling past its edges does not change which members fit.
+fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> FolderPreview<'a> {
     const MIN_ROW: f32 = 4.0;
     const MAX_ROW: f32 = 10.0;
     let space = lane.shrink2(vec2(0.0, 1.0));
     let count = rows.len().min((space.height() / MIN_ROW) as usize);
+    let (fitted, omitted) = rows.split_at(count);
     if count == 0 || !clip.is_positive() {
-        return Vec::new();
+        return FolderPreview { rows: Vec::new(), omitted };
     }
     let height = (space.height() / count as f32).min(MAX_ROW);
     let top = space.center().y - (count as f32 * height) * 0.5;
-    rows[..count]
+    let rows = fitted
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
@@ -195,17 +200,30 @@ fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Ra
             }
             Some(FolderPreviewRow { member: s.track(row.track)?, spans: visible_folder_spans(&row.ranges, view), band })
         })
-        .collect()
+        .collect();
+    FolderPreview { rows, omitted }
 }
 
-fn draw_folder_preview(painter: &egui::Painter, s: &Session, rows: &[FolderPreviewRow<'_>], tl: Rect) {
-    for row in rows {
+fn draw_folder_preview(painter: &egui::Painter, s: &Session, preview: &FolderPreview<'_>, tl: Rect) {
+    for row in &preview.rows {
         for span in row.spans {
             let x0 = x_of(s, tl, span.start).max(row.band.min.x);
             let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(row.band.max.x);
             if x0 < x1 {
                 painter.rect_filled(Rect::from_min_max(pos2(x0, row.band.min.y), pos2(x1, row.band.max.y)), 1.0, rgb(row.member.color));
             }
+        }
+    }
+    if !preview.omitted.is_empty() {
+        let bounds = painter.clip_rect();
+        let t = Tokens::current();
+        let count = painter.layout_no_wrap(format!("+{}", preview.omitted.len()), regular(9.0), t.counter_text);
+        let size = count.size() + vec2(4.0, 0.0);
+        let center = bounds.right_center() - vec2(size.x * 0.5 + 2.0, 0.0);
+        let badge = Rect::from_center_size(center, size);
+        if bounds.contains_rect(badge) {
+            painter.rect_filled(badge, 2.0, t.counter_bg);
+            painter.galley(center - count.size() * 0.5, count, t.counter_text);
         }
     }
 }
@@ -216,7 +234,7 @@ fn describe_folder_preview(
     s: &Session,
     track: &Track,
     members: &[FolderTrackSpans],
-    rows: &[FolderPreviewRow<'_>],
+    preview: &FolderPreview<'_>,
     view: Range,
     bounds: Rect,
 ) {
@@ -227,10 +245,11 @@ fn describe_folder_preview(
     let ctx = ui.ctx();
     ctx.register_accesskit_parent(id, ui.unique_id());
     let _ = ctx.accesskit_node_builder(id, |node| {
-        let description = if track.folder_open {
+        let mut description = if track.folder_open {
             crate::localization::text("Expanded folder. Clips are shown on their tracks.").to_owned()
         } else {
-            let times = rows
+            let times = preview
+                .rows
                 .iter()
                 .map(|row| {
                     let spans = row
@@ -248,7 +267,7 @@ fn describe_folder_preview(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if rows.iter().any(|row| !row.spans.is_empty()) {
+            if preview.rows.iter().any(|row| !row.spans.is_empty()) {
                 crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
             } else {
                 let summary = if members.iter().all(|member| member.ranges.is_empty()) {
@@ -261,6 +280,15 @@ fn describe_folder_preview(
                 if times.is_empty() { summary.to_owned() } else { format!("{summary} {times}") }
             }
         };
+        if !preview.omitted.is_empty() {
+            let names = preview.omitted.iter().filter_map(|row| s.track(row.track)).map(|track| track.name.as_str()).collect::<Vec<_>>().join(", ");
+            description.push('\n');
+            description.push_str(&crate::localized_format!(
+                "Preview rows not shown ({count}): {names}.",
+                count = preview.omitted.len(),
+                names = names
+            ));
+        }
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(crate::localized_format!("{name} clip preview", name = track.name));
         node.set_description(description);

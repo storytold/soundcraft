@@ -4,6 +4,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. Clips in view are on hidden preview rows." => "Pasta recolhida. Os clipes à vista estão em linhas ocultas da prévia.",
+        "Preview rows not shown ({count}): {names}." => "Linhas da prévia não exibidas ({count}): {names}.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
