@@ -55,11 +55,12 @@ fn clip_color(app: &SoundApp, clip: ClipId) -> Option<[u8; 3]> {
 }
 
 /// The colour a click would replace: the first selected track's, or with Shift held the first clip `clip.color`
-/// would colour (the selected clips, or those the edit selection touches on the selected tracks).
+/// would colour (the selected clips, or those the edit selection touches on the selected tracks), skipping any
+/// selected clip that no longer exists, as `clip.color` does.
 fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     let s = app.engine.session();
     if shift {
-        soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).first().and_then(|c| clip_color(app, *c))
+        soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
     } else {
         s.edit.selected_tracks.first().and_then(|t| s.track(*t)).map(|t| t.color)
     }
