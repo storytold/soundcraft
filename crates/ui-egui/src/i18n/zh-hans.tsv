@@ -1250,7 +1250,6 @@ automation	trim	微调
 	Follow Main Time Scale	跟随主时间标尺
 	Identify beat bars	识别节拍小节
 	Input trim (dB)	输入微调（dB）
-	Preamp input trim for {} (dB)	前置放大输入微调：{}（dB）
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度

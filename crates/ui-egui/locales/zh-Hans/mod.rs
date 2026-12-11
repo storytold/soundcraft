@@ -506,7 +506,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Input monitoring" => "输入监听",
         "Input monitoring for {}" => "{} 的输入监听",
         "Input trim (dB)" => "输入微调（dB）",
-        "Preamp input trim for {} (dB)" => "前置放大输入微调：{}（dB）",
         "Insert Plugin" => "插入插件",
         "Insert Silence" => "插入静音",
         "Insert Time..." => "插入时间...",
