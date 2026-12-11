@@ -10,8 +10,8 @@ use unicode_segmentation::UnicodeSegmentation;
 ///
 /// A name that fits comes back unchanged. Otherwise every word keeps its first N letters, the same
 /// N for all and as many as still fit, joined without spaces; a trailing number (digits, with an
-/// optional letter suffix such as `2b`) stays whole after a space, also when its digits are
-/// glued to the last word (`Vocal12`). If even one letter per word plus
+/// optional letter suffix such as `2b`) stays whole after a space, also when it is glued to the
+/// last word (`Vocal12`, `Vocal12a`). If even one letter per word plus
 /// the number doesn't fit, that shortest form is cut with an ellipsis.
 pub(crate) fn fit_name(name: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String {
     if measure(name) <= max_width {
@@ -20,17 +20,11 @@ pub(crate) fn fit_name(name: &str, max_width: f32, measure: impl Fn(&str) -> f32
     let mut words: Vec<&str> = name.split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.')).filter(|w| !w.is_empty()).collect();
     let number = match words.last().copied() {
         Some(last) if is_number(last) => words.pop(),
-        Some(last) => {
-            // Digits glued to the end of the last word: "Vocal12" is "Vocal" and "12".
-            let word = last.trim_end_matches(|c: char| c.is_numeric());
-            if word.is_empty() || word.len() == last.len() {
-                None
-            } else {
-                words.pop();
-                words.push(word);
-                Some(&last[word.len()..])
-            }
-        }
+        Some(last) => glued_number(last).map(|(word, number)| {
+            words.pop();
+            words.push(word);
+            number
+        }),
         None => None,
     };
     let shortened = |n: usize| {
@@ -65,6 +59,17 @@ pub(crate) fn fit_name(name: &str, max_width: f32, measure: impl Fn(&str) -> f32
 /// [`fit_name`] measured with `font` as `painter` lays it out.
 pub(crate) fn fit_to(painter: &egui::Painter, name: &str, font: &egui::FontId, max_width: f32) -> String {
     fit_name(name, max_width, |s| painter.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::PLACEHOLDER).size().x)
+}
+
+/// A number glued to the end of a word, split off: "Vocal12" is "Vocal" and "12", "Vocal12a" is
+/// "Vocal" and "12a".
+fn glued_number(token: &str) -> Option<(&str, &str)> {
+    let without_suffix = token.trim_end_matches(char::is_alphabetic);
+    if token[without_suffix.len()..].chars().count() > 2 {
+        return None;
+    }
+    let word = without_suffix.trim_end_matches(char::is_numeric);
+    (!word.is_empty() && word.len() < without_suffix.len()).then(|| (word, &token[word.len()..]))
 }
 
 /// Digits, then at most two letters: `12`, `2b`.
@@ -155,6 +160,10 @@ mod tests {
         assert_eq!(twelve, "BaVo 12");
         assert_eq!(thirteen, "BaVo 13");
         assert_eq!(fits("Overheads2", 6.0), "Over 2");
+        assert_eq!(fits("Background Vocal12a", 8.0), "BaVo 12a");
+        assert_eq!(fits("Background Vocal12b", 8.0), "BaVo 12b");
+        let fitted = fits("Kick Mic", 4.0);
+        assert!(!fitted.contains(' '), "a word with no digits has no number: {fitted:?}");
     }
 
     #[test]
@@ -175,7 +184,7 @@ mod tests {
         // "BVO 12" is the shortest form, 6 wide.
         let fitted = fits("Background Vocal Overdub 12", 5.0);
         assert!(fitted.ends_with('…'), "{fitted:?}");
-        assert_eq!(fitted, "BVO…", "cut from the end, no space before the ellipsis");
+        assert_eq!(fitted, "BVO\u{2026}", "cut from the end, no space before the ellipsis");
         assert_eq!(fits("Background Vocal 12", 0.5), "…");
     }
 
