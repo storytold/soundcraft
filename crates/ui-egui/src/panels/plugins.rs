@@ -18,7 +18,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let place = if instrument { "instrument".to_string() } else { char::from(b'a'.saturating_add(slot as u8)).to_string() };
         let mut open = true;
         let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
-            .id(egui::Id::unique(("plugin", tid.0, slot)))
+            .id(window_id(tid, slot))
             .open(&mut open)
             .default_width(340.0)
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0))
@@ -155,6 +155,24 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.plugin_windows = keep;
+}
+
+/// The egui id of the plugin window for `slot` on `track`, which is also its layer's id.
+pub(crate) fn window_id(track: soundcraft_model::TrackId, slot: usize) -> egui::Id {
+    egui::Id::unique(("plugin", track.0, slot))
+}
+
+/// Whether a control in an open plugin window has the keyboard, it is not one that takes typing and no popup is open.
+/// The transport keys still reach the shortcuts then, as with the session view focused (#2007).
+pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) -> bool {
+    // A text field types the space; an open menu or choice list keeps its keys.
+    if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
+        return false;
+    };
+    app.ui.plugin_windows.iter().any(|&(track, slot)| layer.id == window_id(track, slot))
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
