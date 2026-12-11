@@ -7,3 +7,4 @@ mod offline_normalize;
 mod plugins;
 mod speed_ramp;
 mod transients;
+mod views;

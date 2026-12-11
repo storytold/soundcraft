@@ -1371,8 +1371,12 @@ name = "craft-audio"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7cdbb14ad146a2c447c45544565fa7293afc4ae2#7cdbb14ad146a2c447c45544565fa7293afc4ae2"
 dependencies = [
+ "craft-behavior",
  "craft-media",
+ "craft-theme",
+ "craft-ui",
  "craft-xml",
+ "egui",
  "log",
  "serde",
  "symphonia",
