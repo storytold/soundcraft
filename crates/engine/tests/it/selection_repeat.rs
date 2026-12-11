@@ -937,3 +937,11 @@ fn a_selected_folder_is_skipped_and_a_folder_alone_is_refused() {
     alone.session_mut().edit.selected_tracks = vec![folder];
     assert_refused(alone, "edit.duplicate", json!({}));
 }
+
+#[test]
+fn a_midi_track_in_regions_view_repeats() {
+    let (mut e, midi, _) = midi_fixture(48_000, 0, 1000, &[10]);
+    e.session_mut().track_mut(midi).unwrap().view = "regions".into();
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    assert_eq!(copy_notes(&e, midi, 1000), vec![10]);
+}

@@ -516,7 +516,7 @@ struct Span {
 
 fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument)
-        || !matches!(track.view.as_str(), "waveform" | "blocks" | "clips" | "notes")
+        || !matches!(track.view.as_str(), "waveform" | "blocks" | "clips" | "notes" | "regions")
     {
         return Err(unsupported("only audio/MIDI master-view arrangement selections are supported"));
     }
