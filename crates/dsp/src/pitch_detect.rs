@@ -98,8 +98,9 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
             {
                 const NUMERICAL_HZ: f64 = 0.001;
                 if (sample_rate as f64 / hz - f64::from(t)).abs() <= 0.02 {
-                    return (max_hz >= min_hz && hz >= f64::from(min_hz) && hz <= f64::from(max_hz) + NUMERICAL_HZ)
-                        .then_some((hz as f32).min(max_hz));
+                    // The same floating-point allowance applies at either edge.
+                    return (max_hz >= min_hz && hz >= f64::from(min_hz) - NUMERICAL_HZ && hz <= f64::from(max_hz) + NUMERICAL_HZ)
+                        .then(|| (hz as f32).clamp(min_hz, max_hz));
                 }
             }
             if (min_hz..=max_hz).contains(&frequency) {
@@ -198,6 +199,23 @@ mod tests {
                         let pitch = yin(&audio[offset..offset + win], sr, 50.0, max_hz, 0.15);
                         assert!(pitch.is_some_and(|hz| hz <= max_hz && hz > max_hz * 0.999), "{sr} Hz, {frequency} Hz: {pitch:?}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_refinement_respects_both_edges_of_a_narrow_band() {
+        let sr = 8_000.0;
+        let (min_hz, max_hz) = (1000.0, 1001.0);
+        for (frequency, voiced) in [(999.99, false), (1000.0, true), (1001.01, false)] {
+            let audio: Vec<_> = (0..127).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for (offset, frame) in audio.windows(64).enumerate() {
+                let result = yin(frame, sr, min_hz, max_hz, 0.15);
+                if voiced {
+                    assert!(result.is_some_and(|hz| (min_hz..=max_hz).contains(&hz)), "{frequency} Hz at {offset}: {result:?}");
+                } else {
+                    assert_eq!(result, None, "{frequency} Hz at {offset}");
                 }
             }
         }
