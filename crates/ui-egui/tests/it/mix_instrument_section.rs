@@ -2,7 +2,7 @@
 //! host an instrument: instrument and MIDI tracks, and any strip already holding an instrument insert.
 
 use egui::{Shape, vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -37,11 +37,38 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     let labels = h.output().shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "INSTRUMENT")).count();
     assert_eq!(labels, 3, "labelled on the instrument, MIDI and instrument-insert strips; not on the plain audio or aux strips");
     for track in ["Keys", "Seq"] {
-        assert!(h.query_by_label(&format!("Instrument for {track}")).is_some(), "{track}'s strip has an instrument slot");
+        assert!(h.query_by_label_contains(&format!("Instrument for {track}")).is_some(), "{track}'s strip has an instrument slot");
     }
     assert!(h.query_by_label("Insert A for Synth").is_some(), "the instrument-insert strip's Instrument section shows that insert");
     assert!(h.query_by_label("Insert A for Vox").is_none(), "a plain audio strip's Instrument section has no slot");
     for track in ["Vox", "Verb"] {
-        assert!(h.query_by_label(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
+        assert!(h.query_by_label_contains(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
     }
+}
+
+/// A filled instrument slot's name starts with the plugin name it shows, then says whose it is.
+#[test]
+fn instrument_slot_is_named_by_the_plugin_it_shows() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
+    let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
+    engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "subtractive_synth"})).unwrap();
+    let shown = soundcraft_dsp::plugin_info("subtractive_synth").unwrap().short_name;
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let slot = h.get_by_label_contains("Instrument for Seq");
+    let name = slot.accesskit_node().label().unwrap_or_default();
+    assert!(name.starts_with(shown), "{name:?} starts with the shown {shown:?}");
 }
