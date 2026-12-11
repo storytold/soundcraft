@@ -266,7 +266,9 @@ fn apply(app: &mut SoundApp, paint: Paint, shift: bool) {
             } else if shift && app.ui.color_palette_target == PaletteTarget::Tracks {
                 shift_clips(app).iter().map(|c| c.0).collect()
             } else {
-                app.engine.session().edit.selected_clips.iter().map(|c| c.0).collect()
+                // A selected clip whose track was deleted stays selected; clip.color would skip it and report success.
+                let s = app.engine.session();
+                s.edit.selected_clips.iter().filter(|c| s.find_clip(**c).is_some()).map(|c| c.0).collect()
             };
             if ids.is_empty() {
                 let why = if target == PaletteTarget::ClipsInTracks { "The selected tracks have no clips" } else { "No clips are selected" };

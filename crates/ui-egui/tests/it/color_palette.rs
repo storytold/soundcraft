@@ -417,3 +417,22 @@ fn shift_clicks_with_only_a_missing_clip_leave_the_hold_alone() {
     shift_click(&mut h, "Color 5, row 1");
     assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "neither did the swatch");
 }
+
+/// #1985: on Clips in Clip List, a selection made only of clips that no longer exist is nothing to colour, so a swatch
+/// click says so and leaves Hold alone.
+#[test]
+fn clip_list_with_only_a_missing_clip_leaves_the_hold_alone() {
+    let (mut h, _) = palette_open_on("Keys");
+    choose(&mut h, "Apply to", "Clips in Clip List");
+    let keys_clip = h.state().engine.session().track_by_name("Keys").and_then(|t| t.clips().first().map(|c| c.id)).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![keys_clip];
+    h.run_steps(2);
+    click(&mut h, "Hold Color");
+    click(&mut h, "Color 2, row 2");
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![soundcraft_model::ClipId(u64::MAX)];
+    h.state_mut().ui.status.clear();
+    h.run_steps(2);
+    click(&mut h, "Color 5, row 1");
+    assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "nothing was coloured, so the hold stays");
+    assert!(!h.state().ui.status.is_empty(), "and the status bar says why");
+}
