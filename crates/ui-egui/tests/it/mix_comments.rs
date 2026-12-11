@@ -349,3 +349,34 @@ fn a_click_past_the_ellipsis_types_at_the_end_of_the_sixth_line() {
     assert_eq!(lines.get(5).copied(), Some("line 6X"), "typed after the sixth line: {saved:?}");
     assert_eq!(lines.get(6).copied(), Some("line 7"), "the seventh line is untouched: {saved:?}");
 }
+
+/// A Shift-click into a comments box that is not being edited selects from the caret it had to the point clicked,
+/// so typing replaces the selection.
+#[test]
+fn a_shift_click_into_the_box_selects_from_the_caret() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": "alpha beta"})).unwrap();
+    h.run_steps(4);
+    let (rows, _, _) = painted_rows(&h, "alpha beta");
+    let click = |h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers| {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    };
+    // The caret goes before the first letter, then the box lets go of focus.
+    click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::NONE);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    click(&mut h, egui::pos2(rows[0].1.max.x + 3.0, rows[0].1.center().y), Modifiers::SHIFT);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "Z", "the typing replaced the Shift-click selection");
+}

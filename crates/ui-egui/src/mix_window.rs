@@ -578,10 +578,16 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
                     .layouter(&mut layouter)
                     .show(ui);
                 // The click that starts editing was placed on the shortened text, where a point past the ellipsis
-                // maps into the hidden lines: place the caret on the whole text, which shows from now on.
+                // maps into the hidden lines: place the clicked end on the whole text, which shows from now on. A
+                // Shift-click keeps the end it selects from.
                 if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
                     let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
-                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(full.cursor_from_pos(at - out.galley_pos))));
+                    let clicked = full.cursor_from_pos(at - out.galley_pos);
+                    let range = match out.state.cursor.char_range() {
+                        Some(r) if ui.input(|i| i.modifiers.shift) => egui::text::CCursorRange::two(r.secondary, clicked),
+                        _ => egui::text::CCursorRange::one(clicked),
+                    };
+                    out.state.cursor.set_char_range(Some(range));
                     out.state.store(ui.ctx(), edit_id);
                 }
                 crate::widgets::named_text_field(out.response.response, &crate::localized_format!("Comments for {}", track.name))
