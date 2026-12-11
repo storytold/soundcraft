@@ -5,6 +5,46 @@ use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
     regular, text_toggle, vec2,
 };
+use craft_ui::contract::{Politeness, announce};
+
+fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("send-pre-fader-focus", ctx.viewport_id()))
+}
+
+fn remember_pre_fader_focus(response: &egui::Response, track: TrackId, slot: usize) {
+    if response.has_focus() {
+        let key = pre_fader_focus_key(&response.ctx);
+        response.ctx.data_mut(|data| data.insert_temp(key, (response.id, track, slot)));
+    }
+}
+
+/// The focused PRE control already exposes its state. Announce changes made elsewhere once,
+/// in the active viewport's tree, even when both Edit and Mix show the same send.
+pub(crate) fn announce_send_pre_fader_changes(app: &mut SoundApp, ctx: &egui::Context) {
+    let key = pre_fader_focus_key(ctx);
+    let focus = ctx.data_mut(|data| {
+        let focus = data.get_temp::<(egui::Id, TrackId, usize)>(key);
+        data.remove::<(egui::Id, TrackId, usize)>(key);
+        focus
+    });
+    if !ctx.input(|input| input.focused) {
+        return;
+    }
+    let focused_send = focus.filter(|(id, ..)| ctx.memory(|memory| memory.has_focus(*id))).map(|(_, track, slot)| (track, slot));
+    let session = app.engine.session();
+    for ((id, slot), before) in app.pending_send_pre_fader.drain() {
+        if focused_send == Some((id, slot)) {
+            continue;
+        }
+        let Some(track) = session.track(id) else { continue };
+        let Some(send) = track.mixer.sends.get(slot).and_then(Option::as_ref) else { continue };
+        if send.pre_fader != before {
+            let label = crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name);
+            let state = if send.pre_fader { crate::localization::text("Pre-fader") } else { crate::localization::text("Post-fader") };
+            announce(ctx, format!("{label}: {state}"), Politeness::Polite);
+        }
+    }
+}
 
 /// Draw one send slot: the route area picks a destination, while the level area opens or edits the send level.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
@@ -121,7 +161,9 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(((ui.available_width() - 62.0) / 2.0).max(0.0));
-                    if text_toggle(ui, vec2(36.0, 18.0), "PRE", send.pre_fader, t.accent, "Pre-fader").clicked() {
+                    let pre = text_toggle(ui, vec2(36.0, 18.0), "PRE", send.pre_fader, t.accent, "Pre-fader");
+                    remember_pre_fader_focus(&pre, id, slot);
+                    if pre.clicked() {
                         let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": !send.pre_fader}));
                     }
                     if text_toggle(ui, vec2(22.0, 18.0), "M", send.mute, t.mute, "Mute send").clicked() {
@@ -213,7 +255,9 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
             let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": mute}));
         }
         let mut pre = send.pre_fader;
-        if crate::widgets::checkbox(ui, &mut pre, crate::localization::text("Pre-fader")).changed() {
+        let response = crate::widgets::checkbox(ui, &mut pre, crate::localization::text("Pre-fader"));
+        remember_pre_fader_focus(&response, id, slot);
+        if response.changed() {
             let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": pre}));
         }
     });
@@ -526,14 +570,161 @@ mod tests {
     use super::*;
     use crate::Services;
     use crate::preferences::SendsDefault;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui::accesskit::{Live, Role, Toggled};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     use soundcraft_model::ChannelFormat;
+
+    fn app_with_send() -> (SoundApp, TrackId) {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("edit.select", json!({"tracks": [track.0]})).unwrap();
+        app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
+        app.run("mix.send", json!({"track": track.0, "slot": 0, "bus": "Verb"})).unwrap();
+        (app, track)
+    }
+
+    #[test]
+    fn send_pre_fader_changes_announce_once_away_from_the_focused_toggle() {
+        let (mut app, track) = app_with_send();
+        app.ui.send_window = Some((track, 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app.with_control(rx),
+        );
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Button, "Mute send").focus();
+        h.step();
+        let mute_has_focus = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Mute send").accesskit_node().is_focused();
+        assert!(mute_has_focus(&h));
+        let messages = |h: &Harness<'_, SoundApp>| craft_ui::runtime::frame::take_output(&h.ctx).announcements;
+        assert!(messages(&h).is_empty());
+        let request = |slot, pre_fader| {
+            let (request, reply) =
+                crate::ControlRequest::new("engine.execute", json!({"command": "mix.send_level", "params": {"slot": slot, "pre_fader": pre_fader}}));
+            tx.send(request).unwrap();
+            reply
+        };
+        let pre = "Send A for Vox: Pre-fader";
+        let post = "Send A for Vox: Post-fader";
+        for (value, label) in [(true, pre), (false, post)] {
+            let reply = request("a", value);
+            h.step();
+            assert_eq!(reply.try_recv().unwrap()["ok"], true);
+            let status = h.get_by_role_and_label(Role::Status, label);
+            assert_eq!(status.accesskit_node().data().live(), Some(Live::Polite));
+            assert_eq!(messages(&h), [label]);
+            assert!(mute_has_focus(&h), "the status must not move focus");
+        }
+        let no_op = request("a", false);
+        let empty_send = request("b", true);
+        h.step();
+        assert_eq!(no_op.try_recv().unwrap()["ok"], true);
+        assert_eq!(empty_send.try_recv().unwrap()["ok"], false);
+        assert!(messages(&h).is_empty(), "neither a no-op nor a failed command announces");
+        h.step();
+        assert!(messages(&h).is_empty(), "an idle repaint does not announce");
+
+        const TOGGLE: &str = "Pre-fader";
+        h.get_by_role_and_label(Role::Button, TOGGLE).focus();
+        h.step();
+        assert!(h.get_by_role_and_label(Role::Button, TOGGLE).accesskit_node().is_focused());
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        h.step();
+        assert!(messages(&h).is_empty(), "the focused PRE button exposes its own state");
+        h.step();
+        let button = h.get_by_role_and_label(Role::Button, TOGGLE);
+        assert!(button.accesskit_node().is_focused());
+        assert_eq!(button.accesskit_node().toggled(), Some(Toggled::True));
+        assert!(h.state().engine.session().track(track).unwrap().mixer.sends[0].as_ref().unwrap().pre_fader);
+        assert!(messages(&h).is_empty());
+    }
+
+    fn send_test_viewports(mix_focused: bool) -> egui::ViewportIdMap<egui::ViewportInfo> {
+        let root = egui::ViewportInfo { focused: Some(!mix_focused), ..Default::default() };
+        let mix = egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), focused: Some(mix_focused), ..Default::default() };
+        [(egui::ViewportId::ROOT, root), (egui::ViewportId::from_hash_of("soundcraft.mix"), mix)].into_iter().collect()
+    }
+
+    fn send_statuses(output: &egui::FullOutput) -> impl Iterator<Item = &str> {
+        output.platform_output.accesskit_update.iter().flat_map(|update| &update.nodes).filter_map(|(_, node)| {
+            let label = node.label()?;
+            (node.role() == Role::Status && node.live() == Some(Live::Polite) && label.starts_with("Send A for Vox: ")).then_some(label)
+        })
+    }
+
+    #[test]
+    fn a_shared_send_announces_only_in_the_focused_edit_or_mix_tree() {
+        use std::cell::Cell;
+        thread_local! {
+            static MIX_FOCUSED: Cell<bool> = const { Cell::new(false) };
+            static MIX_STATUS_COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+        fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+            let focused = MIX_FOCUSED.get();
+            let raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                viewports: send_test_viewports(focused),
+                focused,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 720.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, viewport.viewport_ui_cb);
+            MIX_STATUS_COUNT.set(MIX_STATUS_COUNT.get() + send_statuses(&output).count());
+        }
+
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(render_mix);
+        let (mut app, track) = app_with_send();
+        app.run("view.edit_sends_ae", json!({})).unwrap();
+        app.run("window.mix_separate", json!({"value": true})).unwrap();
+        let draw = |app: &mut SoundApp, mix_focused| {
+            MIX_FOCUSED.set(mix_focused);
+            ctx.run_ui(
+                egui::RawInput {
+                    viewports: send_test_viewports(mix_focused),
+                    focused: !mix_focused,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+            )
+        };
+        MIX_STATUS_COUNT.set(0);
+        for _ in 0..4 {
+            assert_eq!(send_statuses(&draw(&mut app, true)).count(), 0);
+        }
+        assert_eq!(MIX_STATUS_COUNT.get(), 0);
+        app.run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
+        assert_eq!(send_statuses(&draw(&mut app, true)).count(), 0, "the unfocused Edit tree must stay silent");
+        assert_eq!(MIX_STATUS_COUNT.replace(0), 1, "the focused Mix tree carries the status once");
+
+        app.run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": false})).unwrap();
+        assert_eq!(send_statuses(&draw(&mut app, false)).collect::<Vec<_>>(), ["Send A for Vox: Post-fader"]);
+        assert_eq!(MIX_STATUS_COUNT.get(), 0, "the unfocused Mix draw must leave the status for Edit");
+        assert_eq!(send_statuses(&draw(&mut app, false)).count(), 0, "another render must not repeat the change");
+        assert_eq!(MIX_STATUS_COUNT.get(), 0);
+    }
 
     #[test]
     fn pre_fader_send_marker_preserves_mute_and_targets_in_mix_and_edit() {
         use crate::{MainWindow, theme::ThemeMode};
         use egui::{Color32, Event, PointerButton, Shape};
-        use egui_kittest::kittest::NodeT;
 
         let _palette = crate::theme::lock_test_palette();
         for theme in [ThemeMode::Dark, ThemeMode::Light] {

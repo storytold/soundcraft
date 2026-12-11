@@ -22,7 +22,7 @@ pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
-pub(crate) use sends::{send_slot, send_window};
+pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window};
 pub(crate) use slots::{insert_slot, instrument_slot};
 
 pub fn strip_width(narrow: bool) -> f32 {
@@ -45,6 +45,11 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        // Embedded Mix shares the root pass and its floating controls. Only a native Mix
+        // viewport has its own accessibility tree and needs to flush here.
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            announce_send_pre_fader_changes(app, ui.ctx());
+        }
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }

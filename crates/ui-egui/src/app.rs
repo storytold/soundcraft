@@ -75,6 +75,7 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
+            pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
@@ -404,6 +405,7 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.

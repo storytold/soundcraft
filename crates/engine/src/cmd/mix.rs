@@ -509,8 +509,13 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"slot": slot, "bus": bid}))
 }
 
+/// Resolve the exact destination used by `mix.send_level`.
+pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
+    track_slot(e, p, "mix.send_level", SEND_SLOTS)
+}
+
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.send_level", SEND_SLOTS)?;
+    let (t, slot) = send_level_target(e, p)?;
     let s = e.session_mut();
     let sl = s
         .track_mut(t)

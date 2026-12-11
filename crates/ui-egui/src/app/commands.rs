@@ -15,8 +15,21 @@ impl SoundApp {
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let pre_fader_before = if id == "mix.send_level"
+            && let Some(requested) = params.get("pre_fader").and_then(Value::as_bool)
+            && let Ok((track, slot)) = soundcraft_engine::cmd::send_level_target(&self.engine, &params)
+            && let Some(send) = self.engine.session().track(track).and_then(|track| track.mixer.sends.get(slot)).and_then(Option::as_ref)
+            && send.pre_fader != requested
+        {
+            Some(((track, slot), send.pre_fader))
+        } else {
+            None
+        };
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                if let Some((target, before)) = pre_fader_before {
+                    self.pending_send_pre_fader.entry(target).or_insert(before);
+                }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
