@@ -244,14 +244,20 @@ fn the_midi_recording_refusal_stays_readable_without_taking_edit_focus() {
 
     let refusal = "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)";
     let polite_refusal = |h: &Harness<'_, SoundApp>| {
-        let mut nodes = h.query_all_by_label(refusal).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite));
-        let node = nodes.next().map(|node| {
-            assert_eq!(node.accesskit_node().role(), Role::Label);
-            assert!(!node.accesskit_node().is_hidden());
-            node.accesskit_node().locate().0
-        });
-        assert!(nodes.next().is_none(), "the refusal has at most one polite node");
-        node
+        // Kittest's label query reads only value() for Label nodes. The app's
+        // custom live node sets the raw AccessKit label instead.
+        let mut pending = vec![h.root().accesskit_node()];
+        let mut status = None;
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children());
+            let data = node.data();
+            if data.live() == Some(egui::accesskit::Live::Polite) && (data.label() == Some(refusal) || data.value() == Some(refusal)) {
+                assert_eq!(node.role(), Role::Label);
+                assert!(!node.is_hidden());
+                assert!(status.replace(node.locate().0).is_none(), "the refusal has at most one polite node");
+            }
+        }
+        status
     };
     assert_eq!(polite_refusal(&h), None, "the refusal must appear only after Record");
 
