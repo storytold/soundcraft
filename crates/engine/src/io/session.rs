@@ -741,6 +741,39 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A folder named like a backup is not one: it can't be pruned, so it must not take one of the
+    /// ten places or make the numbering look wrapped. Every save still keeps the ten most recent
+    /// versions, and the folder is left alone.
+    #[test]
+    fn a_folder_named_like_a_backup_does_not_take_a_place() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let planted = dir.join(format!("Backups/Song backup {}.scraft", BACKUP_RUN_LIMIT));
+        std::fs::create_dir_all(&planted).unwrap();
+        // One at a number the saves would otherwise use, too.
+        std::fs::create_dir_all(dir.join("Backups/Song backup 2.scraft")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for i in 0..14 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().is_file())
+                .map(|f| std::fs::read(f.path()).unwrap())
+                .collect();
+            found.sort();
+            assert_eq!(found, newest, "after save {i}");
+        }
+        assert!(planted.is_dir(), "the folder is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `Backups/` that is a link to a folder elsewhere gets no backup and no prune: nothing is
     /// written or deleted where the link points.
     #[test]

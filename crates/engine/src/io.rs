@@ -935,19 +935,36 @@ fn back_up(file: &Path) {
     // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
     // save prune the real backups, because pruning kept only the ten highest. Names outside the
     // range are now never numbered from and never pruned.
-    let numbers: Vec<u32> = std::fs::read_dir(&backups)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| f.file_name().to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse().ok())
-        .filter(|n| (1..=BACKUP_RUN_LIMIT).contains(n))
-        .collect::<std::collections::BTreeSet<u32>>()
-        .into_iter()
-        .collect();
-    let Some((next, prune)) = backup_plan(&numbers) else {
+    // Only regular files are backups: a folder or link named like one can't be pruned, so it
+    // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
+    // look wrapped). Its name is still taken, so the next backup steps past it.
+    let mut numbers = std::collections::BTreeSet::new();
+    let mut other = std::collections::BTreeSet::new();
+    for f in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+        let Some(n) = f.file_name().to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
+            continue;
+        };
+        if (1..=BACKUP_RUN_LIMIT).contains(&n) {
+            if f.file_type().is_ok_and(|t| t.is_file()) {
+                numbers.insert(n)
+            } else {
+                other.insert(n)
+            };
+        }
+    }
+    let numbers: Vec<u32> = numbers.into_iter().collect();
+    let Some((mut next, prune)) = backup_plan(&numbers) else {
         log::warn!("no backup of {}: backup numbers are exhausted", file.display());
         return;
     };
+    // Each step passes one name held by something else, so this ends.
+    while other.contains(&next) {
+        next = if next == BACKUP_RUN_LIMIT { 1 } else { next + 1 };
+        if numbers.binary_search(&next).is_ok() {
+            log::warn!("no backup of {}: backup numbers are exhausted", file.display());
+            return;
+        }
+    }
     let dest = backups.join(format!("{prefix}{next}{suffix}"));
     if let Err(err) = crate::file_access::check_write(&dest) {
         log::warn!("no backup of {}: {err}", file.display());
