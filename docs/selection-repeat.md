@@ -57,9 +57,11 @@ existing clip, per-clip processing or live loop identities is refused.
 A selection or destination edge that cuts through a clip copies or keeps the piece the way Copy
 does: the source offset, stretch, gain line and MIDI follow the trim, a fade on a kept clip edge
 stays, and a fade at the cut is dropped. MIDI notes, controllers and SysEx that start at or after the
-piece's end stay with the part left behind, as those before it do; an event belongs to a piece when
-the sample it plays at in the source falls inside the piece, so neither rounding to ticks nor where
-the copy lands changes which events it holds. A whole MIDI clip is copied with all its events,
+piece's end stay with the part left behind, as those before it do. At the piece's end, an event
+stays in the piece when the sample it plays at in the source is before that end, so neither
+rounding to ticks nor where the copy lands changes which events it holds there. At the piece's
+start, events are cut as Copy cuts them, by the edge rounded to ticks, so an event within a tick of
+a cut start edge can land on either side of it. A whole MIDI clip is copied with all its events,
 including any a trim left hidden past its end; any other piece, one that ends at the clip end
 included, leaves those hidden events behind. A piece of a clip that carries per-clip effect, elastic,
 pitch/tempo settings or a saved MIDI performance is refused, because those settings describe the
@@ -103,6 +105,7 @@ originals store, file-delivery path, repository-wide contributor rule or UI impl
 
 ## Revision history
 
+- 2026-12-11 (fifth round): Sample-based event ownership is described for the piece's end only; the start edge follows Copy's tick-rounded trim.
 - 2026-12-11 (fourth round): A piece picks MIDI events by the sample they play at in the source, and a piece that ends at the clip end leaves hidden events behind; skipped tracks are described by kind.
 - 2026-12-11 (third round): Hidden MIDI events no longer block a copy and pieces pick events at the source; folders in the selection are skipped; MIDI Regions view allowed; empty lanes cost no events; the Repeat dialog takes whole counts.
 - 2026-12-11 (second round): A MIDI piece drops events after its end; Shuffle keeps the automation moved material hears; SysEx counts toward the plan limits.

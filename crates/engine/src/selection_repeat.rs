@@ -253,10 +253,11 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             out.gain_env.push((last, last_db));
         }
     }
-    // Events that start at or after the piece's end belong to the part left behind, as at the front;
-    // so do events a trim hid past the clip end, unless the piece is the whole clip. Each event is
-    // placed where it plays in the source, so rounding the piece to ticks can't drop one inside it
-    // and where the copy lands can't change which events it holds.
+    // Events that start at or after the piece's end belong to the part left behind; so do events a
+    // trim hid past the clip end, unless the piece is the whole clip. At the end, each event is placed
+    // where it plays in the source, so rounding the end to ticks can't drop one inside the piece and
+    // where the copy lands can't change which events it holds. The start edge was cut above by Copy's
+    // trim (`rebase_midi_start`), which rounds that edge to ticks.
     out.start = start;
     if range != c.range()
         && let ClipContent::Midi { sequence } = &mut out.content
