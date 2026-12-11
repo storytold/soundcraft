@@ -364,3 +364,30 @@ fn space_in_a_strip_silence_value_box_plays_without_typing_a_space() {
     assert_ne!(h.state().engine.transport.playing, playing, "Space ran play/stop");
     assert_eq!(value(&h), typed, "no space was typed into the box");
 }
+
+/// While a value box is being edited, only its own chords (copy, cut, paste, select all, undo,
+/// redo) stay with it: Ctrl+Tab still moves the edit cursor back to the previous clip boundary.
+#[test]
+fn ctrl_tab_works_while_a_strip_silence_value_box_is_being_edited() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let at = before[0].1 + 1000;
+    h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": at, "end": at})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    h.event(Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selection.start < at, "Ctrl+Tab moved the cursor back");
+}
+
+/// Ctrl+S saves while a value box is being edited, as it does anywhere else.
+#[test]
+fn ctrl_s_saves_while_a_strip_silence_value_box_is_being_edited() {
+    let (mut h, ..) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    h.event(Event::Key { key: Key::S, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.run_steps(2);
+    assert_ne!(h.state().dialogs.open_name(), Some("strip_silence"), "Ctrl+S asked where to save the new session");
+}

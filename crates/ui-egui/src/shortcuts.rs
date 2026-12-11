@@ -135,7 +135,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
 /// (they move a slider) and, while a value box is being typed in, the keys that edit a number
-/// and the command chords (copy, paste, select all, undo).
+/// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
+/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
 fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
     let chord = mods.command || mods.ctrl || mods.alt;
     let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
@@ -160,7 +161,8 @@ fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
             | Key::Home
             | Key::End
     );
-    (arrow && !chord) || (typing && (chord || arrow || edits_number))
+    let own_chord = (mods.command || mods.ctrl) && !mods.alt && matches!(key, Key::C | Key::X | Key::V | Key::A | Key::Z | Key::Y);
+    (arrow && !chord) || (typing && (own_chord || (!chord && edits_number)))
 }
 
 /// Whether the focused widget is one of the floating window's own controls.
