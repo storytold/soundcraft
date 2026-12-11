@@ -831,6 +831,43 @@ fn only_a_working_hosted_instrument_keeps_the_stopped_callback_live() {
     assert!(!sounds(&mut st, 4), "an inactive instrument kept the mixer running");
 }
 
+/// A hosted instrument whose output is not a number: the mixer takes it out after its first block.
+struct NotANumber(Box<dyn Plugin>);
+
+impl Plugin for NotANumber {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.0.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.0.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.0.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = f32::NAN));
+    }
+}
+
+#[test]
+fn a_hosted_instrument_that_fails_stops_keeping_the_stopped_callback_live() {
+    let (mut st, tx, s, t, _) = stopped_with_instrument("clap:test.nan", true, false);
+    let plugin = Box::new(NotANumber(soundcraft_dsp::create("gain").unwrap()));
+    tx.send(Cmd::Session(
+        Arc::new(s),
+        vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.nan".into(), ch: 2, plugin }],
+    ))
+    .unwrap();
+    // The first blocks run the instrument, which fails; after that nothing keeps the mixer running.
+    assert!(!sounds(&mut st, 6), "a failed instrument kept the mixer running");
+}
+
 #[test]
 fn audio_queued_for_a_live_instrument_is_not_heard_after_a_silent_stretch() {
     // A callback one frame longer than BLOCK leaves BLOCK - 1 frames of the generator queued.
