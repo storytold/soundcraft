@@ -164,6 +164,14 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     // clap.gui is main-thread only) must not destroy the plugin either, as the GUI may still draw
     // or run timers into it. (A panic here aborts the test process.)
     assert!(!f.gui_created, "plugin destroyed with its GUI alive");
+    // Tells the host's tests that the plugin really went (a teardown can be lost silently).
+    let host = unsafe { &*f.host };
+    if let Some(ge) = host.get_extension {
+        let log = unsafe { ge(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+        if let Some(l) = unsafe { log.as_ref() }.and_then(|l| l.log) {
+            unsafe { l(f.host, CLAP_LOG_INFO, c"fixture destroyed".as_ptr()) };
+        }
+    }
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
 }

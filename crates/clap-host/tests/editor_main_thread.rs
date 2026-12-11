@@ -20,19 +20,28 @@ fn block(p: &mut Box<dyn Plugin>) -> Vec<Vec<f32>> {
 
 /// The warnings logged, to tell which way the host went.
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// How many fixture plugins were destroyed (the fixture says so through the host's log).
+static DESTROYED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Warnings;
 
 impl log::Log for Warnings {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Warn
+        m.level() <= log::Level::Debug
     }
     fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
-            WARNINGS.lock().unwrap().push(r.args().to_string());
+        let text = r.args().to_string();
+        if text == "clap plugin: fixture destroyed" {
+            DESTROYED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if r.level() <= log::Level::Warn {
+            WARNINGS.lock().unwrap().push(text);
         }
     }
     fn flush(&self) {}
+}
+
+fn destroyed() -> usize {
+    DESTROYED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn main() {
@@ -42,7 +51,7 @@ fn main() {
         return;
     }
     log::set_logger(&Warnings).expect("logger");
-    log::set_max_level(log::LevelFilter::Warn);
+    log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     p.prepare(48_000.0, 64, 2);
@@ -87,7 +96,9 @@ fn main() {
     // Dropping the instance with its editor open destroys the GUI first (the fixture asserts
     // that); the handle then refuses politely.
     ed.open().expect("reopen");
+    let before = destroyed();
     drop(p);
+    assert_eq!(destroyed(), before + 1, "the plugin was not destroyed");
     assert!(!ed.is_open());
     assert!(ed.open().is_err());
     assert!(ed.idle().is_empty());
@@ -101,7 +112,9 @@ fn main() {
     p.prepare(48_000.0, 64, 2);
     let mut ed = p.editor().expect("editor handle");
     ed.open().expect("open on the main thread");
+    let before = destroyed();
     std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
+    assert_eq!(destroyed(), before, "the plugin was destroyed off the main thread");
     let left = "clap: editor still open while its plugin is dropped off the main thread; leaking the plugin rather than destroying it under its GUI";
     #[cfg(target_os = "macos")]
     {
@@ -111,9 +124,15 @@ fn main() {
             objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
         });
         assert!(!WARNINGS.lock().unwrap().iter().any(|w| w == left), "leaked: {:?}", WARNINGS.lock().unwrap());
+        // The teardown ran, not just went somewhere: the plugin is gone (its GUI first, or the
+        // fixture aborts).
+        assert_eq!(destroyed(), before + 1, "the teardown never ran on the main thread");
     }
     #[cfg(not(target_os = "macos"))]
-    assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
+    {
+        assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
+        assert_eq!(destroyed(), before, "a leaked plugin was destroyed");
+    }
     assert!(!ed.is_open());
     assert!(ed.open().is_err());
     embedded();
