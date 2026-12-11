@@ -2,10 +2,10 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_model::{Clip, ClipContent, ClipId, FileFormat, Source, SourceId, TrackId};
 use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, edit_window, widgets};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -320,9 +320,14 @@ fn the_narrow_clip_context_menu_adjusts_its_clip_even_with_a_wide_neighbor_selec
     assert_eq!((clip(&h, narrow).start, clip(&h, narrow).length), (48_000, 18_800));
 }
 
-fn set_gain_through_control(h: &mut Harness<'_, SoundApp>, tx: &Sender<ControlRequest>, id: ClipId, db: f64) {
+fn queue_gain_through_control(tx: &Sender<ControlRequest>, id: ClipId, db: f64) -> Receiver<Value> {
     let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "clip.gain", "params": {"clips": [id.0], "db": db}}));
     tx.send(request).unwrap();
+    reply
+}
+
+fn set_gain_through_control(h: &mut Harness<'_, SoundApp>, tx: &Sender<ControlRequest>, id: ClipId, db: f64) {
+    let reply = queue_gain_through_control(tx, id, db);
     h.run_steps(3);
     let response = reply.try_recv().unwrap();
     assert_eq!(response["ok"], true, "{response}");
@@ -348,7 +353,11 @@ fn external_clip_gain_announces_once_only_when_the_slider_is_unfocused_and_untou
     assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
     assert!(announcements(&h.ctx).is_empty(), "leaving the slider does not announce its last value");
 
-    set_gain_through_control(&mut h, &control, narrow, -6.0);
+    let reply = queue_gain_through_control(&control, narrow, -6.0);
+    // Read the transient status on the response frame, before another harness step can expire it.
+    h.step();
+    let response = reply.try_recv().unwrap();
+    assert_eq!(response["ok"], true, "{response}");
     assert_eq!(gain_value(&h), -6.0);
     let message = "Clip Gain: -6 dB";
     assert_eq!(announcements(&h.ctx), [message]);
@@ -357,6 +366,7 @@ fn external_clip_gain_announces_once_only_when_the_slider_is_unfocused_and_untou
     assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
     h.run_steps(3);
     assert!(announcements(&h.ctx).is_empty(), "idle frames do not repeat an announcement");
+    assert!(h.query_by_role_and_label(Role::Status, message).is_none(), "the transient status expires while idle");
 
     h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-9.0);
     h.run_steps(2);
