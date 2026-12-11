@@ -261,3 +261,23 @@ fn the_midi_unavailable_line_is_translated() {
     assert!(shows(&h, "MIDI não está disponível: no MIDI service"), "in pt-BR");
     assert!(!shows(&h, "MIDI is not available: no MIDI service"), "left in English");
 }
+
+/// A device's last message follows a language switch even when another device sent the newest one.
+#[test]
+fn a_device_readout_follows_the_language_without_a_new_message() {
+    let mut h = harness(&[]);
+    for n in 0..2 {
+        h.query_all_by_label("Test").nth(n).unwrap().click();
+        h.run_steps(2);
+    }
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(feed.ports().assign("Keys"), &[0x92, 60, 100]);
+    h.run_steps(2);
+    feed.receive(feed.ports().assign("Drum Pad"), &[0xB0, 7, 64]);
+    h.run_steps(2);
+    h.get_by_label("Last received: note C3 on, velocity 100, channel 3 (message 1 of all devices)");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    h.get_by_label("Último recebido: nota C3 ligada, velocidade 100, canal 3 (mensagem 1 de todos os dispositivos)");
+    h.get_by_label("Último recebido: controlador 7 = 64, canal 1 (mensagem 2 de todos os dispositivos)");
+}

@@ -539,9 +539,11 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     if ports.is_empty() {
         ui.weak(crate::localization::text("No MIDI input device found. Plug one in: it shows up here by itself."));
     }
-    // Per port name: whether its debug readout is shown, and the last message seen from it.
+    // Per port name: whether its debug readout is shown, and the last message seen from it with
+    // its number among all devices. Kept as the message, so the text follows a language switch.
     let debug_id = egui::Id::unique("playback-engine-midi-debug");
-    let mut debug: std::collections::BTreeMap<String, (bool, Option<String>)> = ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
+    let mut debug: std::collections::BTreeMap<String, (bool, Option<(soundcraft_mix::LiveMidi, u32)>)> =
+        ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
@@ -556,7 +558,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
     {
-        debug.entry(from.to_string()).or_default().1 = Some(crate::localized_format!("{} (message {} of all devices)", midi_event_text(&e), count));
+        debug.entry(from.to_string()).or_default().1 = Some((e, count));
     }
     let mut toggle = None;
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
@@ -591,7 +593,9 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
         ui.weak(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open)));
         ui.weak(match seen {
-            Some(text) => crate::localized_format!("Last received: {}", text),
+            Some((e, n)) => {
+                crate::localized_format!("Last received: {}", crate::localized_format!("{} (message {} of all devices)", midi_event_text(e), n))
+            }
             None => crate::localization::text("Last received: nothing yet").to_string(),
         });
         // Keep the readout live while it is shown.
