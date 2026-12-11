@@ -2634,6 +2634,27 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
     }
 }
 
+/// The Mute key silences the filtered LFE feed with the rest of the track: the low-pass does not
+/// ring on into the muted block.
+#[test]
+fn the_lfe_low_pass_does_not_ring_on_after_the_mute_key() {
+    let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let mut muted = s.clone();
+    muted.track_mut(t).unwrap().mixer.mute = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut block = |s: &Session, pos: i64| {
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(s, pos, 512, &mut out);
+        out.iter().map(|c| c.iter().fold(0.0f32, |a, x| a.max(x.abs()))).collect::<Vec<_>>()
+    };
+    assert!(block(&s, 0)[3] > 0.1, "the tone reaches the LFE");
+    assert_eq!(block(&muted, 512), vec![0.0; 6], "muted: every channel silent, the LFE too");
+    assert_eq!(block(&muted, 1_024), vec![0.0; 6]);
+    assert!(block(&s, 1_536)[3] > 0.1, "and back with the track");
+}
+
 /// A 5.1 track's own LFE channel goes to the LFE one for one: it is not a panner send, so the
 /// low-pass leaves it alone.
 #[test]

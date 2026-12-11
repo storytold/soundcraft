@@ -137,11 +137,14 @@ impl LfeFeed {
 pub(crate) struct LfeFeeds {
     pub(crate) out: LfeFeed,
     pub(crate) sends: Vec<LfeFeed>,
+    /// The frames the strip has been muted for (its Mute key, a solo elsewhere, its VCA), up to
+    /// the block being routed; 0 while it plays.
+    pub(crate) muted_for: usize,
 }
 
 impl LfeFeeds {
     pub(crate) fn new() -> Self {
-        LfeFeeds { out: LfeFeed::new(), sends: Vec::new() }
+        LfeFeeds { out: LfeFeed::new(), sends: Vec::new(), muted_for: 0 }
     }
 
     /// Room for `sends` sends and blocks of `max_block` frames. Allocates only when either grew.
@@ -153,8 +156,9 @@ impl LfeFeeds {
         self.sends.iter_mut().for_each(|f| f.prepare(max_block));
     }
 
-    /// End a block: see [`LfeFeed::settle`].
-    pub(crate) fn settle(&mut self) {
+    /// End a block (see [`LfeFeed::settle`]), of `muted` frames when the strip was muted for it.
+    pub(crate) fn settle(&mut self, muted: Option<usize>) {
+        self.muted_for = muted.map_or(0, |frames| self.muted_for.saturating_add(frames));
         self.out.settle();
         self.sends.iter_mut().for_each(LfeFeed::settle);
     }

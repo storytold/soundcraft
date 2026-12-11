@@ -685,7 +685,7 @@ impl MixEngine {
     /// Send, meter and pan a processed strip into the busses / main mix.
     fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
         self.route_strip_feeds(t, strip, pos, frames);
-        strip.lfe.settle();
+        strip.lfe.settle(strip.muted.then_some(frames));
     }
 
     fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
@@ -803,7 +803,13 @@ impl MixEngine {
                 Some(split) => {
                     apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
                     strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
-                    if let Some(muted) = muted_at(strip.align.len + out_delay) {
+                    // A muted strip is silent from the block that muted it, and its output that
+                    // many frames later as its alignment delays are long: the feed follows it.
+                    let delay = strip.align.len + out_delay;
+                    let held = strip.muted.then_some(strip.lfe.muted_for);
+                    let automated = muted_at(delay);
+                    if held.is_some() || automated.is_some() {
+                        let muted = |i: usize| held.is_some_and(|n| n.saturating_add(i) >= delay) || automated.as_ref().is_some_and(|at| at(i));
                         strip.lfe.out.gate(start..end, muted);
                     }
                     apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
