@@ -5,7 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
-use soundcraft_time::{FeetFramesValue, GridScale, TimecodeValue};
+use soundcraft_time::{FeetFramesValue, FrameRate, GridScale, SampleRate, Timecode, TimecodeValue};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -131,26 +131,49 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
         }
         GridValue::Timecode(_) | GridValue::Frames(_) => {
             // Whole timecode seconds, every 2nd, 4th… counted from timecode zero as the ruler counts
-            // them. Snapping an estimate onto the one-second line keeps the ruler's own mapping,
-            // including drop-frame labels, without drifting at fractional rates.
+            // them. Second `k` is the label k seconds after zero, mapped to its frame and sample
+            // exactly, and the index at the view's start is read from the label there, so nothing
+            // is divided by a rounded second and late positions do not drift at fractional rates.
             let second = GridValue::Timecode(TimecodeValue::Second);
             let unit = second.step_samples(view.start, sr, map, rate);
-            // Drop-frame seconds track real seconds; others are a whole number of frames each.
-            let estimate = |k: i64| {
-                if rate.is_drop() {
-                    soundcraft_time::to_samples(k as f64 * sr.as_f64())
-                } else {
-                    rate.samples_at_frame(k.saturating_mul(rate.nominal()), sr)
-                }
-            };
-            let line = |k: i64| second.snap(estimate(k), sr, map, rate).saturating_sub(origin);
-            let per_second = if rate.is_drop() { sr.as_f64() } else { unit as f64 };
-            let first_line = second.line_at_or_before(view.start.saturating_add(origin), sr, map, rate);
-            let at_start = (first_line as f64 / per_second.max(1.0)).round() as i64;
-            every_nth(view, max, spp, unit, 0, at_start.saturating_sub(1), line)
+            let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
+            every_nth(view, max, spp, unit, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
         }
         _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
     }
+}
+
+/// The frame at which timecode second `k` (counted from timecode zero, negative before it) begins:
+/// its label with zero frames, or the first label of a drop-frame minute that skips frames 0 and 1
+/// (0 to 3 at 59.94).
+fn timecode_second_frame(k: i64, rate: FrameRate) -> i64 {
+    let seconds = k.unsigned_abs();
+    let minutes = seconds / 60;
+    let dropped = rate.is_drop() && seconds.is_multiple_of(60) && !minutes.is_multiple_of(10);
+    Timecode {
+        negative: k < 0,
+        hours: i64::try_from(seconds / 3600).unwrap_or(i64::MAX),
+        minutes: i64::try_from(minutes % 60).unwrap_or(0),
+        seconds: i64::try_from(seconds % 60).unwrap_or(0),
+        frames: if dropped { if rate.nominal() >= 60 { 4 } else { 2 } } else { 0 },
+    }
+    .to_frames(rate)
+}
+
+/// The index of the last timecode second whose `line` is at or before `pos`, read from the timecode
+/// label at `pos` and corrected by at most a step either way at a second's edge.
+fn timecode_second_at(pos: Samples, line: impl Fn(i64) -> Samples, rate: FrameRate, sr: SampleRate, origin: Samples) -> i64 {
+    let tc = Timecode::from_frames(rate.frames_at(pos.saturating_add(origin), sr), rate);
+    let magnitude = tc.hours.saturating_mul(3600).saturating_add(tc.minutes * 60).saturating_add(tc.seconds);
+    let mut k = if tc.negative { magnitude.saturating_neg() } else { magnitude };
+    for _ in 0..2 {
+        if line(k) > pos {
+            k = k.saturating_sub(1);
+        } else if line(k.saturating_add(1)) <= pos {
+            k = k.saturating_add(1);
+        }
+    }
+    k
 }
 
 /// Whether every gap between neighbouring `lines` is wider than [`GRID_MIN_PX`].
