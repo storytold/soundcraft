@@ -32,10 +32,11 @@
   <string>SoundCraft</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.music</string>
-  <!-- Must match MACOSX_DEPLOYMENT_TARGET in package.sh. Big Sur is the first release on
-       Apple silicon and has the Metal feature set wgpu targets. -->
+  <!-- Must match MACOSX_DEPLOYMENT_TARGET in package.sh. cpal's CoreAudio backend calls the
+       process-tap API, whose symbols exist only on macOS 14.2 and later (Apple documents the
+       API as macOS 14.2+; cpal states the same floor). -->
   <key>LSMinimumSystemVersion</key>
-  <string>11.0</string>
+  <string>14.2</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
