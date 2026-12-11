@@ -1696,6 +1696,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} pan {}" => "{} pan {}",
         "Comments for {}" => "Comentários de {}",
         "{} volume" => "Volume de {}",
+        "{} track name" => "Nome da faixa {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
         "Type to search preferences" => "Digite para pesquisar as preferências",
