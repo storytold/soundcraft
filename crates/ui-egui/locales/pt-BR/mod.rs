@@ -45,6 +45,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
+        "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",
         "Analyze" => "Analisar",
         "Appearance" => "Aparência",
         "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end)." => {
@@ -449,6 +450,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Can't Redo" => "Não é possível refazer",
         "Can't Undo" => "Não é possível desfazer",
         "Capture Selection" => "Capturar seleção",
+        "Captured analysis range from {start} to {end} samples." => "Intervalo de análise capturado de {start} a {end} amostras.",
         "Capture..." => "Capturar...",
         "Cascade" => "Em cascata",
         "Center Playhead" => "Centralizar cursor de reprodução",

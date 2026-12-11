@@ -86,6 +86,8 @@
 	Can't Redo	无法重做
 	Can't Undo	无法撤销
 	Capture...	捕获...
+Beat Analysis	Analyze at most {minutes} minutes at a time.	每次最多分析 {minutes} 分钟。
+Beat Analysis	Captured analysis range from {start} to {end} samples.	已捕获分析范围：从 {start} 到 {end} 个采样。
 Beat Analysis	Capture Selection	捕获选区
 Beat Analysis	Enter a start and an end in samples, with the end after the start.	请以采样为单位输入起点和终点，终点必须在起点之后。
 	Cascade	层叠

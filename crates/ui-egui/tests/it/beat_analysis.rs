@@ -1,6 +1,9 @@
-use egui::accesskit::Role;
+use egui::accesskit::{Live, NodeId, Role};
 use egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::{Value, json};
 use soundcraft_model::TrackId;
 use soundcraft_time::Samples;
@@ -35,6 +38,73 @@ fn clip_starts(h: &Harness<'_, SoundApp>, track: TrackId) -> Vec<Samples> {
     h.state().engine.session().track(track).unwrap().clips().iter().map(|clip| clip.start).collect()
 }
 
+fn harness(mut app: SoundApp) -> Harness<'static, SoundApp> {
+    menus::invoke_menu(&mut app, "window.beat_detective", "Event > Beat Detective");
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    )
+}
+
+fn capture_with_keyboard(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_role_and_label(Role::Button, "Capture Selection").focus();
+    h.step();
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Capture Selection").accesskit_node().is_focused());
+}
+
+fn polite_capture(h: &Harness<'_, SoundApp>, text: &str) -> Option<NodeId> {
+    let mut pending = vec![h.root().accesskit_node()];
+    let mut found = None;
+    while let Some(node) = pending.pop() {
+        pending.extend(node.children());
+        let data = node.data();
+        if data.live() == Some(Live::Polite) && data.label() == Some(text) {
+            assert_eq!(node.role(), Role::Label);
+            assert!(found.replace(node.locate().0).is_none(), "capture has at most one polite announcement");
+        }
+    }
+    found
+}
+
+#[test]
+fn captured_range_announces_with_focus_and_enforces_the_duration_limit() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    let limit = app.engine.session().sample_rate.samples(20.0 * 60.0);
+    let mut h = harness(app);
+    let start = 100;
+    let end = start + limit;
+    select(&mut h, track, (start, end));
+
+    let valid = format!("Captured analysis range from {start} to {end} samples.");
+    assert_eq!(polite_capture(&h, &valid), None);
+    capture_with_keyboard(&mut h);
+    let announced = polite_capture(&h, &valid).expect("capture announces both bounds");
+    for label in ["Analyze", "Apply"] {
+        assert!(!h.get_by_role_and_label(Role::Button, label).accesskit_node().data().is_disabled());
+    }
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(polite_capture(&h, &valid), Some(announced));
+        assert!(h.get_by_role_and_label(Role::Button, "Capture Selection").accesskit_node().is_focused());
+    }
+
+    select(&mut h, track, (start, end + 1));
+    capture_with_keyboard(&mut h);
+    let invalid = "Analyze at most 20 minutes at a time.";
+    assert_eq!(polite_capture(&h, &valid), None);
+    assert_eq!(polite_capture(&h, invalid), Some(announced), "capture updates the same live region");
+    for label in ["Analyze", "Apply"] {
+        assert!(h.get_by_role_and_label(Role::Button, label).accesskit_node().data().is_disabled());
+    }
+}
+
 #[test]
 fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -55,15 +125,7 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
     assert_ne!(first_result["beats"], later_result["beats"]);
     assert_ne!(first_result["beats"], edited_result["beats"]);
 
-    menus::invoke_menu(&mut app, "window.beat_detective", "Event > Beat Detective");
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = harness(app);
     select(&mut h, track, first);
     click(&mut h, "Capture Selection");
     select(&mut h, track, later);
