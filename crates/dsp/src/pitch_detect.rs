@@ -10,6 +10,30 @@ pub struct DetectedNote {
     pub velocity: u8,
 }
 
+/// Refine a nearly sinusoidal frame at the cutoff, where rounding a short
+/// period by a fraction of a sample is enough to switch voicing. First
+/// differences remove DC and obey a[n-1] + a[n+1] = 2 cos(omega) a[n].
+fn sinusoidal_frequency(frame: &[f32], sample_rate: f32, lag: f32) -> Option<f64> {
+    // Roughly a quarter-period stride keeps the phase estimate well conditioned.
+    let stride = (lag * 0.25).round().max(1.0) as usize;
+    let [j, k, l] = [stride, stride * 2, stride * 3];
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for block in frame.windows(l + 1) {
+        let (Some(a), Some(b), Some(c), Some(d)) = (block.first(), block.get(j), block.get(k), block.get(l)) else { continue };
+        let x = f64::from(*c) - f64::from(*b);
+        let y = (f64::from(*b) - f64::from(*a)) + (f64::from(*d) - f64::from(*c));
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+    }
+    let cosine = 0.5 * xy / xx;
+    // Reject the single-tone model when the frame is harmonic-rich or noisy.
+    if !(-1.0..=1.0).contains(&cosine) || yy - xy * xy / xx > xx * 1e-6 {
+        return None;
+    }
+    Some(cosine.acos() * f64::from(sample_rate) / (std::f64::consts::TAU * stride as f64))
+}
+
 /// Fundamental frequency of one frame, or None when unvoiced. `threshold` ≈ 0.1–0.2.
 pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold: f32) -> Option<f32> {
     if !(sample_rate.is_finite() && sample_rate > 0.0) || frame.len() < 64 {
@@ -65,6 +89,19 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
             };
             let t = tau as f32 + shift.clamp(-1.0, 1.0);
             let frequency = sample_rate / t;
+            // At the ceiling use a phase-based estimate for a nearly pure
+            // tone. It avoids frame-start-dependent bias in the parabola
+            // without accepting a tone just above the cutoff.
+            if near_ceiling
+                && (t - min_lag).abs() <= 0.01
+                && let Some(hz) = sinusoidal_frequency(frame, sample_rate, min_lag)
+            {
+                const NUMERICAL_HZ: f64 = 0.001;
+                if (sample_rate as f64 / hz - f64::from(t)).abs() <= 0.02 {
+                    return (max_hz >= min_hz && hz >= f64::from(min_hz) && hz <= f64::from(max_hz) + NUMERICAL_HZ)
+                        .then_some((hz as f32).min(max_hz));
+                }
+            }
             if (min_hz..=max_hz).contains(&frequency) {
                 return Some(frequency);
             }
@@ -161,6 +198,25 @@ mod tests {
                         let pitch = yin(&audio[offset..offset + win], sr, 50.0, max_hz, 0.15);
                         assert!(pitch.is_some_and(|hz| hz <= max_hz && hz > max_hz * 0.999), "{sr} Hz, {frequency} Hz: {pitch:?}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_sample_rate_ceiling_stays_voiced_in_every_frame() {
+        let sr = 8_000.0;
+        let cap = 1_600.0;
+        let win = (sr * 0.046) as usize;
+        // Use f64 phase in the synthetic input so 0.01 Hz is not generator quantization.
+        for (frequency, voiced) in [(1599.5, true), (1600.0, true), (1600.01, false), (1640.0, false)] {
+            let samples: Vec<_> = (0..1600).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for offset in (0..=samples.len() - win).step_by(win / 4) {
+                let estimate = yin(&samples[offset..offset + win], sr, 50.0, cap, 0.15);
+                if voiced {
+                    assert!(estimate.is_some_and(|hz| hz <= cap && hz >= 1599.4), "frequency {frequency}, offset {offset}: {estimate:?}");
+                } else {
+                    assert_eq!(estimate, None, "frequency {frequency}, offset {offset}");
                 }
             }
         }
