@@ -488,9 +488,11 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, sample_rate: f32, mut y: f32) -> f
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 40.0));
         ui.painter().rect_filled(sec, 2.0, t.counter_bg);
         let n = 40;
-        let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
         // With no active EQ the box stays empty: a flat line would suggest an EQ that isn't there.
-        if let Some(resp) = eq_curve(track, &freqs, sample_rate) {
+        // Such a strip computes nothing.
+        if let Some(resp) =
+            track.mixer.inserts.iter().flatten().any(drawn_eq).then(|| eq_freqs(n, sample_rate)).and_then(|f| eq_curve(track, &f, sample_rate))
+        {
             let pts: Vec<egui::Pos2> = resp
                 .iter()
                 .enumerate()
@@ -505,11 +507,23 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, sample_rate: f32, mut y: f32) -> f
     y
 }
 
+/// Whether the EQ curve draws this insert: an active, unbypassed 7-band or 1-band EQ.
+fn drawn_eq(i: &soundcraft_model::Insert) -> bool {
+    i.active && !i.bypass && matches!(i.plugin.as_str(), "eq_7band" | "eq_1band")
+}
+
+/// `n` frequencies, evenly spaced on a log scale from 20 Hz up to 20 kHz or, at a lower sample rate,
+/// to just under Nyquist, where the response still means something.
+fn eq_freqs(n: usize, sample_rate: f32) -> Vec<f32> {
+    let top = (sample_rate * 0.45).min(20_000.0);
+    (0..n).map(|i| 20.0 * (top / 20.0).powf(i as f32 / (n.max(2) - 1) as f32)).collect()
+}
+
 /// The track's combined EQ response in dB at `freqs`: the responses of its active, unbypassed EQ
 /// inserts summed in insert order, as the signal passes through them. `None` without any.
 fn eq_curve(track: &Track, freqs: &[f32], sample_rate: f32) -> Option<Vec<f32>> {
     let mut sum: Option<Vec<f32>> = None;
-    for ins in track.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass) {
+    for ins in track.mixer.inserts.iter().flatten().filter(|i| drawn_eq(i)) {
         let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let resp = match ins.plugin.as_str() {
             "eq_7band" => soundcraft_dsp::eq7_response(&params, freqs, sample_rate),
@@ -910,6 +924,14 @@ mod tests {
         let with_bypassed = super::eq_curve(&track_with(vec![eq(6.0, false), eq(6.0, true)]), &freqs, 48_000.0).unwrap();
         assert_eq!(with_bypassed, one, "a bypassed EQ changes nothing");
         assert!(super::eq_curve(&track_with(vec![eq(6.0, true)]), &freqs, 48_000.0).is_none(), "no active EQ, no curve");
+        let mut inactive = eq(6.0, false);
+        inactive.active = false;
+        assert_eq!(
+            super::eq_curve(&track_with(vec![eq(6.0, false), inactive.clone()]), &freqs, 48_000.0).unwrap(),
+            one,
+            "an inactive EQ changes nothing"
+        );
+        assert!(super::eq_curve(&track_with(vec![inactive]), &freqs, 48_000.0).is_none(), "an inactive EQ alone draws no curve");
         assert!(super::eq_curve(&track_with(vec![]), &freqs, 48_000.0).is_none());
     }
 
@@ -923,6 +945,18 @@ mod tests {
         let at_44 = super::eq_curve(&t, &freqs, 44_100.0).unwrap();
         let at_96 = super::eq_curve(&t, &freqs, 96_000.0).unwrap();
         assert_ne!(at_44, at_96);
+    }
+
+    /// The curve's span stays under Nyquist at a low rate and reaches no further at a high one.
+    #[test]
+    fn eq_curve_span_stays_below_nyquist() {
+        for rate in [22_050.0, 32_000.0, 48_000.0, 96_000.0] {
+            let f = super::eq_freqs(40, rate);
+            assert!(f.windows(2).all(|w| w[1] > w[0]), "rising at {rate}");
+            assert!(*f.last().unwrap() < rate / 2.0, "under Nyquist at {rate}");
+        }
+        assert!(super::eq_freqs(40, 32_000.0).last() < super::eq_freqs(40, 48_000.0).last(), "a low rate ends lower");
+        assert_eq!(super::eq_freqs(40, 48_000.0).last(), super::eq_freqs(40, 96_000.0).last(), "a high rate keeps the audible span");
     }
 
     #[test]
