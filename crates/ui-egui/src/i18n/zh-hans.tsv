@@ -1380,6 +1380,7 @@ automation	trim	微调
 	{name} · Send {letter}	{name} · 发送 {letter}
 	Insert {} for {}	插入 {}（{}）
 	Instrument for {}	{} 的乐器
+	The sampler's sample isn't in this session: load {} again	采样器的采样不在此会话中：请重新载入 {}
 	Version {}	版本 {}
 	Main output: {}	主输出：{}
 	{} object track(s)	{} 个对象轨道
