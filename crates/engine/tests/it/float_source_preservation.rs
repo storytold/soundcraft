@@ -30,11 +30,28 @@ fn assert_source_bits(engine: &Engine, source: SourceId, expected: &AudioBuffer)
     }
 }
 
+/// A scratch folder, removed when the test ends, whether it passes or fails.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn generated_headroom_survives_folder_save_reopen_and_copy() {
     let (mut engine, source, buffer) = generated_source();
-    let dir = std::env::temp_dir().join(format!("soundcraft-float-source-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let scratch = Scratch::new("float-source");
+    let dir = &scratch.0;
     let path = dir.join("Original/Headroom.scraft").to_string_lossy().into_owned();
     assert_eq!(io::save_session(&mut engine, &path).unwrap(), 1);
     assert_source_bits(&engine, source, &buffer);
@@ -47,7 +64,6 @@ fn generated_headroom_survives_folder_save_reopen_and_copy() {
     let mut copied = Engine::default();
     assert!(io::open_session(&mut copied, &copy).unwrap().is_empty());
     assert_source_bits(&copied, source, &buffer);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
