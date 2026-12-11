@@ -772,8 +772,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {
+            let was = app.ui.color_palette_hold;
             let r = toggle(&mut app.ui.color_palette_hold);
-            app.ui.color_palette_held = if app.ui.color_palette_hold { crate::panels::selected_track_color(app) } else { None };
+            // `value` sets rather than flips; setting the state it is already in keeps the held colour.
+            if app.ui.color_palette_hold != was {
+                app.ui.color_palette_held = if app.ui.color_palette_hold { crate::panels::selected_track_color(app) } else { None };
+            }
             r
         }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),

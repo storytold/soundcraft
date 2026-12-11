@@ -235,3 +235,25 @@ fn shift_clicks_with_no_clips_leave_the_hold_alone() {
     shift_click(&mut h, "Color 5, row 1");
     assert_eq!(chosen(&h, "Color 2, row 2"), Some(Toggled::True), "neither did the swatch");
 }
+
+/// `value` sets Hold rather than flipping it, and setting it on again keeps the colour
+/// it already holds instead of taking the newly selected track's.
+#[test]
+fn hold_with_a_value_sets_it_and_keeps_the_held_colour() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let app = h.state_mut();
+    let kick = app.engine.session().tracks.iter().find(|t| t.name == "Kick").map(|t| t.id).unwrap();
+    let keys_colour = app.engine.session().track(keys).map(|t| t.color);
+    assert_ne!(app.engine.session().track(kick).map(|t| t.color), keys_colour, "the demo gives Kick and Keys different colours");
+    for selected in [keys, kick] {
+        app.engine.session_mut().edit.selected_tracks = vec![selected];
+        assert_eq!(app.run("window.color_palette_hold", serde_json::json!({"value": true})).unwrap()["value"], true);
+        assert!(app.ui.color_palette_hold, "value true keeps Hold on");
+        assert_eq!(app.ui.color_palette_held, keys_colour, "Hold keeps the colour it took when it went on");
+    }
+    for _ in 0..2 {
+        assert_eq!(app.run("window.color_palette_hold", serde_json::json!({"value": false})).unwrap()["value"], false);
+        assert!(!app.ui.color_palette_hold, "value false keeps Hold off");
+        assert!(app.ui.color_palette_held.is_none(), "off, Hold keeps no colour");
+    }
+}
