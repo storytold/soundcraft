@@ -596,6 +596,8 @@ mod tests {
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "ja"})), Ok(json!({"language": "ja"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Japanese);
     }
 
     #[test]
