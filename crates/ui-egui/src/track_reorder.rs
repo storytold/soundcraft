@@ -1,11 +1,11 @@
-use crate::{SoundApp, theme::Tokens};
+use crate::{MainWindow, SoundApp, theme::Tokens};
 use egui::{Context, DragAndDrop, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
 use serde_json::json;
 use soundcraft_model::TrackId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
-    Tracks,
+    Tracks(MainWindow),
     Edit,
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn update(
     scroll: (f32, f32),
 ) -> Option<f32> {
     let drag = DragAndDrop::payload::<TrackDrag>(ctx)?;
-    // Other windows can draw the same view while the drag is active in its source viewport.
+    // An embedded Mix window shares the root viewport with Edit but owns its own Tracks pane.
     if drag.view != view || drag.viewport_id != ctx.viewport_id() {
         return None;
     }
@@ -69,7 +69,7 @@ pub(crate) fn update(
         DragAndDrop::clear_payload(ctx);
         let to = if gap > from { gap - 1 } else { gap };
         // A listed gap just after the source is still adjacent, even if it hides folder members.
-        let stays_in_list = view == View::Tracks && previous == Some(drag.track);
+        let stays_in_list = matches!(view, View::Tracks(_)) && previous == Some(drag.track);
         if to != from && !stays_in_list {
             let _ = app.run("track.move", json!({"track": drag.track.0, "to": to}));
         }

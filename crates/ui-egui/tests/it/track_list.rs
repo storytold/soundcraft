@@ -3,7 +3,7 @@
 use egui::{DragAndDrop, Event, PointerButton, Pos2, RawInput, Rect, Shape, ViewportId, ViewportInfo, epaint::ClippedShape, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -56,7 +56,28 @@ impl Rig {
             events,
             ..Default::default()
         };
-        let mut out = self.ctx.run_ui(raw, |ui| soundcraft_ui_egui::panels::tracks_and_groups(&mut self.app, ui));
+        let mut out = self.ctx.run_ui(raw, |ui| soundcraft_ui_egui::panels::tracks_and_groups(&mut self.app, ui, MainWindow::Edit));
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+
+    fn embedded_tracks_frame(&mut self, events: Vec<Event>) {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+        let raw = RawInput { screen_rect, events, ..Default::default() };
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            let edit_rect = Rect::from_min_size(ui.min_rect().min, vec2(620.0, 400.0));
+            let mut edit_ui = ui.new_child(egui::UiBuilder::new().id_salt("edit").max_rect(edit_rect));
+            soundcraft_ui_egui::docking::show(&mut self.app, &mut edit_ui, MainWindow::Edit);
+            let mix = egui::ViewportBuilder::default().with_title("Mix");
+            // Use egui's embedded viewport window, with fixed geometry to separate the two sets of rows.
+            egui::Window::from_viewport(ViewportId::from_hash_of("soundcraft.mix"), mix)
+                .fixed_pos(pos2(720.0, 80.0))
+                .fixed_size(vec2(620.0, 420.0))
+                .show(ui.ctx(), |ui| {
+                    assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
+                    soundcraft_ui_egui::docking::show(&mut self.app, ui, MainWindow::Mix);
+                });
+        });
         out.textures_delta.clear();
         self.shapes = out.shapes;
     }
@@ -188,6 +209,51 @@ fn the_other_tracks_viewport_leaves_the_source_drag_alone() {
     }
 }
 
+#[test]
+fn embedded_mix_track_reordering_keeps_the_edit_list_still() {
+    let mut r = Rig::with_tracks(54);
+    for _ in 0..4 {
+        r.embedded_tracks_frame(vec![]);
+    }
+    let (edit_view, edit_before) = r.list_rows(0.0);
+    let (mix_view, mix_before) = r.list_rows(720.0);
+    assert!(edit_before.len() >= 5 && mix_before.len() >= 5);
+    let order = r.order();
+    let (source, grab) = mix_before[0];
+    let held = pos2(grab.x, mix_view.max.y + 8.0);
+    assert!(held.y > edit_view.max.y && edit_before.len() < order.len(), "both lists can scroll down at this pointer position");
+    let undo_before = r.app.engine.undo_history().len();
+    let button = |pos, pressed| {
+        vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]
+    };
+
+    r.embedded_tracks_frame(button(grab, true));
+    r.embedded_tracks_frame(vec![Event::PointerMoved(held)]);
+    assert!(DragAndDrop::has_any_payload(&r.ctx), "the Mix Tracks pane started a drag");
+    for _ in 0..36 {
+        r.embedded_tracks_frame(vec![]);
+    }
+    assert_eq!(r.list_rows(0.0).1, edit_before, "the Edit Tracks pane must not scroll");
+    let (mix_view, mix_after) = r.list_rows(720.0);
+    assert_ne!(mix_after[0].0, mix_before[0].0, "the Mix Tracks pane must scroll");
+    assert_eq!(r.order(), order);
+    assert_eq!(r.app.engine.undo_history().len(), undo_before);
+    r.assert_drop_marker_inside(mix_view);
+
+    let (anchor, point) = mix_after[mix_after.len() - 2];
+    let drop = point - vec2(0.0, 4.0);
+    assert!(drop.y > edit_view.max.y && !edit_before.iter().any(|(id, _)| *id == anchor));
+    let mut expected = order.clone();
+    expected.retain(|id| *id != source);
+    let destination = expected.iter().position(|id| *id == anchor).unwrap();
+    expected.insert(destination, source);
+    r.embedded_tracks_frame(button(drop, false));
+    assert_eq!(r.order(), expected, "only the Mix pane's gap determines the drop");
+    assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+    assert!(r.app.engine.undo());
+    assert_eq!(r.order(), order);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Surface {
     List,
@@ -197,25 +263,7 @@ enum Surface {
 impl Rig {
     fn visible_rows(&self, surface: Surface) -> (Rect, Vec<(TrackId, Pos2)>) {
         match surface {
-            Surface::List => {
-                let mut view = Rect::NOTHING;
-                let mut rows = Vec::new();
-                let tracks = &self.app.engine.session().tracks;
-                for c in &self.shapes {
-                    let Shape::Text(t) = &c.shape else { continue };
-                    if t.pos.x >= 150.0 || !c.clip_rect.is_positive() {
-                        continue;
-                    }
-                    let Some(track) = tracks.iter().find(|track| t.galley.text() == track.name) else { continue };
-                    let p = pos2(t.pos.x + 20.0, t.galley.rect.translate(t.pos.to_vec2()).center().y);
-                    view = view.union(c.clip_rect);
-                    if c.clip_rect.contains(p) {
-                        rows.push((track.id, p));
-                    }
-                }
-                rows.sort_unstable_by(|a, b| a.1.y.total_cmp(&b.1.y));
-                (view, rows)
-            }
+            Surface::List => self.list_rows(0.0),
             Surface::Nameplate => {
                 let [_, top, right, bottom] = self.app.edit_layout.timeline;
                 let rows = &self.app.edit_layout.rows;
@@ -225,6 +273,26 @@ impl Rig {
                 (view, visible)
             }
         }
+    }
+
+    fn list_rows(&self, left: f32) -> (Rect, Vec<(TrackId, Pos2)>) {
+        let mut view = Rect::NOTHING;
+        let mut rows = Vec::new();
+        let tracks = &self.app.engine.session().tracks;
+        for c in &self.shapes {
+            let Shape::Text(t) = &c.shape else { continue };
+            if !(left..left + 150.0).contains(&t.pos.x) || !c.clip_rect.is_positive() {
+                continue;
+            }
+            let Some(track) = tracks.iter().find(|track| t.galley.text() == track.name) else { continue };
+            let p = pos2(t.pos.x + 20.0, t.galley.rect.translate(t.pos.to_vec2()).center().y);
+            view = view.union(c.clip_rect);
+            if c.clip_rect.contains(p) {
+                rows.push((track.id, p));
+            }
+        }
+        rows.sort_unstable_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        (view, rows)
     }
 
     fn assert_drop_marker_inside(&self, view: Rect) {

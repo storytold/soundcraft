@@ -27,7 +27,8 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
 const GUTTER_W: f32 = 10.0;
 
 /// Tracks and Groups panels: headers, track and group lists, and their scrollbars in the panel gutter.
-pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
+pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWindow) {
+    let view = View::Tracks(window);
     let t = Tokens::current();
     let full = ui.max_rect();
     let gutter = full.with_min_x(full.max.x - GUTTER_W);
@@ -128,14 +129,14 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
             if resp.clicked() {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
-            track_reorder::begin(app, &resp, TrackId(id), View::Tracks);
+            track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows
     });
     gutter_scroll(ui, gutter, &out);
     let viewport = out.inner_rect;
     let scroll = (out.state.clamped_offset().y, (out.content_size.y - viewport.height()).max(0.0));
-    if let Some(offset) = track_reorder::update(app, ui.ctx(), View::Tracks, viewport, out.inner.into_iter(), scroll) {
+    if let Some(offset) = track_reorder::update(app, ui.ctx(), view, viewport, out.inner.into_iter(), scroll) {
         ui.ctx().memory_mut(|m| m.data.insert_temp(out.id.with("gutter_target"), offset));
     }
     ui.add_space(4.0);
