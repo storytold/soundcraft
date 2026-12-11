@@ -46,6 +46,7 @@ pub(crate) fn update(
 
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
+    let mut previous = None;
     let mut rows = rows.peekable();
     rows.peek()?;
     let before = rows.find_map(|(id, top, bottom)| {
@@ -54,6 +55,7 @@ pub(crate) fn update(
             Some(id)
         } else {
             marker = bottom;
+            previous = Some(id);
             None
         }
     });
@@ -64,7 +66,9 @@ pub(crate) fn update(
     if released {
         DragAndDrop::clear_payload(ctx);
         let to = if gap > from { gap - 1 } else { gap };
-        if to != from {
+        // A listed gap just after the source is still adjacent, even if it hides folder members.
+        let stays_in_list = view == View::Tracks && previous == Some(drag.track);
+        if to != from && !stays_in_list {
             let _ = app.run("track.move", json!({"track": drag.track.0, "to": to}));
         }
         return None;
