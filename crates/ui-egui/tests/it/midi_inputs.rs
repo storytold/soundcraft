@@ -224,6 +224,18 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     arm(&mut h, synth, true);
     h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
     h.state_mut().midi_inputs.as_mut().unwrap().rescan();
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
+}
+
+#[test]
+fn the_midi_recording_refusal_stays_readable_without_taking_edit_focus() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
+    h.state_mut().midi_inputs.as_mut().unwrap().rescan();
     h.state_mut().ui.show_transport = false;
     let edit = soundcraft_ui_egui::framework::session_view_id(true);
     h.ctx.memory_mut(|memory| memory.request_focus(edit));
