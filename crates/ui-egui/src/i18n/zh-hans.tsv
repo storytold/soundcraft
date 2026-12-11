@@ -1440,35 +1440,3 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
-	Media Catalog	媒体目录
-	Enable Media Catalog	启用媒体目录
-	Media Folders	媒体文件夹
-	Add Media Folder…	添加媒体文件夹…
-	Find identified recordings in folders on this computer when they aren't where a session saved them.	当带标识的录音不在会话保存的位置时，在本机的文件夹中查找它们。
-	Prefer	首选
-	Prefer {folder}	首选 {folder}
-	Play from this folder when several hold the same recording.	多个文件夹含有同一录音时，从此文件夹播放。
-	Remove {folder}	移除 {folder}
-	Linked Media	链接的媒体
-	Linked Media ({n} offline)	链接的媒体（{n} 个离线）
-	Scan Media Folders	扫描媒体文件夹
-	Scanning Media Folders…	正在扫描媒体文件夹…
-	The search of the Media Folders stopped.	媒体文件夹搜索已停止。
-	Not connected: {folder}	未连接：{folder}
-	Brought {n} recording(s) online.	已使 {n} 个录音恢复联机。
-	Found {n} recording(s) in the Media Folders.	在媒体文件夹中找到 {n} 个录音。
-	Link	链接
-	Link {name}	链接 {name}
-	Linked {name}	已链接 {name}
-	{name}: offline	{name}：离线
-	{path}: its name isn't valid Unicode	{path}：名称不是有效的 Unicode
-	Link to the file instead of copying it	链接到文件而不复制
-	The session plays the file from where it is. Moving or changing the file changes the session.	会话直接播放原位置的文件。移动或更改该文件会影响会话。
-	AAF imported, with {n} recording(s) offline.	AAF 已导入，有 {n} 个录音离线。
-	Type: AAF • external MXF recordings	类型：AAF • 外部 MXF 录音
-	Locate source files in:	在此处查找源文件：
-	MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package.	MXF 录音不会被复制。它们从原位置播放，并通过文件包在媒体文件夹中查找。
-	Copy to	复制到
-	The session's folder	会话文件夹
-	Record into {folder}	录制到 {folder}
-	Make new recordings in this folder instead of the session's. Recording waits until it's connected.	将新录音保存在此文件夹，而不是会话文件夹。连接该文件夹后才能录音。

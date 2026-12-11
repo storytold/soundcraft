@@ -246,12 +246,23 @@ impl Autosave {
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
-        self.next = next;
-        for (name, audio) in &fresh {
+        let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<()> {
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+            let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-            create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))?;
+            create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
+        };
+        for (k, (name, audio)) in fresh.iter().enumerate() {
+            if let Err(err) = copy(name, audio) {
+                // The copies of a failed autosave are tracked nowhere, so no later cleanup would
+                // find them: remove them now (a streamed source that no longer decodes fails here).
+                for (done, _) in fresh.iter().take(k + 1) {
+                    let _ = std::fs::remove_file(audio_dir.join(done));
+                }
+                return Err(err);
+            }
         }
+        self.next = next;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
