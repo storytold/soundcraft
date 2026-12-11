@@ -120,6 +120,39 @@ pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
 
 pub const LANE_H: f32 = 46.0;
 
+/// The gutter between two tracks.
+pub(super) const GUTTER: f32 = 1.0;
+
+/// The gutter above a folder and below its last shown member, so each folder reads as a block.
+pub(super) const FOLDER_GUTTER: f32 = 7.0;
+
+/// The gutter below each of `rows` (the tracks the Edit window shows, top to bottom). It is
+/// [`FOLDER_GUTTER`] where the next row is a folder or lies outside a folder the row is in (the row
+/// itself, when it is a folder), and [`GUTTER`] elsewhere and below the last row. Each boundary gets
+/// one gutter, so a folder ending right where another starts doesn't double the gap.
+pub(super) fn gutters_below(s: &Session, rows: &[&Track]) -> Vec<f32> {
+    let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
+    // A track's folders, innermost first, itself included when it is one. Bounded by the track
+    // count, so a folder chain that loops can't hang the frame.
+    let folders = |t: &Track| {
+        let mut chain: Vec<_> = t.is_folder().then_some(t.id).into_iter().collect();
+        let mut current = t.folder;
+        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
+            chain.push(f);
+            current = parents.get(&f).copied().flatten();
+        }
+        chain
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let Some(next) = rows.get(i + 1) else { return GUTTER };
+            let below = folders(next);
+            if next.is_folder() || folders(row).iter().any(|f| !below.contains(f)) { FOLDER_GUTTER } else { GUTTER }
+        })
+        .collect()
+}
+
 pub fn track_height(t: &Track) -> f32 {
     let alt = if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 };
     t.height.points() + alt

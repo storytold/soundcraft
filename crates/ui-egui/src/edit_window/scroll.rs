@@ -1,19 +1,20 @@
-use super::layout::track_height;
+use super::layout::{gutters_below, track_height};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
-use super::{Rect, Samples, Sense, SoundApp, Tokens, TrackId, Ui, json, pos2, vec2};
+use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
 
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     let s = app.engine.session();
     let (mut top, mut total, mut found) = (0.0, 0.0, false);
-    for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
+    let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
+    for (t, gutter) in shown.iter().zip(gutters_below(s, &shown)) {
         found |= t.id == id;
         if !found {
-            top += track_height(t) + 1.0;
+            top += track_height(t) + gutter;
         }
-        total += track_height(t) + 1.0;
+        total += track_height(t) + gutter;
     }
     if found {
         let l = &mut app.edit_layout;
