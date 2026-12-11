@@ -133,3 +133,24 @@ fn with_shift_the_chip_skips_a_selected_clip_that_is_gone() {
     feed(&mut h, [Event::ModifiersChanged(Modifiers { shift: true, ..Modifiers::NONE })]);
     assert!(h.query_by_role_and_label(Role::Image, "Current color #0A141E").is_some(), "the chip shows the clip that is still there");
 }
+
+/// Shift+Enter and Shift+Space on a focused swatch colour the selected clips, as a Shift click does, and leave the
+/// track alone: clips can be coloured from the keyboard.
+#[test]
+fn shift_enter_and_shift_space_colour_the_selected_clips() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().map(|c| c.id)).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![clip];
+    let track_color = h.state().engine.session().track(keys).map(|t| t.color);
+    let clip_color = |h: &Harness<'_, SoundApp>| h.state().engine.session().find_clip(clip).and_then(|(_, c)| c.color);
+    for (key, swatch, row, column) in [(Key::Enter, "Color 3, row 1", 0, 2), (Key::Space, "Color 5, row 2", 1, 4)] {
+        h.get_by_role_and_label(Role::Button, swatch).focus();
+        h.run_steps(2);
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        h.key_press_modifiers(shift, key);
+        h.run_steps(2);
+        assert_eq!(clip_color(&h), palette_color(row, column), "Shift+{key:?} gives the selected clip the focused swatch");
+        assert_eq!(h.state().engine.session().track(keys).map(|t| t.color), track_color, "and leaves the track's colour alone");
+        assert_eq!(focused_name(&h).as_deref(), Some(swatch), "the focus stays on the swatch");
+    }
+}
