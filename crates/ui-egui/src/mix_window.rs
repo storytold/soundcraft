@@ -419,12 +419,13 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
         if hosts {
             section_label(ui, sec, "INSTRUMENT", narrow);
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
             match slot {
-                _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
+                _ if own => instrument_slot(app, ui, track, sr),
                 Some(k) => insert_slot(app, ui, track, k, sr),
-                None => {
-                    ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
-                }
+                None => {}
             }
         }
         y = sec.max.y + 4.0;
