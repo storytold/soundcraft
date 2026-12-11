@@ -96,6 +96,9 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
+    /// controls from the rest of the app's.
+    pub(crate) floating_layer: Option<egui::LayerId>,
 }
 
 impl Dialogs {
@@ -578,7 +581,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    window.show(ctx, |ui| {
+    if d.floats() {
+        // The floating window stays open with its button focused, so a held Enter (or Space) would
+        // press that button again on every repeat and rerun its scan. Only a fresh press counts.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+        });
+    }
+    let shown = window.show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
                 return;
@@ -853,6 +863,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
         });
+    app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
         Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {

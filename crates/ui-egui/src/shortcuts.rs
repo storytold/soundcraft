@@ -76,10 +76,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
-    // A floating window's controls surrender focus to any key but Enter, Escape and Tab (below), so only a
-    // text field in one blocks the shortcuts. Elsewhere any focused widget does: a click or arrow key would
-    // reach both the widget and its shortcut.
-    let wants_keys = if floating { ctx.text_edit_focused() } else { crate::framework::widget_has_keyboard(ctx) };
+    // A floating window leaves the shortcuts working while one of its controls has the focus, even
+    // a value box being typed in (below). Elsewhere any focused widget blocks them: a click or arrow
+    // key would reach both the widget and its shortcut, and a text field takes letters as text.
+    let in_window = floating && focus_in_floating_window(app, ctx);
+    let wants_keys = if floating { ctx.text_edit_focused() && !in_window } else { crate::framework::widget_has_keyboard(ctx) };
     if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;
     }
@@ -103,38 +104,78 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let focused = floating && crate::framework::widget_has_keyboard(ctx);
+    let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
-        // Enter, Escape and Tab belong to a floating window's own controls, and so do the arrow keys
-        // while one of its controls has the focus (they move a slider). Any other key makes that control
-        // give up the focus, so it doesn't also act on the key. The session view keeps its focus.
-        if floating {
-            if matches!(key, Key::Enter | Key::Escape | Key::Tab) {
-                continue;
-            }
-            if crate::framework::widget_has_keyboard(ctx) {
-                if matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown) {
-                    continue;
-                }
-                if let Some(id) = ctx.memory(|m| m.focused()) {
-                    ctx.memory_mut(|m| m.surrender_focus(id));
-                }
-            }
-        }
-        if repeat {
-            if let Some((id, params)) = repeating_command(key, mods, mac) {
-                let _ = app.run(id, params);
-            }
+        // Enter, Escape and Tab belong to a floating window's own controls, and so do the keys a
+        // focused control acts on itself (see `kept_by_focus`).
+        if floating && (matches!(key, Key::Enter | Key::Escape | Key::Tab) || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
-        if fixed(app, key, mods, mac) {
-            continue;
-        }
-        if !registered(app, key, mods, mac)
-            && let Some(base) = shifted_symbol_base(key, physical, mods)
-        {
-            registered(app, base, mods, mac);
+        let ran = if repeat {
+            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+        } else {
+            fixed(app, key, mods, mac)
+                || registered(app, key, mods, mac)
+                || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+        };
+        // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
+        // on it too (Space must not also press a focused button). A key no shortcut uses stays
+        // with the control, and so does the focus, so a following Enter still presses the focused
+        // button rather than the window's default one.
+        if ran && focused {
+            take_key(ctx, key, mods);
         }
     }
+}
+
+/// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
+/// (they move a slider) and, while a value box is being typed in, the keys that edit a number
+/// and the command chords (copy, paste, select all, undo).
+fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
+    let chord = mods.command || mods.ctrl || mods.alt;
+    let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+    let edits_number = matches!(
+        key,
+        Key::Num0
+            | Key::Num1
+            | Key::Num2
+            | Key::Num3
+            | Key::Num4
+            | Key::Num5
+            | Key::Num6
+            | Key::Num7
+            | Key::Num8
+            | Key::Num9
+            | Key::Minus
+            | Key::Plus
+            | Key::Period
+            | Key::Comma
+            | Key::Backspace
+            | Key::Delete
+            | Key::Home
+            | Key::End
+    );
+    (arrow && !chord) || (typing && (chord || arrow || edits_number))
+}
+
+/// Whether the focused widget is one of the floating window's own controls.
+fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer)
+}
+
+/// Removes this pass's presses of `key` with `mods`, and the text a letter key would type, so the
+/// focused control does not act on a key that ran a shortcut.
+fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
+    let typed = key.symbol_or_name();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } => !(*k == key && *modifiers == mods),
+            egui::Event::Text(t) => !t.eq_ignore_ascii_case(typed),
+            _ => true,
+        })
+    });
 }
 
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.

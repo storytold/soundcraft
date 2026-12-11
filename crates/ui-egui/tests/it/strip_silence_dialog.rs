@@ -231,3 +231,66 @@ fn arrow_keys_move_a_focused_strip_silence_slider() {
     assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused(), "and the rail keeps the focus");
     assert_eq!(selection(&h), view, "the arrow does not also move the selection or the view");
 }
+
+/// The zoom keys still work while the number beside a slider is being typed in: the letters are
+/// no part of a number (#1380).
+#[test]
+fn zoom_keys_work_while_a_strip_silence_number_is_being_edited() {
+    let (mut h, _, _) = strip_silence_dialog();
+    let spp = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.zoom.samples_per_px;
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is open for typing");
+    let before = spp(&h);
+    h.key_press(Key::T);
+    h.run_steps(2);
+    assert!(spp(&h) < before, "T zooms in while a value box is being edited");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// A key that no shortcut uses leaves the focus where it was, so a following Enter still presses
+/// the focused Separate instead of the default Strip Silence, which would remove audio.
+#[test]
+fn an_unbound_key_leaves_separate_focused_for_enter() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Separate").focus();
+    h.run_steps(2);
+    h.key_press(Key::F11);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Separate").is_focused(), "Separate keeps the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let separated = clips(&h, track);
+    assert!(separated.len() > before.len(), "Enter separated");
+    assert_eq!(covered(&separated), covered(&before), "and removed no audio");
+}
+
+/// Holding Enter on a focused button runs its action once: the key's repeats don't rerun the scan.
+#[test]
+fn holding_enter_on_a_focused_button_runs_it_once() {
+    let (mut h, _, _) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Extract").focus();
+    h.run_steps(2);
+    let steps = h.state().engine.undo_history().len();
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(1);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one Extract, not one per repeat");
+}
+
+/// A shortcut with Ctrl on a focused slider rail still runs: the rail keeps only its plain arrows.
+#[test]
+fn ctrl_arrow_shortcuts_work_while_a_strip_silence_slider_has_focus() {
+    let (mut h, track, _) = strip_silence_dialog();
+    let height = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().height;
+    h.get_by_role_and_label(Role::Slider, "Threshold dB").focus();
+    h.run_steps(2);
+    let before = height(&h);
+    h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert_ne!(height(&h), before, "Ctrl+Up makes the selected track taller");
+}
