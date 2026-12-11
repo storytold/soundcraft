@@ -32,6 +32,8 @@ fn note_modal(ctx: &Context, viewport: ViewportId) {
 struct Placement {
     position: Pos2,
     size: Vec2,
+    /// The interface zoom `position` and `size` are in: a new zoom gives the same points another size on screen.
+    zoom: f32,
 }
 
 /// How large a dialog's OS window is.
@@ -68,7 +70,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
             Size::Free(size, _) | Size::Height(size) => size,
         };
         let main = ctx.input_for(ViewportId::ROOT, |input| input.viewport().outer_rect).unwrap_or(Rect::ZERO);
-        Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size }
+        Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size, zoom: ctx.zoom_factor() }
     });
     let mut builder = crate::os_window::builder().with_title(title);
     // Placed once, when it opens: an open window's place and size are the user's, and the last pass's size set again
@@ -109,7 +111,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
                 .frame(egui::Frame::window(ui.style()).corner_radius(0.0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE))
                 .show(ui, |ui| body(ui));
             let size = ui.ctx().input(|input| input.viewport().inner_rect).map_or(placement.size, |rect| rect.size());
-            ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position: placement.position, size }));
+            ui.ctx().data_mut(|data| data.insert_temp(key, Placement { size, ..placement }));
             closed |= ui.ctx().input(|input| input.viewport().close_requested());
             return;
         }
@@ -128,14 +130,22 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
             .show(ui.ctx(), |ui| body(ui));
         let size = shown.map_or(placement.size, |shown| shown.response.rect.size().round());
         // A window that grows or shrinks keeps its centre, as a sheet keeps its top: from where it is, once open, as the
-        // user may have moved it.
+        // user may have moved it. A new interface zoom resizes it too, though its size in points stays: the sums are in
+        // points at zoom 1, which the zoom leaves where they are on screen.
+        let zoom = ui.ctx().zoom_factor();
         let mut position = placement.position;
-        if size != placement.size {
-            let at = ui.ctx().input(|input| input.viewport().outer_rect).filter(|_| open).map_or(placement.position, |rect| rect.min);
-            position = at - (size - placement.size) / 2.0;
+        if size != placement.size || zoom != placement.zoom {
+            // The window's place is in points at the zoom of when it was read, which may be the old zoom or the new.
+            let read = ui.ctx().input(|input| {
+                let zoom = input.viewport().native_pixels_per_point.map_or(placement.zoom, |native| input.pixels_per_point() / native);
+                input.viewport().outer_rect.filter(|_| open).map(|rect| rect.min * zoom)
+            });
+            let at = read.unwrap_or(placement.position * placement.zoom);
+            position = (at + (placement.size * placement.zoom - size * zoom) / 2.0) / zoom;
             ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(position));
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
-        ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size }));
+        ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size, zoom }));
         closed |= ui.ctx().input(|input| input.viewport().close_requested());
     });
     closed
