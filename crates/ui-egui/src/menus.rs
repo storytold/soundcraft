@@ -1397,7 +1397,7 @@ mod tests {
         let views = children(&tree, "View > Mix Window Views").expect("the Mix Window Views menu");
         let all = "View > Mix Window Views > All";
         invoke_menu(&mut app, &command_for_path(all, &ui_aliases()).expect("All has a command"), all);
-        let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
+        let shown = app.ui.mix_views.clone();
         let (mut on, mut off) = (0, 0);
         for leaf in views.iter().filter(|n| !n.path.ends_with("> All") && !n.path.ends_with("> Minimal")) {
             let id = command_for_path(&leaf.path, &ui_aliases());
@@ -1405,14 +1405,16 @@ mod tests {
             assert_eq!(checked, enabled, "{}: All should show exactly the available views", leaf.path);
             if enabled {
                 on += 1;
-                let section = mix_section_id(leaf.path.rsplit(" > ").next().unwrap_or(""));
-                assert!(reported["mix_views"].as_array().is_some_and(|v| v.iter().any(|x| x == section)), "{} not reported", leaf.path);
             } else {
                 off += 1;
             }
         }
         assert!(on > 7, "more views than the old fixed list: {on}");
         assert!(off > 0, "the unavailable views stay off");
+        // A script's All, from Minimal, turns on the same views and reports them.
+        app.ui.mix_views.clear();
+        let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
+        assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
     }
 
     #[test]
