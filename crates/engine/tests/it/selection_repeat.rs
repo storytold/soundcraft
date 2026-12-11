@@ -945,7 +945,7 @@ fn a_piece_that_ends_at_the_clip_end_leaves_hidden_events_behind() {
 
 #[test]
 fn a_selected_folder_is_skipped_and_a_folder_alone_is_refused() {
-    // Select All selects folders too; they hold no clips, so the edit goes on without them.
+    // Select All selects folders too; a folder can't hold clips, so the edit goes on without it.
     let (mut plain, audio, midi, _) = fixture(false, false);
     plain.execute("edit.duplicate", &json!({})).unwrap();
     let (mut e, _, _, _) = fixture(false, false);
