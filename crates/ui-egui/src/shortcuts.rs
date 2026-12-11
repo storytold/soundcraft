@@ -172,7 +172,8 @@ fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
 /// Removes this pass's presses of `key` with `mods`, and the text a letter key would type, so the
 /// focused control does not act on a key that ran a shortcut.
 fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
-    let typed = key.symbol_or_name();
+    // Space types " ", which its name doesn't match.
+    let typed = if key == Key::Space { " " } else { key.symbol_or_name() };
     ctx.input_mut(|i| {
         i.events.retain(|e| match e {
             egui::Event::Key { key: k, pressed: true, modifiers, .. } => !(*k == key && *modifiers == mods),

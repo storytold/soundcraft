@@ -345,3 +345,22 @@ fn delete_with_a_control_outside_the_window_focused_removes_nothing() {
     h.run_steps(2);
     assert_eq!(clips(&h, track), before, "Delete cleared nothing");
 }
+
+/// Space runs play/stop while a value box is being edited, and its typed space stays out of the box.
+#[test]
+fn space_in_a_strip_silence_value_box_plays_without_typing_a_space() {
+    let (mut h, ..) = strip_silence_dialog();
+    let value = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::SpinButton, "Threshold dB").accesskit_node().value().map(|v| v.to_string());
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    let typed = value(&h);
+    let playing = h.state().engine.transport.playing;
+    // A keyboard sends the key and the text it types in the same pass (`event` would give each its own).
+    let events = &mut h.input_mut().events;
+    events.push(Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    events.push(Event::Text(" ".into()));
+    h.run_steps(2);
+    assert_ne!(h.state().engine.transport.playing, playing, "Space ran play/stop");
+    assert_eq!(value(&h), typed, "no space was typed into the box");
+}
