@@ -1,0 +1,286 @@
+//! Dragging rows in the Tracks list reorders the tracks (#170); a click still selects.
+
+use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
+use serde_json::json;
+use soundcraft_model::TrackId;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+struct Rig {
+    ctx: egui::Context,
+    app: SoundApp,
+    shapes: Vec<ClippedShape>,
+    modifiers: egui::Modifiers,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 6})).unwrap();
+        let mut r = Rig {
+            ctx: egui::Context::default(),
+            app: SoundApp::new(engine, None, Services::default()),
+            shapes: Vec::new(),
+            modifiers: Default::default(),
+        };
+        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        for _ in 0..4 {
+            r.frame(vec![]);
+        }
+        r
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            self.app.logic(ui.ctx());
+            self.app.ui(ui);
+        });
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+
+    fn order(&self) -> Vec<TrackId> {
+        self.app.engine.session().tracks.iter().map(|t| t.id).collect()
+    }
+
+    /// Centre of the Tracks list row naming the track at session index `i`.
+    fn row(&self, i: usize) -> Pos2 {
+        let name = &self.app.engine.session().tracks[i].name;
+        self.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0 => {
+                    Some(pos2(t.pos.x + 20.0, t.galley.rect.translate(t.pos.to_vec2()).center().y))
+                }
+                _ => None,
+            })
+            .expect("row not in the Tracks list")
+    }
+
+    fn text_x(&self, name: &str) -> f32 {
+        self.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0 => Some(t.pos.x),
+                _ => None,
+            })
+            .expect("text not in the Tracks list")
+    }
+
+    /// The visibility dot on `name`'s row of the Tracks list.
+    fn dot(&self, name: &str) -> Pos2 {
+        let y = self
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0 => Some(t.galley.rect.translate(t.pos.to_vec2()).center().y),
+                _ => None,
+            })
+            .expect("text not in the Tracks list");
+        self.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Circle(dot) if dot.center.x < 150.0 && (dot.center.y - y).abs() < 2.0 => Some(dot.center),
+                _ => None,
+            })
+            .expect("no visibility dot on the row")
+    }
+
+    fn press(&mut self, at: Pos2, pressed: bool) {
+        self.frame(vec![
+            Event::ModifiersChanged(self.modifiers),
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: self.modifiers },
+        ]);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.press(from, true);
+        for k in 1..=6 {
+            self.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 6.0))]);
+        }
+        self.press(to, false);
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
+    let mut r = Rig::new();
+    let ids = r.order();
+    let (from, lower_half_of_fifth) = (r.row(0), r.row(4) + vec2(0.0, 5.0));
+    r.drag(from, lower_half_of_fifth);
+    assert_eq!(r.order(), vec![ids[1], ids[2], ids[3], ids[4], ids[0], ids[5]]);
+    let (from, upper_half_of_second) = (r.row(5), r.row(1) - vec2(0.0, 5.0));
+    r.drag(from, upper_half_of_second);
+    assert_eq!(r.order(), vec![ids[1], ids[5], ids[2], ids[3], ids[4], ids[0]]);
+    let (from, own_lower_half) = (r.row(2), r.row(2) + vec2(0.0, 8.0));
+    r.drag(from, own_lower_half);
+    assert_eq!(r.order(), vec![ids[1], ids[5], ids[2], ids[3], ids[4], ids[0]]);
+}
+
+#[test]
+fn clicking_a_track_list_row_still_selects_the_track() {
+    let mut r = Rig::new();
+    let at = r.row(2);
+    r.press(at, true);
+    r.press(at, false);
+    assert_eq!(r.app.engine.session().edit.selected_tracks, vec![r.order()[2]]);
+}
+
+#[test]
+fn a_track_inside_a_folder_is_indented_in_the_track_list() {
+    let mut r = Rig::new();
+    let child = r.order()[1];
+    let child_name = r.app.engine.session().track(child).unwrap().name.clone();
+    r.app.run("track.move_to_new_folder", json!({"tracks": [child.0], "name": "Folder"})).unwrap();
+    r.frame(vec![]);
+    let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap();
+
+    assert!(r.text_x(&child_name) > r.text_x(&folder.name), "child is not indented under the folder");
+}
+
+/// #2020: a nested row shifts as a whole, its visibility dot with its name, and a click on the dot
+/// where it is drawn still hides the track.
+#[test]
+fn a_nested_rows_visibility_dot_moves_with_it_and_still_hides_the_track() {
+    let mut r = Rig::new();
+    let child = r.order()[1];
+    let child_name = r.app.engine.session().track(child).unwrap().name.clone();
+    r.app.run("track.move_to_new_folder", json!({"tracks": [child.0], "name": "Folder"})).unwrap();
+    r.frame(vec![]);
+    let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap().name.clone();
+
+    let at = r.dot(&child_name);
+    assert!(at.x > r.dot(&folder).x, "the nested row's dot is not indented under the folder's");
+    r.press(at, true);
+    r.press(at, false);
+    assert!(r.app.engine.session().track(child).unwrap().hidden, "clicking the drawn dot did not hide the track");
+}
+
+impl Rig {
+    /// Whether the Tracks list has a row naming `name`.
+    fn listed(&self, name: &str) -> bool {
+        self.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0))
+    }
+
+    /// Track names in session order.
+    fn names(&self) -> Vec<String> {
+        self.app.engine.session().tracks.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.press(at, true);
+        self.press(at, false);
+        self.frame(vec![]);
+    }
+}
+
+/// Puts the tracks at session indices 1 and 2 in "Inner", and "Inner" in "Outer", returning the
+/// two member names.
+fn nested_folders(r: &mut Rig) -> [String; 2] {
+    let names = r.names();
+    let members = [names[1].clone(), names[2].clone()];
+    r.app.run("track.move_to_new_folder", json!({"tracks": [members[0], members[1]], "name": "Inner"})).unwrap();
+    r.app.run("track.move_to_new_folder", json!({"tracks": ["Inner"], "name": "Outer"})).unwrap();
+    r.frame(vec![]);
+    members
+}
+
+/// The Tracks list follows the folder state the Edit window sets, and its own arrow sets it:
+/// a closed folder's members, at any depth, have no row, and the folder's row stays.
+#[test]
+fn the_tracks_list_leaves_out_closed_folder_members_and_its_arrow_opens_and_closes_folders() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    assert!(r.listed(&a) && r.listed(&b) && r.listed("Inner"), "open folders list their members");
+
+    // Closed from elsewhere (the Edit window header runs this same command): the list follows.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    assert!(!r.listed(&a) && !r.listed(&b), "a closed folder's members left the list");
+    assert!(r.listed("Inner") && r.listed("Outer"));
+
+    // The outer folder's arrow, just right of its visibility dot, closes it: its open subfolder
+    // goes too.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": true})).unwrap();
+    r.frame(vec![]);
+    let arrow = r.dot("Outer") + vec2(11.0, 0.0);
+    r.click(arrow);
+    let outer_open = |r: &Rig| r.app.engine.session().track_by_name("Outer").unwrap().folder_open;
+    assert!(!outer_open(&r), "the arrow closed the folder for every view");
+    assert!(!r.listed("Inner") && !r.listed(&a), "members of an open folder inside a closed one left the list");
+    r.click(arrow);
+    assert!(outer_open(&r) && r.listed("Inner") && r.listed(&a), "the arrow opened it again");
+}
+
+/// With a closed folder's members left out, a row dropped just below the folder lands after
+/// those members, not among them.
+#[test]
+fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let first = r.names()[0].clone();
+    let below_outer = r.dot("Outer") + vec2(30.0, 5.0);
+    r.drag(r.dot(&first) + vec2(30.0, 0.0), below_outer);
+    let names = r.names();
+    let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(at(&first) > at(&a) && at(&first) > at(&b), "the moved track landed among the hidden members: {names:?}");
+    assert!(at(&first) > at("Outer") && at(&first) > at("Inner"));
+}
+
+/// Dropping a closed folder's row in the gap just below itself leaves the session as it was, rather
+/// than moving the folder after its own hidden members.
+#[test]
+fn dropping_a_closed_folder_just_below_itself_moves_nothing() {
+    let mut r = Rig::new();
+    nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let before = r.order();
+    let outer = r.row(r.names().iter().position(|n| n == "Outer").unwrap());
+    r.drag(outer, outer + vec2(0.0, 8.0));
+    assert_eq!(r.order(), before, "the drop moved a track");
+}
+
+/// A Shift-click range in the list covers only the rows it lists: the hidden members of a closed
+/// folder between the two rows are not selected.
+#[test]
+fn a_shift_click_range_in_the_tracks_list_skips_closed_folder_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    let names = r.names();
+    let (first, last) = (names[0].clone(), names.last().unwrap().clone());
+    r.click(r.dot(&first) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::SHIFT;
+    r.click(r.dot(&last) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::NONE;
+    let s = r.app.engine.session();
+    let selected: Vec<&str> = s.edit.selected_tracks.iter().filter_map(|t| s.track(*t)).map(|t| t.name.as_str()).collect();
+    assert!(selected.contains(&first.as_str()) && selected.contains(&last.as_str()) && selected.contains(&"Inner"), "{selected:?}");
+    assert!(!selected.contains(&a.as_str()) && !selected.contains(&b.as_str()), "hidden members were selected: {selected:?}");
+}
+
+#[test]
+fn deeply_nested_tracks_keep_indenting_past_six_folders() {
+    let mut r = Rig::new();
+    let child = r.order()[1];
+    let child_name = r.app.engine.session().track(child).unwrap().name.clone();
+    r.app.run("track.move_to_new_folder", json!({"tracks": [child.0], "name": "Folder 1"})).unwrap();
+
+    let mut parent = r.app.engine.session().tracks.iter().find(|track| track.name == "Folder 1").unwrap().id;
+    for depth in 2..=7 {
+        r.app.run("track.move_to_new_folder", json!({"tracks": [parent.0], "name": format!("Folder {depth}")})).unwrap();
+        parent = r.app.engine.session().tracks.iter().find(|track| track.name == format!("Folder {depth}")).unwrap().id;
+    }
+    r.frame(vec![]);
+
+    // "Folder 1" is the child's own folder and the seventh level; "Folder 7" is the outermost.
+    assert_eq!(r.app.engine.session().track(parent).unwrap().name, "Folder 7");
+    assert!(r.text_x(&child_name) > r.text_x("Folder 1"), "deeply nested child is not indented under its own folder");
+    assert!(r.text_x("Folder 1") > r.text_x("Folder 2"), "each level indents further");
+}

@@ -64,11 +64,15 @@ pub struct AudioSystem {
     pub inputs: Vec<DeviceInfo>,
 }
 
-#[allow(deprecated)]
-fn device_name(d: &cpal::Device) -> Option<String> {
-    d.name().ok()
+/// The device's user-facing name. cpal 0.18 removed `DeviceTrait::name()` in favour of the
+/// structured `description()`; `Display` for a device also formats that name but reports a
+/// formatting error (which `to_string` would turn into a panic), so keep the fallible call here.
+pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
+    d.description().ok().map(|description| description.name().to_owned())
 }
 
+/// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
+/// read. Only formats the playback path can convert are considered.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
     let name = device_name(d)?;
     let ranges: Vec<cpal::SupportedStreamConfigRange> = if output {
@@ -77,8 +81,7 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
         d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     };
     let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
-    let sample_rates =
-        STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.min_sample_rate().0 <= *r && c.max_sample_rate().0 >= *r)).collect();
+    let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
     for c in &ranges {
         if let cpal::SupportedBufferSize::Range { min, max } = c.buffer_size() {
@@ -104,6 +107,45 @@ pub fn audio_systems() -> Vec<AudioSystem> {
             Some(AudioSystem { name: id.name().to_string(), is_default: id == default_id, outputs, inputs })
         })
         .collect()
+}
+
+/// True when a cpal error means the stream is dead and only a rebuild can restore audio. cpal 0.18
+/// reports every operation through one [`cpal::Error`]: `DeviceNotAvailable` means the device went
+/// away, and `StreamInvalidated` explicitly requires the stream to be rebuilt. SoundCraft has no
+/// in-place rebuild, so both map to the existing actionable "reconnect audio device" trouble
+/// instead of leaving a dead stream silently logging. A rerouted default device
+/// (`DeviceChanged`) keeps playing, and an xrun is transient, so neither is a lost stream.
+/// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
+/// policies exist.
+pub(crate) fn stream_lost(e: &cpal::Error) -> bool {
+    // ErrorKind is non-exhaustive; an equality test avoids a wildcard match arm.
+    let kind = e.kind();
+    kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::StreamInvalidated
+}
+
+/// The device's configuration at `sample_rate` in the best sample format these streams convert.
+/// cpal 0.18 ranks `I24` (and `F64`) above `I16` when it picks a default configuration, so a
+/// default alone can name a format the callbacks do not decode; this looks for the same rate in a
+/// format [`FORMATS`] holds. The exact channel count is preferred; when the device offers none in
+/// a usable format at that rate (for example only an 8-channel F32 stream), the closest available
+/// channel count is used instead. Both callbacks fold or copy channels, so a wider or narrower
+/// device stream is better than falling back to the silent clock. Callers pass a requested count
+/// of at least 2 for output; input may ask for mono.
+pub(crate) fn supported_format_config(
+    configs: &[cpal::SupportedStreamConfigRange],
+    sample_rate: u32,
+    channels: u16,
+) -> Option<cpal::SupportedStreamConfig> {
+    let usable = || configs.iter().filter(|c| c.contains_rate(sample_rate)).filter_map(|c| format_rank(c.sample_format()).map(|rank| (rank, c)));
+    // Exact count first, then the nearest count (more channels breaks the tie).
+    let exact = usable().filter(|(_, c)| c.channels() == channels).min_by_key(|(rank, _)| *rank);
+    let best = exact.or_else(|| {
+        usable().min_by_key(|(rank, c)| {
+            let distance = c.channels().abs_diff(channels);
+            (*rank, distance, std::cmp::Reverse(c.channels()))
+        })
+    });
+    best.and_then(|(_, c)| c.try_with_sample_rate(sample_rate))
 }
 
 /// The chosen audio system, else the default one.
@@ -133,6 +175,62 @@ pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Opt
     if output { host.default_output_device() } else { host.default_input_device() }
 }
 
+/// Why the device does not run at the chosen buffer size, when it does not. `running` is the
+/// size the open stream reports it runs at, when it reports one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferNote {
+    /// The size is outside the range the driver reports; the device runs at its default buffer.
+    /// A range of one size (a shared-mode WASAPI device reports only its period) means the device
+    /// runs only at that size.
+    OutsideRange { min: u32, max: u32, running: Option<u32> },
+    /// The driver refused the size although it reports no range, or one that holds the size; the
+    /// device runs at its default buffer.
+    Refused { want: u32, running: Option<u32> },
+    /// The device took the size, but the open stream runs at another one (a host may round a
+    /// fixed size to one the hardware supports).
+    Rounded { want: u32, running: u32 },
+}
+
+impl BufferNote {
+    /// The note in English (the reply's `buffer_note`, and the key of the window's translation).
+    pub fn english(&self) -> String {
+        match *self {
+            BufferNote::OutsideRange { min, max, .. } if min == max => format!("The device runs only at {min} samples."),
+            BufferNote::OutsideRange { min, max, running: Some(n) } => {
+                format!("The device allows {min}–{max} samples; it runs at its default buffer, {n} samples.")
+            }
+            BufferNote::OutsideRange { min, max, running: None } => format!("The device allows {min}–{max} samples; it runs at its default buffer."),
+            BufferNote::Refused { want, running: Some(n) } => {
+                format!("The device did not take {want} samples; it runs at its default buffer, {n} samples.")
+            }
+            BufferNote::Refused { want, running: None } => format!("The device did not take {want} samples; it runs at its default buffer."),
+            BufferNote::Rounded { want, running } => format!("The device runs at {running} samples, not {want}."),
+        }
+    }
+}
+
+/// The note for a chosen buffer (`want`) the device did not take (`used`, `None` for its
+/// default), or took but runs at another size, given the range its driver reports and the size
+/// the open stream runs at.
+pub fn buffer_note(want: Option<u32>, used: Option<u32>, range: Option<(u32, u32)>, running: Option<u32>) -> Option<BufferNote> {
+    let want = want?;
+    if used == Some(want) {
+        return running.filter(|&n| n != want).map(|running| BufferNote::Rounded { want, running });
+    }
+    Some(match range {
+        Some((min, max)) if !(min..=max).contains(&want) => BufferNote::OutsideRange { min, max, running },
+        _ => BufferNote::Refused { want, running },
+    })
+}
+
+/// The range a driver reports, if it reports one.
+pub(crate) fn buffer_range(supported: &cpal::SupportedBufferSize) -> Option<(u32, u32)> {
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+        cpal::SupportedBufferSize::Unknown => None,
+    }
+}
+
 /// The buffer to request: the chosen size when the device's range allows it, else the default.
 pub(crate) fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
     match (want, supported) {
@@ -148,6 +246,55 @@ pub(crate) fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSi
 mod tests {
     use super::*;
 
+    /// A buffer the driver does not take is said, not silently replaced (#1757).
+    #[test]
+    fn a_buffer_the_device_did_not_take_gets_a_note() {
+        // The RME UFX on Core Audio allows 15..=3072 frames (measured); 4096 opens at its default.
+        assert_eq!(buffer_note(Some(4096), None, Some((15, 3072)), None), Some(BufferNote::OutsideRange { min: 15, max: 3072, running: None }));
+        assert_eq!(
+            BufferNote::OutsideRange { min: 15, max: 3072, running: None }.english(),
+            "The device allows 15–3072 samples; it runs at its default buffer."
+        );
+        // The driver gave no range and refused the size.
+        assert_eq!(buffer_note(Some(100), None, None, None), Some(BufferNote::Refused { want: 100, running: None }));
+        // A size within the reported range that still failed is refused, not outside the range.
+        assert_eq!(buffer_note(Some(256), None, Some((15, 3072)), None), Some(BufferNote::Refused { want: 256, running: None }));
+        // Taken as asked, or nothing asked: no note.
+        assert_eq!(buffer_note(Some(256), Some(256), Some((15, 3072)), Some(256)), None);
+        assert_eq!(buffer_note(None, None, Some((15, 3072)), Some(512)), None);
+    }
+
+    /// The note says the size the device runs at, when the stream reports it.
+    #[test]
+    fn the_note_says_the_buffer_the_device_runs_at() {
+        let note = buffer_note(Some(4096), None, Some((15, 3072)), Some(512)).unwrap();
+        assert_eq!(note, BufferNote::OutsideRange { min: 15, max: 3072, running: Some(512) });
+        assert_eq!(note.english(), "The device allows 15–3072 samples; it runs at its default buffer, 512 samples.");
+        let refused = buffer_note(Some(100), None, None, Some(480)).unwrap();
+        assert_eq!(refused.english(), "The device did not take 100 samples; it runs at its default buffer, 480 samples.");
+    }
+
+    /// A fixed size the device opened with can still run at another size (cpal: "the host may
+    /// round to hardware-supported values"); the note names the size it runs at.
+    #[test]
+    fn a_size_the_device_took_but_runs_differently_gets_a_note() {
+        let note = buffer_note(Some(100), Some(100), Some((15, 3072)), Some(128)).unwrap();
+        assert_eq!(note, BufferNote::Rounded { want: 100, running: 128 });
+        assert_eq!(note.english(), "The device runs at 128 samples, not 100.");
+        assert_eq!(buffer_note(Some(100), Some(100), Some((15, 3072)), Some(100)), None, "runs as asked");
+        assert_eq!(buffer_note(Some(100), Some(100), Some((15, 3072)), None), None, "no running size reported");
+    }
+
+    /// A shared-mode WASAPI device reports one size (its period, 480 frames at 48 kHz on the
+    /// Windows test machine), so the range has a single value.
+    #[test]
+    fn a_device_with_one_buffer_size_is_said_to_run_only_at_it() {
+        let note = buffer_note(Some(256), None, Some((480, 480)), Some(480)).unwrap();
+        assert_eq!(note, BufferNote::OutsideRange { min: 480, max: 480, running: Some(480) });
+        assert_eq!(note.english(), "The device runs only at 480 samples.");
+        assert_eq!(buffer_note(Some(256), None, Some((480, 480)), None).unwrap().english(), "The device runs only at 480 samples.");
+    }
+
     #[test]
     fn config_round_trips_and_tolerates_missing_fields() {
         let c = AudioConfig {
@@ -161,6 +308,63 @@ mod tests {
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
         assert_eq!(serde_json::from_str::<AudioConfig>("{}").unwrap(), AudioConfig::default());
         assert_eq!(serde_json::from_str::<AudioConfig>(r#"{"output":"X","unknown":1}"#).unwrap().output.as_deref(), Some("X"));
+    }
+
+    /// Build a cpal configuration range for tests with a 64..1024-frame buffer.
+    fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 1024 }, format)
+    }
+
+    /// When the default sample format has no usable conversion, the same rate opens with a supported format; the
+    /// nearest channel count keeps the device open, and unsupported rates fail.
+    #[test]
+    fn a_default_format_the_streams_cannot_convert_uses_a_supported_one_at_the_same_rate() {
+        let configs = [
+            range(2, 44_100, 48_000, cpal::SampleFormat::I24),
+            range(2, 44_100, 48_000, cpal::SampleFormat::I16),
+            range(2, 44_100, 48_000, cpal::SampleFormat::F32),
+            range(2, 96_000, 96_000, cpal::SampleFormat::F32),
+        ];
+        let c = supported_format_config(&configs, 48_000, 2).unwrap();
+        assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 2, cpal::SampleFormat::F32));
+        assert_eq!(supported_format_config(&configs, 96_000, 2).map(|c| c.sample_format()), Some(cpal::SampleFormat::F32));
+        assert_eq!(
+            supported_format_config(&configs, 48_000, 1).map(|c| (c.channels(), c.sample_format())),
+            Some((2, cpal::SampleFormat::F32)),
+            "with no mono stream, the nearest usable channel count keeps the device open"
+        );
+        let i24_only = [range(2, 44_100, 48_000, cpal::SampleFormat::I24)];
+        assert!(supported_format_config(&i24_only, 48_000, 2).is_none(), "no supported format at this rate");
+    }
+
+    /// cpal 0.18 may name an I24 stereo default while the only format the callbacks decode is a
+    /// wider F32 stream at another supported rate. The default-rate search finds nothing usable,
+    /// so the output fallback retries at the session rate over any usable channel count; the mix
+    /// already folds or copies channels and resamples.
+    #[test]
+    fn a_default_format_with_no_usable_same_rate_stream_falls_back_to_the_session_rate() {
+        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::I24), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
+        assert!(supported_format_config(&configs, 44_100, 2).is_none(), "the default rate has no usable format");
+        let c = supported_format_config(&configs, 48_000, 2).expect("the wider F32 stream at the session rate");
+        assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32));
+    }
+
+    /// Only device-not-available and invalidated-stream errors stop playback; other cpal errors are treated as
+    /// recoverable.
+    #[test]
+    fn only_a_dead_stream_is_reported() {
+        let error = |kind| cpal::Error::with_message(kind, "test");
+        assert!(stream_lost(&error(cpal::ErrorKind::DeviceNotAvailable)));
+        assert!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), "the stream must be rebuilt");
+        for kind in [
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::BackendError,
+        ] {
+            assert!(!stream_lost(&error(kind)), "{kind:?} must not stop the stream");
+        }
     }
 
     #[test]
