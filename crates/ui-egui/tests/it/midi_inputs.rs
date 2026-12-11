@@ -257,12 +257,23 @@ fn the_midi_recording_refusal_stays_readable_without_taking_edit_focus() {
 
     h.key_down(Key::F12);
     h.step();
+    let status_on_press = polite_refusal(&h);
+    if status_on_press.is_none() {
+        assert_eq!(h.state().engine.transport_requests.as_slice(), &[soundcraft_engine::TransportRequest::Record]);
+    }
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    // The shortcut queues Record in ui, after logic has drained requests for that pass.
+    // The release frame services it if a discarded pass did not already do so.
+    h.key_up(Key::F12);
+    h.step();
+    assert!(h.state().engine.transport_requests.is_empty());
     assert!(!h.state().engine.transport.recording);
     assert_eq!(h.state().ui.status, refusal);
     let status = polite_refusal(&h).expect("Record publishes the refusal as readable polite text");
+    assert!(status_on_press.is_none_or(|earlier| earlier == status));
     assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
 
-    h.key_up(Key::F12);
     // The consumer tree may receive the same node again. Its ID and polite text must stay
     // unchanged while idle, so there is no second text transition.
     for _ in 0..4 {
