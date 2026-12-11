@@ -227,3 +227,24 @@ fn bounce_mix_takes_a_numeric_bit_depth() {
     assert!(int16 < int24 && int24 < float32, "{int16} < {int24} < {float32}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #2028 review: a depth the bounce cannot write is refused, through MCP and the engine command,
+/// instead of a successful 24-bit bounce. No file is written.
+#[test]
+fn bounce_mix_refuses_an_unsupported_bit_depth() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"template": "demo"}));
+    let dir = std::env::temp_dir().join(format!("soundcraft-bad-bit-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, bit_depth) in [json!(8), json!(20), json!("8"), json!("24-bit")].into_iter().enumerate() {
+        let path = dir.join(format!("mix{i}.wav"));
+        let args = json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": bit_depth});
+        let r = rpc(&mut s, 1, "tools/call", json!({"name": "bounce_mix", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "bit_depth {bit_depth}: {r}");
+        let args = json!({"command": "file.bounce_mix", "params": args});
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": "execute", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "execute bit_depth {bit_depth}: {r}");
+        assert!(!path.exists(), "bit_depth {bit_depth} wrote {}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

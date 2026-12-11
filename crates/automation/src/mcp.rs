@@ -29,10 +29,11 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
 }
 
 /// `file.bounce_mix` takes its bit depth as a number (16, 24, 32) or a string ("16", "24", "32",
-/// "32f"). Several types are an `anyOf`, as `craft_mcp_server::check_arguments` reads them.
+/// "32f"). Several types are an `anyOf`, as `craft_mcp_server::check_arguments` reads them; it
+/// checks only the types, so the command itself refuses other depths.
 fn bit_depth_schema() -> Value {
     json!({
-        "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["16", "24", "32", "32f"]}],
+        "anyOf": [{"type": "integer", "enum": [16, 24, 32]}, {"type": "string", "enum": ["16", "24", "32", "32f"]}],
         "description": "16, 24 (default) or 32 (32-bit float, also \"32f\")",
     })
 }
