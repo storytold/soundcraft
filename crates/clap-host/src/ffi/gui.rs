@@ -131,6 +131,14 @@ impl GuiLink {
             }
         }
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
+        // The user closed the editor's host window since the last `idle` (which took the plugin
+        // off resizes): free it and open a fresh one rather than reviving a closed window.
+        if g.created && g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
+        }
         if g.created {
             if let Some(show) = vt.show {
                 // SAFETY: live plugin with a created GUI; main thread (checked).

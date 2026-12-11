@@ -73,6 +73,12 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
+            // The editor is closed from now on, though the link destroys it only at its next
+            // `idle`: no resize reaches the plugin meanwhile (deferred to the end of the call
+            // when this close runs inside one, as `GuiLink::close` does).
+            if let Some(s) = window_sizer(hwnd) {
+                s.set_target(None, false);
+            }
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;
@@ -392,6 +398,64 @@ mod tests {
 
                 window.close();
                 assert_eq!(Arc::strong_count(&sizer), 1, "WM_NCDESTROY released the window's reference");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// The window the closing `adjust_size` below sends its close to.
+    static CLOSE_TARGET: AtomicUsize = AtomicUsize::new(0);
+    /// `set_size` calls reaching the plugin of the close-in-adjust window test.
+    static TOLD_AFTER_CLOSE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Delivers the title-bar close to its window from inside the call, the way a plugin
+    /// pumping a nested message loop in `adjust_size` can, then shrinks the proposal.
+    unsafe extern "C" fn closing_adjust(_p: *const super::super::clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: a live window of this thread, recorded by the test before the resize.
+        unsafe { SendMessageW(CLOSE_TARGET.load(Ordering::Relaxed) as HWND, WM_CLOSE, 0, 0) };
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe {
+            *w = (*w).min(400);
+            *h = (*h).min(300);
+        }
+        true
+    }
+
+    unsafe extern "C" fn record_set_size_after_close(_p: *const super::super::clap_plugin, w: u32, h: u32) -> bool {
+        TOLD_AFTER_CLOSE.lock().unwrap().push((w, h));
+        true
+    }
+
+    /// The user closing the window (Windows only hides it until the link's next `idle`) takes
+    /// the plugin off resizes at once, even when the close arrives from inside its
+    /// `adjust_size`: no `set_size` follows and the hidden window keeps its size.
+    #[test]
+    fn a_title_bar_close_during_adjust_size_stops_the_resize() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let mut window = HostWindow::new("close test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                CLOSE_TARGET.store(h as usize, Ordering::Relaxed);
+                let sizer = Arc::new(GuiSizer::new(320, 240));
+                let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(closing_adjust), set_size: Some(record_set_size_after_close) };
+                sizer.set_target(Some(target), true);
+                window.set_sizer(&sizer);
+                {
+                    let _applying = sizer.applying();
+                    window.set_resizable(true);
+                }
+                // SAFETY: WM_SIZE to our own window, with the client size packed as Windows does.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (1000 | (900 << 16)) as LPARAM) };
+                assert!(!window.is_visible(), "the close hid the window");
+                assert!(TOLD_AFTER_CLOSE.lock().unwrap().is_empty(), "set_size reached the closed editor");
+                assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
+                // A later resize of the hidden window reaches nothing either.
+                // SAFETY: as above.
+                unsafe { SendMessageW(h, WM_SIZE, 0, (500 | (400 << 16)) as LPARAM) };
+                assert!(TOLD_AFTER_CLOSE.lock().unwrap().is_empty(), "set_size reached the closed editor");
+                window.close();
             })
             .expect("spawn")
             .join()
