@@ -21,8 +21,9 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// Why the Humanize popup's last Apply failed, shown in the popup until it reopens.
     pub humanize_error: Option<String>,
-    /// Whether the Humanize button had the keyboard focus when its popup opened, so closing the
-    /// popup gives it back. Opened with the mouse, it had none, and Space must stay with the transport.
+    /// Whether the Humanize popup was opened from the keyboard, from its focused button, so closing
+    /// it gives the button the focus back. Opened with the mouse, the focus goes nowhere, even if
+    /// the button had it, and Space stays with the transport.
     pub humanize_refocus: bool,
 }
 
@@ -217,6 +218,18 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
+    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    // Vertical range: centre on the notes the first time. A new clip starts with no notes selected,
+    // before anything (the toolbar's Humanize, say) acts on the selection.
+    let rows = (roll.height() / ROW_H).floor() as i32;
+    if app.midi.clip != Some(cid) {
+        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
+        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
+        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+        app.midi.switch_clip(cid);
+    }
     ui.painter().text(
         pos2(header.min.x + 110.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -235,17 +248,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
-    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
-    // Vertical range: centre on the notes the first time.
-    let rows = (roll.height() / ROW_H).floor() as i32;
-    if app.midi.clip != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
-        app.midi.switch_clip(cid);
-    }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
@@ -339,8 +341,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
 /// selected notes (or every note in the clip). While it is open it returns a live preview of what
 /// Apply would do, computed by the command's own code without touching the session. Opening it
 /// puts the focus on its first slider. Apply, or Escape (which discards the preview), closes it and
-/// gives the focus back to the button if the button had it when the popup opened, as from the
-/// keyboard; otherwise no widget keeps the focus, so Space plays rather than reopening the popup.
+/// gives the focus back to the button if the popup was opened from it by the keyboard; opened with
+/// the mouse, no widget keeps the focus, so Space plays rather than reopening the popup.
 fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<soundcraft_midi::Note>> {
     use crate::dialogs::ops_windows::{apply_humanize, humanize_controls, humanize_params};
     let ctx = button.ctx.clone();
@@ -349,7 +351,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
     let opening = button.clicked() && !was_open;
     if opening {
         app.midi.humanize_error = None;
-        app.midi.humanize_refocus = button.has_focus();
+        app.midi.humanize_refocus = button.has_focus() && !button.clicked_by(egui::PointerButton::Primary);
     }
     let preview = egui::Popup::from_toggle_button_response(button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

@@ -915,12 +915,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                     }
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
-                    Ok(ns) => {
+                    Ok(mut ns) => {
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // Not a setting, so not in `cur`: the command whose error the status line shows.
+                        ns.status_error = app.ui.status_error.take();
                         app.ui = ns;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);

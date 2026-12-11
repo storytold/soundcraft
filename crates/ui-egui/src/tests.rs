@@ -1714,8 +1714,9 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
-/// A command's error leaves the status line when that command next succeeds. Another command's
-/// success, or a message that has replaced the error, leaves the line as it is.
+/// A command's error leaves the status line when that command next succeeds, also after a settings
+/// change. Another command's success, or a message that has replaced the error, leaves the line as
+/// it is.
 #[test]
 fn a_commands_error_leaves_the_status_line_when_that_command_succeeds() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -1730,6 +1731,7 @@ fn a_commands_error_leaves_the_status_line_when_that_command_succeeds() {
     refuse(&mut app);
     let error = app.ui.status.clone();
     assert!(!error.is_empty(), "the refusal isn't shown");
+    app.run("ui.set", json!({"show_automation": true})).unwrap();
     app.run("event.transpose", json!({"semitones": 1})).unwrap();
     assert_eq!(app.ui.status, error, "another command's success took the error away");
     app.run("event.quantize", json!({})).unwrap();

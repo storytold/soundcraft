@@ -1,7 +1,7 @@
 //! Humanize in the MIDI Editor and the MIDI Operations window. The editor's popup: the keyboard
 //! opens it with the focus inside, its sliders only preview, Apply changes only the selected notes,
 //! announces it and closes the popup, and Escape discards the preview; either way the focus goes
-//! back to its button, but only if the button had it when it opened. Neither place leaves its
+//! back to its button, but only if the keyboard opened it from there. Neither place leaves its
 //! report in the status line.
 use egui::accesskit::Role;
 use egui::{Key, vec2};
@@ -100,11 +100,22 @@ fn escape_discards_the_preview() {
 }
 
 /// Opened with the mouse, the popup leaves the focus nowhere when it closes, by Apply or by
-/// Escape, so Space goes back to the transport instead of reopening it.
+/// Escape, so Space goes back to the transport instead of reopening it. That holds too when the
+/// button still has the focus from closing a popup opened by keyboard.
 #[test]
 fn space_plays_after_a_popup_opened_by_mouse_closes() {
-    for close in ["Apply", "Escape"] {
+    for (close, focused) in [("Apply", false), ("Escape", false), ("Apply", true), ("Escape", true)] {
         let (mut h, _) = harness();
+        if focused {
+            h.get_by_role_and_label(Role::Button, "Humanize…").focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+            h.run_steps(3);
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+            assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "Escape gave the button the focus back");
+        }
+        let case = if focused { format!("{close}, button focused") } else { close.to_owned() };
         h.get_by_role_and_label(Role::Button, "Humanize…").click();
         h.run_steps(3);
         if close == "Apply" {
@@ -113,13 +124,45 @@ fn space_plays_after_a_popup_opened_by_mouse_closes() {
             h.key_press(Key::Escape);
         }
         h.run_steps(3);
-        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "{close} closed the popup");
-        assert!(!h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "{close} gave the button the focus");
+        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "{case}: closed the popup");
+        assert!(!h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "{case}: gave the button the focus");
         h.key_press(Key::Space);
         h.run_steps(3);
-        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Space after {close} reopened the popup");
-        assert!(h.state().engine.transport.playing, "Space after {close} started playback");
+        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "{case}: Space reopened the popup");
+        assert!(h.state().engine.transport.playing, "{case}: Space started playback");
     }
+}
+
+/// A clip chosen while the popup is open starts with no notes selected before Apply runs, even
+/// in the frame that first shows it, so Apply acts on the new clip's notes, not on the old clip's
+/// selected indices.
+#[test]
+fn apply_after_a_clip_change_ignores_the_old_clips_selection() {
+    let (mut h, clip) = harness();
+    let app = h.state_mut();
+    let other = app.run("midi.new_clip", json!({"track": "Keys", "start": 96_000, "end": 192_000})).unwrap()["clip"].clone();
+    for i in 0..6 {
+        app.run("midi.note_add", json!({"clip": other, "pitch": 70 + i, "start_ticks": i * 240, "length_ticks": 120})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    h.run_steps(2);
+    h.state_mut().midi.selected = vec![1, 3];
+    h.run_steps(2);
+    let before = notes(&mut h, &other);
+    h.get_by_role_and_label(Role::Button, "Humanize…").click();
+    h.run_steps(3);
+    // Apply is pressed, the clip changes, and Apply is released in the next frame.
+    let at = h.get_by_role_and_label(Role::Button, "Apply").rect().center();
+    let button =
+        |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    h.event(egui::Event::PointerMoved(at));
+    h.event(button(true));
+    h.step();
+    h.state_mut().run("edit.select", json!({"clips": [other]})).unwrap();
+    h.event(button(false));
+    h.run_steps(3);
+    let after = notes(&mut h, &other);
+    assert!([70, 72, 74, 75].iter().any(|&p| by_pitch(&after, p) != by_pitch(&before, p)), "Apply used the old clip's selection");
 }
 
 /// Humanize in the MIDI Operations window, after one in the editor, reports its own change, and
