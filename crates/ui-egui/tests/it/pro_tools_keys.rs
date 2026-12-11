@@ -371,3 +371,12 @@ fn a_host_shift_slash_toggles_link_timeline_and_edit_selection() {
         assert_ne!(app.engine.session().edit.link_timeline_edit, linked, "{os:?}");
     }
 }
+
+#[test]
+fn on_macos_command_comma_opens_preferences_and_elsewhere_control_comma_does_not() {
+    for (os, command) in OSES {
+        let (ctx, mut app) = rig(os);
+        press(&ctx, &mut app, Key::Comma, command);
+        assert_eq!(app.ui.show_preferences, os == OperatingSystem::Mac, "{os:?}");
+    }
+}

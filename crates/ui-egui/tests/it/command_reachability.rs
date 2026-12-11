@@ -139,3 +139,18 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, id.as_deref()).0);
 }
+
+#[test]
+fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.leftovers.push(soundcraft_engine::autosave::Leftover {
+        dir: std::env::temp_dir(),
+        name: "Song".into(),
+        origin: None,
+        saved: std::time::SystemTime::now(),
+        recording: false,
+    });
+    assert!(!preferences(&app), "Recover Unsaved Work is modal");
+}

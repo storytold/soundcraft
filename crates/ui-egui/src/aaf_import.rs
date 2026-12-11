@@ -157,38 +157,79 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if state.open {
         let mut open = true;
-        egui::Window::new("Import Session Data — AAF").id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
-            ui.horizontal(|ui| {
-                ui.label("AAF file");
-                let before=state.path.clone();
-                let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).changed();
-                if edited { state.path_edited(&before); }
-                if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
-                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
-                    match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
-                }
-                if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx); }
-            });
-            if state.busy.is_some() { ui.horizontal(|ui|{ui.spinner();ui.label("Reading source properties and locating media…");}); }
-            if !state.compositions.is_empty() {
+        let window = egui::Window::new("Import Session Data — AAF")
+            .id(egui::Id::unique("import_aaf"))
+            .open(&mut open)
+            .default_size([1080.0, 690.0])
+            .min_size([850.0, 560.0]);
+        if crate::os_dialog::show(
+            ctx,
+            window,
+            "Import Session Data — AAF",
+            false,
+            crate::os_dialog::Size::Free(egui::Vec2::from([1080.0, 690.0]), egui::Vec2::from([850.0, 560.0])),
+            |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Composition");
-                    let current=state.compositions.iter().find(|(_,id)|*id==state.composition).map_or("Choose one…".to_string(),|(n,_)|n.clone());
-                    // Locked while analyzing, so a finished analysis always matches the selection.
-                    ui.add_enabled_ui(state.busy.is_none(),|ui|{
-                        egui::ComboBox::from_id_salt("aaf_composition").selected_text(current).show_ui(ui,|ui|{
-                            for (name,id) in &state.compositions {
-                                if ui.selectable_label(state.composition==*id,format!("{name}  ({id})")).clicked() { state.composition=id.clone(); state.preview=None; }
-                            }
+                    ui.label("AAF file");
+                    let before = state.path.clone();
+                    let edited = ui
+                        .add_enabled(
+                            state.busy.is_none(),
+                            egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width() - 200.0).max(200.0)),
+                        )
+                        .changed();
+                    if edited {
+                        state.path_edited(&before);
+                    }
+                    if ui.add_enabled(state.busy.is_none(), egui::Button::new("Browse…")).clicked()
+                        && let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("file.import_aaf", &["aaf"]))
+                    {
+                        match crate::dialogs::unicode(&path) {
+                            Ok(p) => state.set_path(p.to_string()),
+                            Err(e) => state.error = Some(e.to_string()),
+                        }
+                    }
+                    if ui
+                        .add_enabled(state.busy.is_none() && !state.path.is_empty() && !state.media_dir.is_empty(), egui::Button::new("Analyze AAF"))
+                        .clicked()
+                    {
+                        state.analyze(ctx);
+                    }
+                });
+                if state.busy.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading source properties and locating media…");
+                    });
+                }
+                if !state.compositions.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("Composition");
+                        let current = state
+                            .compositions
+                            .iter()
+                            .find(|(_, id)| *id == state.composition)
+                            .map_or("Choose one…".to_string(), |(n, _)| n.clone());
+                        // Locked while analyzing, so a finished analysis always matches the selection.
+                        ui.add_enabled_ui(state.busy.is_none(), |ui| {
+                            egui::ComboBox::from_id_salt("aaf_composition").selected_text(current).show_ui(ui, |ui| {
+                                for (name, id) in &state.compositions {
+                                    if ui.selectable_label(state.composition == *id, format!("{name}  ({id})")).clicked() {
+                                        state.composition = id.clone();
+                                        state.preview = None;
+                                    }
+                                }
+                            });
                         });
                     });
-                });
-            }
-            if let Some(error)=&state.error { ui.colored_label(ui.visuals().error_fg_color,error); }
-            ui.separator();
-            let preview=state.preview.clone();
-            let embedded=preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
-            ui.horizontal_top(|ui| {
+                }
+                if let Some(error) = &state.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.separator();
+                let preview = state.preview.clone();
+                let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
+                ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
                     ui.group(|ui| {
@@ -270,23 +311,46 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
                 });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked(){state.open=false;}
-                let ready=state.preview.is_some() && state.busy.is_none() && state.selected.iter().any(|x|*x) && state.offset.parse::<i64>().is_ok() && !app.engine.transport.playing && !app.engine.transport.recording;
-                if ui.add_enabled(ready,egui::Button::new("Import")).clicked(){state.pending=true;ctx.request_repaint();}
-                if app.engine.transport.playing || app.engine.transport.recording {ui.label("Stop transport before importing.");}
-                if state.pending {ui.spinner();ui.label("Preparing media and new tracks…");}
-            });
-        });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        state.open = false;
+                    }
+                    let ready = state.preview.is_some()
+                        && state.busy.is_none()
+                        && state.selected.iter().any(|x| *x)
+                        && state.offset.parse::<i64>().is_ok()
+                        && !app.engine.transport.playing
+                        && !app.engine.transport.recording;
+                    if ui.add_enabled(ready, egui::Button::new("Import")).clicked() {
+                        state.pending = true;
+                        ctx.request_repaint();
+                    }
+                    if app.engine.transport.playing || app.engine.transport.recording {
+                        ui.label("Stop transport before importing.");
+                    }
+                    if state.pending {
+                        ui.spinner();
+                        ui.label("Preparing media and new tracks…");
+                    }
+                });
+            },
+        ) {
+            open = false;
+        }
         if !open {
             state.open = false;
         }
     }
     if let Some(report) = &state.report {
         let mut open = true;
-        egui::Window::new("AAF Import Report").id(egui::Id::unique("aaf_import_report")).open(&mut open).default_size([640.0, 400.0]).show(
+        let window = egui::Window::new("AAF Import Report").id(egui::Id::unique("aaf_import_report")).open(&mut open).default_size([640.0, 400.0]);
+        if crate::os_dialog::show(
             ctx,
+            window,
+            "AAF Import Report",
+            false,
+            crate::os_dialog::Size::Free(egui::Vec2::from([640.0, 400.0]), egui::Vec2::ZERO),
             |ui| {
                 ui.heading("Session data imported");
                 ui.label(crate::localized_format!(
@@ -311,7 +375,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 });
             },
-        );
+        ) {
+            open = false;
+        }
         if !open {
             state.report = None;
         }

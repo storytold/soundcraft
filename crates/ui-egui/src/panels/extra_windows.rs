@@ -70,8 +70,9 @@ fn apply_customization(app: &mut SoundApp, ctx: &egui::Context) {
         crate::preferences::ReduceVisualEffects::Always => true,
     };
     let want = (app.extra.ui_scale.clamp(0.75, 1.5), reduce);
-    // Rescaling mid-drag would move the Interface scale slider out from under the pointer.
-    if app.extra.applied == Some(want) || ctx.input(|i| i.pointer.any_down()) {
+    // Rescaling mid-drag would move the Interface scale slider out from under the pointer, in whichever window it is.
+    let viewports: Vec<egui::ViewportId> = ctx.input(|i| i.raw.viewports.keys().copied().collect());
+    if app.extra.applied == Some(want) || viewports.into_iter().any(|id| ctx.input_for(id, |i| i.pointer.any_down())) {
         return;
     }
     // Only touch the zoom once the user has changed it, so platform scaling stays untouched.
@@ -112,50 +113,50 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             (tr.name.clone(), sp.x, sp.y, sp.z)
         })
         .collect();
-    egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
+    let window = egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
         .id(egui::Id::unique("Renderer"))
         .open(&mut open)
         .default_size(vec2(380.0, 440.0))
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
-            let side = ui.available_width().min(360.0);
-            let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-            let p = ui.painter_at(r);
-            p.rect_filled(r, 6.0, Color32::from_rgb(16, 19, 23));
-            let c = r.center();
-            let rad = side * 0.40;
-            p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_rgb(60, 68, 78)));
-            p.circle_stroke(c, rad * 0.55, Stroke::new(1.0, Color32::from_rgb(44, 50, 58)));
-            p.text(pos2(c.x, r.min.y + 8.0), Align2::CENTER_TOP, crate::localization::text("front"), regular(9.0), t.text_dim);
-            for (i, sp) in fmt.speakers().iter().enumerate() {
-                let level = peaks.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                let ring = if sp.is_height() { rad * 0.55 } else { rad };
-                let a = sp.azimuth().to_radians();
-                let pos = if *sp == Speaker::Lfe { pos2(c.x, c.y + rad * 0.2) } else { pos2(c.x + ring * a.sin(), c.y - ring * a.cos()) };
-                let glow = Color32::from_rgb(40 + (level * 60.0) as u8, 90 + (level * 140.0) as u8, 70 + (level * 40.0) as u8);
-                p.circle_filled(pos, 9.0 + level * 6.0, glow);
-                p.circle_stroke(pos, 9.0, Stroke::new(1.0, Color32::from_rgb(150, 160, 170)));
-                p.text(pos, Align2::CENTER_CENTER, format!("{sp:?}"), bold(8.0), Color32::WHITE);
-            }
-            for (name, x, y, z) in &objects {
-                let pos = pos2(c.x + x.clamp(-1.0, 1.0) * rad, c.y - y.clamp(-1.0, 1.0) * rad);
-                p.circle_filled(pos, 5.0 + z.clamp(0.0, 1.0) * 3.0, Color32::from_rgb(240, 180, 60));
-                p.text(pos2(pos.x + 8.0, pos.y), Align2::LEFT_CENTER, name, regular(9.0), Color32::from_rgb(240, 200, 120));
-            }
-            ui.add_space(4.0);
-            if objects.is_empty() {
-                ui.label(
-                    egui::RichText::new(crate::localization::text(
-                        "No object tracks. Use the Object view in the Mix window to route tracks as objects.",
-                    ))
+        .resizable(true);
+    if crate::os_dialog::show(ctx, window, "Renderer", false, crate::os_dialog::Size::Free(vec2(380.0, 440.0), egui::Vec2::ZERO), |ui| {
+        ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
+        let side = ui.available_width().min(360.0);
+        let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 6.0, Color32::from_rgb(16, 19, 23));
+        let c = r.center();
+        let rad = side * 0.40;
+        p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_rgb(60, 68, 78)));
+        p.circle_stroke(c, rad * 0.55, Stroke::new(1.0, Color32::from_rgb(44, 50, 58)));
+        p.text(pos2(c.x, r.min.y + 8.0), Align2::CENTER_TOP, crate::localization::text("front"), regular(9.0), t.text_dim);
+        for (i, sp) in fmt.speakers().iter().enumerate() {
+            let level = peaks.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let ring = if sp.is_height() { rad * 0.55 } else { rad };
+            let a = sp.azimuth().to_radians();
+            let pos = if *sp == Speaker::Lfe { pos2(c.x, c.y + rad * 0.2) } else { pos2(c.x + ring * a.sin(), c.y - ring * a.cos()) };
+            let glow = Color32::from_rgb(40 + (level * 60.0) as u8, 90 + (level * 140.0) as u8, 70 + (level * 40.0) as u8);
+            p.circle_filled(pos, 9.0 + level * 6.0, glow);
+            p.circle_stroke(pos, 9.0, Stroke::new(1.0, Color32::from_rgb(150, 160, 170)));
+            p.text(pos, Align2::CENTER_CENTER, format!("{sp:?}"), bold(8.0), Color32::WHITE);
+        }
+        for (name, x, y, z) in &objects {
+            let pos = pos2(c.x + x.clamp(-1.0, 1.0) * rad, c.y - y.clamp(-1.0, 1.0) * rad);
+            p.circle_filled(pos, 5.0 + z.clamp(0.0, 1.0) * 3.0, Color32::from_rgb(240, 180, 60));
+            p.text(pos2(pos.x + 8.0, pos.y), Align2::LEFT_CENTER, name, regular(9.0), Color32::from_rgb(240, 200, 120));
+        }
+        ui.add_space(4.0);
+        if objects.is_empty() {
+            ui.label(
+                egui::RichText::new(crate::localization::text("No object tracks. Use the Object view in the Mix window to route tracks as objects."))
                     .small()
                     .color(t.text_dim),
-                );
-            } else {
-                ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
-            }
-        });
+            );
+        } else {
+            ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
+        }
+    }) {
+        open = false;
+    }
     app.extra.show_renderer = open;
 }
 
@@ -166,68 +167,71 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let language = app.ui.language;
-    egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
+    let window = egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(320.0, 210.0))
-        .resizable(false)
-        .show(ctx, |ui| {
-            // Each control carries its own visible label, which is also its accessible name. A
-            // label in a neighbouring grid cell is only painted text: a screen reader (and the
-            // kittest accessibility check) would see an unnamed slider, checkbox or combo box.
-            ui.add(
-                egui::Slider::new(&mut app.extra.ui_scale, 0.75..=1.5)
-                    .step_by(0.05)
-                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                    .text(crate::localization::text("Interface scale")),
-            );
-            let mut chosen_effects = None;
-            egui::ComboBox::from_label(crate::localization::text("Reduce visual effects"))
-                .selected_text(crate::localization::text(app.ui.reduce_visual_effects.label()))
-                .show_ui(ui, |ui| {
-                    for mode in crate::preferences::ReduceVisualEffects::ALL {
-                        if ui.selectable_label(app.ui.reduce_visual_effects == mode, crate::localization::text(mode.label())).clicked() {
-                            chosen_effects = Some(mode);
-                        }
+        .resizable(false);
+    if crate::os_dialog::show(ctx, window, "Appearance", false, crate::os_dialog::Size::Content, |ui| {
+        // Each control carries its own visible label, which is also its accessible name. A
+        // label in a neighbouring grid cell is only painted text: a screen reader (and the
+        // kittest accessibility check) would see an unnamed slider, checkbox or combo box.
+        ui.add(
+            egui::Slider::new(&mut app.extra.ui_scale, 0.75..=1.5)
+                .step_by(0.05)
+                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                .text(crate::localization::text("Interface scale")),
+        );
+        let mut chosen_effects = None;
+        egui::ComboBox::from_label(crate::localization::text("Reduce visual effects"))
+            .selected_text(crate::localization::text(app.ui.reduce_visual_effects.label()))
+            .show_ui(ui, |ui| {
+                for mode in crate::preferences::ReduceVisualEffects::ALL {
+                    if ui.selectable_label(app.ui.reduce_visual_effects == mode, crate::localization::text(mode.label())).clicked() {
+                        chosen_effects = Some(mode);
                     }
-                });
-            if let Some(mode) = chosen_effects {
-                let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
-            }
-            let mut selected_language = None;
-            egui::ComboBox::from_label(crate::localization::text("Language"))
-                .selected_text(crate::localization::text(language.native_name()))
-                .show_ui(ui, |ui| {
-                    for choice in crate::localization::Language::ALL {
-                        if ui.selectable_label(language == choice, crate::localization::text(choice.native_name())).clicked() {
-                            selected_language = Some(choice);
-                        }
+                }
+            });
+        if let Some(mode) = chosen_effects {
+            let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
+        }
+        let mut selected_language = None;
+        egui::ComboBox::from_label(crate::localization::text("Language")).selected_text(crate::localization::text(language.native_name())).show_ui(
+            ui,
+            |ui| {
+                for choice in crate::localization::Language::ALL {
+                    if ui.selectable_label(language == choice, crate::localization::text(choice.native_name())).clicked() {
+                        selected_language = Some(choice);
                     }
-                });
-            if let Some(choice) = selected_language {
-                let _ = app.run("ui.language", json!({"language": choice.id()}));
-            }
-            let mut chosen = None;
-            egui::ComboBox::from_label(crate::localization::text("Theme")).selected_text(crate::localization::text(app.ui.theme.label())).show_ui(
-                ui,
-                |ui| {
-                    for mode in crate::theme::ThemeMode::ALL {
-                        if ui.selectable_label(app.ui.theme == mode, crate::localization::text(mode.label())).clicked() {
-                            chosen = Some(mode);
-                        }
+                }
+            },
+        );
+        if let Some(choice) = selected_language {
+            let _ = app.run("ui.language", json!({"language": choice.id()}));
+        }
+        let mut chosen = None;
+        egui::ComboBox::from_label(crate::localization::text("Theme")).selected_text(crate::localization::text(app.ui.theme.label())).show_ui(
+            ui,
+            |ui| {
+                for mode in crate::theme::ThemeMode::ALL {
+                    if ui.selectable_label(app.ui.theme == mode, crate::localization::text(mode.label())).clicked() {
+                        chosen = Some(mode);
                     }
-                },
-            );
-            if let Some(mode) = chosen {
-                let _ = app.run("ui.theme", json!({"mode": mode.id()}));
-            }
-            crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, crate::localization::text("Auto-update configuration"));
-            ui.add_space(4.0);
-            if ui.button(crate::localization::text("Reset")).clicked() {
-                app.extra.ui_scale = 1.0;
-                let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
-                let _ = app.run("ui.theme", json!({"mode": crate::theme::ThemeMode::default().id()}));
-            }
-        });
+                }
+            },
+        );
+        if let Some(mode) = chosen {
+            let _ = app.run("ui.theme", json!({"mode": mode.id()}));
+        }
+        crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, crate::localization::text("Auto-update configuration"));
+        ui.add_space(4.0);
+        if ui.button(crate::localization::text("Reset")).clicked() {
+            app.extra.ui_scale = 1.0;
+            let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
+            let _ = app.run("ui.theme", json!({"mode": crate::theme::ThemeMode::default().id()}));
+        }
+    }) {
+        open = false;
+    }
     app.extra.show_ui_customization = open;
 }

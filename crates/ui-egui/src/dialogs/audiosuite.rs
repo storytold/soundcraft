@@ -12,7 +12,8 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(process) = app.ui.audiosuite.clone() else { return };
     let mut open = true;
     let title = soundcraft_dsp::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
-    egui::Window::new(format!("AudioSuite · {title}")).open(&mut open).default_width(360.0).show(ctx, |ui| {
+    let window = egui::Window::new(format!("AudioSuite · {title}")).open(&mut open).default_width(360.0);
+    if crate::os_dialog::show(ctx, window, &format!("AudioSuite · {title}"), false, crate::os_dialog::Size::Content, |ui| {
         let key = egui::Id::unique(("as_params", process.clone()));
         let mut params: std::collections::BTreeMap<String, f32> = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_default();
         if let Some(info) = soundcraft_dsp::plugin_info(&process) {
@@ -75,7 +76,9 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
             let p: serde_json::Map<String, Value> = params.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let _ = app.run("audiosuite.process", json!({"process": process, "params": p}));
         }
-    });
+    }) {
+        open = false;
+    }
     if !open {
         app.ui.audiosuite = None;
     }

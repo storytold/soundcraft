@@ -81,13 +81,17 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+/// A tool window: an OS window of its own where dialogs are (`os_dialog`), modeless, otherwise an egui window.
+fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnMut(&mut egui::Ui)) {
     if !*open {
         return;
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let window = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size);
+    if crate::os_dialog::show(ctx, window, title, false, crate::os_dialog::Size::Free(size, egui::Vec2::ZERO), body) {
+        *open = false;
+    }
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
@@ -954,8 +958,9 @@ pub fn shortcuts_window(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Keyboard Shortcuts", vec2(520.0, 480.0), |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("sc").num_columns(3).striped(true).show(ui, |ui| {
-                let engine = soundcraft_engine::command_specs().iter().map(|c| (c.shortcut, c.label, c.menu.join(" › ")));
-                let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.3, c.1, c.2.replace(" > ", " › ")));
+                // The chords the menus show on this platform (`menus::shortcut_on`): on macOS ⌘, is Preferences.
+                let engine = soundcraft_engine::command_specs().iter().map(|c| (crate::menus::shortcut_on(c.id, mac), c.label, c.menu.join(" › ")));
+                let windows = crate::menus::UI_COMMANDS.iter().map(|c| (crate::menus::shortcut_on(c.0, mac), c.1, c.2.replace(" > ", " › ")));
                 for (shortcut, label, menu) in engine.chain(windows) {
                     let Some(shortcut) = shortcut else { continue };
                     ui.label(egui::RichText::new(crate::shortcuts::display_shortcut(shortcut, mac)).font(mono(11.0)));

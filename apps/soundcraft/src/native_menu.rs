@@ -34,6 +34,11 @@ impl NativeMenu {
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
         native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        // ⌘, is the Mac's Preferences key: the menu takes the press, so egui does not run it a second time.
+        let comma = muda::accelerator::Accelerator::new(muda::accelerator::Modifiers::META, muda::accelerator::Code::Comma);
+        if let Some(preferences) = native.entries.last() {
+            preferences.item.set_accelerator(Some(comma))?;
+        }
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;

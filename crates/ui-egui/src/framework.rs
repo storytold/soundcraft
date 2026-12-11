@@ -100,13 +100,16 @@ impl SoundApp {
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale).
     pub fn before_input(&mut self, ctx: &egui::Context) {
         let mac = ctx.os().is_mac();
-        embed::before_input(ctx, |output| self.frame_input(output, mac));
+        let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
+        embed::before_input(ctx, |output| self.frame_input(output, mac, modal));
     }
 
     /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
     /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput, mac: bool) -> FrameInput {
+    /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
+    fn frame_input(&mut self, _output: FrameOutput, mac: bool, modal: Option<egui::ViewportId>) -> FrameInput {
         let mode = if crate::theme::is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event.
         let root = RootEnv::new().mode(mode).scale(Scale::new(self.extra.applied_scale())).ctrl_wheel_pinch(false);
@@ -114,7 +117,7 @@ impl SoundApp {
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
+        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host)).app_modal(modal)
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app

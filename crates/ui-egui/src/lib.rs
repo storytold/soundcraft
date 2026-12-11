@@ -31,6 +31,8 @@ pub mod import;
 pub mod localization;
 pub mod menus;
 pub mod mix_window;
+mod os_dialog;
+pub use os_dialog::main_window_blocked;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
