@@ -253,17 +253,19 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             out.gain_env.push((last, last_db));
         }
     }
-    // Events that start after the piece belong to the part left behind, as at the front. The piece's
-    // tick span is measured where it was cut from, so where the copy lands can't change which
-    // events it holds.
-    let ticks = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(range.start, s.sample_rate));
+    // Events that start at or after the piece's end belong to the part left behind, as at the front;
+    // so do events a trim hid past the clip end, unless the piece is the whole clip. Each event is
+    // placed where it plays in the source, so rounding the piece to ticks can't drop one inside it
+    // and where the copy lands can't change which events it holds.
     out.start = start;
-    if range.end < c.end()
+    if range != c.range()
         && let ClipContent::Midi { sequence } = &mut out.content
     {
-        sequence.notes.retain(|n| n.start < ticks);
-        sequence.ctrls.retain(|c| c.tick < ticks);
-        sequence.sysex.retain(|e| e.tick < ticks);
+        let base = s.tempo.samples_to_ticks(range.start, s.sample_rate);
+        let inside = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate) < range.end;
+        sequence.notes.retain(|n| inside(n.start));
+        sequence.ctrls.retain(|c| inside(c.tick));
+        sequence.sysex.retain(|e| inside(e.tick));
     }
     Ok(out)
 }

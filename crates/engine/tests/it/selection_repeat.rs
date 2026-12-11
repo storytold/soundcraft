@@ -919,6 +919,31 @@ fn midi_events_inside_the_source_piece_stay_in_its_copy() {
 }
 
 #[test]
+fn a_midi_event_inside_the_selection_stays_in_the_kept_piece_and_its_copy() {
+    // At 44.1 kHz the note at tick 44 plays at sample 1011, inside [0, 1017), though the selection
+    // rounds to 44 ticks. It must stay in the piece kept in place and come along in the copy.
+    let s = Session::new("MIDI", SampleRate::new(44_100).unwrap());
+    let (tick, end) = (44, 1017);
+    assert!(s.tempo.tick_to_samples(tick, s.sample_rate) < end);
+    let (mut e, midi, _) = midi_fixture(44_100, 0, 1100, &[tick]);
+    e.execute("edit.duplicate", &json!({"start": 0, "end": end})).unwrap();
+    assert_eq!(copy_notes(&e, midi, 0), vec![tick], "kept piece");
+    assert_eq!(copy_notes(&e, midi, end), vec![tick], "copy");
+}
+
+#[test]
+fn a_piece_that_ends_at_the_clip_end_leaves_hidden_events_behind() {
+    // A trimmed clip keeps a note hidden past its end; a piece cut from its tail is not the whole
+    // clip, so the copy holds only the notes inside the piece.
+    let s = Session::new("MIDI", SampleRate::new(48_000).unwrap());
+    let (seen, hidden) = (s.tempo.samples_to_ticks(625, s.sample_rate), s.tempo.samples_to_ticks(1500, s.sample_rate));
+    let (mut e, midi, _) = midi_fixture(48_000, 0, 1000, &[seen, hidden]);
+    e.execute("edit.duplicate", &json!({"start": 500, "end": 1000})).unwrap();
+    let cut = s.tempo.samples_to_ticks(500, s.sample_rate);
+    assert_eq!(copy_notes(&e, midi, 1000), vec![seen - cut]);
+}
+
+#[test]
 fn a_selected_folder_is_skipped_and_a_folder_alone_is_refused() {
     // Select All selects folders too; they hold no clips, so the edit goes on without them.
     let (mut plain, audio, midi, _) = fixture(false, false);
