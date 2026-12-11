@@ -6,7 +6,7 @@ input), and every command is reachable from:
 
 | Surface | How |
 |---|---|
-| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the launch's `SOUNDCRAFT_CONTROL_TOKEN=…` unless the variable was set) |
+| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the launch's `SOUNDCRAFT_CONTROL_TOKEN=…` unless a usable token was configured) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
 | MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
@@ -46,10 +46,13 @@ Newline-delimited JSON over TCP on `127.0.0.1`. One request per line, one reply 
 
 Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no track named `Nope`"}`. A line that is not a JSON object with a string `method` gets one error reply, and the connection is closed.
 
-`token` is the launch's secret: `SOUNDCRAFT_CONTROL_TOKEN` when the app was started with it, otherwise
-the one the app made and printed after the port line. Any local account can reach the loopback port,
-so a request without the right token is refused (`"error": "unauthorized: …"`) and its connection
-closed. `soundcraft-cli app` and `mcp --connect` read the variable.
+`token` is the launch's secret. The desktop accepts `SOUNDCRAFT_CONTROL_TOKEN` if it is at
+least 32 UTF-8 bytes after trimming. If unset, blank, or shorter, the desktop generates a
+per-launch secret and prints it after the port line. In that case set the client's
+`SOUNDCRAFT_CONTROL_TOKEN` to the printed value; the discarded short value cannot authenticate.
+Any local account can reach the loopback port, so a request without the right token is refused
+(`"error": "unauthorized: …"`) and its connection closed. `soundcraft-cli app` and
+`mcp --connect` read the client variable.
 
 ## Methods
 
