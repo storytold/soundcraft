@@ -1,6 +1,8 @@
-//! The MIDI Editor's Humanize popup: the keyboard opens it with the focus inside, its sliders only
-//! preview, Apply changes only the selected notes and closes it, and Escape discards the preview;
-//! either way the focus goes back to its button, but only if the button had it when it opened.
+//! Humanize in the MIDI Editor and the MIDI Operations window. The editor's popup: the keyboard
+//! opens it with the focus inside, its sliders only preview, Apply changes only the selected notes,
+//! announces it and closes the popup, and Escape discards the preview; either way the focus goes
+//! back to its button, but only if the button had it when it opened. Neither place leaves its
+//! report in the status line.
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -39,6 +41,11 @@ fn by_pitch(notes: &[Value], pitch: u64) -> Value {
     notes.iter().find(|n| n["pitch"] == pitch).cloned().unwrap()
 }
 
+/// What the app announced to assistive technology since the last call.
+fn announced(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    craft_ui::runtime::frame::take_output(&h.ctx).announcements
+}
+
 #[test]
 fn humanize_by_keyboard_previews_then_changes_only_the_selected_notes() {
     let (mut h, clip) = harness();
@@ -58,8 +65,12 @@ fn humanize_by_keyboard_previews_then_changes_only_the_selected_notes() {
     assert_eq!(h.state().ops.humanize_velocity, 11, "the arrow moved the slider");
     assert!(*h.state().engine.session() == session, "the preview changed the session");
 
+    let status = h.state().ui.status.clone();
+    announced(&h);
     h.get_by_role_and_label(Role::Button, "Apply").click();
     h.run_steps(3);
+    assert_eq!(announced(&h), ["Humanized 2 notes."], "Apply announced the change");
+    assert_eq!(h.state().ui.status, status, "Apply left a message in the status line, which would outlive the change");
     let after = notes(&mut h, &clip);
     for pitch in [60, 62, 64, 65] {
         assert_eq!(by_pitch(&after, pitch), by_pitch(&before, pitch), "pitch {pitch} was not selected");
@@ -109,4 +120,25 @@ fn space_plays_after_a_popup_opened_by_mouse_closes() {
         assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Space after {close} reopened the popup");
         assert!(h.state().engine.transport.playing, "Space after {close} started playback");
     }
+}
+
+/// Humanize in the MIDI Operations window, after one in the editor, reports its own change, and
+/// neither leaves a message in the status line that a later change or an Undo would make wrong.
+#[test]
+fn the_operations_window_reports_its_own_humanize() {
+    let (mut h, _) = harness();
+    let status = h.state().ui.status.clone();
+    h.get_by_role_and_label(Role::Button, "Humanize…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(3);
+    assert_eq!(announced(&h), ["Humanized 2 notes."], "the editor announced its change");
+
+    h.state_mut().ops.midi_op = "humanize".into();
+    h.state_mut().ui.show_midi_ops = true;
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(3);
+    assert_eq!(announced(&h), ["Humanized 6 notes."], "the window announced its change to the whole clip");
+    assert_eq!(h.state().ui.status, status, "a Humanize left a message in the status line");
 }

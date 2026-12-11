@@ -301,7 +301,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
-                    "humanize" => apply_humanize(app, None),
+                    "humanize" => apply_humanize(app, ctx, None),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),
                     _ => app.run("event.restore_performance", json!({})),
                 };
@@ -357,14 +357,21 @@ pub(crate) fn humanize_params(ops: &OpsState, target: Option<Value>) -> Option<V
 }
 
 /// Runs Humanize with the form's settings, on `target` (`clip`, `indices`) when given, else on the
-/// selected MIDI clips. A success moves the seed on, so Undo then Apply gives a new variation.
-pub(crate) fn apply_humanize(app: &mut SoundApp, target: Option<Value>) -> Result<Value, String> {
+/// selected MIDI clips. A success moves the seed on, so Undo then Apply gives a new variation, and
+/// is announced rather than written to the status line: the change is in the notes, away from the
+/// focus, and a status-line message would stay after a later Humanize elsewhere or an Undo. A
+/// refusal goes to the status line, as [`SoundApp::run`] reports a command's errors.
+pub(crate) fn apply_humanize(app: &mut SoundApp, ctx: &egui::Context, target: Option<Value>) -> Result<Value, String> {
     let Some(p) = humanize_params(&app.ops, target) else {
-        return Err(crate::localization::text("Set velocity, timing or duration above 0.").to_string());
+        let e = crate::localization::text("Set velocity, timing or duration above 0.").to_string();
+        app.ui.status.clone_from(&e);
+        return Err(e);
     };
     let r = app.run("event.humanize", p);
-    if r.is_ok() {
+    if let Ok(v) = &r {
         app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
+        let done = crate::localized_format!("Humanized {n} notes.", n = v["notes"]);
+        craft_ui::runtime::access::announce(ctx, done, craft_ui::runtime::access::Politeness::Polite);
     }
     r
 }

@@ -387,13 +387,12 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                 app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
             }
             if apply.clicked() {
-                match apply_humanize(app, Some(target.clone())) {
+                match apply_humanize(app, &ctx, Some(target.clone())) {
                     Ok(v) => {
                         // The engine re-sorts the notes: keep the humanized ones selected where they went.
                         if selected > 0 {
                             app.midi.selected = serde_json::from_value(v["indices"].clone()).unwrap_or_default();
                         }
-                        app.ui.status = crate::localized_format!("Humanized {n} notes.", n = v["notes"]);
                         egui::Popup::close_id(ui.ctx(), popup);
                         if app.midi.humanize_refocus {
                             button.request_focus();
