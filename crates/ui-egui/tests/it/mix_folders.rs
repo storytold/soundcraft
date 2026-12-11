@@ -240,17 +240,21 @@ fn a_closed_folders_frame_holds_only_its_strip_inside_its_parents() {
     assert!(h.get_all_by_role(Role::Group).all(|n| !n.accesskit_node().label().unwrap_or_default().starts_with("Drums folder")));
 }
 
-/// Members parted from their folder's strip get a frame of their own, and the folder's strip one round it alone.
+/// A folder's strip moved after its members, or between them, keeps its button, and one frame still holds it with
+/// its members, named for the members alone.
 #[test]
-fn a_folder_moved_after_its_members_keeps_its_button_and_its_members_their_own_frame() {
+fn a_folder_moved_among_its_members_keeps_its_button_and_one_frame_round_them() {
     let mut h = mix();
     move_before(&mut h, "Drums", "Bass");
     assert_eq!(strips(&h), ["Rhythm", "Kick", "Snare", "Drums", "Bass", "Keys"], "Drums now follows its members");
-
     let button = h.get_by_role_and_label(Role::Button, &button(true)).rect();
     assert!(column(&h, "Drums").x_range().contains(button.center().x), "the button is on the folder's strip");
-    frame_round(&h, &["Kick", "Snare"]);
-    frame_round(&h, &["Drums"]);
+    frame_round(&h, &["Kick", "Snare", "Drums"]);
+
+    move_before(&mut h, "Drums", "Snare");
+    assert_eq!(strips(&h), ["Rhythm", "Kick", "Drums", "Snare", "Bass", "Keys"], "Drums now sits between its members");
+    frame_round(&h, &["Kick", "Drums", "Snare"]);
+    assert!(h.query_by_role_and_label(Role::Group, "Drums folder: Kick, Snare").is_some(), "the frame names both members");
 }
 
 #[test]

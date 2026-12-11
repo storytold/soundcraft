@@ -176,8 +176,8 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
-/// One frame round a run of neighbouring strips of one folder: its own strip and the members right after it, or
-/// only its strip when it is closed or empty, or only members when another strip parts them from the folder's.
+/// One frame round a run of neighbouring strips of one folder: its own strip and the members beside it, in any order,
+/// or only its strip when it is closed or empty, or only members when another strip parts them from the folder's.
 struct FolderFrame {
     folder: TrackId,
     /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
@@ -189,9 +189,9 @@ struct FolderFrame {
     members: Vec<TrackId>,
 }
 
-/// The frames of folders nested `level` deep: each folder's strip with the run of its members' strips right after
-/// it, as one block with no line between them; a closed folder's frame holds only its strip. Members parted from
-/// their folder's strip by another strip get a frame of their own.
+/// The frames of folders nested `level` deep: each folder's strip with the run of its members' strips beside it, as
+/// one block with no line between them; a closed folder's frame holds only its strip. Members parted from their
+/// folder's strip by another strip get a frame of their own.
 fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], level: usize, bands: bool) -> Vec<FolderFrame> {
     let side = FRAME_INSET + FRAME_STEP * level as f32;
     // On the bands, a frame's line runs along the row of its folder's colour; past the folder rows, one step further
@@ -206,42 +206,43 @@ fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], col
         .filter_map(|run| {
             let (first, last) = (columns.get(run.start)?, columns.get(run.end - 1)?);
             let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink2(vec2(side, ends));
-            Some(FolderFrame { folder: run.folder, level, rect, members: ids.get(run.first_member..run.end).unwrap_or_default().to_vec() })
+            let members =
+                (run.start..run.end).filter(|i| member(chains, *i, level) == Some(run.folder)).filter_map(|i| ids.get(i).copied()).collect();
+            Some(FolderFrame { folder: run.folder, level, rect, members })
         })
         .collect()
 }
 
-/// The strips one folder's frame encloses, by index: from `start`, its own strip or its first member's, to before
-/// `end`; its members from `first_member`.
+/// The strips one folder's frame encloses, by index: from `start` to before `end`, its own strip and its members'.
 struct FrameRun {
     folder: TrackId,
     start: usize,
-    first_member: usize,
     end: usize,
+}
+
+/// The folder nested `level` deep that the strip at `i` sits in, if any.
+fn member(chains: &[Vec<TrackId>], i: usize, level: usize) -> Option<TrackId> {
+    chains.get(i).and_then(|b| b.get(level)).copied()
 }
 
 /// The runs of strips framed by folders nested `level` deep, as [`folder_frames`] describes them.
 fn frame_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], level: usize) -> Vec<FrameRun> {
-    let at = |i: usize| chains.get(i).and_then(|b| b.get(level)).copied();
-    // The folder whose own strip is at `i`, when that folder is nested `level` deep.
+    // The folder nested `level` deep that the strip at `i` belongs to: the one whose own strip it is, or the one it
+    // sits in.
     let own = |i: usize| (folders.get(i) == Some(&true) && chains.get(i).map(Vec::len) == Some(level)).then(|| ids.get(i).copied()).flatten();
+    let of = |i: usize| own(i).or_else(|| member(chains, i, level));
     let mut runs = Vec::new();
     let mut i = 0;
     while i < ids.len() {
-        let (folder, start) = if let Some(f) = own(i) {
-            i += 1;
-            (f, i - 1)
-        } else if let Some(f) = at(i) {
-            (f, i)
-        } else {
+        let Some(folder) = of(i) else {
             i += 1;
             continue;
         };
-        let first_member = i;
-        while at(i) == Some(folder) {
+        let start = i;
+        while of(i) == Some(folder) {
             i += 1;
         }
-        runs.push(FrameRun { folder, start, first_member, end: i });
+        runs.push(FrameRun { folder, start, end: i });
     }
     runs
 }
