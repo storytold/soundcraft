@@ -513,9 +513,9 @@ fn drawn_eq(i: &soundcraft_model::Insert) -> bool {
 }
 
 /// `n` frequencies, evenly spaced on a log scale from 20 Hz up to 20 kHz or, at a lower sample rate,
-/// to just under Nyquist, where the response still means something.
+/// to just under Nyquist (99% of it), where the response still means something.
 fn eq_freqs(n: usize, sample_rate: f32) -> Vec<f32> {
-    let top = (sample_rate * 0.45).min(20_000.0);
+    let top = (sample_rate * 0.5 * 0.99).min(20_000.0);
     (0..n).map(|i| 20.0 * (top / 20.0).powf(i as f32 / (n.max(2) - 1) as f32)).collect()
 }
 
@@ -957,6 +957,10 @@ mod tests {
         }
         assert!(super::eq_freqs(40, 32_000.0).last() < super::eq_freqs(40, 48_000.0).last(), "a low rate ends lower");
         assert_eq!(super::eq_freqs(40, 48_000.0).last(), super::eq_freqs(40, 96_000.0).last(), "a high rate keeps the audible span");
+        // 20 kHz is under Nyquist at 44.1 kHz, so that rate keeps the whole span too.
+        assert_eq!(super::eq_freqs(40, 44_100.0).last(), super::eq_freqs(40, 48_000.0).last(), "44.1 kHz keeps the audible span");
+        // At a low rate the span ends just under Nyquist, past a band centred near the top.
+        assert!(*super::eq_freqs(40, 8_000.0).last().unwrap() > 3_800.0, "a low rate reaches close to Nyquist");
     }
 
     #[test]
