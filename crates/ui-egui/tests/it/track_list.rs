@@ -220,7 +220,7 @@ fn embedded_mix_track_reordering_keeps_the_edit_list_still() {
     assert!(edit_before.len() >= 5 && mix_before.len() >= 5);
     assert!(edit_view.max.x < mix_view.min.x, "the panes share a viewport but have disjoint horizontal bounds");
     let order = r.order();
-    let (source, grab) = mix_before[0];
+    let (_, grab) = mix_before[0];
     let held = pos2(grab.x, mix_view.max.y + 8.0);
     assert!(held.y > edit_view.max.y && edit_before.len() < order.len(), "both lists can scroll down at this pointer position");
     let undo_before = r.app.engine.undo_history().len();
