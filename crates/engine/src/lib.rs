@@ -16,6 +16,7 @@ mod dirty;
 pub mod edit;
 pub mod feature_names;
 pub mod file_access;
+mod held;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
@@ -230,8 +231,10 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
-    /// Where in the undo history the gesture `merge_key` names put its step, if it put one.
-    merge_step: Option<usize>,
+    /// Plugin parameter values held while a control is down, outside history (see `held`).
+    held: Vec<held::HeldParam>,
+    /// How many times Undo or Redo has moved through history.
+    history_moves: u64,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -277,7 +280,8 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
-            merge_step: None,
+            held: Vec::new(),
+            history_moves: 0,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -344,6 +348,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
+        self.held.clear();
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
@@ -361,13 +366,13 @@ impl Engine {
         if rev == self.revision {
             return dirty;
         }
-        let dirty = !same_document(&self.saved, &self.doc);
+        let dirty = !same_document(&self.saved, &self.without_held(Arc::clone(&self.doc)));
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
-        self.saved = Arc::clone(&self.doc);
+        self.saved = self.without_held(Arc::clone(&self.doc));
     }
 
     pub fn can_undo(&self) -> bool {
@@ -402,6 +407,9 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        let cur = self.without_held(cur);
+        self.hold_again();
+        self.history_moves += 1;
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -414,6 +422,9 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        let cur = self.without_held(cur);
+        self.hold_again();
+        self.history_moves += 1;
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -458,6 +469,7 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
+        let before = self.without_held(before);
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
         self.redo.clear();
         if self.undo.len() > self.history_limit {
@@ -490,6 +502,10 @@ impl Engine {
         if spec.view {
             return self.execute_view(spec, params);
         }
+        if id.starts_with("session.") {
+            // Nothing held is saved, and a session replaced or closed holds nothing.
+            self.release_held();
+        }
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
@@ -505,12 +521,16 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
-        if !Arc::ptr_eq(&before, &self.doc) {
-            // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
+        // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends;
+        // live state that is neither journaled nor undone (a held value) is not a change to it.
+        if !Arc::ptr_eq(&before, &self.doc) && (spec.journal || spec.undoable) {
             self.merge_key = None;
         }
         match result {
             Ok(v) => {
+                if spec.journal || spec.undoable {
+                    self.drop_overwritten_held();
+                }
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
@@ -561,9 +581,6 @@ impl Engine {
             // Drop the step just pushed; the earlier one still holds the pre-gesture document.
             self.undo.pop();
         }
-        if !continuing {
-            self.merge_step = (self.undo.len() == before_len + 1).then_some(before_len);
-        }
         self.merge_key = Some(key);
         Ok(r)
     }
@@ -586,18 +603,10 @@ impl Engine {
         self.merge_key = None;
     }
 
-    /// End the gesture in progress and drop its undo step, for a passing change that the caller
-    /// has already put back (a solo held only while a button is down). Nothing is dropped when
-    /// another step has come after the gesture's own, or while `hold_merge` folds gestures into a
-    /// longer one, whose step this is not.
-    pub fn discard_merge(&mut self) {
-        if self.merge_key.take().is_some()
-            && self.merge_hold.is_none()
-            && let Some(at) = self.merge_step.take()
-            && at + 1 == self.undo.len()
-        {
-            self.undo.pop();
-        }
+    /// How many times Undo or Redo has moved through history, so a view can tell a value it set
+    /// was taken back.
+    pub fn history_moves(&self) -> u64 {
+        self.history_moves
     }
 
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the

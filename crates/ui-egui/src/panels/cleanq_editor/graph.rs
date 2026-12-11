@@ -6,8 +6,8 @@ use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, W
 use super::{
     Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
     Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq, format_gain,
-    format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2, wheel_key,
-    widgets,
+    format_q, glyphs, hold, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2,
+    wheel_key, widgets,
 };
 
 /// The hit square around a node, and the node's radius.
@@ -162,7 +162,7 @@ pub(super) fn paint(ui: &Ui, cx: &Cx, st: &mut Editor) {
         for i in (1..=3).rev() {
             p.circle_filled(at, NODE_R + i as f32 * 2.0, al(col, 0.10 * alpha / i as f32));
         }
-        let soloed = solo == b.slot as i32 + 1 || st.soloing.is_some_and(|(s, _)| s == b.slot);
+        let soloed = solo == b.slot as i32 + 1 || st.soloing == Some(b.slot);
         let ring_col = if soloed { c.warn } else { al(c.text_bright, 0.85) };
         if b.place == q::PLACE_MID || b.place == q::PLACE_SIDE {
             let bx = Rect::from_center_size(at, vec2(NODE_R * 2.0, NODE_R * 2.0));
@@ -203,13 +203,10 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
             node(app, ui, cx, st, b);
         }
     }
-    // Alt held on a node solos its band until the button comes up.
-    if ui.input(|i| i.pointer.any_released())
-        && let Some((_, prev)) = st.soloing.take()
-    {
-        // The solo was only held: put it back and leave no undo step.
-        params_merged(app, cx, &[("solo", prev)], "held-solo");
-        app.engine.discard_merge();
+    // Alt held on a node solos its band until the button comes up: whenever no button is down,
+    // so a release the window missed does not leave it held.
+    if !ui.input(|i| i.pointer.any_down()) && st.soloing.take().is_some() {
+        hold(app, cx, None);
     }
 }
 
@@ -313,9 +310,9 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         select(st, Some(slot));
         resp.request_focus();
         if mods.alt {
-            st.soloing = Some((slot, pv(cx.ins, "solo")));
-            end_gesture(app);
-            params_merged(app, cx, &[("solo", (slot + 1) as f32)], "held-solo");
+            // Held, not set: no undo step, and Undo, Redo and an automation pass go on as they were.
+            st.soloing = Some(slot);
+            hold(app, cx, Some(&[("solo", (slot + 1) as f32)]));
         }
     }
     if resp.drag_started() && st.soloing.is_none() {
@@ -382,6 +379,10 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
                 .sum()
         });
         if moved != 0.0 {
+            // Movement short of a notch over another node does not count toward this one.
+            if st.wheel.is_some_and(|(s, _)| s != slot) {
+                st.wheel_rest = 0.0;
+            }
             st.wheel_rest += moved;
         }
         let notches = st.wheel_rest.trunc();

@@ -478,3 +478,61 @@ fn the_add_button_is_named_by_its_label() {
     let (h, _) = harness();
     assert!(h.query_by_label("+ Band, add a band").is_some());
 }
+
+#[test]
+fn a_held_solo_keeps_redo() {
+    let (mut h, track) = harness();
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_gain": 3.0}})).unwrap();
+    h.state_mut().engine.undo();
+    h.run_steps(2);
+    let at = node(&h, 1).center();
+    move_to(&mut h, at);
+    button(&mut h, at, PointerButton::Primary, true, Modifiers::ALT);
+    button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert!(h.state().engine.can_redo(), "the held solo did not clear Redo");
+}
+
+#[test]
+fn an_undone_sweep_from_a_parked_boost_starts_again() {
+    let (mut h, track) = harness();
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_gain": 12.0, "b01_q": 12.0}})).unwrap();
+    h.run_steps(2);
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 1.0);
+    h.get_by_label("Undo").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 0.0);
+    assert!(h.query_by_label("Cut it").is_none(), "the gain and Q still look parked, but the sweep was undone");
+}
+
+#[test]
+fn wheel_movement_over_one_node_does_not_count_toward_the_next() {
+    let (mut h, track) = harness();
+    h.state_mut()
+        .engine
+        .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_on": 2.0, "b02_freq": 5000.0}}))
+        .unwrap();
+    h.run_steps(2);
+    let points = |y: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, y),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    };
+    let q = params(&h, track)["b02_q"];
+    let a = node(&h, 1).center();
+    move_to(&mut h, a);
+    h.event(points(30.0));
+    h.run_steps(1);
+    let b = node(&h, 2).center();
+    move_to(&mut h, b);
+    h.event(points(20.0));
+    h.run_steps(1);
+    assert_eq!(params(&h, track)["b02_q"], q, "20 points over band 2 is less than a notch");
+}

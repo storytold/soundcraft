@@ -174,6 +174,8 @@ fn band_name(slot: usize) -> String {
 struct Sweep {
     active: bool,
     q: f32,
+    /// What the band and the solo were last frame, to tell whether Undo or Redo touched them.
+    seen: Option<[f32; 6]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,8 +203,8 @@ struct Editor {
     range: i32,
     sweeps: [Sweep; cq::NUM_BANDS],
     drag: Option<NodeDrag>,
-    /// The band soloed while Alt is held on its node, and the solo to put back.
-    soloing: Option<(usize, f32)>,
+    /// The band soloed while Alt is held on its node (held through `mix.insert_hold`).
+    soloing: Option<usize>,
     /// A corner shortcut being dragged: its band type and where the pointer is.
     shortcut: Option<(i32, Pos2)>,
     /// The other A/B slot's parameters, once there is one.
@@ -214,6 +216,8 @@ struct Editor {
     wheel_run: u64,
     /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
     wheel_rest: f32,
+    /// The engine's history moves as of last frame (see `Engine::history_moves`).
+    moves: u64,
     curves: Vec<BandCurve>,
     total: Vec<f32>,
     /// A node to give the keyboard focus to on the next frame.
@@ -235,6 +239,7 @@ impl Default for Editor {
             wheel: None,
             wheel_run: 0,
             wheel_rest: 0.0,
+            moves: 0,
             curves: Vec::new(),
             total: Vec::new(),
             focus_node: None,
@@ -329,6 +334,18 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     }
 }
 
+/// Hold `values` on this insert while a control is down, outside Undo and the saved document, or
+/// put back what is held (`None`).
+fn hold(app: &mut SoundApp, cx: &Cx, values: Option<&[(&str, f32)]>) {
+    let mut p = json!({"track": cx.tid.0, "slot": cx.slot});
+    if let Some(list) = values {
+        p["params"] = Value::Object(list.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect());
+    }
+    if let Err(e) = app.engine.execute("mix.insert_hold", &p) {
+        app.ui.status = e.to_string();
+    }
+}
+
 /// The engine's merge key for the gesture `key` on this insert.
 fn merge_key(cx: &Cx, key: &str) -> String {
     format!("cleanq:{}:{}:{key}", cx.tid.0, cx.slot)
@@ -413,6 +430,8 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     if !b.has_gain() {
         return;
     }
+    // The sweep's own step is not a move through history.
+    st.moves = app.engine.history_moves();
     let Some(sw) = st.sweeps.get_mut(slot) else { return };
     if sw.active {
         sw.active = false;
@@ -420,6 +439,7 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
         params(app, cx, &[(bp(slot, cq::F_GAIN), -6.0), (bp(slot, cq::F_Q), qv), ("solo", 0.0)]);
     } else {
         sw.active = true;
+        sw.seen = None;
         sw.q = pv(cx.ins, bp(slot, cq::F_Q));
         params(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
     }
@@ -445,11 +465,20 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;
     }
-    // A sweep is over once its band no longer holds the boost it parked (undone, redone or edited).
+    // A sweep is over once Undo or Redo touches its band or the solo.
+    let moves = app.engine.history_moves();
+    let moved = moves != st.moves;
+    st.moves = moves;
     for (slot, sw) in st.sweeps.iter_mut().enumerate() {
-        if sw.active && !cx.band(slot).is_some_and(|b| b.gain == f64::from(SWEEP_DB) && b.q == f64::from(SWEEP_Q)) {
+        if !sw.active {
+            continue;
+        }
+        let now =
+            cx.band(slot).map(|b| [b.gain as f32, b.q as f32, b.freq as f32, b.kind as f32, pv(cx.ins, "solo"), f32::from(u8::from(b.active()))]);
+        if now.is_none() || (moved && sw.seen.is_some() && now != sw.seen) {
             sw.active = false;
         }
+        sw.seen = now;
     }
 
     let p = ui.painter_at(ed);
