@@ -81,13 +81,17 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+/// A tool window: an OS window of its own where dialogs are (`os_dialog`), modeless, otherwise an egui window.
+fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnMut(&mut egui::Ui)) {
     if !*open {
         return;
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let window = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size);
+    if crate::os_dialog::show(ctx, window, title, false, crate::os_dialog::Size::Free(size, egui::Vec2::ZERO), body) {
+        *open = false;
+    }
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
