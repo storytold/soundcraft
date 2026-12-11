@@ -814,6 +814,36 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Ten backups dated far in the future (planted, or left by a clock that was later set back)
+    /// used to sort as the newest for good, so each real save pruned the save before it. A time in
+    /// the future is not trusted: those backups rank below every real one and are pruned first.
+    #[test]
+    fn backups_dated_in_the_future_never_outrank_a_real_save() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(1000 * 3600);
+        for n in 1..=10 {
+            let version = format!("future {n}").into_bytes();
+            let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+            std::fs::write(&file, &version).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(ahead).unwrap();
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `Song backup 010.scraft` parses to 10 but is not the name a save writes. It is not a
     /// backup: a save neither counts nor prunes it, and pruning never deletes the real backup 10
     /// in its place.

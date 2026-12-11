@@ -958,6 +958,19 @@ fn back_up(file: &Path) {
             }
         }
     }
+    // A time in the future can't be the real save time: a backup planted with one, or left by a
+    // clock that was later set back, would rank as the newest for good and every real save would
+    // prune the one before it. Such a time is treated as unknown, so the backup ranks below every
+    // backup with a real time and is pruned first. (Only read the clock when a time was read,
+    // so platforms without file times never ask for it.)
+    if found.iter().any(|(_, modified, _)| modified.is_some()) {
+        let latest = std::time::SystemTime::now() + BACKUP_CLOCK_SLACK;
+        for (_, modified, _) in &mut found {
+            if modified.is_some_and(|t| t > latest) {
+                *modified = None;
+            }
+        }
+    }
     let Some((next, prune)) = backup_plan(&found, &taken) else {
         log::warn!("no backup of {}: backup numbers are exhausted", file.display());
         return;
@@ -978,6 +991,9 @@ fn back_up(file: &Path) {
 
 /// How many backups of a session are kept (#426).
 const BACKUPS_KEPT: usize = 10;
+/// How far ahead of the clock a backup's modification time may be and still count, for a shared
+/// folder whose file server's clock runs a little ahead.
+const BACKUP_CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// The highest backup number. Numbering counts up to it and then starts again from 1.
 const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 
@@ -987,7 +1003,8 @@ const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 /// every number is taken.
 ///
 /// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
-/// number alone can't say which is newest. Where times tie (or can't be read), the numbering
+/// number alone can't say which is newest. A backup without a time (unreadable, or in the future)
+/// ranks below every backup with one. Where times tie or are missing, the numbering
 /// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
 /// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
 /// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
