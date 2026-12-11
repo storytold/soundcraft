@@ -214,14 +214,15 @@ pub(crate) fn target_color(app: &SoundApp) -> Option<[u8; 3]> {
     shown_color(app, false)
 }
 
-/// The colour of what a click colours, with Shift held or not: the swatch to mark as chosen.
+/// The colour of what a click colours, with Shift held or not: the swatch to mark as chosen. Like `clip.color`, it
+/// skips a selected clip that no longer exists.
 fn shown_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     let s = app.engine.session();
     match app.ui.color_palette_target {
-        PaletteTarget::Tracks if shift => shift_clips(app).first().and_then(|c| clip_color(app, *c)),
+        PaletteTarget::Tracks if shift => shift_clips(app).into_iter().find_map(|c| clip_color(app, c)),
         PaletteTarget::Tracks => selected_track_color(app),
         PaletteTarget::ClipsInTracks => clips_on_selected_tracks(app).next().and_then(|c| clip_color(app, c)),
-        PaletteTarget::ClipsInClipList => s.edit.selected_clips.first().and_then(|c| clip_color(app, *c)),
+        PaletteTarget::ClipsInClipList => s.edit.selected_clips.iter().find_map(|c| clip_color(app, *c)),
         PaletteTarget::Groups => picked_item(app).and_then(|id| s.groups.iter().find(|g| g.id.0 == id)).map(|g| g.color),
         // A memory location without its own colour shows the ruler's default one.
         PaletteTarget::Markers => picked_item(app)
