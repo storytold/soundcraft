@@ -209,6 +209,14 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
+/// command about to write there asks this, not [`file_found`]: a file the read root hides is still
+/// written over. Outside the write root nothing is written, so nothing is probed.
+pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
+}
+
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
 ///
 /// Every path a session names (audio sources, movies) goes through here before it reaches the
@@ -1028,6 +1036,32 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return Err(err(std::io::ErrorKind::PermissionDenied.into()));
     }
     write_export_checked(&path, bytes).map_err(err)
+}
+
+/// [`write_file`] for a small document that must never be left half written: the bytes go to a
+/// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
+/// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
+/// is refused.
+pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let named = Path::new(path);
+    let file = match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
+        _ => named.to_path_buf(),
+    };
+    match std::fs::metadata(&file) {
+        Ok(m) if !m.is_file() => return Err(EngineError::Io(format!("{}: not a regular file", file.display()))),
+        Ok(m) if m.permissions().readonly() => {
+            return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
+        }
+        _ => {}
+    }
+    let mut tmp = file.clone().into_os_string();
+    tmp.push(".tmp");
+    replace_file(Path::new(&tmp), &file, bytes)
 }
 
 /// Keep the original file and its security metadata. Refuse hard links before truncation: a

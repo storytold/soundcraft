@@ -503,7 +503,9 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Two names can make one file name ("Vox/Lead", "Vox_Lead"): never write over another preset,
     // a preset of a version this build doesn't write, or a file that is no preset (or can't be
     // read), unless asked to.
-    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::file_found(&path) {
+    // Any file the command could write over counts, even one the read root hides: the check then
+    // can't read it, and it is kept.
+    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::writable_entry_found(&path) {
         let held = crate::io::read_text(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -521,7 +523,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
-    crate::io::write_file(&path, text.as_bytes())?;
+    crate::io::write_file_replacing(&path, text.as_bytes())?;
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 

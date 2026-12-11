@@ -883,6 +883,24 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("future_group.json"), "group": g})).unwrap_err().to_string();
     assert!(err.contains("future_control"), "{err}");
     assert!(!dir.join("future_group.json").exists(), "a refused preset writes nothing");
+
+    // A file the write root holds but the read root doesn't is still a file: the check can't
+    // read it, so it is kept, not taken for a free name.
+    let elsewhere = dir.join("read-root");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(dir.join("hidden.json"), b"keep me").unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[&elsewhere], &[&dir]).unwrap();
+    let saved = crate::file_access::confine(roots.as_ref(), || {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path("hidden.json"), "name": "hidden", "attributes": ["volume"]}))
+    });
+    assert!(saved.is_err(), "a file outside the read root is not written over");
+    assert_eq!(std::fs::read(dir.join("hidden.json")).unwrap(), b"keep me");
+
+    // A save that fails partway keeps the preset it was replacing.
+    save(&mut e, "Vox_Lead", &["mute"], true).unwrap();
+    std::fs::create_dir_all(dir.join("Vox_Lead.json.tmp").join("blocker")).unwrap();
+    assert!(save(&mut e, "Vox_Lead", &["pan"], true).is_err(), "the new preset could not be written");
+    assert_eq!(loaded(&mut e)["attributes"], json!(["mute"]), "the old preset is whole");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
