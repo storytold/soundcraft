@@ -14,6 +14,10 @@ resolver accepts only files named exactly in the media folder the user chose.
 The reader's plans were checked byte-for-byte against the earlier pyaaf2 prototype on the
 synthetic fixture, twelve edited variants of it and a 22-track/124-edit real-world AAF.
 
+`read_turnover` reads an AAF whose sound is in mono OP-Atom MXF files, through craft-libs'
+`craft_aaf::aaf::turnover`. Its Plan names each recording by file package and source slot, so the
+edits of one that can't be found are kept.
+
 ## Untrusted input and provenance
 
 AAF files are treated as hostile input; the bounds (sector chains, directory size, stream

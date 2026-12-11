@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+#[cfg(any(unix, windows))]
+pub mod managed;
 mod midi;
 mod midi_take;
 mod record;
@@ -22,6 +24,8 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+#[cfg(any(unix, windows))]
+pub use import::decode_link;
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
@@ -31,7 +35,7 @@ pub use midi_take::{
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
+pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -754,6 +758,16 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
+        if linked(src) {
+            // Its file stays where it is. A path from the session's old folder still names it.
+            if !same_dir
+                && Path::new(&src.path).is_relative()
+                && let Some(f) = &from
+            {
+                src.path = f.join(&src.path).to_string_lossy().into_owned();
+            }
+            continue;
+        }
         if !same_dir
             && s.pool.get(src.id).is_none()
             && Path::new(&src.path).is_relative()
@@ -772,6 +786,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             continue;
         }
         let Some(audio) = s.pool.get(src.id) else { continue };
+        // The file written below isn't the one this was the digest of.
+        src.reference.digest = None;
         if let Some(path) = files.get(&Arc::as_ptr(audio)) {
             src.path.clone_from(path);
             src.unsaved = false;
@@ -1246,10 +1262,11 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search).
+/// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
+/// recordings are only named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
-    use soundcraft_interchange::aaf::{AafOptions, read_aaf};
+    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover};
     let (file, aaf) = open_aaf(path, media_dir)?;
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
@@ -1258,8 +1275,21 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
-        .map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 512 * 1024 * 1024), &mut bytes).map_err(|e| EngineError::Io(e.to_string()))?;
+    let plan = match read_turnover(&bytes, &options, &mut media) {
+        Some(Ok(plan)) => Ok(plan),
+        turnover => {
+            // Its WAVs alone may still be readable, as they are in an AAF without MXF recordings.
+            let wavs = read_aaf(std::io::Cursor::new(&bytes), &options, &mut media);
+            match turnover {
+                Some(Err(why)) => wavs.map_err(|_| why),
+                _ => wavs,
+            }
+        }
+    };
+    let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
 }
 

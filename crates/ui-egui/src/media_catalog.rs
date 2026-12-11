@@ -1,0 +1,291 @@
+//! The Media Catalog: Preferences' Media Folders, searching them in the background, and the Clips
+//! panel's list of what was found.
+
+use crate::SoundApp;
+use crate::localization::text;
+use crate::theme::Tokens;
+use serde_json::json;
+use soundcraft_engine::managed::{MediaFile, Refresh, Refreshed, Settings};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+/// What the Media Folders hold, and the search running now.
+#[derive(Default)]
+pub struct MediaCatalog {
+    /// The folders as edited in Preferences and not applied yet.
+    draft: Option<Settings>,
+    scan: Option<Scan>,
+    /// A session was opened, or an AAF imported: search when it is missing recordings the folders may hold.
+    look_for_missing: bool,
+    /// The audio files found, by path.
+    files: Vec<MediaFile>,
+    /// What the last search couldn't read: folders not connected, and broken files.
+    problems: Vec<String>,
+}
+
+struct Scan {
+    stop: Arc<AtomicBool>,
+    rx: Receiver<Result<Refreshed, String>>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl MediaCatalog {
+    pub fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    pub(crate) fn discard_draft(&mut self) {
+        self.draft = None;
+    }
+
+    /// The folders changed: what was found in the old ones doesn't stand.
+    pub(crate) fn forget(&mut self) {
+        (self.scan, self.files, self.problems) = (None, Vec::new(), Vec::new());
+    }
+
+    pub(crate) fn session_opened(&mut self) {
+        self.look_for_missing = true;
+    }
+}
+
+/// Searches the Media Folders off the UI thread.
+pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
+    let refresh = match Refresh::new(&app.engine) {
+        Ok(refresh) => refresh,
+        Err(e) => {
+            app.ui.status = crate::localization::error_text(&e.to_string());
+            return;
+        }
+    };
+    let (tx, rx) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stopped, ctx) = (Arc::clone(&stop), ctx.clone());
+    let work = move || {
+        let found = refresh.run(|| stopped.load(Ordering::Relaxed)).map_err(|e| e.to_string());
+        let _ = tx.send(found);
+        ctx.request_repaint();
+    };
+    match std::thread::Builder::new().name("media-folders".into()).spawn(work) {
+        // Replacing a search that still runs stops it.
+        Ok(_) => {
+            app.media.scan = Some(Scan { stop, rx });
+            app.engine.catalog_busy = true;
+        }
+        Err(e) => app.ui.status = e.to_string(),
+    }
+}
+
+/// Takes in a finished search. Called once a frame from `logic`.
+pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    app.engine.catalog_busy = app.media.scanning();
+    // A search that began before the session was opened didn't look for what it is missing.
+    if !app.media.scanning()
+        && std::mem::take(&mut app.media.look_for_missing)
+        && app.engine.media_catalog.enabled
+        && app.engine.session().sources.iter().any(offline_recording)
+    {
+        start(app, ctx);
+    }
+    // A drag holds the session as it was when it began, for Undo: let it end first.
+    if app.gesture.is_some() {
+        return;
+    }
+    let Some(scan) = &app.media.scan else { return };
+    let found = match scan.rx.try_recv() {
+        Ok(found) => found,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err(text("The search of the Media Folders stopped.").to_owned()),
+    };
+    app.media.scan = None;
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            app.ui.status = crate::localization::error_text(&e);
+            return;
+        }
+    };
+    let offline = found.offline.iter().map(|f| crate::localized_format!("Not connected: {folder}", folder = f.display()));
+    app.media.problems = offline.chain(found.rejected.iter().cloned()).collect();
+    app.media.files = found.files.iter().filter(|f| f.audio).cloned().collect();
+    app.engine.offer_refresh(found);
+    let Ok(done) = app.run("media.refresh", json!({})) else { return };
+    let online = done["brought_online"].as_array().map_or(0, Vec::len);
+    app.ui.status = if online > 0 {
+        crate::localized_format!("Brought {n} recording(s) online.", n = online)
+    } else {
+        crate::localized_format!("Found {n} recording(s) in the Media Folders.", n = app.media.files.len())
+    };
+}
+
+fn offline_recording(src: &soundcraft_model::Source) -> bool {
+    src.media_identity.is_some() && matches!(src.reference.location, Some(Err(_)))
+}
+
+/// Whether a Preferences search names the Media Catalog section.
+pub(crate) fn matches(search: &str, hit: impl Fn(&str, &str) -> bool) -> bool {
+    SECTION.iter().any(|label| hit(label, search))
+}
+
+const SECTION: [&str; 4] = ["Media Catalog", "Enable Media Catalog", "Media Folders", "Add Media Folder…"];
+
+/// The body of Preferences' Media Catalog section.
+pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let mut media = app.media.draft.clone().unwrap_or_else(|| app.engine.media_catalog.clone());
+    let before = media.clone();
+    ui.checkbox(&mut media.enabled, text("Enable Media Catalog"))
+        .on_hover_text(text("Find identified recordings in folders on this computer when they aren't where a session saved them."));
+    ui.add_enabled_ui(media.enabled, |ui| {
+        ui.label(text("Media Folders"));
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("preferences_media_folders").max_height(120.0).show(ui, |ui| {
+            for (i, folder) in media.folders.iter().enumerate() {
+                let shown = folder.display().to_string();
+                ui.horizontal(|ui| {
+                    let mut preferred = media.preferred.as_ref() == Some(folder);
+                    let label = crate::localized_format!("Prefer {folder}", folder = shown);
+                    let check = ui
+                        .checkbox(&mut preferred, text("Prefer"))
+                        .on_hover_text(text("Play from this folder when several hold the same recording."));
+                    if named(check, &label).changed() {
+                        media.preferred = preferred.then(|| folder.clone());
+                    }
+                    if named(ui.small_button(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
+                        remove = Some(i);
+                    }
+                    ui.add(egui::Label::new(&shown).truncate()).on_hover_text(&shown);
+                });
+            }
+        });
+        if let Some(i) = remove {
+            let gone = media.folders.remove(i);
+            media.preferred = media.preferred.take().filter(|p| *p != gone);
+        }
+        if let Some(pick) = &app.services.pick_folder
+            && ui.button(text("Add Media Folder…")).clicked()
+            && let Some(folder) = pick(Path::new(""))
+            && !media.folders.contains(&folder)
+        {
+            media.folders.push(folder);
+        }
+    });
+    if media != before {
+        app.media.draft = Some(media);
+    }
+}
+
+/// Applies the folders edited in Preferences. False when they were refused (the status line says why).
+pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
+    match app.media.draft.take() {
+        Some(draft) if draft != app.engine.media_catalog => {
+            let applied = app.run("media.configure", json!(draft)).is_ok();
+            if !applied {
+                app.media.draft = Some(draft);
+            }
+            applied
+        }
+        _ => true,
+    }
+}
+
+/// The Clips panel's Linked Media section: where the session's linked audio is, and the recordings
+/// in the Media Folders. `needle` is the panel's filter, in lower case.
+pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
+    let enabled = app.engine.media_catalog.enabled;
+    let linked: Vec<usize> =
+        app.engine.session().sources.iter().enumerate().filter(|(_, s)| s.reference.location.is_some()).map(|(i, _)| i).collect();
+    if !enabled && linked.is_empty() {
+        return;
+    }
+    let sources = &app.engine.session().sources;
+    let title = match linked.iter().filter(|&&i| sources.get(i).is_some_and(|src| matches!(src.reference.location, Some(Err(_))))).count() {
+        0 => text("Linked Media").to_owned(),
+        n => crate::localized_format!("Linked Media ({n} offline)", n = n),
+    };
+    egui::CollapsingHeader::new(title).id_salt("clips_linked_media").show(ui, |ui| {
+        if app.media.scanning() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(text("Scanning Media Folders…"));
+                if ui.button(text("Stop")).clicked() {
+                    app.media.scan = None;
+                }
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        } else if enabled && ui.button(text("Scan Media Folders")).clicked() {
+            let ctx = ui.ctx().clone();
+            start(app, &ctx);
+        }
+        let files: Vec<usize> = app
+            .media
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| needle.is_empty() || file_name(&f.path).to_lowercase().contains(needle))
+            .map(|(i, _)| i)
+            .collect();
+        let (heard, problems) = (linked.len(), app.media.problems.len());
+        let mut link = None;
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().id_salt("clips_linked_media_rows").max_height(180.0).auto_shrink([false, true]).show_rows(
+            ui,
+            height,
+            heard + problems + files.len(),
+            |ui, rows| {
+                for row in rows {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(height);
+                        if let Some(&i) = linked.get(row) {
+                            source_row(app, ui, i);
+                        } else if let Some(problem) = app.media.problems.get(row - heard) {
+                            ui.add(egui::Label::new(problem).truncate()).on_hover_text(problem);
+                        } else if let Some(file) = files.get(row - heard - problems).and_then(|&i| app.media.files.get(i)) {
+                            let name = file_name(&file.path);
+                            let label = crate::localized_format!("Link {name}", name = name);
+                            if named(ui.small_button(text("Link")), &label).clicked() {
+                                link = Some(file.path.clone());
+                            }
+                            ui.add(egui::Label::new(name.as_str()).truncate()).on_hover_text(file.path.display().to_string());
+                        }
+                    });
+                }
+            },
+        );
+        if let Some(path) = link {
+            match path.to_str() {
+                Some(path) => crate::import::start(app, json!({"path": path, "link": true})),
+                None => app.ui.status = crate::localized_format!("{path}: its name isn't valid Unicode", path = path.display()),
+            }
+        }
+    });
+}
+
+fn source_row(app: &SoundApp, ui: &mut egui::Ui, index: usize) {
+    let Some(src) = app.engine.session().sources.get(index) else { return };
+    match &src.reference.location {
+        Some(Err(why)) => {
+            let label = crate::localized_format!("{name}: offline", name = src.name);
+            let shown = ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::current().meter_yellow)).truncate()).on_hover_text(why);
+            named(shown, &format!("{label}. {why}"));
+        }
+        Some(Ok(path)) => {
+            ui.add(egui::Label::new(&src.name).truncate()).on_hover_text(path.display().to_string());
+        }
+        None => {}
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Names a control whose visible label is short for what it acts on.
+fn named(resp: egui::Response, name: &str) -> egui::Response {
+    crate::widgets::named_text_field(resp, name)
+}

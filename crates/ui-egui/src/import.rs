@@ -104,8 +104,17 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     let rate = app.engine.session().sample_rate.hz();
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
+    #[cfg(any(unix, windows))]
+    let folders = linking(&params).then(|| app.engine.media_catalog.clone());
     let work = move || {
-        let r = soundcraft_engine::io::decode_import(&path, rate).map_err(|e| e.to_string());
+        #[cfg(any(unix, windows))]
+        let r = match &folders {
+            Some(folders) => soundcraft_engine::io::decode_link(&path, rate, folders),
+            None => soundcraft_engine::io::decode_import(&path, rate),
+        };
+        #[cfg(not(any(unix, windows)))]
+        let r = soundcraft_engine::io::decode_import(&path, rate);
+        let r = r.map_err(|e| e.to_string());
         let _ = tx.send(r);
         ctx.request_repaint();
     };
@@ -136,13 +145,24 @@ fn finish(app: &mut SoundApp) {
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
+            let linking = linking(&params);
             if run_now(app, params) {
-                app.ui.status = crate::localized_format!("Imported {name}", name = name);
+                app.ui.status = if linking {
+                    crate::localized_format!("Linked {name}", name = name)
+                } else {
+                    crate::localized_format!("Imported {name}", name = name)
+                };
             }
             app.engine.drop_offered_imports();
         }
         Err(e) => app.ui.status = e,
     }
+}
+
+/// Whether the file is to be played from where it is, not copied into the session.
+#[cfg(not(target_arch = "wasm32"))]
+fn linking(params: &Value) -> bool {
+    params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.

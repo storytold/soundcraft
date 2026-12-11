@@ -1,0 +1,189 @@
+//! Media Folders in Preferences, linking audio, and finding a session's moved recordings again.
+#![cfg(any(unix, windows))]
+
+use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
+use egui::vec2;
+use egui_kittest::{Harness, kittest::Queryable};
+use serde_json::json;
+use soundcraft_engine::Engine;
+use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs::Dialog, preferences::PreferencesPage};
+use std::path::{Path, PathBuf};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sc-ui-catalog-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Media")).unwrap();
+        Self(dir)
+    }
+    fn media(&self) -> PathBuf {
+        self.0.join("Media")
+    }
+    /// An identified recording in the Media Folder.
+    fn take(&self, name: &str) -> PathBuf {
+        let path = self.media().join(name);
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([7; 16])));
+        std::fs::write(&path, encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] }, &opts).unwrap()).unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn harness(services: Services) -> Harness<'static, SoundApp> {
+    let app = SoundApp::new(Engine::default(), None, services);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h
+}
+
+fn settle(h: &mut Harness<'static, SoundApp>, what: &str, done: impl Fn(&SoundApp) -> bool) {
+    for _ in 0..1_000 {
+        h.run_steps(1);
+        if done(h.state()) {
+            h.run_steps(2);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("{what}: {}", h.state().ui.status);
+}
+
+fn configure(h: &mut Harness<'static, SoundApp>, folder: &Path) {
+    h.state_mut().run("media.configure", json!({"enabled": true, "folders": [folder]})).unwrap();
+}
+
+fn online(app: &SoundApp) -> bool {
+    let s = app.engine.session();
+    s.sources.iter().all(|src| s.pool.contains(src.id))
+}
+
+#[test]
+fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
+    let dir = Scratch::new("prefs");
+    let picked = dir.media();
+    let pick: Box<dyn Fn(&Path) -> Option<PathBuf>> = Box::new(move |_| Some(picked.clone()));
+    let mut h = harness(Services { pick_folder: Some(pick), ..Default::default() });
+    let folder = dir.media().display().to_string();
+    for button in ["Cancel", "OK"] {
+        h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+        h.state_mut().ui.show_preferences = true;
+        h.run_steps(3);
+        for label in ["Enable Media Catalog", "Add Media Folder…", &format!("Prefer {folder}")] {
+            h.get_by_label(label).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(label).click();
+            h.run_steps(3);
+        }
+        assert!(!h.state().engine.media_catalog.enabled, "nothing applies before OK");
+        h.get_by_label(button).click();
+        h.run_steps(3);
+        assert!(!h.state().ui.show_preferences);
+        assert_eq!(h.state().engine.media_catalog.enabled, button == "OK");
+    }
+    let settings = h.state().engine.media_catalog.clone();
+    assert_eq!((settings.folders, settings.preferred), (vec![dir.media()], Some(dir.media())));
+
+    // The preferences file keeps them, and recalling a window layout doesn't change them.
+    let saved = serde_json::to_value(&h.state().ui).unwrap();
+    assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().media_catalog, h.state().engine.media_catalog);
+    let layout = serde_json::to_value(UiState::default()).unwrap();
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    assert!(h.state().ui.media_catalog.enabled);
+
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    h.get_by_label(&format!("Remove {folder}")).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&format!("Remove {folder}")).click();
+    h.run_steps(3);
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let settings = &h.state().engine.media_catalog;
+    assert!(settings.folders.is_empty() && settings.preferred.is_none());
+}
+
+#[test]
+fn the_clips_panel_finds_recordings_and_links_one_as_an_undoable_import() {
+    let dir = Scratch::new("panel");
+    let take = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    assert!(h.query_by_label("Linked Media").is_none(), "nothing to show while the catalog is off");
+    configure(&mut h, &dir.media());
+    h.run_steps(2);
+    h.get_by_label("Linked Media").click();
+    h.run_steps(10);
+    h.get_by_label("Scan Media Folders").click();
+    h.run_steps(1);
+    settle(&mut h, "scan", |app| !app.media.scanning());
+    h.get_by_label("Link take.wav").click();
+    h.run_steps(1);
+    settle(&mut h, "link", |app| !app.imports.busy() && !app.engine.session().sources.is_empty());
+    let src = &h.state().engine.session().sources[0];
+    assert!(src.reference.external && src.media_identity.is_some());
+    assert_eq!(Path::new(&src.path), take);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().engine.session().sources.is_empty());
+}
+
+#[test]
+fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
+    let dir = Scratch::new("open");
+    let take = dir.take("take.wav");
+    let session = dir.0.join("mix.scraft");
+    let mut h = harness(Services::default());
+    h.state_mut().engine.catalog_index = Some(dir.0.join("index.sqlite"));
+    configure(&mut h, &dir.media());
+    h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
+    h.state_mut().run("session.save", json!({"path": session})).unwrap();
+    let hidden = dir.0.join("hidden.wav");
+    std::fs::rename(&take, &hidden).unwrap();
+    h.state_mut().run("session.open", json!({"path": session})).unwrap();
+    settle(&mut h, "first search", |app| !app.media.scanning());
+    assert!(!online(h.state()));
+    h.get_by_label("Linked Media (1 offline)");
+
+    // Found under another name, with nothing else asked of the user, and not as an edit.
+    std::fs::rename(&hidden, dir.media().join("renamed.wav")).unwrap();
+    h.state_mut().run("session.open", json!({"path": session})).unwrap();
+    settle(&mut h, "second search", online);
+    assert!(!h.state().engine.is_dirty());
+    h.get_by_label("Linked Media");
+}
+
+#[test]
+fn import_audio_links_its_file_only_when_asked() {
+    let dir = Scratch::new("dialog");
+    let take = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    for link in [true, false] {
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, "file.import_audio"));
+        if let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open {
+            *path = take.display().to_string();
+        }
+        h.run_steps(3);
+        if link {
+            h.get_by_label("Link to the file instead of copying it").click();
+            h.run_steps(2);
+        }
+        h.get_by_label("OK").click();
+        let before = h.state().engine.session().sources.len();
+        settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
+        assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");
+    }
+}
