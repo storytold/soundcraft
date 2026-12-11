@@ -814,6 +814,32 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `Song backup 010.scraft` parses to 10 but is not the name a save writes. It is not a
+    /// backup: a save neither counts nor prunes it, and pruning never deletes the real backup 10
+    /// in its place.
+    #[test]
+    fn a_zero_padded_name_is_not_a_backup_and_never_costs_the_real_one() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-padded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        for n in 1..=10 {
+            old_backup(&dir, n, format!("ours {n}").as_bytes(), u64::from(20 - n));
+        }
+        let padded = dir.join("Backups/Song backup 010.scraft");
+        std::fs::write(&padded, b"padded").unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 3600);
+        std::fs::File::options().write(true).open(&padded).unwrap().set_modified(when).unwrap();
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, b"version 0").unwrap();
+        back_up(&path);
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 10.scraft")).unwrap(), b"ours 10", "the newest backup is kept");
+        assert_eq!(std::fs::read(&padded).unwrap(), b"padded", "the padded name is left alone");
+        let mut kept: Vec<Vec<u8>> = (2..=10).map(|n| format!("ours {n}").into_bytes()).chain([b"padded".to_vec(), b"version 0".to_vec()]).collect();
+        kept.sort();
+        assert_eq!(backup_contents(&dir), kept, "the oldest real backup, 1, is the one pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// After numbering wrapped, a folder at the next number with an older backup just past it used
     /// to make every save report the numbers exhausted and write nothing. A save now takes the next
     /// free number, however many names in a row are held.
