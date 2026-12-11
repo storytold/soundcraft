@@ -13,7 +13,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Collapsed folder. No clips in view." => "文件夹已折叠。当前视图中没有片段。",
         "From {start} to {end}." => "从 {start} 到 {end}。",
         "Collapsed folder. Clips play at these times. {times}" => "文件夹已折叠。片段在以下时间段播放。{times}",
-        "{name}, folder track" => "{name}，文件夹轨道",
         "{name} clip preview" => "{name} 片段预览",
         " \"{name}\" is used by {users}" => " “{name}”被{users}使用",
         " (alternate playlist)" => "（备用播放列表）",
