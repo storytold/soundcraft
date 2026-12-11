@@ -189,7 +189,7 @@ fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
     assert_eq!(auto, [session["tracks"][2]["id"].clone(), session["tracks"][3]["id"].clone()]);
 
     let on_explicit = import(&mut srv, json!({"path": s(&first), "at": 960, "track": explicit, "new_tracks": true}));
-    assert_eq!(on_explicit, [explicit.clone()]);
+    assert_eq!(on_explicit.as_slice(), std::slice::from_ref(&explicit));
     ok(&mut srv, "edit.select", json!({"tracks": ["Selected"]}));
     let on_selected = import(&mut srv, json!({"paths": [s(&second)], "at": 1440, "new_tracks": false}));
     assert_eq!(on_selected, [selected]);
