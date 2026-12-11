@@ -190,6 +190,17 @@ fn k_weighting(sr: f32) -> [Coeffs; 2] {
 }
 
 impl LoudnessMeter {
+    /// A meter with one BS.1770 weight per channel, for a caller that knows the speakers: 0 leaves
+    /// a channel out (the LFE), 1.41 weights the 5.1 surrounds. A weight that is not a finite
+    /// number from 0 to 2 counts as 1.
+    pub fn with_weights(sample_rate: f32, weights: &[f32]) -> Self {
+        let mut m = Self::new(sample_rate, weights.len());
+        for (w, &g) in m.weights.iter_mut().zip(weights) {
+            *w = if (0.0..=2.0).contains(&g) { g } else { 1.0 };
+        }
+        m
+    }
+
     /// Creates a meter. Channel weights default to 1.0, except a 6-channel (5.1: L R C LFE Ls Rs)
     /// layout which uses 0 for LFE and 1.41 for the surrounds.
     pub fn new(sample_rate: f32, channels: usize) -> Self {
@@ -394,6 +405,20 @@ impl LoudnessMeter {
     pub fn true_peak_db(&self) -> f32 {
         gain_to_db(self.true_peak)
     }
+
+    /// Completes the true peak once the input has ended. The interpolator is causal: the points
+    /// between the last samples come out only as later samples arrive, so a signal that ends on a
+    /// transient reads low. This feeds zeros through the true-peak history only (the loudness
+    /// filters and blocks do not change), as if the input went on in silence. Call it before
+    /// reading [`true_peak_db`](Self::true_peak_db) at the end of an input; [`reset`](Self::reset)
+    /// starts the next one clean.
+    pub fn flush_true_peak(&mut self) {
+        for _ in 1..TP_TAPS {
+            for c in 0..self.tp_hist.len() {
+                self.true_peak_sample(c, 0.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +454,27 @@ mod tests {
             }
         }
         tp
+    }
+
+    /// A signal that ends on a transient: its inter-sample peaks sit between the last samples,
+    /// which the causal interpolator only reaches with later input. The flush must read what the
+    /// same signal followed by silence reads, without touching the loudness.
+    #[test]
+    fn a_flush_completes_the_true_peak_of_a_signal_that_ends_on_a_transient() {
+        let mut x = vec![0.0f32; 4_800];
+        x.extend([0.7, 0.7, -0.7, -0.7]);
+        let mut padded = x.clone();
+        padded.extend([0.0; TP_TAPS]);
+        let mut m = LoudnessMeter::new(48_000.0, 1);
+        let want = true_peak_reference(&m.tp_coefs, &padded);
+        m.process(&[x.clone()], x.len());
+        let (before, lufs) = (m.true_peak, m.integrated_lufs());
+        assert!(want > before * 1.1, "the transient's true peak is past the last sample: {before} vs {want}");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits());
+        assert_eq!(m.integrated_lufs().to_bits(), lufs.to_bits(), "loudness unchanged");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits(), "a second flush changes nothing");
     }
 
     #[test]

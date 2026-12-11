@@ -101,7 +101,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "bounce_mix",
             "Bounce Mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
-            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
+            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}, "target_lufs": {"type": "number"}, "true_peak_ceiling_db": {"type": "number"}}),
             &["path"],
             Effect::Files,
         ),
