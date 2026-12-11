@@ -560,20 +560,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         // Out of the editor, a comment longer than the box ends in an ellipsis on its last line; while it is
         // being edited the whole text is laid out and scrolls inside the box.
         let editing = ui.memory(|m| m.has_focus(edit_id));
-        let line_h = comments_line_h(ui);
-        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-            let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-            let mut job = egui::text::LayoutJob::simple(text.as_str().to_owned(), comments_font(), color, wrap_width);
-            job.keep_trailing_whitespace = true;
-            for section in &mut job.sections {
-                section.format.line_height = Some(line_h);
-            }
-            if !editing {
-                job.wrap.max_rows = COMMENTS_ROWS;
-                job.wrap.overflow_character = Some('…');
-            }
-            ui.fonts_mut(|f| f.layout_job(job))
-        };
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| comments_layout(ui, text.as_str(), wrap_width, !editing);
         let field = egui::ScrollArea::vertical()
             .id_salt(("mix-comments", id.0))
             .max_height(sec.height())
@@ -581,25 +568,46 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
             .min_scrolled_height(sec.height())
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
-                crate::widgets::named_text_field(
-                    ui.add(
-                        egui::TextEdit::multiline(&mut c)
-                            .id(edit_id)
-                            .desired_width(inner_w)
-                            .desired_rows(COMMENTS_ROWS)
-                            .margin(COMMENTS_MARGIN)
-                            .hint_text(hint)
-                            .font(comments_font())
-                            .layouter(&mut layouter),
-                    ),
-                    &crate::localized_format!("Comments for {}", track.name),
-                )
+                let mut out = egui::TextEdit::multiline(&mut c)
+                    .id(edit_id)
+                    .desired_width(inner_w)
+                    .desired_rows(COMMENTS_ROWS)
+                    .margin(COMMENTS_MARGIN)
+                    .hint_text(hint)
+                    .font(comments_font())
+                    .layouter(&mut layouter)
+                    .show(ui);
+                // The click that starts editing was placed on the shortened text, where a point past the ellipsis
+                // maps into the hidden lines: place the caret on the whole text, which shows from now on.
+                if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
+                    let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
+                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(full.cursor_from_pos(at - out.galley_pos))));
+                    out.state.store(ui.ctx(), edit_id);
+                }
+                crate::widgets::named_text_field(out.response.response, &crate::localized_format!("Comments for {}", track.name))
             })
             .inner;
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
     }
+}
+
+/// A comment laid out as the comments box shows it: in rows of the box's line height, `capped` to the box's six,
+/// the last ending in an ellipsis when there is more.
+fn comments_layout(ui: &Ui, text: &str, wrap_width: f32, capped: bool) -> std::sync::Arc<egui::Galley> {
+    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), comments_font(), color, wrap_width);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    if capped {
+        job.wrap.max_rows = COMMENTS_ROWS;
+        job.wrap.overflow_character = Some('…');
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// Whether a track shows an input selector. A master fader has no input of its own:

@@ -321,3 +321,31 @@ fn the_comments_box_shows_six_lines_and_an_ellipsis_past_them() {
         }
     }
 }
+
+/// Clicking a shortened comment's sixth line, just past its ellipsis, puts the caret at the end of that line, as
+/// the whole text is laid out once the box is being edited: what is typed goes there, not into the hidden seventh.
+#[test]
+fn a_click_past_the_ellipsis_types_at_the_end_of_the_sixth_line() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let long: String = (1..=7).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": long})).unwrap();
+    h.run_steps(4);
+    let (rows, _, elided) = painted_rows(&h, &long);
+    assert!(elided, "the comment is shortened to six lines");
+    let at = egui::pos2(rows[5].1.max.x + 3.0, rows[5].1.center().y);
+    assert!(rect_of(&h, "Comments for Keys").contains(at), "the click lands in the box");
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    h.event(egui::Event::Text("X".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    let lines: Vec<&str> = saved.lines().collect();
+    assert_eq!(lines.get(5).copied(), Some("line 6X"), "typed after the sixth line: {saved:?}");
+    assert_eq!(lines.get(6).copied(), Some("line 7"), "the seventh line is untouched: {saved:?}");
+}
