@@ -645,6 +645,11 @@
 	New Bus	新建总线
 	New Configuration…	新建配置…
 	New Group…	新建编组…
+	Duplicate…	复制…
+	Hide Tracks in Group	隐藏编组中的轨道
+	Show Only Tracks in Group	仅显示编组中的轨道
+	Show All Tracks	显示所有轨道
+	New Group… ({})	新建编组… ({})
 	No Recent Sessions	没有最近的会话
 	No audio input: {error}	无音频输入：{error}
 	No background tasks are running.	没有正在运行的后台任务。
