@@ -1,5 +1,5 @@
 //! The Mix window follows track folders: closing a folder takes its members' strips away, as in the
-//! Edit window, a frame painted in the folder's colour encloses each open folder's members, and the
+//! Edit window, a frame painted in the folder's colour encloses each folder's strip and its members, and the
 //! button on a folder's strip opens and closes it from the keyboard. Only routing folders exist so
 //! far; basic folders (#2202) will use the same membership these tests drive.
 
@@ -20,6 +20,11 @@ fn mix() -> Harness<'static, SoundApp> {
 }
 
 fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
+    mix_at(height, 1.0)
+}
+
+/// The mix above at `ppp` pixels to the point.
+fn mix_at(height: f32, ppp: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
@@ -28,14 +33,21 @@ fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
     app.run("track.move_to_new_folder", json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
     app.run("track.color", json!({"tracks": ["Rhythm"], "color": RHYTHM})).unwrap();
     app.run("track.color", json!({"tracks": ["Drums"], "color": DRUMS})).unwrap();
-    harness(app, height)
+    harness_at(app, height, ppp)
 }
 
-fn harness(mut app: SoundApp, height: f32) -> Harness<'static, SoundApp> {
+fn harness(app: SoundApp, height: f32) -> Harness<'static, SoundApp> {
+    harness_at(app, height, 1.0)
+}
+
+fn harness_at(mut app: SoundApp, height: f32, ppp: f32) -> Harness<'static, SoundApp> {
     app.run("window.mix", json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, height)).build_ui_state(
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, height))
+        .with_pixels_per_point(ppp)
+        .build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -107,15 +119,20 @@ fn strips_reach(h: &Harness<'_, SoundApp>) -> egui::Rangef {
     egui::Rangef::new(first.min.x, last.max.x)
 }
 
-/// The outline-only rectangles painted over the strips and taller than 300 pt: only folder frames are.
+/// The outline-only rectangles painted over the strips in a folder's colour and taller than 300 pt: only folder
+/// frames are (the gutter round a nested frame is in the theme's border colour).
 fn frame_outlines(h: &Harness<'_, SoundApp>) -> Vec<RectShape> {
     let reach = strips_reach(h);
+    let session = h.state().engine.session();
+    let folder_colours: Vec<Color32> =
+        session.tracks.iter().filter(|t| t.is_folder()).map(|t| Color32::from_rgb(t.color[0], t.color[1], t.color[2])).collect();
     shapes(h)
         .into_iter()
         .filter_map(|s| match s {
             Shape::Rect(r)
                 if r.fill.a() == 0
                     && r.stroke.width > 0.0
+                    && folder_colours.contains(&r.stroke.color)
                     && r.rect.height() > 300.0
                     && reach.contains(r.rect.min.x)
                     && reach.contains(r.rect.max.x) =>
@@ -127,14 +144,14 @@ fn frame_outlines(h: &Harness<'_, SoundApp>) -> Vec<RectShape> {
         .collect()
 }
 
-/// The one painted frame whose horizontal reach covers exactly the strips `members`, of all the strips shown.
-fn frame_round(h: &Harness<'_, SoundApp>, members: &[&str]) -> RectShape {
+/// The one painted frame whose horizontal reach covers exactly the strips `enclosed`, of all the strips shown.
+fn frame_round(h: &Harness<'_, SoundApp>, enclosed: &[&str]) -> RectShape {
     let shown = strips(h);
     let found: Vec<RectShape> = frame_outlines(h)
         .into_iter()
-        .filter(|f| shown.iter().all(|s| f.rect.x_range().contains(fader_x(h, s)) == members.contains(&s.as_str())))
+        .filter(|f| shown.iter().all(|s| f.rect.x_range().contains(fader_x(h, s)) == enclosed.contains(&s.as_str())))
         .collect();
-    assert_eq!(found.len(), 1, "want one painted frame round exactly {members:?}, found {found:?}");
+    assert_eq!(found.len(), 1, "want one painted frame round exactly {enclosed:?}, found {found:?}");
     found.into_iter().next().unwrap()
 }
 
@@ -186,8 +203,9 @@ fn move_before(h: &mut Harness<'_, SoundApp>, track: &str, before: &str) {
     h.run_steps(3);
 }
 
-/// The frames as painted: each in its folder's colour, round exactly its members, the inner one strictly inside the
-/// outer on all four sides even where both end on the same strip, and clear of every control, wide and narrow.
+/// The frames as painted: each in its folder's colour, round exactly its folder's strip and its members, the inner one
+/// strictly inside the outer on all four sides even where both end on the same strip, and clear of every control,
+/// wide and narrow.
 #[test]
 fn painted_frames_enclose_exactly_their_members_and_nest_strictly() {
     let mut h = mix();
@@ -197,8 +215,8 @@ fn painted_frames_enclose_exactly_their_members_and_nest_strictly() {
     for narrow in [false, true] {
         set_narrow(&mut h, narrow);
         let what = if narrow { "narrow" } else { "wide" };
-        let rhythm = frame_round(&h, &["Bass", "Drums", "Kick", "Snare"]);
-        let drums = frame_round(&h, &["Kick", "Snare"]);
+        let rhythm = frame_round(&h, &["Rhythm", "Bass", "Drums", "Kick", "Snare"]);
+        let drums = frame_round(&h, &["Drums", "Kick", "Snare"]);
         assert_eq!(rhythm.stroke.color, Color32::from_rgb(RHYTHM[0], RHYTHM[1], RHYTHM[2]), "{what}: Rhythm's frame colour");
         assert_eq!(drums.stroke.color, Color32::from_rgb(DRUMS[0], DRUMS[1], DRUMS[2]), "{what}: Drums' frame colour");
         let (o, i) = (rhythm.rect, drums.rect);
@@ -210,17 +228,21 @@ fn painted_frames_enclose_exactly_their_members_and_nest_strictly() {
     }
 }
 
+/// A closed folder's frame holds only its own strip, inside its parent's frame. The strip's name plate says it is a
+/// closed folder, so the frame adds no node of its own.
 #[test]
-fn a_closed_folder_has_no_frame_and_its_strip_stays_in_its_parents() {
+fn a_closed_folders_frame_holds_only_its_strip_inside_its_parents() {
     let mut h = mix();
     toggle(&mut h, "Drums", false);
-    assert_eq!(frame_outlines(&h).len(), 1, "only Rhythm's frame is painted");
-    frame_round(&h, &["Drums", "Bass"]);
+    assert_eq!(frame_outlines(&h).len(), 2, "Rhythm's frame and the closed Drums' own");
+    let (rhythm, drums) = (frame_round(&h, &["Rhythm", "Drums", "Bass"]), frame_round(&h, &["Drums"]));
+    assert!(rhythm.rect.contains_rect(drums.rect), "the closed folder's frame {:?} is outside its parent's {:?}", drums.rect, rhythm.rect);
     assert!(h.get_all_by_role(Role::Group).all(|n| !n.accesskit_node().label().unwrap_or_default().starts_with("Drums folder")));
 }
 
+/// Members parted from their folder's strip get a frame of their own, and the folder's strip one round it alone.
 #[test]
-fn a_folder_moved_after_its_members_keeps_its_button_and_frames_only_its_members() {
+fn a_folder_moved_after_its_members_keeps_its_button_and_its_members_their_own_frame() {
     let mut h = mix();
     move_before(&mut h, "Drums", "Bass");
     assert_eq!(strips(&h), ["Rhythm", "Kick", "Snare", "Drums", "Bass", "Keys"], "Drums now follows its members");
@@ -228,6 +250,7 @@ fn a_folder_moved_after_its_members_keeps_its_button_and_frames_only_its_members
     let button = h.get_by_role_and_label(Role::Button, &button(true)).rect();
     assert!(column(&h, "Drums").x_range().contains(button.center().x), "the button is on the folder's strip");
     frame_round(&h, &["Kick", "Snare"]);
+    frame_round(&h, &["Drums"]);
 }
 
 #[test]
@@ -239,14 +262,15 @@ fn a_track_between_a_folders_members_splits_its_frame_into_two_frames() {
     for name in ["Drums folder: Kick", "Drums folder: Snare", "Rhythm folder: Drums, Kick", "Rhythm folder: Snare, Bass"] {
         assert!(h.query_by_role_and_label(Role::Group, name).is_some(), "no frame named {name:?}");
     }
-    for members in [&["Kick"][..], &["Snare"], &["Drums", "Kick"], &["Snare", "Bass"]] {
-        frame_round(&h, members);
+    for enclosed in [&["Drums", "Kick"][..], &["Snare"], &["Rhythm", "Drums", "Kick"], &["Snare", "Bass"]] {
+        frame_round(&h, enclosed);
     }
 }
 
 /// Six folders nested in one another, and a track outside them all: every folder gets an outline in its colour round
-/// its members, strictly inside its parent's on all four sides and clear of every control. None is left out or
-/// drawn another way. The track outside the folders keeps a plain strip's width.
+/// its strip and its members, strictly inside its parent's on all four sides and clear of every control, past the
+/// colour bands' rows and the comments box over them too. None is left out or drawn another way. The track outside the folders keeps a plain strip's
+/// width.
 #[test]
 fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -261,13 +285,15 @@ fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
         inner = (*name).to_owned();
     }
     let mut h = harness(app, 900.0);
+    // With comments shown, whose box runs down to the colour band, under the deepest frames' bottom lines.
+    h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
     assert_eq!(strips(&h), ["Solo", "F1", "F2", "F3", "F4", "F5", "F6", "Leaf"]);
     for narrow in [false, true] {
         set_narrow(&mut h, narrow);
         let what = if narrow { "narrow" } else { "wide" };
         let frames: Vec<RectShape> = (0..names.len())
             .map(|k| {
-                let members: Vec<&str> = names[k + 1..].iter().copied().chain(["Leaf"]).collect();
+                let members: Vec<&str> = names[k..].iter().copied().chain(["Leaf"]).collect();
                 let frame = frame_round(&h, &members);
                 let c = colours[k];
                 assert_eq!(frame.stroke.color, Color32::from_rgb(c[0], c[1], c[2]), "{what}: {}'s outline colour", names[k]);
@@ -397,6 +423,56 @@ fn a_fader_never_runs_into_its_volume_readout() {
                 .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
                 .expect("the volume readout");
             assert!(f64::from(fader.max.y) <= readout.y0, "at {height} pt, {track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+        }
+    }
+}
+
+/// The comments box sits in the middle of what is painted down its strip's sides, as far from the line on its left
+/// (the strip's edge, or a frame's line) as from the one on its right: on a strip outside any folder, on a folder's
+/// first strip and on members ending frames one and two folders deep, wide and narrow. At two pixels to the point,
+/// where every edge falls on a pixel, so rounding can't hide half a point either way.
+#[test]
+fn the_comments_box_is_centred_between_the_lines_down_its_strip() {
+    let mut h = mix_at(900.0, 2.0);
+    h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
+    h.run_steps(4);
+    for narrow in [false, true] {
+        set_narrow(&mut h, narrow);
+        for track in ["Keys", "Rhythm", "Drums", "Snare", "Bass"] {
+            let strip = column(&h, track);
+            let field = h.get_by_label(&format!("Comments for {track}")).rect();
+            // The inner edges of every vertical line painted down the strip beside the box: a line segment or a
+            // frame's side.
+            let mut sides: Vec<(f32, f32)> = Vec::new();
+            for shape in shapes(&h) {
+                match shape {
+                    Shape::LineSegment { points: [a, b], stroke }
+                        if (a.x - b.x).abs() < 0.01 && a.y.min(b.y) <= field.min.y && a.y.max(b.y) >= field.max.y =>
+                    {
+                        sides.push((a.x - stroke.width / 2.0, a.x + stroke.width / 2.0));
+                    }
+                    Shape::Rect(r)
+                        if r.fill.a() == 0
+                            && r.stroke.width > 0.0
+                            && r.rect.y_range().contains(field.min.y)
+                            && r.rect.y_range().contains(field.max.y) =>
+                    {
+                        let w = r.stroke.width / 2.0;
+                        sides.push((r.rect.min.x - w, r.rect.min.x + w));
+                        sides.push((r.rect.max.x - w, r.rect.max.x + w));
+                    }
+                    _ => {}
+                }
+            }
+            let inside = |x: f32| x >= strip.min.x - 0.01 && x <= strip.max.x + 0.01;
+            let left = sides.iter().filter(|(_, b)| inside(*b) && *b <= field.min.x).map(|s| s.1).fold(strip.min.x, f32::max);
+            let right = sides.iter().filter(|(a, _)| inside(*a) && *a >= field.max.x).map(|s| s.0).fold(strip.max.x, f32::min);
+            let (l, r) = (field.min.x - left, right - field.max.x);
+            assert!(l > 0.0 && r > 0.0, "narrow {narrow}, {track}: the box {field:?} touches a line ({left}, {right})");
+            assert!(
+                (l - r).abs() < 0.25,
+                "narrow {narrow}, {track}: the box is {l} pt from the line on its left and {r} pt from the one on its right"
+            );
         }
     }
 }

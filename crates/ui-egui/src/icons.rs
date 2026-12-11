@@ -189,6 +189,11 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.42, 0.5), p(r, 0.62, 0.5)], s);
             painter.add(Shape::convex_polygon(vec![p(r, 0.84, 0.5), p(r, 0.64, 0.34), p(r, 0.64, 0.66)], c, Stroke::NONE));
         }
+        "folder" => {
+            // A folder: a tab on its top left over a wider body.
+            painter.add(Shape::convex_polygon(vec![p(r, 0.1, 0.36), p(r, 0.1, 0.2), p(r, 0.42, 0.2), p(r, 0.52, 0.36)], c, Stroke::NONE));
+            painter.rect_filled(Rect::from_min_max(p(r, 0.1, 0.32), p(r, 0.9, 0.82)), 1.0, c);
+        }
         _ => {
             painter.rect_stroke(r.shrink(r.width() * 0.25), 1.0, s, egui::StrokeKind::Middle);
         }

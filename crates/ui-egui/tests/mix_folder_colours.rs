@@ -299,3 +299,143 @@ fn the_caret_in_a_folders_comments_reads_on_its_colour() {
         }
     }
 }
+
+/// Every vertex colour of a strip's body: the gradient mesh across its whole column.
+fn body(h: &Harness<'_, SoundApp>, track: &str) -> Vec<Color32> {
+    let col = column(h, track);
+    shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Mesh(m) => {
+                let b = m.calc_bounds();
+                (b.width() > col.width() - 2.0 && col.contains(b.center()))
+                    .then(|| (b.area(), m.vertices.iter().map(|v| v.color).collect::<Vec<_>>()))
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or_else(|| panic!("no body painted for {track}"))
+        .1
+}
+
+/// How far `c`'s hue leans along `toward`'s: its chroma (what is left of it less its grey) projected on `toward`'s.
+/// Brightness doesn't count, so a dimmed tint still leans; a grey leans 0.
+fn lean(c: Color32, toward: Color32) -> f32 {
+    let chroma = |c: Color32| {
+        let v = [f32::from(c.r()), f32::from(c.g()), f32::from(c.b())];
+        let grey = (v[0] + v[1] + v[2]) / 3.0;
+        v.map(|x| x - grey)
+    };
+    let (a, b) = (chroma(c), chroma(toward));
+    let norm = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt().max(1e-3);
+    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / norm
+}
+
+/// A folder's strip body leans toward the folder's colour, further than any other strip's, while the theme's text
+/// on it reads as well as on a plain strip, at 4.5:1 wherever a plain one does; other strips' bodies are unchanged. In both themes, wide and narrow,
+/// selected or not.
+#[test]
+fn a_folder_strips_body_is_tinted_with_its_colour_and_its_text_still_reads() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    for theme in ["dark", "light"] {
+        h.state_mut().run("ui.theme", json!({"mode": theme})).unwrap();
+        for narrow in [false, true] {
+            set_narrow(&mut h, narrow);
+            for selected in [false, true] {
+                let what = format!("{theme} narrow={narrow} selected={selected}");
+                let ids: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+                h.state_mut().engine.session_mut().edit.selected_tracks = if selected { ids } else { vec![] };
+                h.run_steps(3);
+                let t = Tokens::current();
+                let (keys, bass) = (body(&h, "Keys"), body(&h, "Bass"));
+                assert_eq!(keys, bass, "{what}: a member's body is the same as a top-level strip's");
+                for (folder, colour) in [("Drums", DRUMS), ("Rhythm", RHYTHM)] {
+                    let fill = Color32::from_rgb(colour[0], colour[1], colour[2]);
+                    let tinted = body(&h, folder);
+                    let most = |cs: &[Color32]| cs.iter().map(|c| lean(*c, fill)).fold(f32::NEG_INFINITY, f32::max);
+                    assert!(most(&tinted) > most(&keys) + 4.0, "{what}: {folder}'s body {tinted:?} doesn't lean toward {fill:?} past {keys:?}");
+                    assert_eq!(tinted.len(), keys.len(), "{what}: both bodies are one gradient");
+                    // At each end of the gradient, the folder's body reads at least as well as a plain strip's, and
+                    // at 4.5:1 wherever a plain one does.
+                    for (bg, plain) in tinted.iter().zip(&keys) {
+                        for (name, ink) in [("text", t.text), ("dim text", t.text_dim), ("section label", t.section_label)] {
+                            let (ratio, floor) = (contrast(ink, *bg), contrast(ink, *plain).min(4.5));
+                            assert!(ratio >= floor - 0.01, "{what}: {name} on {folder}'s body reads {ratio:.2}:1, under {floor:.2}:1");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+}
+
+/// A dark folder colour, near the plain body's own brightness, still tints a selected folder's body in the dark
+/// theme, where the dim text on it is already at its floor.
+#[test]
+fn a_dark_folder_colour_still_tints_a_selected_body() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+    let dark = [0x4B, 0x31, 0x41];
+    h.state_mut().run("track.color", json!({"tracks": ["Drums"], "color": dark})).unwrap();
+    let ids: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = ids;
+    h.run_steps(3);
+    let fill = Color32::from_rgb(dark[0], dark[1], dark[2]);
+    let (tinted, keys) = (body(&h, "Drums"), body(&h, "Keys"));
+    let most = |cs: &[Color32]| cs.iter().map(|c| lean(*c, fill)).fold(f32::NEG_INFINITY, f32::max);
+    assert!(most(&tinted) > most(&keys) + 4.0, "Drums' body {tinted:?} doesn't lean toward {fill:?} past {keys:?}");
+}
+
+/// The filled shapes painted on a name plate other than the plate itself, the name and a selection ring.
+fn marks_on(h: &Harness<'_, SoundApp>, plate: Rect) -> Vec<(Rect, Color32)> {
+    shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Path(p) if p.fill.a() > 0 && p.points.iter().all(|q| plate.contains(*q)) => Some((Rect::from_points(&p.points), p.fill)),
+            Shape::Rect(r) if r.fill.a() > 0 && plate.contains_rect(r.rect) && r.rect.width() < plate.width() - 4.0 => Some((r.rect, r.fill)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A folder strip shows a folder mark by its name, left of the name, at 3:1 or better on its plate; other strips'
+/// name plates have none. In both themes, wide and narrow.
+#[test]
+fn a_folder_strip_has_a_folder_mark_by_its_name() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    for theme in ["dark", "light"] {
+        h.state_mut().run("ui.theme", json!({"mode": theme})).unwrap();
+        for narrow in [false, true] {
+            set_narrow(&mut h, narrow);
+            let what = format!("{theme} narrow={narrow}");
+            for track in ["Drums", "Rhythm", "Keys", "Bass"] {
+                let col = column(&h, track);
+                let (_, plate_fill, plate) = text_on(&h, track, col);
+                let name = shapes(&h)
+                    .into_iter()
+                    .find_map(|s| match s {
+                        Shape::Text(t) if t.galley.job.text == track && plate.contains(t.visual_bounding_rect().center()) => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let marks = marks_on(&h, plate);
+                if track == "Drums" || track == "Rhythm" {
+                    assert!(!marks.is_empty(), "{what}: {track}'s plate has no folder mark");
+                    for (r, c) in marks {
+                        assert!(r.max.x <= name.min.x, "{what}: {track}'s mark {r:?} runs into its name {name:?}");
+                        assert!(contrast(c, plate_fill) >= 3.0, "{what}: {track}'s mark {:.2}:1", contrast(c, plate_fill));
+                    }
+                } else {
+                    assert!(marks.is_empty(), "{what}: {track} isn't a folder but its plate has {marks:?}");
+                }
+            }
+        }
+    }
+    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+}
