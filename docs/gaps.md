@@ -80,7 +80,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   Release Mode (Latch, Latch Until Next Event) is a preference. Guide:
   [midi-input.md](midi-input.md#5-loop-and-merge-recording). Checked on macOS and Windows with a
   scripted virtual MIDI source; Linux type-checked only. Not yet: Replace that keeps
-  existing clip boundaries (p.819), barline-snapped clips (p.818), Wait for Note, Input Quantize
+  existing clip boundaries, clips snapped to bar lines, Wait for Note, Input Quantize
   on live takes, record cancel, the Matches menu for takes.
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, audition from the MIDI editor (`midi_editor.rs:288`), MIDI

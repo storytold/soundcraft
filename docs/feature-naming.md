@@ -66,8 +66,8 @@ searched), and descriptive use by unrelated products. Finding nothing does not m
 | --- | --- | --- | --- | --- |
 | MIDI Merge | not listed | no "MIDI MERGE" mark | Kenton "MIDI Merge boxes", Cubase "MIDI Merge Options", Logic "Merge" for MIDI recording, retail "MIDI Merge" category | kept (common) |
 | Latch | not listed | live LATCH marks only outside audio software | automation mode in Studio One, Logic Pro, REAPER, Sequoia; Cubase "Auto-Latch" | kept (common) |
-| MIDI Merge Release Mode | not listed | none found | none found | kept: plain description built from the two words above; matches the Pro Tools guide users follow (p.814) |
-| Latch Until Next Event | not listed | none found | none found as a label | kept: plain description; matches the Pro Tools guide (p.814) |
+| MIDI Merge Release Mode | not listed | none found | none found | kept: plain description built from the two words above |
+| Latch Until Next Event | not listed | none found | none found as a label | kept: plain description |
 
 The last two are unclear under rule 5 only in that no other product was found using them. They are
 kept so a user following the target's documentation finds the setting; the owner can rename them

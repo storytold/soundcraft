@@ -76,28 +76,27 @@ clip with what its input received: notes with their velocities, controllers, pit
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
 that received nothing gets no clip. The clip covers the pass, the punch range, or the loop.
-One **Undo** removes the take: **Edit › Undo MIDI Recording**, as in Pro Tools (Reference Guide
-p.820). A pass that also recorded audio is one **Undo Record** step for both.
+One **Undo** removes the take: **Edit › Undo MIDI Recording**. A pass that also recorded audio is
+one **Undo Record** step for both.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
 
 ## 5. Loop and merge recording
 
-What a pass does with the MIDI already on a track depends on the record mode, as in Pro Tools
-(Reference Guide p.773–774, p.813–814, p.819–826).
+What a pass does with the MIDI already on a track depends on the record mode.
 
 | Mode | What the pass does |
 |---|---|
 | **MIDI Merge** off (Replace) | What was played replaces what the pass covers: one clip over the punch range or the pass. |
-| **MIDI Merge** on | What was played is merged into the MIDI clips already there. They keep their place and length; new clips are made only for the parts of the range no clip covers. A note that runs on past the end of its clip (for example from a new clip into the next existing one) is stored whole, but playback and MIDI export end every note at its clip's end, so its tail is not heard yet; Pro Tools allows notes to extend past a clip boundary (p.819), which is a separate change. |
+| **MIDI Merge** on | What was played is merged into the MIDI clips already there. They keep their place and length; new clips are made only for the parts of the range no clip covers. A note that runs on past the end of its clip (for example from a new clip into the next existing one) is stored whole, but playback and MIDI export end every note at its clip's end, so its tail is not heard yet; letting a note sound past its clip's end is a separate change. |
 | **Loop Playback** on, Loop Record off, only MIDI tracks record-enabled | Record (from stop) loops the selection, after the pre-roll. With MIDI Merge each round is merged into what the rounds before it recorded, so you can play the hi-hats in one round and the kick in the next. Without it the last round in which you played something replaces the others; a round in which nothing was played changes nothing, and a round cut short by Stop (the first one too, when you stop before the loop goes round) replaces only up to where it stopped. |
 | **Loop Playback** on with an audio track record-enabled | The pass runs in a line, as audio recording does. |
-| Record pressed while a loop plays (punch-in) | The pass records as a normal pass over the loop, merged or replacing as **MIDI Merge** says, even with Loop Record on ("Looping playback does not enable loop recording", p.753). Its first round starts at the punch-in point, so with Replace that round leaves what lies before the punch-in point; a later round covers the whole loop and, with Replace, may replace it. |
+| Record pressed while a loop plays (punch-in) | The pass records as a normal pass over the loop, merged or replacing as **MIDI Merge** says, even with Loop Record on: a loop that is already playing does not turn the pass into a Loop Record pass. Its first round starts at the punch-in point, so with Replace that round leaves what lies before the punch-in point; a later round covers the whole loop and, with Replace, may replace it. |
 | **Loop Record** | Every round of the loop in which a track received new material (a key pressed or a controller moved) is a take of its own, the length of the loop. The first replaces what the loop covers on the track's playlist; each further one goes on a new playlist named after the track (*Keys.02*, *Keys.03*…), which becomes the track's. Earlier takes stay on their playlists. MIDI Merge has no effect, and its button in the Transport window is dimmed. A last round cut short by Stop is kept when something was played in it. |
 
 - While **Options › Loop Record** is on, the Record buttons (Edit window toolbar and Transport
-  window) show a loop symbol and their tooltip says *Loop Record mode* (p.771, p.826): when
+  window) show a loop symbol and their tooltip says *Loop Record mode*: when
   stopped, and during a pass started in Loop Record mode. While playing, and during a punch-in
   pass, they show the normal mode and **MIDI Merge** is not dimmed.
 - The **MIDI Merge** button's tooltip says what Merge and Replace do and that a right-click
@@ -117,10 +116,9 @@ already there. It applies to control changes (the sustain pedal, the mod wheel�
 channel aftertouch; program changes and polyphonic aftertouch are merged as they are. Set it in
 **Setup › Preferences › MIDI**, or right-click the **MIDI Merge** button in the Transport window
 (View › Transport › MIDI Controls), also while it is dimmed in Loop Record. The **⏷** button next to
-MIDI Merge opens the same menu from the keyboard (Tab to it, then Enter); it is not in Pro Tools,
-which offers the right-click menu and the preference (p.814). It is kept on this
-computer, not in the session. The mode set when a pass stops applies to the whole pass, also to
-the rounds recorded before it was changed.
+MIDI Merge opens the same menu from the keyboard (Tab to it, then Enter), so the mode can be chosen
+without a mouse. The mode is kept on this computer, not in the session. The mode set when a pass
+stops applies to the whole pass, also to the rounds recorded before it was changed.
 
 | Release mode | Old values of a controller you move give way… |
 |---|---|
