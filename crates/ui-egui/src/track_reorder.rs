@@ -1,5 +1,5 @@
 use crate::{SoundApp, theme::Tokens};
-use egui::{Context, DragAndDrop, LayerId, Order, PointerButton, Rect, Response, Stroke, pos2};
+use egui::{Context, DragAndDrop, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
 use serde_json::json;
 use soundcraft_model::TrackId;
 
@@ -12,11 +12,12 @@ pub(crate) enum View {
 struct TrackDrag {
     track: TrackId,
     view: View,
+    viewport_id: ViewportId,
     document: u64,
 }
 
 pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: View) {
-    response.dnd_set_drag_payload(TrackDrag { track, view, document: app.doc_epoch });
+    response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch });
 }
 
 /// The view owns the drag after its source row scrolls away. Use the same gap for the
@@ -30,7 +31,8 @@ pub(crate) fn update(
     scroll: (f32, f32),
 ) -> Option<f32> {
     let drag = DragAndDrop::payload::<TrackDrag>(ctx)?;
-    if drag.view != view {
+    // Other windows can draw the same view while the drag is active in its source viewport.
+    if drag.view != view || drag.viewport_id != ctx.viewport_id() {
         return None;
     }
     let (focused, held, released, dt) =

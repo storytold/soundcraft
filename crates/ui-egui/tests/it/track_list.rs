@@ -1,6 +1,6 @@
 //! Dragging rows in the Tracks list reorders the tracks (#170); a click still selects.
 
-use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
+use egui::{DragAndDrop, Event, PointerButton, Pos2, RawInput, Rect, Shape, ViewportId, ViewportInfo, epaint::ClippedShape, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -39,6 +39,24 @@ impl Rig {
             self.app.logic(ui.ctx());
             self.app.ui(ui);
         });
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+
+    fn tracks_frame(&mut self, viewport_id: ViewportId, focused: bool, events: Vec<Event>) {
+        let mix = ViewportId::from_hash_of("soundcraft.mix");
+        let viewports = [(ViewportId::ROOT, ViewportInfo::default()), (mix, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() })]
+            .into_iter()
+            .collect();
+        let raw = RawInput {
+            viewport_id,
+            viewports,
+            focused,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 450.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = self.ctx.run_ui(raw, |ui| soundcraft_ui_egui::panels::tracks_and_groups(&mut self.app, ui));
         out.textures_delta.clear();
         self.shapes = out.shapes;
     }
@@ -121,6 +139,53 @@ fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
     let (from, own_lower_half) = (r.row(2), r.row(2) + vec2(0.0, 8.0));
     r.drag(from, own_lower_half);
     assert_eq!(r.order(), vec![ids[1], ids[5], ids[2], ids[3], ids[4], ids[0]]);
+}
+
+#[test]
+fn the_other_tracks_viewport_leaves_the_source_drag_alone() {
+    let edit = ViewportId::ROOT;
+    let mix = ViewportId::from_hash_of("soundcraft.mix");
+    for (origin_loses_focus, releases_in_mix) in [(false, false), (true, false), (false, true)] {
+        let mut r = Rig::new();
+        r.tracks_frame(mix, false, vec![]);
+        for _ in 0..3 {
+            r.tracks_frame(edit, true, vec![]);
+        }
+        let order = r.order();
+        let undo_before = r.app.engine.undo_history().len();
+        let grab = r.row(0);
+        let drop = r.row(4) + vec2(0.0, 5.0);
+        let button = |pos, pressed| {
+            vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]
+        };
+        r.tracks_frame(edit, true, button(grab, true));
+        r.tracks_frame(edit, true, vec![Event::PointerMoved(drop)]);
+        assert!(DragAndDrop::has_any_payload(&r.ctx), "the source Tracks panel started a drag");
+
+        r.tracks_frame(mix, false, vec![Event::PointerMoved(drop)]);
+        assert!(DragAndDrop::has_any_payload(&r.ctx), "drawing the unfocused Mix Tracks panel must leave the drag active");
+        assert_eq!(r.order(), order);
+        assert_eq!(r.app.engine.undo_history().len(), undo_before);
+
+        if origin_loses_focus {
+            r.tracks_frame(edit, false, vec![]);
+            assert!(!DragAndDrop::has_any_payload(&r.ctx), "focus loss in the source cancels the drag");
+        } else if releases_in_mix {
+            r.tracks_frame(mix, true, button(drop, false));
+            assert_eq!(r.order(), order, "the other window cannot commit the source drag");
+        }
+        r.tracks_frame(edit, true, button(drop, false));
+        assert!(!DragAndDrop::has_any_payload(&r.ctx));
+        if origin_loses_focus || releases_in_mix {
+            assert_eq!(r.order(), order);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before);
+        } else {
+            assert_eq!(r.order(), vec![order[1], order[2], order[3], order[4], order[0], order[5]]);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+            assert!(r.app.engine.undo());
+            assert_eq!(r.order(), order);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
