@@ -306,6 +306,23 @@ fn markers_colours_the_picked_memory_location() {
     );
 }
 
+/// What the palette colours isn't saved with the settings, so an unrelated `ui.set` must not drop it: the next swatch
+/// still colours the picked memory location, not the selected tracks.
+#[test]
+fn target_and_picked_item_survive_an_unrelated_ui_set() {
+    let (mut h, kick) = palette_open_on("Kick");
+    let track_color = h.state().engine.session().track(kick).map(|t| t.color);
+    choose(&mut h, "Apply to", "Markers");
+    let verse = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").map(|m| format!("{} Verse", m.number)).unwrap();
+    choose(&mut h, "Marker", &verse);
+    h.state_mut().run("ui.set", serde_json::json!({"show_transport": true})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "Color 12, row 3");
+    let verse_color = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").and_then(|m| m.color);
+    assert_eq!(verse_color, palette_color(2, 11), "the picked memory location still takes the swatch");
+    assert_eq!(h.state().engine.session().track(kick).map(|t| t.color), track_color, "and the track keeps its colour");
+}
+
 /// #1985: "Apply to" Groups colours the picked group; a group has no automatic colour, so Default is unavailable.
 #[test]
 fn groups_colours_the_picked_group() {

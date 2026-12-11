@@ -932,10 +932,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
-                        // Hold isn't saved with the settings, so the round trip drops it; keep it across the patch.
-                        let hold = (app.ui.color_palette_hold, app.ui.color_palette_held);
+                        // The palette's Hold and what it colours aren't saved with the settings, so the round trip
+                        // drops them; keep them across the patch.
+                        let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
-                        (app.ui.color_palette_hold, app.ui.color_palette_held) = hold;
+                        (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
