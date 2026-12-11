@@ -1379,8 +1379,6 @@ automation	trim	微调
 	{name} send level	{name} 发送电平
 	{name} · Send {letter}	{name} · 发送 {letter}
 	Insert {} for {}	插入 {}（{}）
-	Replace Insert {} for {}	替换插入 {}（{}）
-	Click to replace the plugin	单击以替换插件
 	Instrument for {}	{} 的乐器
 	Version {}	版本 {}
 	Main output: {}	主输出：{}
