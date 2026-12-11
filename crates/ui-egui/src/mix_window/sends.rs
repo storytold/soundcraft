@@ -742,32 +742,71 @@ mod tests {
         [(egui::ViewportId::ROOT, root), (egui::ViewportId::from_hash_of("soundcraft.mix"), mix)].into_iter().collect()
     }
 
-    fn send_statuses(output: &egui::FullOutput) -> impl Iterator<Item = &str> {
-        output.platform_output.accesskit_update.iter().flat_map(|update| &update.nodes).filter_map(|(_, node)| {
-            let label = node.label()?;
-            (node.role() == Role::Status && node.live() == Some(Live::Polite) && label.starts_with("Send A for Vox: ")).then_some(label)
-        })
+    #[derive(Default)]
+    struct SendFrameOutput {
+        announcements: Vec<String>,
+        statuses: Vec<(egui::accesskit::NodeId, String)>,
+    }
+
+    impl SendFrameOutput {
+        fn collect_announcements(&mut self, ctx: &egui::Context) {
+            self.announcements.extend(craft_ui::runtime::frame::take_output(ctx).announcements);
+        }
+
+        fn collect_statuses(&mut self, output: &egui::FullOutput) {
+            for (id, node) in output.platform_output.accesskit_update.iter().flat_map(|update| &update.nodes) {
+                if node.role() == Role::Status
+                    && node.live() == Some(Live::Polite)
+                    && let Some(label) = node.label().filter(|label| label.starts_with("Send A for Vox: "))
+                    && !self.statuses.iter().any(|(old_id, old_label)| old_id == id && old_label == label)
+                {
+                    self.statuses.push((*id, label.to_owned()));
+                }
+            }
+        }
+
+        fn assert_announced(&self, expected: &str) -> (egui::accesskit::NodeId, String) {
+            assert_eq!(self.announcements, [expected]);
+            let [(id, label)] = self.statuses.as_slice() else { panic!("expected one polite status, got {:?}", self.statuses) };
+            assert_eq!(label, expected);
+            (*id, label.clone())
+        }
+
+        fn assert_no_announcement(&self, previous: Option<&(egui::accesskit::NodeId, String)>) {
+            assert!(self.announcements.is_empty(), "unexpected new announcements: {:?}", self.announcements);
+            // A provider can keep the previous status briefly for a throttled accessibility host.
+            // A retained status must have the same node and text, with no new announcement.
+            if !self.statuses.is_empty() {
+                assert_eq!(self.statuses.len(), 1);
+                assert_eq!(self.statuses.first(), previous);
+            }
+        }
     }
 
     #[test]
     fn a_shared_send_announces_only_in_the_focused_edit_or_mix_tree() {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         thread_local! {
-            static MIX_FOCUSED: Cell<bool> = const { Cell::new(false) };
-            static MIX_STATUS_COUNT: Cell<usize> = const { Cell::new(0) };
+            static MIX_INPUT: Cell<(bool, f64)> = const { Cell::new((false, 0.0)) };
+            static MIX_OUTPUT: RefCell<SendFrameOutput> = const { RefCell::new(SendFrameOutput { announcements: Vec::new(), statuses: Vec::new() }) };
         }
         fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
-            let focused = MIX_FOCUSED.get();
+            let (focused, time) = MIX_INPUT.get();
             let raw = egui::RawInput {
                 viewport_id: viewport.ids.this,
                 viewports: send_test_viewports(focused),
                 focused,
+                time: Some(time),
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 720.0))),
                 ..Default::default()
             };
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
-            MIX_STATUS_COUNT.set(MIX_STATUS_COUNT.get() + send_statuses(&output).count());
+            // The shared frame queue must be read here, before the root can announce.
+            MIX_OUTPUT.with_borrow_mut(|seen| {
+                seen.collect_announcements(ctx);
+                seen.collect_statuses(&output);
+            });
         }
 
         let ctx = egui::Context::default();
@@ -778,37 +817,50 @@ mod tests {
         let (mut app, track) = app_with_send();
         app.run("view.edit_sends_ae", json!({})).unwrap();
         app.run("window.mix_separate", json!({"value": true})).unwrap();
-        let draw = |app: &mut SoundApp, mix_focused| {
-            MIX_FOCUSED.set(mix_focused);
+        let draw = |app: &mut SoundApp, mix_focused, time| {
+            MIX_INPUT.set((mix_focused, time));
+            let mut edit = SendFrameOutput::default();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     viewports: send_test_viewports(mix_focused),
                     focused: !mix_focused,
+                    time: Some(time),
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))),
                     ..Default::default()
                 },
                 |ui| {
                     app.logic(ui.ctx());
                     app.ui(ui);
+                    // Read each root pass before another Mix render in a discarded frame.
+                    edit.collect_announcements(ui.ctx());
                 },
             );
             output.textures_delta.clear();
-            output
+            edit.collect_statuses(&output);
+            (edit, MIX_OUTPUT.take())
         };
-        MIX_STATUS_COUNT.set(0);
-        for _ in 0..4 {
-            assert_eq!(send_statuses(&draw(&mut app, true)).count(), 0);
+        for time in [0.0, 0.01, 0.02, 0.03] {
+            let (edit, mix) = draw(&mut app, true, time);
+            edit.assert_no_announcement(None);
+            mix.assert_no_announcement(None);
         }
-        assert_eq!(MIX_STATUS_COUNT.get(), 0);
         app.run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
-        assert_eq!(send_statuses(&draw(&mut app, true)).count(), 0, "the unfocused Edit tree must stay silent");
-        assert_eq!(MIX_STATUS_COUNT.replace(0), 1, "the focused Mix tree carries the status once");
+        let (edit, mix) = draw(&mut app, true, 0.04);
+        edit.assert_no_announcement(None);
+        let mix_status = mix.assert_announced("Send A for Vox: Pre-fader");
 
         app.run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": false})).unwrap();
-        assert_eq!(send_statuses(&draw(&mut app, false)).collect::<Vec<_>>(), ["Send A for Vox: Post-fader"]);
-        assert_eq!(MIX_STATUS_COUNT.get(), 0, "the unfocused Mix draw must leave the status for Edit");
-        assert_eq!(send_statuses(&draw(&mut app, false)).count(), 0, "another render must not repeat the change");
-        assert_eq!(MIX_STATUS_COUNT.get(), 0);
+        let (edit, mix) = draw(&mut app, false, 0.05);
+        mix.assert_no_announcement(Some(&mix_status));
+        let edit_status = edit.assert_announced("Send A for Vox: Post-fader");
+        assert_ne!(edit_status.0, mix_status.0);
+
+        let (edit, mix) = draw(&mut app, false, 0.06);
+        edit.assert_no_announcement(Some(&edit_status));
+        mix.assert_no_announcement(Some(&mix_status));
+        let (edit, mix) = draw(&mut app, false, 0.40);
+        edit.assert_no_announcement(None);
+        mix.assert_no_announcement(None);
     }
 
     #[test]
