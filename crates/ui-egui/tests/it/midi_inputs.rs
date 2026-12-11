@@ -246,7 +246,7 @@ fn the_midi_recording_refusal_stays_readable_without_taking_edit_focus() {
     let polite_refusal = |h: &Harness<'_, SoundApp>| {
         let mut nodes = h.query_all_by_label(refusal).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite));
         let node = nodes.next().map(|node| {
-            assert_eq!(node.role(), Role::Label);
+            assert_eq!(node.accesskit_node().role(), Role::Label);
             assert!(!node.accesskit_node().is_hidden());
             node.accesskit_node().locate().0
         });
