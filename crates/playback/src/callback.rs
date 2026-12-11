@@ -1255,6 +1255,13 @@ impl Side {
     /// Creates the third-party instances `s` needs that the audio thread does not have yet.
     pub(crate) fn prepare(&mut self, s: &Session) -> Vec<PreparedInstance> {
         self.collect_garbage();
+        // Editors can be opened directly, without a SoundCraft plugin window. Close their
+        // UI on inactive tracks while retaining the live instance and its stored state.
+        for (&(track, _), editor) in &mut self.editors {
+            if editor.is_open() && s.track(track).is_some_and(|t| t.inactive) {
+                editor.close();
+            }
+        }
         let sr = s.sample_rate.as_f64() as f32;
         if (sr - self.rate).abs() > 0.5 {
             // The audio thread rebuilds its engine: everything is created anew.

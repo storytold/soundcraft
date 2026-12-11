@@ -146,13 +146,17 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else {
         track.name.clone()
     };
-    let name_color = if selected { t.text_dark } else { t.text.lerp_to_gamma(t.text_dim, 0.4) };
-    let font = bold(12.5);
-    let galley = ui.painter().layout_no_wrap(shown_name.clone(), font.clone(), name_color);
+    let name_color = match (selected, track.inactive) {
+        (true, true) => t.text_dark.lerp_to_gamma(t.name_field_sel, 0.35),
+        (true, false) => t.text_dark,
+        (false, true) => t.text_dim,
+        (false, false) => t.text.lerp_to_gamma(t.text_dim, 0.4),
+    };
+    let galley = crate::widgets::track_name_galley(ui.painter(), &shown_name, 12.5, name_color, track.inactive);
     let overflows = galley.size().x > name_r.width() - 3.0;
     let (text_pos, align) =
         if overflows { (pos2(name_r.min.x + 1.5, name_r.center().y), Align2::LEFT_CENTER) } else { (name_r.center(), Align2::CENTER_CENTER) };
-    ui.painter().with_clip_rect(name_r).text(text_pos, align, &shown_name, font, name_color);
+    ui.painter().with_clip_rect(name_r).galley(align.anchor_size(text_pos, galley.size()).min, galley, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
     if overflows {
         nresp = nresp.on_hover_ui(|ui| {
@@ -246,7 +250,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             if !shown {
                 continue;
             }
-            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), track, key, lit, implied);
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
@@ -421,15 +425,25 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         }
         let field = at(30.0 + inset, 75.0, 92.0 - inset, 17.0);
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
-            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
-            ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            let disabled = track.kind == TrackKind::Instrument && (track.inactive || !ui.is_enabled());
+            let sense = if disabled { Sense::hover() } else { Sense::click() };
+            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), sense);
+            ui.painter().rect_filled(field, 2.0, shade(head_bg, if !disabled && resp.hovered() { -0.02 } else { -0.1 }));
             if track.kind == TrackKind::Instrument {
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, !disabled, crate::localized_format!("Instrument for {}", track.name))
+                });
                 let name = track
                     .instrument
                     .as_ref()
                     .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
                     .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
+                let color = if disabled { t.text_dim } else { t.text };
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                if disabled {
+                    egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+                    return;
+                }
                 egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));
@@ -499,7 +513,7 @@ enum HeaderKey {
 
 /// Record, input, solo or mute: `lit` gives the key its colour, `implied` a dark shade of it (a
 /// mute that another track's solo implies). Record keys stay dark red when off, as in Pro Tools.
-fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: HeaderKey, lit: bool, implied: bool) -> egui::Response {
+fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, implied: bool) -> egui::Response {
     let t = Tokens::current();
     let (source_label, color) = match key {
         HeaderKey::Rec => ("Record enable", t.rec),
@@ -516,9 +530,20 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         HeaderKey::Solo => "S",
         HeaderKey::Mute => "M",
     };
-    let name = crate::localized_format!("{} for {}", label, track_name);
-    let resp = ui.interact(r, ui.scope_id().with((source_label, track.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
+    let name = crate::localized_format!("{} for {}", label, track.name);
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with((source_label, track.id.0)), sense);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, lit, &name));
+    if !enabled {
+        raised_key(ui.painter(), r, [t.slot_empty; 2], false);
+        if key == HeaderKey::Rec {
+            ui.painter().circle_filled(r.center(), 4.0, t.text_dim);
+        } else {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(10.0), t.text_dim);
+        }
+        return resp;
+    }
     let rec = key == HeaderKey::Rec;
     let (tint, k) = if lit {
         (color, 0.85)

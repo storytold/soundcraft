@@ -9,11 +9,18 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
-    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Instrument for {}", track.name)));
+    let (faces, color) = if enabled { (t.slot_face, t.text) } else { ([t.slot_empty; 2], t.text_dim) };
     match info {
-        Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+        Some(info) => used_slot(ui.painter(), r, faces, Mark::Dot, info.short_name, color, None),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+    }
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        return;
     }
     let hosted = ins.is_some_and(|i| soundcraft_mix::is_third_party(&i.plugin));
     if resp.clicked() && hosted && !app.ui.plugin_windows.contains(&(id, slot)) {
@@ -103,19 +110,31 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
-    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), Sense::click());
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), sense);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", (b'A' + slot as u8) as char, track.name))
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Insert {} for {}", (b'A' + slot as u8) as char, track.name))
     });
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
     match &ins {
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            let color = if info.is_some() { t.text } else { t.text_dim };
+            let faces = if !enabled {
+                [t.slot_empty; 2]
+            } else if i.bypass {
+                t.slot_bypassed
+            } else {
+                t.slot_face
+            };
+            let color = if info.is_some() && enabled { t.text } else { t.text_dim };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
+    }
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        return;
     }
     if resp.clicked() && ins.is_some() {
         if ui.input(|i| i.modifiers.command) {
