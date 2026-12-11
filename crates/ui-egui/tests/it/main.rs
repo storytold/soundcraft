@@ -42,6 +42,7 @@ mod mix_separate;
 mod new_midi_clip;
 mod new_tracks;
 mod open_on_insert;
+mod output_pending;
 mod palette;
 mod plugin_default_reset;
 mod plugin_fine_sliders;

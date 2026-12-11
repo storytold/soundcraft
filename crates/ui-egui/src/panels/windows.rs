@@ -706,7 +706,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
             ui.label(app.player.as_ref().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.silent {
+                if p.output_pending() {
+                    crate::localization::text("device not answering yet (silent clock)").to_string()
+                } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
                     // On the device default, the size it runs at: on Core Audio not always the size
@@ -804,7 +806,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player.as_ref().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
     let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
