@@ -101,6 +101,7 @@ impl SoundApp {
     pub fn before_input(&mut self, ctx: &egui::Context) {
         let mac = ctx.os().is_mac();
         let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
         embed::before_input(ctx, |output| self.frame_input(output, mac, modal));
     }
 

@@ -21,6 +21,30 @@ pub(crate) fn take_modal(ctx: &Context) -> Option<ViewportId> {
     ctx.data(|data| data.get_temp::<(ViewportId, u64)>(modal_key())).filter(|(_, shown)| shown + 1 >= pass).map(|(viewport, _)| viewport)
 }
 
+/// While a modal dialog is up, the main window's title bar buttons are off and it is not resizable, as under the
+/// platform's own app-modal windows: its title bar would otherwise still minimise or zoom it (AppKit zooms a resizable
+/// window on a title bar double-click even with its zoom button off). Sent once per change.
+pub(crate) fn block_main_window(ctx: &Context, blocked: bool) {
+    let key = main_blocked_key();
+    if ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(false) == blocked {
+        return;
+    }
+    ctx.data_mut(|data| data.insert_temp(key, blocked));
+    let buttons = ViewportCommand::EnableButtons { close: !blocked, minimized: !blocked, maximize: !blocked };
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Resizable(!blocked));
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, buttons);
+}
+
+fn main_blocked_key() -> Id {
+    Id::unique("soundcraft.os_dialog.main_blocked")
+}
+
+/// Whether a modal dialog blocks the main window (`block_main_window`): the app keeps it from being moved too, which
+/// needs its native window.
+pub fn main_window_blocked(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(main_blocked_key())).unwrap_or(false)
+}
+
 /// Notes `viewport` as the modal dialog's window in this pass.
 fn note_modal(ctx: &Context, viewport: ViewportId) {
     let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
