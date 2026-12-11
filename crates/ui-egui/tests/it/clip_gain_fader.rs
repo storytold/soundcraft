@@ -329,6 +329,52 @@ fn set_gain_through_control(h: &mut Harness<'_, SoundApp>, tx: &Sender<ControlRe
 }
 
 #[test]
+fn external_clip_gain_announces_once_only_when_the_slider_is_unfocused_and_untouched() {
+    let (mut h, [narrow, _], control) = narrow_and_wide();
+    let announcements = |ctx: &egui::Context| {
+        craft_ui::runtime::frame::take_output(ctx).announcements.into_iter().filter(|text| text.starts_with("Clip Gain:")).collect::<Vec<_>>()
+    };
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    open_with_search(&mut h);
+    assert!(h.get_by_role_and_label(Role::Slider, GAIN_LABEL).is_focused());
+    assert!(announcements(&h.ctx).is_empty(), "opening sets a baseline without announcing it");
+
+    set_gain_through_control(&mut h, &control, narrow, -3.0);
+    assert_eq!(gain_value(&h), -3.0);
+    assert!(announcements(&h.ctx).is_empty(), "the focused slider exposes its own change");
+
+    h.get_by_role_and_label(Role::Button, "Cancel").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
+    assert!(announcements(&h.ctx).is_empty(), "leaving the slider does not announce its last value");
+
+    set_gain_through_control(&mut h, &control, narrow, -6.0);
+    assert_eq!(gain_value(&h), -6.0);
+    let message = "Clip Gain: -6 dB";
+    assert_eq!(announcements(&h.ctx), [message]);
+    let status = h.get_by_role_and_label(Role::Status, message);
+    assert_eq!(status.accesskit_node().data().live(), Some(egui::accesskit::Live::Polite));
+    assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
+    h.run_steps(3);
+    assert!(announcements(&h.ctx).is_empty(), "idle frames do not repeat an announcement");
+
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-9.0);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Cancel").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
+    set_gain_through_control(&mut h, &control, narrow, -12.0);
+    assert_eq!(gain_value(&h), -9.0);
+    assert!(announcements(&h.ctx).is_empty(), "the external value is hidden by the local draft");
+
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, -12.0);
+    assert!(announcements(&h.ctx).is_empty(), "cancelling does not announce a gain adjustment");
+}
+
+#[test]
 fn the_clip_gain_dialog_follows_live_gain_until_edited_and_can_restore_its_opening_value() {
     let (mut h, [narrow, wide], control) = narrow_and_wide();
     h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
