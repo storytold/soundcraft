@@ -359,8 +359,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Dynamic Transport" => "动态走带",
         "Dynamics" => "动态",
         "EQ" => "均衡",
-        "Frequency response" => "频率响应",
-        "Off" => "关",
         "EQ Curve" => "均衡曲线",
         "EQ3 1-Band" => "EQ3 单段",
         "EQ3 7-Band" => "EQ3 七段",
