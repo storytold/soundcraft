@@ -309,6 +309,7 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
         velocity: amount("velocity").clamp(0.0, 127.0).round() as u8,
         timing: amount("timing").clamp(0.0, TICKS_PER_QUARTER as f64).round() as i64,
         duration: (amount("duration") / 100.0).clamp(0.0, 1.0) as f32,
+        clip_end: None,
     };
     if opts.velocity == 0 && opts.timing == 0 && opts.duration <= 0.0 {
         return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
@@ -320,17 +321,19 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
 const HUMANIZE: &str = "event.humanize";
 
 /// Humanizes `clip`'s `notes` as `event.humanize` does (the `indices` notes, or all of them),
-/// without re-sorting; returns the indices it changed. The seed mixes the requested `seed`, the
+/// without re-sorting; returns the indices it changed. Notes stay where the clip, ending at
+/// `clip_end`, plays them ([`HumanizeOptions::clip_end`]). The seed mixes the requested `seed`, the
 /// clip and the notes, so the same state and parameters give the same result, applying again
 /// gives a new one, and copies of a clip differ.
-fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams) -> Vec<usize> {
+fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams, clip_end: Option<i64>) -> Vec<usize> {
     let targets: Vec<usize> = match &hp.indices {
         Some(idx) => idx.iter().copied().filter(|&i| i < notes.len()).collect(),
         None => (0..notes.len()).collect(),
     };
     if !targets.is_empty() {
         let key = humanize_seed(hp.seed, clip, targets.iter().filter_map(|&i| notes.get(i)));
-        soundcraft_midi::ops::humanize(notes, Some(&targets), &hp.opts, key);
+        let opts = HumanizeOptions { clip_end, ..hp.opts };
+        soundcraft_midi::ops::humanize(notes, Some(&targets), &opts, key);
     }
     targets
 }
@@ -342,7 +345,7 @@ pub fn humanize_preview(s: &soundcraft_model::Session, clip: ClipId, p: &Value) 
     match s.find_clip(clip).map(|(_, c)| &c.content) {
         Some(ClipContent::Midi { sequence }) => {
             let mut notes = sequence.notes.clone();
-            humanize_notes(&mut notes, clip, &hp);
+            humanize_notes(&mut notes, clip, &hp, playing_end(s, clip));
             Ok(notes)
         }
         _ => Err(bad(HUMANIZE, "not a MIDI clip")),
@@ -358,11 +361,12 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
         (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
         (None, _) => clip_ids_param(e, p),
     };
+    let limits: Vec<_> = ids.iter().map(|&id| playing_end(e.session(), id)).collect();
     let s = e.session_mut();
     let (mut changed, mut indices) = (0, Vec::new());
-    for id in ids {
+    for (id, clip_end) in ids.into_iter().zip(limits) {
         let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        let targets = humanize_notes(&mut sequence.notes, id, &hp);
+        let targets = humanize_notes(&mut sequence.notes, id, &hp, clip_end);
         let edited: Vec<_> = targets.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
         sequence.sort();
         changed += edited.len();
@@ -374,6 +378,51 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(HUMANIZE, "no MIDI notes to humanize: select a MIDI clip or notes"));
     }
     Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
+}
+
+/// The first start, in ticks into the clip `clip`, at which a note no longer plays: playback drops
+/// a note whose note-on, moved by its track's MIDI delay, falls at or after the clip's end. Found
+/// in samples, since a clip can end between ticks. `None` if the clip is gone, or if it plays a
+/// note at every start or at none.
+fn playing_end(s: &soundcraft_model::Session, clip: ClipId) -> Option<i64> {
+    let (t, c) = s.find_clip(clip)?;
+    let (sr, end) = (s.sample_rate, c.end());
+    let base = s.tempo.samples_to_ticks(c.start, sr);
+    let delay = super::track_more::rtp_of(s, t).delay_ticks;
+    let plays = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), sr) < end;
+    // From the clip's end in ticks, widen in doubling steps until one side plays and the other
+    // doesn't, then halve the gap. Playback time only grows with the tick.
+    let guess = s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_sub(delay);
+    let (mut lo, mut hi, mut step) = (guess, guess, 1i64);
+    if plays(guess) {
+        while plays(hi) {
+            if hi == i64::MAX {
+                return None;
+            }
+            lo = hi;
+            hi = hi.saturating_add(step);
+            step = step.saturating_mul(2);
+        }
+    } else {
+        while !plays(lo) {
+            if lo == i64::MIN {
+                return None;
+            }
+            hi = lo;
+            lo = lo.saturating_sub(step);
+            step = step.saturating_mul(2);
+        }
+    }
+    while i128::from(hi) - i128::from(lo) > 1 {
+        // Between `lo` and `hi`, so it fits in an i64.
+        let mid = ((i128::from(lo) + i128::from(hi)) / 2) as i64;
+        if plays(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(hi)
 }
 
 /// The random seed for one clip's humanize: `seed`, the clip and its notes mixed together
@@ -728,6 +777,31 @@ mod tests {
 
     fn notes_of(e: &mut crate::Engine, clip: u64) -> Vec<serde_json::Value> {
         e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone()
+    }
+
+    /// Humanize keeps a note where its clip plays it: before the clip's end, where playback puts
+    /// the note-on with the track's MIDI delay, and whole, not cut short by the end.
+    #[test]
+    fn humanize_keeps_notes_where_their_clip_plays_them() {
+        for delay in [0i64, 480] {
+            let mut e = crate::Engine::default();
+            let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].clone();
+            // One bar at 120 BPM: the clip ends at tick 1920, and the note plays 60 ticks before it.
+            let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+            let start = 1860 - delay;
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 40})).unwrap();
+            e.execute("event.midi_rtp", &json!({"track": track, "delay": delay})).unwrap();
+            let mut moved = false;
+            for seed in 0..40 {
+                e.execute("event.humanize", &json!({"clips": [clip], "timing": 120, "seed": seed})).unwrap();
+                let note = notes_of(&mut e, clip)[0].clone();
+                let (now, length) = (note["start"].as_i64().unwrap(), note["length"].as_i64().unwrap());
+                assert!(now + delay < 1920, "delay {delay}: humanize moved the note to {now}, where it doesn't play");
+                assert!(now + length + delay <= 1920 && length == 40, "delay {delay}: the clip's end cuts the note short: {note}");
+                moved |= now != start;
+            }
+            assert!(moved, "delay {delay}: the note never moved");
+        }
     }
 
     /// With `indices`, only those notes change, and the reply says where they are after the re-sort.

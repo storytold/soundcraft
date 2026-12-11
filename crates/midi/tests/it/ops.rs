@@ -197,7 +197,7 @@ fn phrase() -> Vec<Note> {
 fn humanize_stays_within_its_amounts() {
     let base = phrase();
     let mut v = base.clone();
-    humanize(&mut v, None, &HumanizeOptions { velocity: 10, timing: 20, duration: 0.25 }, 7);
+    humanize(&mut v, None, &HumanizeOptions { velocity: 10, timing: 20, duration: 0.25, ..Default::default() }, 7);
     assert_ne!(v, base, "nothing changed");
     for (a, b) in base.iter().zip(&v) {
         assert!(a.velocity.abs_diff(b.velocity) <= 10, "{a:?} -> {b:?}");
@@ -221,7 +221,7 @@ fn humanize_leaves_what_it_was_not_asked_to_change() {
     assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.velocity == b.velocity), "duration only");
 
     let mut v = base.clone();
-    humanize(&mut v, Some(&[3, 5, 999]), &HumanizeOptions { velocity: 30, timing: 60, duration: 0.5 }, 1);
+    humanize(&mut v, Some(&[3, 5, 999]), &HumanizeOptions { velocity: 30, timing: 60, duration: 0.5, ..Default::default() }, 1);
     for (i, (a, b)) in base.iter().zip(&v).enumerate() {
         if i != 3 && i != 5 {
             assert_eq!(a, b, "note {i} was not a target");
@@ -238,7 +238,7 @@ fn humanize_never_makes_repeated_notes_of_one_pitch_overlap() {
     base.extend((0..16).map(|i| Note { channel: 9, ..n(42, i * 480, 200) }));
     for seed in 0..20 {
         let mut v = base.clone();
-        humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: 90, duration: 0.5 }, seed);
+        humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: 90, duration: 0.5, ..Default::default() }, seed);
         for ch in [0, 9] {
             let mut line: Vec<&Note> = v.iter().filter(|x| x.channel == ch).collect();
             line.sort_by_key(|x| x.start);
@@ -251,15 +251,38 @@ fn humanize_never_makes_repeated_notes_of_one_pitch_overlap() {
 }
 
 #[test]
+fn humanize_keeps_notes_where_their_clip_plays_them() {
+    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it.
+    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30)];
+    let opts = HumanizeOptions { timing: 120, clip_end: Some(1000), ..Default::default() };
+    let mut earlier = false;
+    for seed in 0..40 {
+        let mut v = base.clone();
+        humanize(&mut v, None, &opts, seed);
+        for (a, b) in base.iter().zip(&v) {
+            if a.end() <= 1000 {
+                assert!(b.end() <= 1000 && b.length == a.length, "{a:?} was cut short or moved past the clip's end: {b:?}");
+            } else if a.start < 1000 {
+                assert!(b.start < 1000, "{a:?} now starts past the clip's end: {b:?}");
+            } else {
+                assert!(b.start <= a.start, "{a:?}, already past the clip's end, moved later: {b:?}");
+            }
+            earlier |= b.start < a.start;
+        }
+    }
+    assert!(earlier, "notes still move earlier");
+}
+
+#[test]
 fn humanize_extreme_notes_stay_in_bounds() {
     let base = vec![n(60, 0, i64::MAX), n(61, i64::MAX - 1, i64::MAX), n(62, -50, 10), n(63, i64::MIN, 1)];
     let mut v = base.clone();
-    humanize(&mut v, None, &HumanizeOptions { velocity: 127, timing: i64::MAX, duration: 1.0 }, 3);
+    humanize(&mut v, None, &HumanizeOptions { velocity: 127, timing: i64::MAX, duration: 1.0, ..Default::default() }, 3);
     for (a, b) in base.iter().zip(&v) {
         assert!(b.length >= 1 && (1..=127).contains(&b.velocity), "{b:?}");
         assert!(b.start >= a.start.min(0), "{a:?} moved below where it may go: {b:?}");
     }
     let mut v = base.clone();
-    humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: -5, duration: f32::NAN }, 3);
+    humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: -5, duration: f32::NAN, ..Default::default() }, 3);
     assert_eq!(v, base, "negative timing and a NaN duration change nothing");
 }

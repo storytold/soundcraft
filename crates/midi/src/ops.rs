@@ -211,6 +211,11 @@ pub struct HumanizeOptions {
     pub timing: i64,
     /// Fraction of each note's own length, 0..=1. Lengths stay >= 1 tick.
     pub duration: f32,
+    /// Where the notes' clip ends: the first start at which it no longer plays a note. A note that
+    /// ended by then still does, moved earlier rather than cut short where its length allows; one
+    /// that only started before it still does; one that starts at or after it is not moved later.
+    /// `None`: no limit.
+    pub clip_end: Option<i64>,
 }
 
 /// Seed offsets that give timing and duration their own random streams, so switching one property
@@ -269,10 +274,29 @@ pub fn humanize(notes: &mut [Note], targets: Option<&[usize]>, opts: &HumanizeOp
         let (lo, hi) = windows.get(i).copied().unwrap_or((i64::MIN, i64::MAX));
         let last_start = hi.saturating_sub(1);
         start = if lo <= last_start { start.clamp(lo, last_start) } else { n.start };
+        if let Some(clip_end) = opts.clip_end {
+            (start, length) = inside_clip(n, start, length, clip_end);
+        }
         let end = start.saturating_add(length).min(hi);
         n.start = start;
         n.length = end.saturating_sub(start).max(1);
     }
+}
+
+/// `start` and `length` for the note `n`, kept where its clip, ending at `clip_end`, plays it as
+/// before: see [`HumanizeOptions::clip_end`]. Neither start is later than `n`'s own, or than
+/// `start`, so the bounds [`humanize`] has already applied still hold.
+fn inside_clip(n: &Note, start: i64, length: i64, clip_end: i64) -> (i64, i64) {
+    if n.start >= clip_end {
+        return (start.min(n.start), length);
+    }
+    let last = clip_end.saturating_sub(1);
+    if n.end() > clip_end {
+        return (start.min(last), length);
+    }
+    // It ended inside the clip: keep its new length if it fits after its old start, else cut it.
+    let start = start.min(clip_end.saturating_sub(length).max(n.start));
+    (start, length.min(clip_end.saturating_sub(start)).max(1))
 }
 
 /// For each note, the span `(earliest start, latest end)` it may occupy without reaching a note of
