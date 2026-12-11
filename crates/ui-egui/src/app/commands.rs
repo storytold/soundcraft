@@ -36,8 +36,7 @@ impl SoundApp {
                 }
                 if id == "file.import_midi" && v["tempo_map_changed"] == true {
                     // #1702: say so when the file's tempo or meter replaced the session's.
-                    self.ui.status =
-                        crate::localization::text("The MIDI file's tempo and meter replaced the session's; Undo restores them.").to_owned();
+                    self.ui.status = crate::import::midi_tempo_replaced().to_owned();
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

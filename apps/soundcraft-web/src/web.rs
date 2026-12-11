@@ -201,8 +201,11 @@ impl WebShell {
             Purpose::Midi => {
                 let before = e.session_arc();
                 io::import_midi_bytes(e, &bytes, at, true).map(|_| {
+                    // #1702: say so when the file's tempo or meter replaced the session's, as the desktop app does.
+                    let tempo_replaced = e.session().tempo != before.tempo;
                     e.push_undo(localization::text("Import MIDI"), before);
-                    localized_format!("Imported {name}", name = name)
+                    let imported = localized_format!("Imported {name}", name = name);
+                    if tempo_replaced { format!("{imported}. {}", soundcraft_ui_egui::import::midi_tempo_replaced()) } else { imported }
                 })
             }
         };
