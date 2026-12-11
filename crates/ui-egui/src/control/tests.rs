@@ -975,3 +975,21 @@ fn menu_invoke_refuses_the_object_command() {
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
+
+/// The disabled Object view leaf is refused even when the caller names the command it sits under,
+/// while that command's other leaves still run.
+#[test]
+fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "view.mix_section", "path": format!("View > Mix Window Views > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let v = invoke(&mut app, "Object");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    let v = invoke(&mut app, "Comments");
+    assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}

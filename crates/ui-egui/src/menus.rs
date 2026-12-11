@@ -426,13 +426,19 @@ pub fn not_implemented(id: &str) -> Option<String> {
     NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(c, why)| format!("`{c}` isn't available yet: {why}"))
 }
 
-/// Menu leaves kept, disabled, for a feature that isn't implemented yet: they say so on hover, as
-/// the catalog's placeholders do.
-const NOT_AVAILABLE_YET: &[&str] = &["View > Mix Window Views > Object"];
+/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
+/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
 
 /// Whether a disabled menu leaf says "Not available yet." on hover.
 fn says_not_available_yet(path: &str) -> bool {
-    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.contains(&path)
+    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
+
+/// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
+/// feature that isn't implemented yet.
+pub fn unavailable(id: &str, path: &str) -> Option<String> {
+    not_implemented(id).or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(p, why)| format!("`{p}` isn't available yet: {why}")))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -623,7 +629,7 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
-    if let Some(why) = not_implemented(id) {
+    if let Some(why) = unavailable(id, path) {
         app.ui.status = why;
         return;
     }
