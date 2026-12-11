@@ -1,4 +1,4 @@
-use super::import::{MAX_IMPORT_SAMPLES, add_source};
+use super::import::{Link, MAX_IMPORT_SAMPLES, add_source};
 #[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{AudioBuffer, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, TrackId, read_file};
@@ -29,10 +29,82 @@ pub struct Take {
 /// [`take_file_samples`]. The name is the first file's stem with `-part` and `.wav`, in its
 /// folder (a first file without a stem gives `-2.wav`); `part` is taken as given, the recorder
 /// asks for 2 and up.
+///
+/// A take recorded into a Media Folder ([`take_into`]) goes on as more recordings there.
 pub fn take_part(first: &Path, part: usize) -> PathBuf {
+    #[cfg(any(unix, windows))]
+    if let (Some(wave), Some(folder)) = (capture(first), first.parent()) {
+        return wave.part(part).capture_path(folder);
+    }
     let mut name = first.file_stem().unwrap_or_default().to_os_string();
     name.push(format!("-{part}.wav"));
     first.with_file_name(name)
+}
+
+/// The Media Folder takes are recorded into now; `None`: the session's own folder. An error when
+/// that Media Folder can't be written to.
+pub fn record_folder(e: &Engine) -> Result<Option<PathBuf>, EngineError> {
+    #[cfg(any(unix, windows))]
+    if let Some(folder) = e.media_catalog.record_to.as_deref().filter(|_| e.media_catalog.enabled) {
+        e.media_catalog.check_destination(folder)?;
+        return Ok(Some(folder.to_owned()));
+    }
+    let _ = e;
+    Ok(None)
+}
+
+/// `take`, the first file of a take in the session's folder, recorded into Media Folder `folder`
+/// instead: a file searches don't see until the take is placed, which gives it its name there.
+pub fn take_into(folder: &Path, take: &Path) -> PathBuf {
+    #[cfg(any(unix, windows))]
+    {
+        let stem = take.file_stem().and_then(OsStr::to_str).unwrap_or("Take");
+        craft_media_catalog::ManagedWave::new(stem).capture_path(folder)
+    }
+    #[cfg(not(any(unix, windows)))]
+    folder.join(take)
+}
+
+/// The header of the take file at `path` while it holds `frames`: 32-bit float, RIFF or RF64 by
+/// size, and as long whatever the size. One in a Media Folder holds its recording's identity.
+pub fn take_header(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+    #[cfg(any(unix, windows))]
+    if let Some(wave) = capture(path) {
+        return wave.capture_header(rate, channels, frames);
+    }
+    let _ = path;
+    craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other)
+}
+
+/// The recording being made at `path`, when it is one in a Media Folder ([`take_into`]).
+#[cfg(any(unix, windows))]
+fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
+    craft_media_catalog::ManagedWave::from_capture(path)
+}
+
+/// Where the take recorded at `path` is now, and whether that is a Media Folder, where it has
+/// another name once it was placed.
+pub(crate) fn take_file(path: &Path) -> (PathBuf, bool) {
+    #[cfg(any(unix, windows))]
+    if let (Some(wave), Some(folder)) = (capture(path), path.parent()) {
+        let placed = wave.path(folder);
+        return (if super::file_found(&placed) && !super::file_found(path) { placed } else { path.to_owned() }, true);
+    }
+    (path.to_owned(), false)
+}
+
+/// Give a take recorded into a Media Folder its name there, for the session to play it from
+/// there: the link to it and its name in the session. `None` for any other take.
+#[cfg(any(unix, windows))]
+fn publish_take(path: &Path) -> Result<Option<Link>, EngineError> {
+    let (Some(wave), Some(folder)) = (capture(path), path.parent()) else { return Ok(None) };
+    let published = wave.publish_capture(folder).map_err(|err| EngineError::Io(err.to_string()))?;
+    Link::to_wave(&published).map(Some)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publish_take(_: &Path) -> Result<Option<Link>, EngineError> {
+    Ok(None)
 }
 
 /// The most samples (frames × channels) one take file recorded at `rate` holds in a session at
@@ -92,10 +164,18 @@ fn add_recording_in(
     for (tid, paths) in tracks {
         let mut files = Vec::new();
         for path in paths {
+            // A take that can't be named in its Media Folder is kept like any unsaved audio.
+            let link = publish_take(&path).unwrap_or_else(|err| {
+                e.message(format!("{}: save the session to keep this recording, which couldn't be finished there ({err})", path.display()));
+                None
+            });
+            let in_place = link.is_some() || !take_file(&path).1;
+            let name = take_name(&path);
+            let path = link.as_ref().map_or(path, |l| PathBuf::from(&l.path));
             let read = if every_file_placed { read_take_file(&path, hz) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
-            files.push(file);
+            files.push(TakeFile { name, link, unsaved: file.unsaved || !in_place, ..file });
         }
         let (clips, problems) = place_take(e.session_mut(), tid, files, start, pass, punch);
         for problem in problems {
@@ -114,8 +194,22 @@ fn add_recording_in(
 struct TakeFile {
     path: PathBuf,
     len: Samples,
-    resampled: bool,
+    /// Its audio as the session plays it isn't in the file: it's recorded at another rate.
+    unsaved: bool,
     audio: Option<AudioBuffer>,
+    /// What its source is called.
+    name: String,
+    /// The file in a Media Folder its source plays.
+    link: Option<Link>,
+}
+
+/// What the source of the take recorded at `path` is called.
+fn take_name(path: &Path) -> String {
+    #[cfg(any(unix, windows))]
+    if let Some(wave) = capture(path) {
+        return wave.stem().to_owned();
+    }
+    path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_owned()
 }
 
 /// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
@@ -134,7 +228,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 fn read_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     let (buf, resampled) = decode_take(path, hz)?;
     let len = i64::try_from(buf.frames()).unwrap_or(0);
-    Ok(TakeFile { path: path.to_path_buf(), len, resampled, audio: Some(buf) })
+    Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: Some(buf), name: take_name(path), link: None })
 }
 
 /// A take file's length at the session's rate `hz`, parsed from its header, without decoding it.
@@ -144,7 +238,8 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     let resampled = info.sample_rate != hz && info.sample_rate > 0;
     let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);
     let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
-    Ok(TakeFile { path: path.to_path_buf(), len: i64::try_from(len).unwrap_or(i64::MAX), resampled, audio: None })
+    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: None, name: take_name(path), link: None })
 }
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
@@ -209,10 +304,14 @@ fn place_take(
         };
         // (its clips stay within what it holds, should the header have said more)
         let span = Range::new(span.start, span.start.saturating_add(i64::try_from(buf.frames()).unwrap_or(0).min(span.len())));
-        let name = file.path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_string();
+        let name = file.name;
         let src = add_source(s, &name, buf, Some(&file.path.to_string_lossy()), FileFormat::Wav);
         if let Some(x) = s.sources.last_mut() {
-            x.unsaved = file.resampled;
+            x.unsaved = file.unsaved;
+            if let Some(link) = file.link {
+                x.name.clone_from(&name);
+                link.attach(x);
+            }
         }
         sources.push((src, name, span));
     }

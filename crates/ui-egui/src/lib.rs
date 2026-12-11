@@ -29,6 +29,8 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod localization;
+#[cfg(any(unix, windows))]
+pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 pub mod os_window;
@@ -154,6 +156,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// This computer's Media Folders (Preferences › Operation).
+    #[cfg(any(unix, windows))]
+    pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -233,6 +238,8 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,
@@ -590,6 +597,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(any(unix, windows))]
+    pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]

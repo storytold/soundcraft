@@ -1,0 +1,91 @@
+//! MXF recordings an AAF names by file package. They stay where they are: the import finds each in
+//! the media folder or the Media Folders, checks that it is the recording the AAF means, and keeps
+//! the edits of one it can't find, which come online when the Media Folders are searched later.
+use super::bad;
+use crate::io::managed::{Finder, load_source};
+use crate::{Engine, Result};
+use soundcraft_interchange::{Media, Plan};
+use soundcraft_model::{MediaIdentity, Source, SourceAudio};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+/// What the preview found of a plan's MXF recordings.
+pub(super) struct Located {
+    pub linked: usize,
+    /// Those that can't be found now, with why.
+    pub offline: Vec<String>,
+}
+
+/// Says where each MXF recording of `plan` is to be looked for, and which aren't found now. Their
+/// audio isn't read: the import checks them again.
+pub(super) fn locate(engine: &Engine, plan: &mut Plan, media_dir: &str) -> Result<Located> {
+    let mut finder = Finder::new(engine);
+    let mut found = Located { linked: 0, offline: Vec::new() };
+    for media in &mut plan.sources {
+        let Some(identity) = media.file_reference.clone() else { continue };
+        found.linked += 1;
+        media.path = hint(engine, media, Path::new(media_dir))?;
+        if let Err(why) = finder.peek(&identity, Path::new(&media.path)) {
+            found.offline.push(format!("Offline: {}: {why}", media.name));
+        }
+    }
+    Ok(found)
+}
+
+/// Where to look first for a recording: where the AAF says when that is inside a Media Folder, and
+/// otherwise its file name in `media_dir`. The plan comes from the caller, so an import asks again.
+pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<String> {
+    if !matches!(&media.file_reference, Some(MediaIdentity::Mxf { file_package_umid, .. }) if *file_package_umid != [0; 32]) || media.channels != 1 {
+        return Err(bad(format!("{}: not a mono MXF recording", media.name)));
+    }
+    let named = Path::new(&media.path);
+    let plain = named.is_absolute() && !named.components().any(|c| c == Component::ParentDir);
+    let path = if plain && engine.media_catalog.holds(named) {
+        named.to_owned()
+    } else {
+        let dir = std::path::absolute(media_dir).map_err(|e| bad(e.to_string()))?;
+        match named.file_name() {
+            Some(name) => dir.join(name),
+            None => dir.join(format!("{}.mxf", crate::io::sanitize_name(&media.name))),
+        }
+    };
+    crate::file_access::check_read(&path).map_err(bad)?;
+    path.to_str().map(str::to_owned).ok_or_else(|| bad(format!("{}: its name isn't valid Unicode", path.display())))
+}
+
+/// Reads a recording of the session being built and notes where it is, or why it is offline.
+pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<Arc<SourceAudio>> {
+    src.reference.external = true;
+    match find(finder, src, rate) {
+        Ok((path, digest, audio)) => {
+            if let Some(path) = path.to_str() {
+                src.path = path.to_owned();
+            }
+            src.reference.digest = Some(digest);
+            src.reference.location = Some(Ok(path));
+            Some(audio)
+        }
+        Err(why) => {
+            src.reference.location = Some(Err(why.to_string()));
+            None
+        }
+    }
+}
+
+/// An AAF doesn't say what audio a recording holds, so files that share its identity must agree.
+fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
+    let identity = src.media_identity.as_ref().ok_or_else(|| bad("not a recording"))?;
+    let path = PathBuf::from(&src.path);
+    match load_source(src, identity, &path, rate) {
+        Ok(direct) => {
+            finder.agrees(identity, &path, direct.digest)?;
+            Ok((path, direct.digest, direct.audio))
+        }
+        Err(why) if !finder.enabled() => Err(why),
+        Err(why) => {
+            let found = finder.find(identity, None).and_then(|(path, _)| Ok((load_source(src, identity, &path, rate)?, path)));
+            let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
+            Ok((path, loaded.digest, loaded.audio))
+        }
+    }
+}

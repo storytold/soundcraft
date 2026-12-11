@@ -64,6 +64,7 @@ midir = "=0.11.1"
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "7cdbb14ad146a2c447c45544565fa7293afc4ae2" }
 
 # Video containers and bitstreams, shared with the other craft apps.
+craft-media-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "7cdbb14ad146a2c447c45544565fa7293afc4ae2" }
 craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "7cdbb14ad146a2c447c45544565fa7293afc4ae2" }
 # H.264 and ProRes codecs shared with the other Craft apps.
 craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "7cdbb14ad146a2c447c45544565fa7293afc4ae2", default-features = false, features = ["h264-decode", "prores", "mjpeg"] }

@@ -4,6 +4,7 @@ use super::{
     tracks_param, tracks_required,
 };
 
+use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{Session, TrackId, TrackKind};
@@ -71,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Audio...",
             ["File", "Import"],
             Some("Cmd+Shift+I"),
-            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track)}",
+            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track), link?: false (true plays the file from where it is instead of copying it into the session), media_folder?: one of the Media Folders (copies the audio there as a new recording, and plays it from there)}",
             always,
             import_audio
         ),
@@ -222,6 +223,19 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
         }),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.refresh", "Scan Media Folders", [], None, "{} — list the recordings in the Media Folders and bring online those the session is missing", always, |e, _| {
+            let found = match e.take_refresh() {
+                Some(found) => found,
+                None => crate::managed::Refresh::new(e)?.run(|| false)?,
+            };
+            let online = found.apply(e);
+            Ok(found.report(&online))
+        }),
+        #[cfg(any(unix, windows))]
+        cmd!(query "media.sources", "Source Locations", [], None, "{} — where each audio file of the session is, or why it is offline", always, source_locations),
         cmd!(noundo "app.quit", "Quit", [], Some("Cmd+Q"), "{}", always, |_, _| Ok(json!({"quit": true}))),
     ]
 }
@@ -255,6 +269,58 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
 }
 
+#[cfg(any(unix, windows))]
+fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
+    let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
+    settings.validate()?;
+    e.media_catalog = settings;
+    Ok(json!(&e.media_catalog))
+}
+
+#[cfg(any(unix, windows))]
+fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
+    let s = e.session();
+    let row = |src: &soundcraft_model::Source| {
+        let location = src.reference.location.as_ref();
+        json!({
+            "source": src.id,
+            "name": src.name,
+            "identity": src.media_identity,
+            "linked": crate::io::linked(src),
+            "saved_path": src.path,
+            "active_path": location.and_then(|r| r.as_ref().ok()),
+            "offline_reason": location.and_then(|r| r.as_ref().err()),
+            "loaded": s.pool.contains(src.id),
+        })
+    };
+    Ok(Value::Array(s.sources.iter().map(row).collect()))
+}
+
+/// The audio of `path`, read for `to`.
+fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
+    let rate = e.session().sample_rate.hz();
+    match to {
+        ImportTo::Session => crate::io::decode_import(path, rate),
+        #[cfg(any(unix, windows))]
+        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        #[cfg(any(unix, windows))]
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        #[cfg(not(any(unix, windows)))]
+        _ => Err(bad("file.import_audio", "the browser has no files to link")),
+    }
+}
+
+/// What `file.import_audio` is to do with its files.
+fn import_to(p: &Value) -> Result<ImportTo<'_>> {
+    match (bool_or(p, "link", false), p.get("media_folder").filter(|f| !f.is_null())) {
+        (false, None) => Ok(ImportTo::Session),
+        (true, None) => Ok(ImportTo::Link),
+        (false, Some(Value::String(folder))) => Ok(ImportTo::MediaFolder(std::path::Path::new(folder))),
+        (false, Some(_)) => Err(bad("file.import_audio", "`media_folder` is the path of a Media Folder")),
+        (true, Some(_)) => Err(bad("file.import_audio", "`link` plays the file from where it is: it can't also go to a `media_folder`")),
+    }
+}
+
 fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut paths: Vec<String> =
         p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -266,21 +332,40 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let at = position_param(e, "file.import_audio", p, "at")?.unwrap_or(0).max(0);
     let target = import_audio_target(e, p)?;
+    let to = import_to(p)?;
+    #[cfg(any(unix, windows))]
+    if let ImportTo::MediaFolder(folder) = to {
+        e.media_catalog.check_destination(folder)?;
+    }
+    #[cfg(any(unix, windows))]
+    let mut copies = Vec::new();
     let mut out = Vec::new();
     for path in &paths {
-        let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
+        let file = std::path::Path::new(path);
+        let name = file.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
         // the path is checked the same way either way.
-        crate::file_access::check_read(std::path::Path::new(path)).map_err(crate::EngineError::Io)?;
-        let r = match e.take_import(std::path::Path::new(path)) {
-            Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
-            None => {
-                let bytes = crate::io::read_file(path)?;
-                crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?
-            }
+        crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
+        let d = match e.take_import(file, to) {
+            Some(d) => d,
+            None => decode_for(e, path, to)?,
         };
-        out.push(r);
+        if to == ImportTo::Link
+            && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))
+        {
+            return Err(bad("file.import_audio", format!("a session couldn't open {path} again ({why}): import it instead of linking it")));
+        }
+        #[cfg(any(unix, windows))]
+        let d = {
+            let mut d = d;
+            copies.extend(d.take_copy());
+            d
+        };
+        out.push(crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?);
     }
+    // All of them or none, and only once every clip has its place: an error undoes the clips.
+    #[cfg(any(unix, windows))]
+    craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     Ok(json!({"imported": out}))
 }
 

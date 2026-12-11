@@ -3,7 +3,8 @@ use super::bundle::save_session_bundle;
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
-    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, SourceAudio, file_key, read_file, read_session_text, stored_path, write_session,
+    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
+    write_session,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -66,16 +67,12 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
-    let mut files = DecodedFiles::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
-    let mut order: Vec<_> = s.sources.iter().collect();
+    let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
-        let whole = samples.contains(&src.id);
-        let decoded = stored_path(&src.path, links)
-            .map_err(|why| format!("{}: {why}", src.path))
-            .and_then(|p| decode_file(&mut files, &p, s.sample_rate.hz(), whole));
-        match decoded {
+        match reader.read(src, links, samples.contains(&src.id)) {
             Ok(audio) => s.pool.insert(src.id, audio),
             Err(err) => missing.push(err),
         }
@@ -99,14 +96,100 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
-pub(crate) type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
+/// Whether a session plays `src` from a file outside it, which saving leaves where it is.
+pub(crate) fn linked(src: &Source) -> bool {
+    src.reference.external || src.media_identity.is_some()
+}
+
+/// Reads the audio files a session names.
+pub(crate) struct SourceReader {
+    rate: u32,
+    files: DecodedFiles,
+    #[cfg(any(unix, windows))]
+    finder: super::managed::Finder,
+    /// The identified recordings read so far, by the path and digest saved for them.
+    #[cfg(any(unix, windows))]
+    recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
+}
+
+/// Where a source's file is, its audio and, for an identified recording, its digest.
+type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), String>;
+
+impl SourceReader {
+    /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
+    pub(crate) fn new(e: &Engine, rate: u32) -> Self {
+        let _ = e;
+        Self {
+            rate,
+            files: DecodedFiles::new(),
+            #[cfg(any(unix, windows))]
+            finder: super::managed::Finder::new(e),
+            #[cfg(any(unix, windows))]
+            recordings: Default::default(),
+        }
+    }
+
+    /// The audio of `src`, a source of the session file `links`. For a linked source, notes where
+    /// its file is or why it is offline. `whole` is [`decode_file`]'s.
+    pub(crate) fn read(&mut self, src: &mut Source, links: &Path, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
+        let found = self.find(src, links, whole);
+        if linked(src) {
+            src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
+            src.reference.digest = src.reference.digest.or(found.as_ref().ok().and_then(|(_, _, digest)| *digest));
+            return found.map(|(_, audio, _)| audio).map_err(|why| format!("{}: {why}", src.name));
+        }
+        found.map(|(_, audio, _)| audio)
+    }
+
+    fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
+        let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
+        #[cfg(any(unix, windows))]
+        if let Some(identity) = src.media_identity.clone() {
+            let key = (src.path.clone(), src.reference.digest);
+            let same = |x: &Source| {
+                x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
+            };
+            if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
+                return found.clone();
+            }
+            let found = self.find_recording(src, &identity, saved);
+            self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
+            return found;
+        }
+        let path = saved?;
+        let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
+        Ok((path, audio, None))
+    }
+
+    /// A recording is played from where it was saved while it is there, and from the Media Folders
+    /// when it isn't.
+    #[cfg(any(unix, windows))]
+    fn find_recording(&mut self, src: &Source, identity: &soundcraft_model::MediaIdentity, saved: std::result::Result<PathBuf, String>) -> Found {
+        use super::managed::load_source;
+        let why = match saved {
+            Ok(path) => match load_source(src, identity, &path, self.rate) {
+                Ok(loaded) => return Ok((path, loaded.audio, Some(loaded.digest))),
+                Err(err) => err.to_string(),
+            },
+            Err(why) => why,
+        };
+        if !self.finder.enabled() {
+            return Err(why);
+        }
+        let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = load_source(src, identity, &path, self.rate).map_err(|err| format!("{why}; {err}"))?;
+        Ok((path, loaded.audio, Some(loaded.digest)))
+    }
+}
+
+type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
 
 /// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
 /// names the file.
 /// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
-pub(crate) fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
+fn decode_file(files: &mut DecodedFiles, p: &Path, rate: u32, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
@@ -515,6 +598,62 @@ mod save_tests {
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
     }
+    #[test]
+    fn a_linked_take_streams_and_stays_where_it_is() {
+        let dir = Scratch::new("stream-linked");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let range = Range::new(0, frames as i64);
+        let mut e = reopen(&path);
+        let want = soundcraft_mix::render_range(e.session(), range, 1_024);
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        let src = &mut e.session_mut().sources[0];
+        (src.path, src.reference.external) = (file.to_string_lossy().into_owned(), true);
+        save_session(&mut e, &path).unwrap();
+
+        let _threshold = StreamThreshold::set(1 << 20);
+        let stream = |e: &Engine| {
+            let src = e.session().sources.last().unwrap();
+            soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).expect("the take plays from disk").path().to_path_buf()
+        };
+        let mut e = reopen(&path);
+        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &moved).unwrap();
+        for e in [&e, &reopen(&moved)] {
+            assert_eq!(stream(e), file, "Save As leaves a linked take where it is");
+            assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+        }
+        assert!(!dir.0.join("Moved/Audio Files").exists());
+
+        let mut other = Engine::default();
+        other.execute("file.import_session_data", &json!({"path": moved})).unwrap();
+        assert_eq!(stream(&other), file);
+        assert_eq!(other.session().sources.last().unwrap().frames, frames as u64);
+    }
+    #[test]
+    fn a_linked_sampler_sample_stays_in_memory_when_a_session_reopens() {
+        let dir = Scratch::new("stream-linked-sampler");
+        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let mut e = reopen(&path);
+        e.execute("track.new", &json!({"kind": "instrument", "format": "stereo"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+        let bytes = craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        let file = dir.0.join("tone.wav");
+        std::fs::write(&file, &bytes).unwrap();
+        crate::io::load_sampler_bytes(&mut e, t, "tone.wav", &bytes).unwrap();
+        let id = e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
+        let src = e.session_mut().sources.iter_mut().find(|x| x.id == id).unwrap();
+        (src.path, src.reference.external, src.unsaved) = (file.to_string_lossy().into_owned(), true, false);
+        save_session(&mut e, &path).unwrap();
+
+        let _threshold = StreamThreshold::set(1 << 10);
+        let back = reopen(&path);
+        let id = back.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
+        let sample = back.session().pool.get(id).unwrap();
+        assert!(soundcraft_mix::streamed(sample).is_none() && sample.frames() == 48_000, "the sampler reads its sample directly");
+    }
+
     #[test]
     fn an_ordinary_save_keeps_the_streamed_take_that_was_opened() {
         let dir = Scratch::new("stream-save");

@@ -13,6 +13,8 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        #[cfg(any(unix, windows))]
+        self.media.session_opened();
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
@@ -128,7 +130,8 @@ impl SoundApp {
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
                 self.document_replaced();
-                if self.write_autosave() {
+                // One with a take on a drive that isn't connected is kept to be recovered again.
+                if self.write_autosave() && !soundcraft_engine::autosave::waits_for_media_folder(&self.engine, left) {
                     soundcraft_engine::autosave::discard(left);
                 }
                 self.ui.status = match missing.len() {

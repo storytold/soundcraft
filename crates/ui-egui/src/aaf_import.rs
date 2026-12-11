@@ -73,7 +73,7 @@ impl ImportState {
         json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"error":self.error,"report":self.report})
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn analyze(&mut self, ctx: &egui::Context) {
+    fn analyze(&mut self, ctx: &egui::Context, engine: &soundcraft_engine::Engine) {
         if self.busy.is_some() {
             return;
         }
@@ -86,19 +86,25 @@ impl ImportState {
             params["composition"] = json!(self.composition);
         }
         let roots = soundcraft_engine::file_access::current();
+        let mut reader = soundcraft_engine::Engine::default();
+        #[cfg(any(unix, windows))]
+        {
+            reader.media_catalog = engine.media_catalog.clone();
+            reader.catalog_index = engine.catalog_index.clone();
+            reader.catalog_busy = engine.catalog_busy;
+        }
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.busy = Some(rx);
         std::thread::spawn(move || {
-            let result = soundcraft_engine::file_access::confine(roots.as_ref(), || {
-                soundcraft_engine::Engine::default().execute("file.preview_aaf", &params).map_err(|e| e.to_string())
-            });
+            let result =
+                soundcraft_engine::file_access::confine(roots.as_ref(), || reader.execute("file.preview_aaf", &params).map_err(|e| e.to_string()));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
     #[cfg(target_arch = "wasm32")]
-    fn analyze(&mut self, _: &egui::Context) {
+    fn analyze(&mut self, _: &egui::Context, _: &soundcraft_engine::Engine) {
         self.error = Some("AAF import needs the desktop app: its media files are read from a local folder".into());
     }
 }
@@ -150,7 +156,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             Ok(v) => {
                 state.report = Some(v);
                 state.open = false;
-                app.ui.status = "AAF imported as new editable tracks. Save the session to collect copied media.".into();
+                let offline = offline(state.report.as_ref()).len();
+                app.ui.status = if offline > 0 {
+                    crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
+                } else {
+                    "AAF imported as new editable tracks. Save the session to collect copied media.".into()
+                };
             }
             Err(e) => state.error = Some(e),
         }
@@ -167,7 +178,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
-                if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx); }
+                if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx, &app.engine); }
             });
             if state.busy.is_some() { ui.horizontal(|ui|{ui.spinner();ui.label("Reading source properties and locating media…");}); }
             if !state.compositions.is_empty() {
@@ -188,6 +199,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             let preview=state.preview.clone();
             let embedded=preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
+            let linked=preview.as_ref().and_then(|p|p["linked"].as_u64()).unwrap_or(0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
@@ -195,7 +207,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else {"Type: AAF • external PCM WAV"}));
+                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));
@@ -206,7 +218,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.label(RichText::new("Media Options").strong());
                         if !embedded {
-                        ui.label("Locate source WAV files in:");
+                        ui.label(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).changed(){state.preview=None;}
                         if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
@@ -215,6 +227,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         ui.label(crate::localization::text("Copy full sources when saving"));
                         ui.small("Save the session before moving or removing original files.");
+                        if linked>0 { ui.small(crate::localization::text("MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package.")); }
                         ui.small(crate::localization::text("Clips retain all available audio before and after each edit."));
                     });
                     ui.add_space(8.0);
@@ -304,6 +317,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ctx.copy_text(serde_json::to_string_pretty(report).unwrap_or_default());
                 }
                 ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for why in offline(Some(report)) {
+                        ui.colored_label(ui.visuals().warn_fg_color, why);
+                    }
                     if let Some(warnings) = report["warnings"].as_array() {
                         for w in warnings {
                             ui.label(w.as_str().unwrap_or(""));
@@ -317,6 +333,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.aaf_import = state;
+}
+
+/// The recordings an import didn't find, each with why.
+fn offline(report: Option<&Value>) -> Vec<&str> {
+    report.and_then(|r| r["offline"].as_array()).map_or_else(Vec::new, |o| o.iter().filter_map(Value::as_str).collect())
 }
 
 /// Which of the preview's tracks can be imported: each one the preview does not flag. These are the
