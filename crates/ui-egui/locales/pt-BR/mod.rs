@@ -1028,8 +1028,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "UI frame time: {:.1} ms" => "Tempo do quadro da interface: {:.1} ms",
         "Undo steps: {}" => "Etapas para desfazer: {}",
         "Value in {suffix}" => "Valor em {suffix}",
-        "Value" => "Valor",
-        "Shape" => "Forma",
         "Version {}" => "Versão {}",
         "{bars} bars" => "{bars} compassos",
         "{} contributors · {} commits" => "{} colaboradores · {} commits",

@@ -1235,8 +1235,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "VENUE Channel Names as Track Names" => "VENUE 通道名称作为轨道名称",
         "VST3" => "VST3",
         "Value in {suffix}" => "数值（{suffix}）",
-        "Value" => "数值",
-        "Shape" => "形状",
         "Vari-Fi" => "Vari-Fi",
         "Vel +10" => "力度 +10",
         "Vel −10" => "力度 −10",
