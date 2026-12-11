@@ -221,7 +221,10 @@ pub(crate) fn target_color(app: &SoundApp) -> Option<[u8; 3]> {
 fn shown_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     let s = app.engine.session();
     match app.ui.color_palette_target {
-        PaletteTarget::Tracks if shift => shift_clips(app).into_iter().find_map(|c| clip_color(app, c)),
+        // Stops at the first clip that still exists rather than checking every one first, since it runs on each draw.
+        PaletteTarget::Tracks if shift => {
+            soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
+        }
         PaletteTarget::Tracks => selected_track_color(app),
         PaletteTarget::ClipsInTracks => clips_on_selected_tracks(app).next().and_then(|c| clip_color(app, c)),
         PaletteTarget::ClipsInClipList => s.edit.selected_clips.iter().find_map(|c| clip_color(app, *c)),
