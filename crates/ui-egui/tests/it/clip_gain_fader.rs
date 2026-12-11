@@ -228,6 +228,17 @@ fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
     let cases = [(Language::PortugueseBrazil, "Ganho do clipe"), (Language::SimplifiedChinese, "片段增益")];
     for (language, label) in cases {
         let (mut h, [narrow, _], _control) = narrow_and_wide();
+        if language == Language::SimplifiedChinese {
+            // Keep the app's initialized fonts and use its bundled Han face when the test host has none.
+            let mut fonts = h.ctx.fonts(|fonts| fonts.definitions().clone());
+            let name = "clip-gain-test-han";
+            let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+            fonts.font_data.insert(name.into(), han.into());
+            for chain in fonts.families.values_mut() {
+                chain.push(name.into());
+            }
+            h.ctx.set_fonts(fonts);
+        }
         h.state_mut().ui.language = language;
         h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
         soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
