@@ -341,8 +341,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
 /// selected notes (or every note in the clip). While it is open it returns a live preview of what
 /// Apply would do, computed by the command's own code without touching the session. Opening it
 /// puts the focus on its first slider. Apply, or Escape (which discards the preview), closes it and
-/// gives the focus back to the button if the popup was opened from it by the keyboard; opened with
-/// the mouse, no widget keeps the focus, so Space plays rather than reopening the popup.
+/// gives the focus back to the button if the keyboard or an assistive technology opened the popup;
+/// opened with the mouse, no widget keeps the focus, so Space plays rather than reopening it.
 fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<soundcraft_midi::Note>> {
     use crate::dialogs::ops_windows::{apply_humanize, humanize_controls, humanize_params};
     let ctx = button.ctx.clone();
@@ -351,7 +351,9 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
     let opening = button.clicked() && !was_open;
     if opening {
         app.midi.humanize_error = None;
-        app.midi.humanize_refocus = button.has_focus() && !button.clicked_by(egui::PointerButton::Primary);
+        // `clicked_by` sees only the pointer. A keyboard or assistive technology's click still gets
+        // the focus back, though the latter never gave the button the focus.
+        app.midi.humanize_refocus = !button.clicked_by(egui::PointerButton::Primary);
     }
     let preview = egui::Popup::from_toggle_button_response(button)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

@@ -1,8 +1,8 @@
 //! Humanize in the MIDI Editor and the MIDI Operations window. The editor's popup: the keyboard
 //! opens it with the focus inside, its sliders only preview, Apply changes only the selected notes,
 //! announces it and closes the popup, and Escape discards the preview; either way the focus goes
-//! back to its button, but only if the keyboard opened it from there. Neither place leaves its
-//! report in the status line.
+//! back to its button, but only if the keyboard or an assistive technology opened it. Neither
+//! place leaves its report in the status line.
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -97,6 +97,26 @@ fn escape_discards_the_preview() {
     assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Escape closed the popup");
     assert!(*h.state().engine.session() == session, "nothing was applied");
     assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "the focus is back on the button");
+}
+
+/// Opened by an assistive technology's click, which leaves the button unfocused, the popup still
+/// takes the focus, and Apply or Escape gives it to the button.
+#[test]
+fn a_popup_opened_by_assistive_technology_gives_the_focus_back() {
+    for close in ["Apply", "Escape"] {
+        let (mut h, _) = harness();
+        h.get_by_role_and_label(Role::Button, "Humanize…").click_accesskit();
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Slider, "Velocity").is_focused(), "{close}: the popup took the focus");
+        if close == "Apply" {
+            h.get_by_role_and_label(Role::Button, "Apply").click_accesskit();
+        } else {
+            h.key_press(Key::Escape);
+        }
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "{close}: closed the popup");
+        assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "{close}: the focus is back on the button");
+    }
 }
 
 /// Opened with the mouse, the popup leaves the focus nowhere when it closes, by Apply or by
