@@ -1151,7 +1151,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "List MIDI Notes" => "Listar notas MIDI",
         "List Plugins" => "Listar plugins",
         "List VST3 Plugins" => "Listar plugins VST3",
-        "VST3 Scan Errors" => "Erros de procura de VST3",
         "Load Sampler Sample" => "Carregar amostra do sampler",
         "Load Track Preset" => "Carregar predefinição de faixa",
         "Locate" => "Localizar",
@@ -1342,8 +1341,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "No Audio Units found" => "Nenhum plugin Audio Units encontrado",
         "No CLAP plugins found" => "Nenhum plugin CLAP encontrado",
         "No VST3 plugins found" => "Nenhum plugin VST3 encontrado",
-        "1 plugin file failed to load" => "1 arquivo de plugin não pôde ser carregado",
-        "{n} plugin files failed to load" => "{n} arquivos de plugin não puderam ser carregados",
         "No audio input: {e}" => "Sem entrada de áudio: {e}",
         "No matches" => "Nenhuma correspondência",
         "No track is record-enabled: click the R button on the track to record." => {
