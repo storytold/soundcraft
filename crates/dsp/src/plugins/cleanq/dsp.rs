@@ -712,7 +712,7 @@ fn run_band(b: &mut Band, xl: f64, xr: f64, l: &mut f64, r: &mut f64) {
 /// The CleanQ engine. Fixed-size state only: nothing here allocates after construction.
 pub struct CleanQDsp {
     // ---- outputs back to a view
-    /// Compensation currently applied (published every 24000 samples).
+    /// The auto-gain compensation target in dB (published every 24000 samples); the audio glides to it.
     pub auto_gain_db: f32,
     /// Per-band dynamic offset in dB, for the moving node in a graph (published every 1024).
     pub dyn_offset_db: [f32; NUM_BANDS],
@@ -1234,8 +1234,9 @@ impl CleanQDsp {
                 }
                 self.solo_designed = self.solo_slot;
             }
-        } else if self.solo_slot >= 0 {
-            // The selected band is off: its filter is no longer valid.
+        } else {
+            // No band soloed, or the soloed band is off: keep the coefficients for the fade out,
+            // but design (and clear) the filter afresh when a band is soloed again.
             self.solo_designed = -1;
         }
 

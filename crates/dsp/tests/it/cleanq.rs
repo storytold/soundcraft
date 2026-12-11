@@ -261,3 +261,19 @@ fn a_shorter_channel_does_not_stop_the_longer_one() {
     assert!(io[0].iter().all(|v| (v - want).abs() < 1e-3), "left {:?}", io[0]);
     assert!(io[1].iter().all(|v| (v - want).abs() < 1e-3), "right {:?}", io[1]);
 }
+
+#[test]
+fn reselecting_a_solo_does_not_ring_the_old_signal_into_silence() {
+    // A narrow band soloed over a tone, unsoloed until the fade ends, then soloed again over silence.
+    let mut p = cleanq(&[("b01_on", 2.0), ("b01_q", 40.0), ("solo", 1.0)]);
+    let mut io = vec![tone(1000.0, 0.5, 4800), tone(1000.0, 0.5, 4800)];
+    run(p.as_mut(), &mut io, 256);
+    assert!(p.set_param("solo", 0.0));
+    let mut io = vec![tone(1000.0, 0.5, 4800), tone(1000.0, 0.5, 4800)];
+    run(p.as_mut(), &mut io, 256);
+    assert!(p.set_param("solo", 1.0));
+    let mut io = vec![vec![0.0f32; 4800], vec![0.0f32; 4800]];
+    run(p.as_mut(), &mut io, 256);
+    let peak = io.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 1e-6, "silence came out at peak {peak}");
+}

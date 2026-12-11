@@ -299,7 +299,7 @@ impl CleanQ {
         self.dsp.dyn_offset_db.get(band).copied().unwrap_or(0.0)
     }
 
-    /// The auto-gain compensation currently applied, in dB.
+    /// The auto-gain compensation target, in dB; the audio glides to it.
     pub fn auto_gain_db(&self) -> f32 {
         self.dsp.auto_gain_db
     }
