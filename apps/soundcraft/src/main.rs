@@ -522,6 +522,7 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::{UiState, config, remember_root_window, sane_window_size, set_title};
+    use crate::launch_profile::tests::TempDir;
     use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2, vec2};
 
     fn window_input(window: ViewportInfo, screen_rect: Option<Rect>) -> RawInput {
@@ -530,9 +531,8 @@ mod tests {
 
     #[test]
     fn window_size_without_position_survives_preferences_reload() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = std::env::temp_dir().join(format!("soundcraft-window-size-{}", std::process::id()));
-        std::fs::create_dir(&directory)?;
-        let path = directory.join("ui.json");
+        let directory = TempDir::new("soundcraft-window-size");
+        let path = directory.path().join("ui.json");
         std::fs::write(&path, br#"{"window_size":[1700,950],"preferences_window_pos":[40,80]}"#)?;
         let mut prefs = config::load_ui(&path)?.ok_or("legacy preferences missing")?;
         assert_eq!(prefs.window_size, [1700.0, 950.0]);
@@ -542,8 +542,6 @@ mod tests {
         remember_root_window(&mut prefs, &window_input(window, Some(client)), 1.25);
         config::save_ui(&path, &prefs)?;
         let reopened = config::load_ui(&path)?.ok_or("saved preferences missing")?;
-        std::fs::remove_file(&path)?;
-        std::fs::remove_dir(&directory)?;
 
         assert_eq!(reopened.window_size, [1320.0, 820.0]);
         assert_eq!(sane_window_size(reopened.window_size), [1320.0, 820.0]);
