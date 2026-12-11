@@ -209,8 +209,8 @@ fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
         (json!({"paths": paths, "new_tracks": false}), single_target),
         (json!({"paths": paths, "track": explicit, "new_tracks": true}), single_target),
         (json!({"paths": [s(&first), 7, s(&second)]}), "entry 2 in `paths` must be a string"),
-        (json!({"paths": s(&first)}), "`paths` must be an array of strings"),
-        (json!({"path": 7}), "`path` must be a string"),
+        (json!({"paths": s(&first)}), "import_audio: argument `paths` must be of type \"array\""),
+        (json!({"path": 7}), "import_audio: argument `path` must be of type \"string\""),
         (json!({"path": s(&first), "paths": [s(&second)]}), "supply either `path` or `paths`, not both"),
     ] {
         let (failed, text) = call_tool(&mut srv, "import_audio", args);
