@@ -301,3 +301,46 @@ fn several_tracks_move_together_in_order_and_join_the_folder_they_land_in() {
     assert_eq!(parent(&e, "T5").as_deref(), Some("Folder 2"));
     assert!(before(&e, "T2", "Folder 2"), "one undo step puts the pair back: {:?}", names(&e));
 }
+
+#[test]
+fn a_split_selection_dropped_before_its_own_first_track_closes_up() {
+    let mut e = Engine::default();
+    for name in ["A", "B", "C", "D"] {
+        e.execute("track.new", &json!({"name": name})).unwrap();
+    }
+    let picked = [id(&e, "A"), id(&e, "C")];
+    let to = drop_index(e.session(), &picked, index(&e, "A")).expect("the drop changes the order");
+    e.execute("track.move", &json!({"tracks": ["A", "C"], "to": to})).unwrap();
+    assert_eq!(names(&e), ["A", "C", "B", "D"]);
+    // Dropped there again it changes nothing, so there is nothing to send.
+    assert_eq!(drop_index(e.session(), &picked, index(&e, "A")), None);
+    assert_eq!(drop_index(e.session(), &picked, index(&e, "C")), None);
+}
+
+#[test]
+fn a_new_folder_made_inside_a_folder_keeps_both_whole() {
+    let mut e = session();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["T1"], "name": "Inner"})).unwrap();
+    assert_blocks_whole(&e);
+    assert_eq!(parent(&e, "T2").as_deref(), Some("Folder 1"));
+}
+
+#[test]
+fn a_duplicated_folder_lands_after_all_its_members_even_when_the_order_is_split() {
+    let mut e = session();
+    // Folder 1, T3, T1, T2: a row that isn't a member sits among Folder 1's members.
+    let s = e.session_mut();
+    let t3 = s.tracks.remove(s.tracks.iter().position(|t| t.name == "T3").unwrap());
+    s.tracks.insert(1, t3);
+    e.execute("track.duplicate", &json!({"tracks": ["Folder 1"]})).unwrap();
+    assert!(before(&e, "T2", "Folder 1.dup"), "{:?}", names(&e));
+}
+
+#[test]
+fn tracks_must_be_a_list() {
+    let mut e = session();
+    e.session_mut().edit.selected_tracks = vec![id(&e, "T4")];
+    let doc = e.session_arc();
+    assert!(e.execute("track.move", &json!({"tracks": "T3", "to": 0})).is_err());
+    assert!(Arc::ptr_eq(&doc, &e.session_arc()), "a refused move changes nothing");
+}

@@ -475,8 +475,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
         }
         out.push(nt.id);
-        // After the original's members, so a duplicated folder doesn't split it from them.
-        let after = crate::folders::track_block(s, t).map_or(idx + 1, |block| block.end);
+        // After the original's last member, so a duplicated folder doesn't split it from them.
+        let after = s.tracks.iter().rposition(|track| in_folder(s, track.id, t)).map_or(idx, |last| last.max(idx)) + 1;
         s.tracks.insert(after.min(s.tracks.len()), nt);
     }
     s.edit.selected_tracks = out.clone();
@@ -612,6 +612,9 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     place_under(s, fid, &tracks);
+    // A new folder made among another folder's members sits at the top level: keep that folder's
+    // remaining members together after it.
+    crate::folders::normalize_folder_order(s);
     Ok(json!({"folder": fid, "bus": bus}))
 }
 
@@ -949,7 +952,10 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
 /// `track.move_to_folder` and `track.remove_from_folder` route them.
 fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     // `tracks` moves several at once; `track` one. Never the selection: a drag names what it moves.
-    let picked = if p.get("tracks").is_some() {
+    let picked = if let Some(tracks) = p.get("tracks") {
+        if !tracks.is_array() {
+            return Err(bad("track.move", "`tracks` must be a list of track ids or names"));
+        }
         tracks_required(e, "track.move", p)?
     } else {
         vec![track_param(e, "track.move", p, "track")?.ok_or_else(|| bad("track.move", "`track` or `tracks` required"))?]

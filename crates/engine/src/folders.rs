@@ -110,20 +110,27 @@ pub(crate) fn moved_with(s: &Session, order: &[TrackId], tracks: &[TrackId]) -> 
 }
 
 /// The `track.move` `to` for dropping `tracks` (each with its block) just before session row
-/// `before` (`Session::tracks.len()` for the end), or `None` when the drop is on a moved row or in
-/// the gap just above one, which leaves them where they are. `to` names the place by the row the
-/// tracks land before, so it holds even while the session order splits a folder. The Edit window and
-/// the Tracks list share it.
+/// `before` (`Session::tracks.len()` for the end), or `None` when the drop is on a moved row and
+/// wouldn't change the order: dropping a track in the gap just above itself leaves it, and its
+/// folder, where they are. `to` names the place by the row the tracks land before (the first row
+/// at or after `before` that doesn't move), so it holds even while the session order splits a
+/// folder. The Edit window and the Tracks list share it.
 pub fn drop_index(s: &Session, tracks: &[TrackId], before: usize) -> Option<usize> {
     let order = folder_order(s);
-    let moved: HashSet<TrackId> = moved_with(s, &order, tracks).into_iter().collect();
-    if moved.is_empty() {
+    let moved = moved_with(s, &order, tracks);
+    let carried: HashSet<TrackId> = moved.iter().copied().collect();
+    if carried.is_empty() {
         return None;
     }
-    let mut rest = order.iter().filter(|id| !moved.contains(id));
-    match s.tracks.get(before) {
-        Some(next) if moved.contains(&next.id) => None,
-        Some(next) => rest.position(|id| *id == next.id),
-        None => Some(rest.count()),
+    let rest: Vec<TrackId> = order.iter().filter(|id| !carried.contains(id)).copied().collect();
+    let Some(next) = s.tracks.get(before) else { return Some(rest.len()) };
+    if !carried.contains(&next.id) {
+        return rest.iter().position(|id| *id == next.id);
     }
+    // On a moved row: land before the first row after it that stays, if that changes the order.
+    let from = order.iter().position(|id| *id == next.id)?;
+    let to = order.iter().skip(from).find(|id| !carried.contains(id)).and_then(|id| rest.iter().position(|r| r == id)).unwrap_or(rest.len());
+    let mut new_order = rest;
+    new_order.splice(to..to, moved);
+    (new_order != order).then_some(to)
 }
