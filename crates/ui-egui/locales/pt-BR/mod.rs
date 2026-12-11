@@ -1092,7 +1092,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Cancel Zoom Toggle" => "Cancelar alternância de zoom",
         "Clear All Mutes" => "Limpar todos os mutes",
         "Clear All Solos" => "Limpar todos os solos",
-        "S, Solo: Clear All Solos" => "S, Solo: Limpar todos os solos",
         "Clear Automation" => "Limpar automação",
         "Clear Clips" => "Limpar clipes",
         "Clear Sampler Sample" => "Limpar amostra do sampler",
