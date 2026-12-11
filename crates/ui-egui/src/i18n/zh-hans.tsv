@@ -750,17 +750,6 @@
 	Track Height	轨道高度
 	Track options	轨道选项
 	Track tint in the Edit window	编辑窗口中的轨道着色
-	Color {column}, row {row}	颜色 {column}，第 {row} 行
-	Current color	当前颜色
-	Current color {code}	当前颜色 {code}
-	Current color: nothing selected	当前颜色：未选择任何内容
-	No clips are selected	未选择任何片段
-	Apply to	应用到
-	The selected clips take the color in the Edit window too	所选片段在编辑窗口中也会改变颜色
-	Hold Color	保持颜色
-	Keep the chosen color marked while the selection changes	在选择变化时保持所选颜色的标记
-	Make the selected tracks black (not available for clips yet)	将所选轨道设为黑色（片段暂不支持）
-	Clips cannot be set to no color yet; they are unchanged	片段暂不支持“无颜色”；片段未更改
 	Tracks	轨道
 	Transpose	移调
 	Use	使用
