@@ -525,10 +525,9 @@ fn undo_and_redo_leave_the_view_alone() {
     run(&mut e, "view.zoom_in", json!({}));
     run(&mut e, "view.scroll", json!({"by_px": 300}));
     run(&mut e, "view.zoom_toggle", json!({}));
-    // The view: zoom and scroll, and the zoom and scroll Zoom Toggle goes back to.
-    let view = |e: &Engine| (e.session().edit.zoom, e.session().edit.zoom_toggle.as_ref().map(|z| (z.samples_per_px, z.scroll)));
+    let view = |e: &Engine| (e.session().edit.zoom.samples_per_px, e.session().edit.zoom.scroll);
     let kept = view(&e);
-    assert_ne!(kept.0, before, "the view changed after the edit");
+    assert_ne!(kept, (before.samples_per_px, before.scroll), "the view changed after the edit");
     let cut = clips(&e, t);
     for step in [Engine::undo, Engine::redo] {
         assert!(step(&mut e));
@@ -542,23 +541,6 @@ fn undo_and_redo_leave_the_view_alone() {
     assert_ne!(heights(&e), sized, "undo reverted the height change");
     assert!(e.undo());
     assert_ne!(clips(&e, t), cut, "undo reverted the cut");
-}
-
-#[test]
-fn zoom_toggle_memory_forgets_a_track_undo_removed() {
-    let (mut e, ..) = engine("slip");
-    let gone = new_track(&mut e);
-    let height = |e: &Engine, id: TrackId| e.session().track(id).map(|t| t.height);
-    let default = height(&e, gone);
-    run(&mut e, "track.height", json!({"tracks": [gone.0], "height": "large"}));
-    run(&mut e, "edit.select", json!({"tracks": [gone.0], "start": 0, "end": 4000}));
-    run(&mut e, "view.zoom_toggle", json!({}));
-    while e.session().track(gone).is_some() {
-        assert!(e.undo());
-    }
-    let again = new_track(&mut e);
-    run(&mut e, "view.zoom_toggle", json!({}));
-    assert_eq!(height(&e, again), default, "the new track keeps its own height");
 }
 
 #[test]
@@ -603,21 +585,6 @@ fn undo_across_two_zoom_toggle_rounds_restores_each_saved_height() {
 }
 
 #[test]
-fn zoom_toggle_off_after_undo_does_not_redo_an_undone_height() {
-    let (mut e, t, _) = engine("slip");
-    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "small"}));
-    let small = height(&e);
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
-    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
-    run(&mut e, "view.zoom_toggle", json!({}));
-    assert!(e.undo());
-    assert_eq!(height(&e), small, "undo reverted the Large edit");
-    run(&mut e, "view.zoom_toggle", json!({}));
-    assert_eq!(height(&e), small, "turning the toggle off did not set Large again");
-}
-
-#[test]
 fn zoom_toggle_off_after_redo_puts_a_recreated_track_back() {
     let (mut e, ..) = engine("slip");
     let made = new_track(&mut e);
@@ -629,6 +596,27 @@ fn zoom_toggle_off_after_redo_puts_a_recreated_track_back() {
     assert!(e.redo());
     run(&mut e, "view.zoom_toggle", json!({}));
     assert_eq!(height(&e), before, "turning the toggle off put the height back");
+}
+
+#[test]
+fn undo_into_a_cancelled_zoom_toggle_round_restores_heights_and_toggle_as_saved() {
+    let (mut e, t, _) = engine("slip");
+    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
+    let start = height(&e);
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    // First round: fit, rename (an unrelated edit), cancel.
+    run(&mut e, "view.zoom_toggle", json!({}));
+    let saved = (e.session().tracks.clone(), e.session().edit.zoom_toggle.clone());
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+    // Second round is still on while the rename is undone.
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert!(e.undo());
+    let heights = |tracks: &[soundcraft_model::Track]| tracks.iter().map(|t| (t.id, t.height)).collect::<Vec<_>>();
+    assert_eq!(heights(&e.session().tracks), heights(&saved.0), "the heights are the saved document's");
+    assert_eq!(e.session().edit.zoom_toggle, saved.1, "Zoom Toggle is the saved document's");
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert_eq!(height(&e), start, "turning off the saved round puts back the height it remembers");
 }
 
 #[test]

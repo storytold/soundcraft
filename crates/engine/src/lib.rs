@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState, ZoomToggle};
+use soundcraft_model::{Clip, Session, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -393,7 +393,7 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, view and live input flags.
+    /// Restore the previous document while retaining current edit mode, zoom, scroll and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
@@ -406,7 +406,7 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, view and live input flags.
+    /// Restore the next document while retaining current edit mode, zoom, scroll and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
@@ -433,22 +433,17 @@ impl Engine {
         }
     }
 
-    /// Undo and Redo revert edits, not the view: the zoom and scroll stay as they are now, and so
-    /// does whether Zoom Toggle is on and the zoom and scroll it goes back to. Track heights,
-    /// including the ones Zoom Toggle remembers, follow the restored document as before.
+    /// Undo and Redo revert edits, not the view: the horizontal zoom and scroll stay as they are
+    /// now. Everything else (track heights, Zoom Toggle, waveform zoom, zoom presets) follows the
+    /// restored document as before.
     fn keep_view(&mut self, from: &Session) {
-        let back = from.edit.zoom_toggle.as_ref().map(|now| ZoomToggle {
-            samples_per_px: now.samples_per_px,
-            scroll: now.scroll,
-            heights: self.doc.edit.zoom_toggle.as_ref().map(|z| z.heights.clone()).unwrap_or_default(),
-        });
-        let ed = &self.doc.edit;
-        if ed.zoom == from.edit.zoom && ed.zoom_toggle == back {
+        let (now, then) = (&from.edit.zoom, &self.doc.edit.zoom);
+        if now.samples_per_px == then.samples_per_px && now.scroll == then.scroll {
             return;
         }
-        let doc = Arc::make_mut(&mut self.doc);
-        doc.edit.zoom = from.edit.zoom;
-        doc.edit.zoom_toggle = back;
+        let zoom = &mut Arc::make_mut(&mut self.doc).edit.zoom;
+        zoom.samples_per_px = now.samples_per_px;
+        zoom.scroll = now.scroll;
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
