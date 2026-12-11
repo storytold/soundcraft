@@ -310,6 +310,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Current color {code}" => "Cor atual {code}",
         "Current color: nothing selected" => "Cor atual: nada selecionado",
         "No clips are selected" => "Nenhum clipe selecionado",
+        "Apply to" => "Aplicar a",
+        "The selected clips take the color in the Edit window too" => "Os clipes selecionados também mudam de cor na janela de edição",
         "Hold Color" => "Manter cor",
         "Keep the chosen color marked while the selection changes" => "Manter a cor escolhida marcada enquanto a seleção muda",
         "Make the selected tracks black (not available for clips yet)" => "Deixar as faixas selecionadas pretas (ainda não disponível para clipes)",

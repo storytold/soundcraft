@@ -755,6 +755,8 @@
 	Current color {code}	当前颜色 {code}
 	Current color: nothing selected	当前颜色：未选择任何内容
 	No clips are selected	未选择任何片段
+	Apply to	应用到
+	The selected clips take the color in the Edit window too	所选片段在编辑窗口中也会改变颜色
 	Hold Color	保持颜色
 	Keep the chosen color marked while the selection changes	在选择变化时保持所选颜色的标记
 	Make the selected tracks black (not available for clips yet)	将所选轨道设为黑色（片段暂不支持）
