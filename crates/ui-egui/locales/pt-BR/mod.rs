@@ -1025,6 +1025,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Instrument for {}" => "Instrumento de {}",
         "Insert {} for {}" => "Insert {} para {}",
+        "Insert {letter}" => "Insert {letter}",
+        "Keep this window" => "Manter esta janela",
+        "A kept window stays open; the reusable one shows the next insert you click" => {
+            "Uma janela mantida fica aberta; a reutilizável mostra o próximo insert em que você clicar"
+        }
+        "{place} is now a kept window" => "{place} agora é uma janela mantida",
         "Group for {}" => "Grupo da faixa {}",
         "{} folder" => "{} (pasta)",
         "{} folder: {}" => "{} (pasta): {}",
