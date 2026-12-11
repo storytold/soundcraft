@@ -78,6 +78,8 @@ pub struct Dialogs {
     pub open: Option<Dialog>,
     /// Runs once the session has been saved from `SaveChanges`.
     after_save: Option<(String, Value)>,
+    /// Import Audio's choice to link its file instead of copying it.
+    link_audio: bool,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
@@ -215,6 +217,7 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
+        self.link_audio = false;
         let home = default_dir();
         let name = e.session().name.clone();
         let d = match id {
@@ -386,6 +389,15 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
     crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), label);
+    let mut params = json!({});
+    if cmd == "file.import_audio" && cfg!(any(unix, windows)) {
+        ui.checkbox(&mut app.dialogs.link_audio, crate::localization::text("Link to the file instead of copying it")).on_hover_text(
+            crate::localization::text("The session plays the file from where it is. Moving or changing the file changes the session."),
+        );
+        if app.dialogs.link_audio {
+            params["link"] = json!(true);
+        }
+    }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
     let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
@@ -397,7 +409,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         if files.len() > 1 {
             let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
             match texts {
-                Ok(texts) => return Some((cmd.to_string(), json!({"paths": texts}))),
+                Ok(texts) => {
+                    params["paths"] = json!(texts);
+                    return Some((cmd.to_string(), params));
+                }
                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
             }
         } else {
@@ -439,12 +454,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
     if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
-        let mut v = json!({});
-        v[key] = json!(path);
+        params[key] = json!(path);
         if replaces {
-            v["replace"] = json!(true);
+            params["replace"] = json!(true);
         }
-        return Some((cmd.to_string(), v));
+        return Some((cmd.to_string(), params));
     }
     None
 }

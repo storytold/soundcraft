@@ -92,8 +92,8 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track.",
-            json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}}),
+            "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track (link: true to play it from where it is instead of copying it).",
+            json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}, "link": {"type": "boolean"}}),
             &["path"],
             Effect::Files,
         ),

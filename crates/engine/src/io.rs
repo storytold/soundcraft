@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+#[cfg(any(unix, windows))]
+pub mod managed;
 mod midi;
 mod midi_take;
 mod record;
@@ -22,6 +24,8 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+#[cfg(any(unix, windows))]
+pub use import::decode_link;
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
@@ -31,7 +35,7 @@ pub use midi_take::{
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
+pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -754,6 +758,16 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
+        if linked(src) {
+            // Its file stays where it is. A path from the session's old folder still names it.
+            if !same_dir
+                && Path::new(&src.path).is_relative()
+                && let Some(f) = &from
+            {
+                src.path = f.join(&src.path).to_string_lossy().into_owned();
+            }
+            continue;
+        }
         if !same_dir
             && s.pool.get(src.id).is_none()
             && Path::new(&src.path).is_relative()
@@ -772,6 +786,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             continue;
         }
         let Some(audio) = s.pool.get(src.id) else { continue };
+        // The file written below isn't the one this was the digest of.
+        src.reference.digest = None;
         if let Some(path) = files.get(&Arc::as_ptr(audio)) {
             src.path.clone_from(path);
             src.unsaved = false;
