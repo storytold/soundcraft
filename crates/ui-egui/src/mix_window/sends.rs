@@ -8,7 +8,7 @@ use super::{
 use craft_ui::contract::{Politeness, announce};
 
 fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
-    egui::Id::new(("send-pre-fader-focus", ctx.viewport_id()))
+    egui::Id::unique(("send-pre-fader-focus", ctx.viewport_id()))
 }
 
 fn remember_pre_fader_focus(response: &egui::Response, track: TrackId, slot: usize) {
