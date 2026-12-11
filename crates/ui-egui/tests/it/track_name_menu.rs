@@ -13,18 +13,23 @@ fn right_click(h: &mut Harness<SoundApp>, at: Pos2) {
     h.run_steps(3);
 }
 
+/// Right-clicking a track name opens the track menu in both the Edit window and the Mix strip.
 #[test]
 fn right_click_on_a_track_name_opens_the_track_menu() {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
     let app = SoundApp::new(engine, None, Services::default());
-    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     let row = h.state().edit_layout.rows[0].1;
     right_click(&mut h, pos2(row[0] + 60.0, row[1] + 10.0));
@@ -34,7 +39,7 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
     assert!(h.query_by_label("Make Inactive").is_none());
-    let strip = h.get_by_label("Record enable").rect();
+    let strip = h.get_by_label_contains("Record enable").rect();
     right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
