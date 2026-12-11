@@ -140,24 +140,22 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     if selected {
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
-    let shown_name = if app.engine.session().edit.flag("edit_view.track_number") {
+    let number = if app.engine.session().edit.flag("edit_view.track_number") {
         let n = app.engine.session().track_index(id).map_or(0, |i| i + 1);
-        format!("{n}  {}", track.name)
+        format!("{n}  ")
     } else {
-        track.name.clone()
+        String::new()
     };
     let name_color = if selected { t.text_dark } else { t.text.lerp_to_gamma(t.text_dim, 0.4) };
     let font = bold(12.5);
-    let galley = ui.painter().layout_no_wrap(shown_name.clone(), font.clone(), name_color);
-    let overflows = galley.size().x > name_r.width() - 3.0;
-    let (text_pos, align) =
-        if overflows { (pos2(name_r.min.x + 1.5, name_r.center().y), Align2::LEFT_CENTER) } else { (name_r.center(), Align2::CENTER_CENTER) };
-    ui.painter().with_clip_rect(name_r).text(text_pos, align, &shown_name, font, name_color);
+    let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
+    let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, name_r.width() - 3.0 - number_w);
+    let shown_name = format!("{number}{fitted}");
+    ui.painter().with_clip_rect(name_r).text(name_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
-    if overflows {
-        nresp = nresp.on_hover_ui(|ui| {
-            ui.label(&shown_name);
-        });
+    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
+    if fitted != track.name {
+        nresp = nresp.on_hover_text(&track.name);
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);

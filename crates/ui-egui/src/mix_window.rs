@@ -850,8 +850,14 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         Stroke::new(1.0, Color32::BLACK),
         StrokeKind::Inside,
     );
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
-    let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    let font = bold(12.0);
+    let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, nr.width() - 4.0);
+    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &shown, font, t.text_dark);
+    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
+    if shown != track.name {
+        nresp = nresp.on_hover_text(&track.name);
+    }
     if nresp.clicked() {
         crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
     }
