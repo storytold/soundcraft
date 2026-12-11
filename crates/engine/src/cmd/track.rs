@@ -945,6 +945,15 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
+    // A basic folder has no audio path, so no automation lane to show or edit.
+    let mut tracks = tracks;
+    if soundcraft_model::AutoParam::parse(&v).is_some() {
+        let all = tracks.len();
+        tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
+        if tracks.is_empty() && all > 0 {
+            return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
+        }
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {

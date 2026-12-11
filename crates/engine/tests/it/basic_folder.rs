@@ -130,3 +130,83 @@ fn solo_and_mute_skip_a_basic_folder() {
         assert!(!flag(drums), "{cmd}: the folder does not");
     }
 }
+
+/// A kick and its basic folder, both in one mix group that links volume, mute, solo and record.
+fn grouped_folder() -> (Engine, TrackId, TrackId) {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    s.track_mut(kick).unwrap().folder = Some(drums);
+    e.execute("track.group", &json!({"tracks": [drums.0, kick.0]})).unwrap();
+    (e, kick, drums)
+}
+
+/// In a mix group, a basic folder neither leads a change to its audible siblings nor follows one.
+#[test]
+fn a_grouped_basic_folder_neither_leads_nor_follows_mixer_changes() {
+    let (mut e, kick, drums) = grouped_folder();
+    let before = e.session().to_json().unwrap();
+    for (cmd, params) in [
+        ("mix.volume", json!({"tracks": [drums.0], "delta_db": -6.0})),
+        ("mix.mute", json!({"tracks": [drums.0], "value": true})),
+        ("mix.solo", json!({"tracks": [drums.0], "value": true})),
+    ] {
+        let err = e.execute(cmd, &params).unwrap_err().to_string();
+        assert!(err.contains("no audio path"), "{cmd}: {err}");
+    }
+    assert_eq!(e.session().to_json().unwrap(), before, "the grouped kick did not move");
+
+    e.execute("mix.volume", &json!({"tracks": [kick.0], "delta_db": -6.0})).unwrap();
+    e.execute("mix.mute", &json!({"tracks": [kick.0], "value": true})).unwrap();
+    let (k, d) = (&e.session().track(kick).unwrap().mixer, &e.session().track(drums).unwrap().mixer);
+    assert!(k.volume_db < d.volume_db && k.mute && !d.mute, "the folder does not follow its group");
+}
+
+/// Input monitoring and record enable skip a basic folder, which has no input to hear, and refuse
+/// when it is the only target, so a stored flag cannot keep the stopped engine rendering.
+#[test]
+fn input_monitoring_and_record_enable_skip_a_basic_folder() {
+    for (cmd, flag) in
+        [("mix.input_monitor", (|m: &soundcraft_model::Mixer| m.input_monitor) as fn(&_) -> bool), ("mix.record_arm", |m| m.record_arm)]
+    {
+        let mut e = Engine::default();
+        let s = e.session_mut();
+        let kick = dc_track(s, "Kick", 0.25);
+        let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+        let err = e.execute(cmd, &json!({"tracks": [drums.0]})).unwrap_err().to_string();
+        assert!(err.contains("no audio path"), "{cmd}: {err}");
+        e.execute(cmd, &json!({"tracks": [drums.0, kick.0], "value": true})).unwrap();
+        let s = e.session();
+        assert!(flag(&s.track(kick).unwrap().mixer) && !flag(&s.track(drums).unwrap().mixer), "{cmd}");
+    }
+}
+
+/// An exclusive solo on another track leaves a basic folder's stored flag alone: it plays no part
+/// in the solo.
+#[test]
+fn an_exclusive_solo_leaves_a_basic_folders_stored_flag() {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    s.track_mut(drums).unwrap().mixer.solo = true;
+    e.execute("mix.solo", &json!({"tracks": [kick.0], "value": true, "exclusive": true})).unwrap();
+    assert!(e.session().track(drums).unwrap().mixer.solo);
+}
+
+/// A basic folder has no automation lane to show: `track.view` refuses an automation view on it
+/// alone and skips it beside an audible track.
+#[test]
+fn track_view_refuses_an_automation_view_on_a_basic_folder() {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    let stored = e.session().track(drums).unwrap().view.clone();
+    let err = e.execute("track.view", &json!({"tracks": [drums.0], "view": "pan"})).unwrap_err().to_string();
+    assert!(err.contains("no audio path"), "{err}");
+    e.execute("track.view", &json!({"tracks": [drums.0, kick.0], "view": "pan"})).unwrap();
+    let s = e.session();
+    assert_eq!((s.track(kick).unwrap().view.as_str(), s.track(drums).unwrap().view.as_str()), ("pan", stored.as_str()));
+}

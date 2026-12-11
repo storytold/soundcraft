@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |tr| tr.mixer.phase_invert
         )),
         cmd!("mix.trim", "Input Trim", [], None, "{tracks?, db}", has_selection, |e, p| {
-            let tracks = tracks_required(e, "mix.trim", p)?;
+            let tracks = audible_tracks(e, "mix.trim", p)?;
             let db = (p.get("db").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.trim", "`db` (number) required"))? as f32)
                 .clamp(-144.0, 24.0);
             let s = e.session_mut();
@@ -180,12 +180,18 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// `t` plus the members of its active mix groups that share `attr`.
+/// `t` and its active mix-group siblings that share `attr`. A basic folder has no audio path, so
+/// it neither leads a group change nor follows one.
 fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
+    let audible = |id: &TrackId| s.track(*id).is_none_or(|tr| tr.kind != TrackKind::BasicFolder);
+    if !audible(&t) {
+        return Vec::new();
+    }
     let mut ids = vec![t];
     for g in &s.groups {
         if g.active && g.mix && g.members.contains(&t) && g.attributes.iter().any(|a| a == attr) {
             for m in &g.members {
-                if !ids.contains(m) {
+                if !ids.contains(m) && audible(m) {
                     ids.push(*m);
                 }
             }
@@ -203,14 +209,14 @@ fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcra
     }
 }
 
-/// The targets of a solo or mute without the basic folders, which have no audio path: an error
+/// The targets of a mixer control without the basic folders, which have no audio path: an error
 /// when they were all basic folders, so the command never reports a change it did not make.
 fn audible_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     let tracks = tracks_required(e, cmd, p)?;
     let s = e.session();
     let kept: Vec<TrackId> = tracks.iter().copied().filter(|t| s.track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder)).collect();
     if kept.is_empty() && !tracks.is_empty() {
-        return Err(bad(cmd, "a Basic Folder Track has no audio path to solo or mute"));
+        return Err(bad(cmd, "a Basic Folder Track has no audio path"));
     }
     Ok(kept)
 }
@@ -220,17 +226,13 @@ fn mute(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.mute)));
     for t in &tracks {
-        set_grouped(s, *t, "mute", |tr| {
-            if tr.kind != TrackKind::BasicFolder {
-                tr.mixer.mute = v;
-            }
-        });
+        set_grouped(s, *t, "mute", |tr| tr.mixer.mute = v);
     }
     Ok(json!({"value": v}))
 }
 
 fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
-    let tracks = tracks_required(e, cmd, p)?;
+    let tracks = audible_tracks(e, cmd, p)?;
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
@@ -247,7 +249,7 @@ fn toggle_runtime(
     set: fn(&mut Session, TrackId, bool),
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
-    let tracks = tracks_required(e, cmd, p)?;
+    let tracks = audible_tracks(e, cmd, p)?;
     let s = e.runtime_session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
@@ -257,7 +259,7 @@ fn toggle_runtime(
 }
 
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.volume", p)?;
+    let tracks = audible_tracks(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
     let delta = p.get("delta_db").and_then(Value::as_f64);
     if abs.is_none() && delta.is_none() {
@@ -297,7 +299,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.pan", p)?;
+    let tracks = audible_tracks(e, "mix.pan", p)?;
     let v = (p.get("pan").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.pan", "`pan` (number) required"))? as f32)
         .clamp(-1.0, 1.0);
     // A stereo track has one panner per channel, so it must say which: moving only the left one
@@ -335,16 +337,13 @@ fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.solo)));
     if exclusive && v {
-        for tr in &mut s.tracks {
+        // A basic folder's stored flag plays no part in the solo, so it is left as it is.
+        for tr in s.tracks.iter_mut().filter(|tr| tr.kind != TrackKind::BasicFolder) {
             tr.mixer.solo = false;
         }
     }
     for t in &tracks {
-        set_grouped(s, *t, "solo", |tr| {
-            if tr.kind != TrackKind::BasicFolder {
-                tr.mixer.solo = v;
-            }
-        });
+        set_grouped(s, *t, "solo", |tr| tr.mixer.solo = v);
     }
     Ok(json!({"value": v}))
 }
