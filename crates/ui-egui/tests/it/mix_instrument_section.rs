@@ -72,3 +72,38 @@ fn instrument_slot_is_named_by_the_plugin_it_shows() {
     let name = slot.accesskit_node().label().unwrap_or_default();
     assert!(name.starts_with(shown), "{name:?} starts with the shown {shown:?}");
 }
+
+/// A hosted instrument's slot opens its plugin on a click and its menu on a right-click; from the
+/// keyboard, Shift+F10 or the Menu key opens that menu too.
+#[test]
+fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
+    // The menu lists the built-in instruments under this entry.
+    let search = "Built-in";
+    for key in [(egui::Modifiers::SHIFT, egui::Key::F10), (egui::Modifiers::NONE, egui::Key::Menu)] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
+        let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
+        engine.session_mut().track_mut(seq).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test.hosted"));
+        let mut app = SoundApp::new(engine, None, Services::default());
+        app.run("window.mix", json!({})).unwrap();
+        app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        assert!(h.query_by_label(search).is_none(), "the menu starts closed");
+        h.get_by_label_contains("Instrument for Seq").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(key.0, key.1);
+        h.run_steps(3);
+        assert!(h.query_by_label(search).is_some(), "{key:?} opens the instrument menu");
+        assert!(h.state().ui.plugin_windows.is_empty(), "{key:?} doesn't open the plugin window");
+    }
+}
