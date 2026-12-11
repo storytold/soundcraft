@@ -124,3 +124,72 @@ fn fades_lists_its_shapes_as_radio_buttons_with_the_chosen_one_checked() {
     h.run_steps(2);
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::Fades { shape }) if shape == "linear"), "a click picks the shape");
 }
+
+#[test]
+fn fades_picks_a_shape_and_runs_by_keyboard_alone() {
+    let mut h = harness(|app| {
+        app.run("edit.select_all", serde_json::json!({})).unwrap();
+        menus::invoke_menu(app, "edit.fades_create", "Edit > Fades > Create...");
+    });
+    // The shapes are one radio group: Tab stops once, on the checked shape, and the arrow keys move between shapes.
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        if names_under(&h, "Fades").iter().any(|(role, name)| *role == Role::RadioButton && focused_name(&h).as_deref() == Some(name)) {
+            break;
+        }
+        press(&mut h, Key::Tab);
+        seen.push(focused_name(&h).unwrap_or_default());
+    }
+    for _ in 0..soundcraft_model::FadeShape::ALL.len() {
+        if focused_name(&h).is_some_and(|n| n.starts_with("Linear")) {
+            break;
+        }
+        press(&mut h, Key::ArrowUp);
+        seen.push(focused_name(&h).unwrap_or_default());
+    }
+    assert!(focused_name(&h).is_some_and(|n| n.starts_with("Linear")), "Tab and the arrow keys reach Linear: {seen:?}");
+    press(&mut h, Key::Space);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Fades { shape }) if shape == "linear"), "Space picks the focused shape");
+    // Enter on a radio only picks it; Tab on to OK and press Enter there.
+    for _ in 0..4 {
+        if focused_name(&h).as_deref() == Some("OK") {
+            break;
+        }
+        press(&mut h, Key::Tab);
+    }
+    assert_eq!(focused_name(&h).as_deref(), Some("OK"), "Tab reaches OK from the shapes");
+    let undo = h.state().engine.undo_label().map(str::to_owned);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on OK closes Fades");
+    assert_ne!(h.state().engine.undo_label().map(str::to_owned), undo, "Enter ran edit.fades_create");
+}
+
+#[test]
+fn quantize_strength_runs_with_the_typed_percentage_from_the_keyboard() {
+    let mut h = harness(|app| {
+        app.run("edit.select_all", serde_json::json!({})).unwrap();
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize strength");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("number"));
+    let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
+    assert!(shown.contains('%'), "the field shows its unit: {shown:?}");
+    assert!(h.ctx.text_edit_focused(), "the field has the keyboard when the dialog opens");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("50".into()));
+    h.run_steps(2);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Number { value, .. }) if *value == 50.0), "the typed strength is the dialog's value");
+    let undo = h.state().engine.undo_label().map(str::to_owned);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter closes Quantize strength");
+    assert_ne!(h.state().engine.undo_label().map(str::to_owned), undo, "Enter ran event.quantize");
+}
+
+#[test]
+fn the_footer_buttons_follow_the_interface_language() {
+    let h = harness(|app| {
+        app.ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+        menus::invoke_menu(app, "edit.shift", "Edit > Shift...");
+    });
+    assert!(h.query_by_role_and_label(Role::Button, "Cancelar").is_some(), "Cancel is shown in the interface language");
+    assert!(h.query_by_role_and_label(Role::Button, "Cancel").is_none(), "no English Cancel beside it");
+}
