@@ -36,7 +36,7 @@ pub struct AudioConfig {
     pub wasapi_mode: WasapiMode,
 }
 
-/// How WASAPI opens the devices. As in the reference DAW's Playback Engine, the mode applies to
+/// How WASAPI opens the devices. The mode is chosen in Setup › Playback Engine and applies to
 /// the whole device: input and output both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -235,9 +235,9 @@ pub(crate) fn chosen_device(host: &cpal::Host, name: Option<&str>, output: bool,
 /// The device to open when `want` names one (`found` is it, when it is there): it, or with no
 /// name the default. A missing named device falls back to the default in shared mode, as it
 /// always has; in exclusive mode it does not. Exclusive mode takes a device away from every
-/// other application, so it opens only a device the user chose. As in the reference DAW, whose
-/// Playback Engine asks for a new device when the chosen one is unavailable rather than taking
-/// another, the error names the chosen device and how to get it back.
+/// other application, so it opens only a device the user chose. Rather than
+/// taking another device, the error names the chosen one and how to get it back, so the user
+/// decides whether to reconnect it or choose another.
 pub(crate) fn choose<D>(want: Option<&str>, found: Option<D>, exclusive: bool, default: impl FnOnce() -> Option<D>) -> Result<Option<D>, String> {
     match (want, found) {
         (_, Some(d)) => Ok(Some(d)),

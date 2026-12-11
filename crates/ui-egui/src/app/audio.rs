@@ -822,7 +822,7 @@ mod open_tests {
         }
     }
 
-    /// s0lidr0ck on #1963: Apply in Exclusive mode must not hold the UI thread while the output
+    /// #1963: Apply in Exclusive mode must not hold the UI thread while the output
     /// opens (up to seconds, when it does not keep up). It returns at once, says the device is
     /// opening, and the player arrives on a later frame.
     #[test]

@@ -67,15 +67,15 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
 - **Done (2026-11-30, #1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
-  before) or Exclusive, as in Pro Tools (Reference Guide 2026.11, p. 114–115); also
+  before) or Exclusive, for the whole device (input and output); also
   `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
   `IAudioClient` in exclusive mode, the input with the most channels the driver takes (12, 10, 8,
   6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
   and the output with the fewest that hold the main output (stereo: 2), as the shared output, the
   session's rate where the device takes it, event-driven at the Playback Engine's buffer size as
   the period (raised to the device's minimum period, or to the next period the driver takes; the
-  buffer it runs at is reported, and the input asks for the output's), as Pro Tools ties latency
-  to H/W Buffer Size (p. 117, p. 784) (`soundcraft-wasapi-host`); an output whose driver signals
+  buffer it runs at is reported, and the input asks for the output's), so the buffer size sets
+  the latency in this mode too (`soundcraft-wasapi-host`); an output whose driver signals
   only at its own larger buffer (it then does not play) is reopened at a period that covers it,
   and the status says so (#1963); Apply and Reconnect open an exclusive output on a thread of its
   own, so the window keeps running while it opens (the status says so; Record waits for it, and
