@@ -368,8 +368,9 @@ mod tests {
         assert!(!skips_system_plugins(None, true));
     }
 
-    // The switch works only in a debug build.
-    #[cfg(debug_assertions)]
+    /// The scan itself with the switch set: a debug build keeps only `VST3_PATH`, a release build
+    /// scans the system folders as well. Run in release (`cargo test --release`) this fails if the
+    /// scan honours the switch regardless of the build.
     #[test]
     fn no_system_plugins_keeps_only_vst3_path() {
         let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
@@ -379,7 +380,13 @@ mod tests {
             "VST3_PATH" => Some(extra.clone()),
             _ => None,
         };
-        assert_eq!(default_search_paths_with(Os::Unix, env, None), vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")]);
+        let only_path = vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")];
+        let expected = if cfg!(debug_assertions) {
+            only_path
+        } else {
+            [search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None), only_path].concat()
+        };
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), expected);
         // Set but empty counts as unset.
         let env = |k: &str| match k {
             "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("".into()),

@@ -232,18 +232,27 @@ mod tests {
         assert!(!skips_system_plugins(None, true));
     }
 
-    // The switch works only in a debug build.
-    #[cfg(debug_assertions)]
+    /// The scan itself with the switch set: a debug build keeps only `CLAP_PATH`, a release build
+    /// scans the system folders as well. Run in release (`cargo test --release`) this fails if the
+    /// scan honours the switch regardless of the build.
     #[test]
     fn no_system_plugins_keeps_only_clap_path() {
         let extra = std::env::join_paths(["/opt/clap-a", "/opt/clap-b"]).unwrap();
         let env = |k: &str| match k {
             "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
             "HOME" => Some("/home/u".into()),
+            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
+            "LOCALAPPDATA" => Some("C:/LAD".into()),
             "CLAP_PATH" => Some(extra.clone()),
             _ => None,
         };
-        assert_eq!(search_paths(env), vec![PathBuf::from("/opt/clap-a"), PathBuf::from("/opt/clap-b")]);
+        let only_path = vec![PathBuf::from("/opt/clap-a"), PathBuf::from("/opt/clap-b")];
+        let expected = if cfg!(debug_assertions) {
+            only_path
+        } else {
+            [os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into())), only_path].concat()
+        };
+        assert_eq!(search_paths(env), expected);
         // Set but empty counts as unset.
         let env = |k: &str| match k {
             "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("".into()),

@@ -223,7 +223,7 @@ fn test() -> Result<(), String> {
 
 /// nextest does not run doctests.
 fn doctest() -> Result<(), String> {
-    cargo(&["test", "--workspace", "--doc"])
+    cargo_with_env(&["test", "--workspace", "--doc"], TEST_ENV)
 }
 
 fn ci() -> Result<(), String> {
