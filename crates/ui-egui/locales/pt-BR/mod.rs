@@ -1,8 +1,6 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
-        "No markers in view." => "Nenhum marcador à vista.",
-        "{name} starts at {start}." => "{name} começa em {start}.",
         "AAF with embedded audio" => "AAF com áudio incorporado",
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
         "Cannot import: {}" => "Não é possível importar: {}",
