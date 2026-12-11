@@ -637,7 +637,8 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     slot.lanes = order;
     // An insert stored without `solo` plays its audition, or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
-    if !ins.params.contains_key(crate::AUDITION_PARAM) {
+    // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
+    if !ins.params.contains_key(crate::AUDITION_PARAM) && !crate::is_third_party(&slot.id) {
         let v = audition.or_else(|| slot.plugin.info().params.iter().find(|p| p.id == crate::AUDITION_PARAM).map(|p| p.default));
         if let Some(v) = v
             && slot.solo_sent.map(f32::to_bits) != Some(v.to_bits())
@@ -655,12 +656,15 @@ fn name_key(k: &str) -> u64 {
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
 /// When the map's names differ from the cached ones (another insert's map now on this instance),
-/// every value is sent afresh, and a parameter the old map set that the new one lacks goes back to
-/// the plugin's default; the cache only grows its allocation when the map does.
+/// every value is sent afresh, and for a built-in plugin a parameter the old map set that the new
+/// one lacks goes back to the plugin's default (its real baseline). A third-party plugin keeps such
+/// a value, as before: its baseline is its saved state, which is too costly to reload on the audio
+/// thread for one key. The cache only grows its allocation when the map does.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
     let same = slot.applied.len() == ins.params.len() && ins.params.keys().zip(&slot.applied).all(|(k, (n, _))| name_key(k) == *n);
     if !same {
-        for pi in slot.plugin.info().params {
+        let defaults: &[soundcraft_dsp::ParamInfo] = if crate::is_third_party(&slot.id) { &[] } else { slot.plugin.info().params };
+        for pi in defaults {
             if !ins.params.contains_key(pi.id) && slot.applied.iter().any(|(n, _)| *n == name_key(pi.id)) {
                 slot.plugin.set_param(pi.id, pi.default);
                 if pi.id == crate::AUDITION_PARAM {
@@ -860,7 +864,27 @@ mod apply_params_tests {
         assert_eq!(gain, Some(0.0), "the +12 dB trim does not survive the swap");
         sets.lock().unwrap().clear();
         apply_params(&mut slot, &b, tr, 0, 0);
-        assert!(sets.lock().unwrap().is_empty(), "then nothing more: {:?}", sets.lock().unwrap());
+        let after = sets.lock().unwrap().clone();
+        assert!(after.is_empty(), "then nothing more: {after:?}");
+    }
+
+    #[test]
+    fn a_third_party_plugin_keeps_a_value_its_map_drops() {
+        // A CLAP insert whose map drops `gain` (Undo of an edit the saved state didn't hold): its
+        // baseline is its saved state, so no factory default is sent; the value stays, as before.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut edited = Insert::new("clap:fixture.gain");
+        edited.params.insert("gain".into(), 12.0);
+        let saved = Insert::new("clap:fixture.gain");
+        let (mut slot, sets) = recorder_of("gain");
+        slot.id = "clap:fixture.gain".into();
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &saved, tr, 0, 0);
+        let sent = sets.lock().unwrap().clone();
+        assert!(sent.is_empty(), "no factory default over the saved state: {sent:?}");
     }
 
     #[test]
