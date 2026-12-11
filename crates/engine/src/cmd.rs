@@ -119,8 +119,8 @@ impl CommandSpec {
 }
 
 /// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view`/`live`
-/// variants. A `live` command changes state that is neither journaled nor undone, such as a value
-/// held while a control is down.
+/// variants. A `live` command changes runtime state beside the document (an audition), so it is
+/// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
     (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };

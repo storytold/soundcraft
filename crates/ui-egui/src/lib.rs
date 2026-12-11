@@ -544,6 +544,13 @@ pub struct SoundApp {
     /// An insert just picked from its menu, opened once the audio engine has its instance.
     pub(crate) pending_open: Option<(TrackId, usize)>,
     last_rev: u64,
+    /// The auditions playback was last given (`Engine::auditions_rev`).
+    last_audition_rev: u64,
+    /// Tracks a plugin editor started an audition on while a button is down; it stops in the first
+    /// frame with no button down, even if the editor is gone or its insert moved.
+    pub(crate) held_auditions: Vec<TrackId>,
+    /// The plugin windows open last frame, so one that closed stops its audition.
+    shown_plugin_windows: Vec<(TrackId, usize)>,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

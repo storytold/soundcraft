@@ -5,8 +5,8 @@ use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, W
 
 use super::{
     Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
-    Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq, format_gain,
-    format_q, glyphs, hold, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2,
+    Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, audition, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq,
+    format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2,
     wheel_key, widgets,
 };
 
@@ -206,7 +206,7 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
     // so a release the window missed does not leave it held.
     if !ui.input(|i| i.pointer.any_down()) && st.soloing.take().is_some() {
-        hold(app, cx, None);
+        audition(app, cx, None);
     }
 }
 
@@ -310,9 +310,9 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         select(st, Some(slot));
         resp.request_focus();
         if mods.alt {
-            // Held, not set: no undo step, and Undo, Redo and an automation pass go on as they were.
+            // An audition beside the session: playback hears it, history and saves never see it.
             st.soloing = Some(slot);
-            hold(app, cx, Some(&[("solo", (slot + 1) as f32)]));
+            audition(app, cx, Some(slot));
         }
     }
     if resp.drag_started() && st.soloing.is_none() {

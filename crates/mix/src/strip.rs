@@ -31,6 +31,9 @@ pub(crate) struct PluginSlot {
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
+    /// The band an audition holds soloed on this instance, over the stored `solo` (see
+    /// [`crate::Audition`]).
+    pub(crate) audition: Option<f32>,
     pub(crate) failed: bool,
     /// A failed plugin is retried once on the next reset; a second failure keeps it out for the
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
@@ -41,7 +44,7 @@ pub(crate) struct PluginSlot {
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
+        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), audition: None, failed: false, retried: false }
     }
 }
 
@@ -226,7 +229,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), audition: None, failed: false, retried: false })
     }
 }
 
@@ -581,6 +584,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     let Ok(slot_u8) = u8::try_from(i) else {
         return apply_values(slot, ins, |_, v| v);
     };
+    let audition = slot.audition;
     let lanes = &t.automation;
     let name = |j: usize| match lanes.get(j).map(|l| &l.param) {
         Some(AutoParam::Plugin { param, .. }) => param.as_str(),
@@ -602,6 +606,11 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     }
     let mut next = order.iter().copied().peekable();
     apply_values(slot, ins, |k, val| {
+        if let Some(band) = audition
+            && k == crate::AUDITION_PARAM
+        {
+            return band;
+        }
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| lanes.get(j))
             && !l.points.is_empty()
@@ -664,7 +673,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), audition: None, failed: false, retried: false }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
@@ -700,6 +709,27 @@ mod apply_params_tests {
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn an_audition_plays_over_the_stored_solo_and_its_lane_until_cleared() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = vec![lane(0, crate::AUDITION_PARAM, Some(4.0))];
+        let mut ins = Insert::new("gain");
+        ins.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder();
+        let last = |sets: &Arc<Mutex<Vec<(String, f32)>>>| sets.lock().unwrap().last().cloned().map(|(_, v)| v);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(4.0), "the lane plays");
+        slot.audition = Some(2.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(2.0), "the audition plays over it");
+        slot.audition = None;
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(4.0), "cleared, the lane plays again");
+        assert_eq!(ins.params[crate::AUDITION_PARAM], 0.0, "the session is untouched");
     }
 
     #[test]

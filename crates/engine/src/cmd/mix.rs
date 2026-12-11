@@ -109,13 +109,13 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_params
         ),
         cmd!(
-            live "mix.insert_hold",
-            "Hold Plugin Parameters",
+            live "mix.insert_audition",
+            "Audition Plugin Band",
             [],
             None,
-            "{track?, slot, params?: {id: value}} — values that play only while held: no Undo step, not saved. Without `params`, puts back what every held value covers",
+            "{track?, insert: slot, band?: 1..} — solo a band for listening, over the stored solo: no Undo step, not saved, follows the insert if it moves. Without `band`, stops",
             has_selection,
-            insert_hold
+            insert_audition
         ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
         cmd!(
@@ -449,7 +449,6 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_slot(e, p, "mix.insert_params", INSERT_SLOTS)?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
-    let values = param_values(e, t, slot, &obj, "mix.insert_params")?;
     let preset = str_param(p, "preset").map(str::to_string);
     let s = e.session_mut();
     let ins = s
@@ -457,37 +456,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         .and_then(|tr| tr.mixer.inserts.get_mut(slot))
         .and_then(Option::as_mut)
         .ok_or_else(|| bad("mix.insert_params", "empty slot"))?;
-    let n = values.len();
-    ins.params.extend(values);
-    if let Some(name) = preset {
-        ins.preset = name;
-    }
-    Ok(json!({"set": n}))
-}
-
-/// Hold values on an insert while a control is down (see `Engine::hold_params`), or put them back.
-fn insert_hold(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_hold", INSERT_SLOTS)?;
-    match p.get("params") {
-        None | Some(Value::Null) => Ok(json!({"released": e.release_held()})),
-        Some(v) => {
-            let obj = v.as_object().ok_or_else(|| bad("mix.insert_hold", "`params` must be an object"))?;
-            let values = param_values(e, t, slot, obj, "mix.insert_hold")?;
-            let n = values.len();
-            e.hold_params(t, slot, values);
-            Ok(json!({"held": n}))
-        }
-    }
-}
-
-/// The values `obj` names for the insert, clamped to each parameter's range. Unknown ids and
-/// non-numeric values are errors, not silent no-ops: a typo must not look like success.
-fn param_values(e: &Engine, t: TrackId, slot: usize, obj: &serde_json::Map<String, Value>, cmd: &str) -> Result<Vec<(String, f32)>> {
-    let ins = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).ok_or_else(|| bad(cmd, "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad(cmd, "unknown plugin"))?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", "unknown plugin"))?;
     let mut unknown: Vec<&str> = Vec::new();
     let mut non_numeric: Vec<&str> = Vec::new();
-    for (k, v) in obj {
+    for (k, v) in &obj {
         if !info.params.iter().any(|x| x.id == k.as_str()) {
             unknown.push(k.as_str());
         } else if v.as_f64().is_none_or(|f| !f.is_finite()) {
@@ -496,20 +468,50 @@ fn param_values(e: &Engine, t: TrackId, slot: usize, obj: &serde_json::Map<Strin
     }
     if !unknown.is_empty() {
         unknown.sort_unstable();
-        return Err(bad(cmd, format!("`{}` has no parameter(s): {}", info.id, unknown.join(", "))));
+        return Err(bad("mix.insert_params", format!("`{}` has no parameter(s): {}", info.id, unknown.join(", "))));
     }
     if !non_numeric.is_empty() {
         non_numeric.sort_unstable();
-        return Err(bad(cmd, format!("parameter(s) need a numeric value: {}", non_numeric.join(", "))));
+        return Err(bad("mix.insert_params", format!("parameter(s) need a numeric value: {}", non_numeric.join(", "))));
     }
-    Ok(obj
-        .iter()
-        .filter_map(|(k, v)| {
-            let pi = info.params.iter().find(|x| x.id == k.as_str())?;
-            let f = v.as_f64().filter(|f| f.is_finite())?;
-            Some((k.clone(), (f as f32).clamp(pi.min, pi.max)))
-        })
-        .collect())
+    let mut n = 0;
+    for (k, v) in obj {
+        if let (Some(pi), Some(f)) = (info.params.iter().find(|x| x.id == k), v.as_f64().filter(|f| f.is_finite())) {
+            ins.params.insert(k, (f as f32).clamp(pi.min, pi.max));
+            n += 1;
+        }
+    }
+    if let Some(name) = preset {
+        ins.preset = name;
+    }
+    Ok(json!({"set": n}))
+}
+
+/// Solo a band of an insert for listening, beside the session (see `Engine::set_audition`).
+fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_audition";
+    let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let slot = slot_of(p, "insert", INSERT_SLOTS).ok_or_else(|| slot_error(CMD, INSERT_SLOTS))?;
+    let band = match p.get("band") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let ins =
+                e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).ok_or_else(|| bad(CMD, "empty slot"))?;
+            let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad(CMD, "unknown plugin"))?;
+            let solo = info
+                .params
+                .iter()
+                .find(|x| x.id == soundcraft_mix::AUDITION_PARAM)
+                .ok_or_else(|| bad(CMD, format!("`{}` has no bands to audition", info.id)))?;
+            let b = v
+                .as_f64()
+                .filter(|b| b.fract() == 0.0 && *b >= 1.0 && *b <= f64::from(solo.max))
+                .ok_or_else(|| bad(CMD, format!("`band` is 1..{}", solo.max)))?;
+            Some(b as f32)
+        }
+    };
+    e.set_audition(t, slot, band);
+    Ok(json!({"auditioning": band}))
 }
 
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {

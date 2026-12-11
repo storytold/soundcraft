@@ -49,6 +49,11 @@ fn changed(a: &BTreeMap<&'static str, f32>, b: &BTreeMap<&'static str, f32>) -> 
     a.iter().filter(|(id, v)| b.get(*id).is_none_or(|w| (*v - w).abs() > 1e-6)).map(|(id, _)| *id).collect()
 }
 
+/// The bands playback holds soloed for listening: (slot, band).
+fn auditioned(h: &Harness<'_, SoundApp>) -> Vec<(usize, f32)> {
+    h.state().engine.auditions().iter().flatten().map(|a| (a.slot, a.band)).collect()
+}
+
 fn steps(h: &Harness<'_, SoundApp>) -> usize {
     h.state().engine.undo_history().len()
 }
@@ -233,11 +238,12 @@ fn alt_on_a_node_solos_its_band_while_held() {
     let at = node(&h, 1).center();
     move_to(&mut h, at);
     button(&mut h, at, PointerButton::Primary, true, Modifiers::ALT);
-    assert_eq!(params(&h, track)["solo"], 1.0);
+    assert_eq!(auditioned(&h), [(SLOT, 1.0)], "band 1 plays soloed");
+    assert_eq!(params(&h, track)["solo"], 0.0, "beside the session, not in it");
     button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(1);
-    assert_eq!(params(&h, track)["solo"], 0.0, "the solo goes back when the button comes up");
+    assert!(auditioned(&h).is_empty(), "the solo ends when the button comes up");
 }
 
 #[test]
@@ -433,10 +439,11 @@ fn a_held_solo_leaves_no_undo_step() {
     let at = node(&h, 1).center();
     move_to(&mut h, at);
     button(&mut h, at, PointerButton::Primary, true, Modifiers::ALT);
-    assert_eq!(params(&h, track)["solo"], 1.0);
+    assert_eq!(auditioned(&h), [(SLOT, 1.0)]);
     button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
+    assert!(auditioned(&h).is_empty());
     assert_eq!(params(&h, track)["solo"], 0.0);
     assert_eq!(steps(&h), n, "{:?}", h.state().engine.undo_history());
 }
@@ -535,4 +542,53 @@ fn wheel_movement_over_one_node_does_not_count_toward_the_next() {
     h.event(points(20.0));
     h.run_steps(1);
     assert_eq!(params(&h, track)["b02_q"], q, "20 points over band 2 is less than a notch");
+}
+
+/// Alt held on band 1's node: its audition starts.
+fn hold_band_1(h: &mut Harness<'_, SoundApp>) {
+    let at = node(h, 1).center();
+    move_to(h, at);
+    button(h, at, PointerButton::Primary, true, Modifiers::ALT);
+    assert_eq!(auditioned(h), [(SLOT, 1.0)]);
+}
+
+#[test]
+fn a_held_solo_follows_its_insert_and_ends_on_release() {
+    let (mut h, track) = harness();
+    hold_band_1(&mut h);
+    h.state_mut().engine.execute("mix.insert_move", &json!({"track": track.0, "from": SLOT, "to": 7})).unwrap();
+    h.run_steps(1);
+    assert_eq!(auditioned(&h), [(7, 1.0)], "the audition moved with its insert");
+    let at = Pos2::new(5.0, 5.0);
+    button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert!(auditioned(&h).is_empty(), "the release ends it though the editor's insert moved away");
+    let stored = h.state().engine.session().track(track).and_then(|t| t.mixer.inserts[7].as_ref()).map(|i| i.params["solo"]);
+    assert_eq!(stored, Some(0.0));
+}
+
+#[test]
+fn closing_the_window_ends_a_held_solo() {
+    let (mut h, _) = harness();
+    hold_band_1(&mut h);
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "window.close", "");
+    h.run_steps(1);
+    assert!(auditioned(&h).is_empty(), "closed with the button still down");
+}
+
+#[test]
+fn editing_a_parked_sweep_by_hand_ends_it() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_some());
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_gain": 7.0}})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the edit ended the sweep");
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["b01_gain"], 12.0, "a new sweep, not the cut over the edit");
 }

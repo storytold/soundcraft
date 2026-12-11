@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod aaf;
+mod audition;
 pub mod autosave;
 pub mod catalog;
 pub mod catalog_more;
@@ -16,7 +17,6 @@ mod dirty;
 pub mod edit;
 pub mod feature_names;
 pub mod file_access;
-mod held;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
@@ -231,8 +231,9 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
-    /// Plugin parameter values held while a control is down, outside history (see `held`).
-    held: Vec<held::HeldParam>,
+    /// Bands held soloed for listening, beside the session (see `audition`).
+    auditions: Vec<soundcraft_mix::Audition>,
+    auditions_rev: u64,
     /// How many times Undo or Redo has moved through history.
     history_moves: u64,
     /// Messages for the UI status line / agents.
@@ -280,7 +281,8 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
-            held: Vec::new(),
+            auditions: Vec::new(),
+            auditions_rev: 0,
             history_moves: 0,
             messages: Vec::new(),
             last_selection: None,
@@ -348,7 +350,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
-        self.held.clear();
+        self.clear_auditions();
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
@@ -366,13 +368,13 @@ impl Engine {
         if rev == self.revision {
             return dirty;
         }
-        let dirty = !same_document(&self.saved, &self.without_held(Arc::clone(&self.doc)));
+        let dirty = !same_document(&self.saved, &self.doc);
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
-        self.saved = self.without_held(Arc::clone(&self.doc));
+        self.saved = Arc::clone(&self.doc);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -407,8 +409,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        let cur = self.without_held(cur);
-        self.hold_again();
+        self.follow_auditions(&cur);
         self.history_moves += 1;
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -422,8 +423,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        let cur = self.without_held(cur);
-        self.hold_again();
+        self.follow_auditions(&cur);
         self.history_moves += 1;
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -469,7 +469,6 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        let before = self.without_held(before);
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
         self.redo.clear();
         if self.undo.len() > self.history_limit {
@@ -502,10 +501,6 @@ impl Engine {
         if spec.view {
             return self.execute_view(spec, params);
         }
-        if id.starts_with("session.") {
-            // Nothing held is saved, and a session replaced or closed holds nothing.
-            self.release_held();
-        }
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
@@ -521,15 +516,14 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
-        // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends;
-        // live state that is neither journaled nor undone (a held value) is not a change to it.
-        if !Arc::ptr_eq(&before, &self.doc) && (spec.journal || spec.undoable) {
+        if !Arc::ptr_eq(&before, &self.doc) {
+            // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
         }
         match result {
             Ok(v) => {
-                if spec.journal || spec.undoable {
-                    self.drop_overwritten_held();
+                if !Arc::ptr_eq(&before, &self.doc) {
+                    self.follow_auditions(&before);
                 }
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {

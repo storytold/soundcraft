@@ -203,7 +203,7 @@ struct Editor {
     range: i32,
     sweeps: [Sweep; cq::NUM_BANDS],
     drag: Option<NodeDrag>,
-    /// The band soloed while Alt is held on its node (held through `mix.insert_hold`).
+    /// The band soloed while Alt is held on its node (an audition: `mix.insert_audition`).
     soloing: Option<usize>,
     /// A corner shortcut being dragged: its band type and where the pointer is.
     shortcut: Option<(i32, Pos2)>,
@@ -334,14 +334,13 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     }
 }
 
-/// Hold `values` on this insert while a control is down, outside Undo and the saved document, or
-/// put back what is held (`None`).
-fn hold(app: &mut SoundApp, cx: &Cx, values: Option<&[(&str, f32)]>) {
-    let mut p = json!({"track": cx.tid.0, "slot": cx.slot});
-    if let Some(list) = values {
-        p["params"] = Value::Object(list.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect());
+/// Solo `band` (0-based) of this insert for listening, beside the session, or stop (`None`).
+fn audition(app: &mut SoundApp, cx: &Cx, band: Option<usize>) {
+    let p = json!({"track": cx.tid.0, "insert": cx.slot, "band": band.map(|b| b + 1)});
+    if band.is_some() && !app.held_auditions.contains(&cx.tid) {
+        app.held_auditions.push(cx.tid);
     }
-    if let Err(e) = app.engine.execute("mix.insert_hold", &p) {
+    if let Err(e) = app.engine.execute("mix.insert_audition", &p) {
         app.ui.status = e.to_string();
     }
 }
@@ -465,7 +464,8 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;
     }
-    // A sweep is over once Undo or Redo touches its band or the solo.
+    // A sweep is over once Undo or Redo touches its band or the solo, or the parked boost is
+    // edited by hand.
     let moves = app.engine.history_moves();
     let moved = moves != st.moves;
     st.moves = moves;
@@ -475,7 +475,8 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         }
         let now =
             cx.band(slot).map(|b| [b.gain as f32, b.q as f32, b.freq as f32, b.kind as f32, pv(cx.ins, "solo"), f32::from(u8::from(b.active()))]);
-        if now.is_none() || (moved && sw.seen.is_some() && now != sw.seen) {
+        let parked = now.is_some_and(|n| n[0] == SWEEP_DB && n[1] == SWEEP_Q);
+        if !parked || (moved && sw.seen.is_some() && now != sw.seen) {
             sw.active = false;
         }
         sw.seen = now;

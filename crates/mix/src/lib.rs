@@ -110,8 +110,30 @@ pub fn main_channels(s: &Session) -> usize {
     s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
 }
 
+/// A band soloed for listening on one insert while a control is held: it plays over the
+/// insert's stored `solo` and is never part of the session, so it reaches no history, save or
+/// bounce. Fixed-size, so handing a set to the audio thread allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Audition {
+    pub track: TrackId,
+    pub slot: usize,
+    /// The plugin's `solo` value: 1-based band.
+    pub band: f32,
+}
+
+/// The plugin parameter an [`Audition`] plays over.
+pub const AUDITION_PARAM: &str = "solo";
+
+/// How many auditions play at once.
+pub const MAX_AUDITIONS: usize = 4;
+
+/// The auditions in force.
+pub type Auditions = [Option<Audition>; MAX_AUDITIONS];
+
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
 pub struct MixEngine {
+    /// Bands held soloed for listening (see [`Audition`]).
+    auditions: Auditions,
     sample_rate: f32,
     max_block: usize,
     strips: HashMap<TrackId, Strip>,
@@ -171,6 +193,7 @@ impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
         MixEngine {
+            auditions: [None; MAX_AUDITIONS],
             sample_rate: if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 },
             max_block,
             strips: HashMap::new(),
@@ -400,6 +423,30 @@ impl MixEngine {
             }
         }
         self.busses.retain(|id, _| s.bus(*id).is_some());
+        self.place_auditions();
+    }
+
+    /// The auditions in force.
+    pub fn auditions(&self) -> Auditions {
+        self.auditions
+    }
+
+    /// Hold `a` over the instances it names until the next call. No allocation.
+    pub fn set_auditions(&mut self, a: Auditions) {
+        self.auditions = a;
+        self.place_auditions();
+    }
+
+    /// Gives each instance the audition naming it, or none.
+    fn place_auditions(&mut self) {
+        let a = self.auditions;
+        for (id, strip) in &mut self.strips {
+            for (i, slot) in strip.plugins.iter_mut().enumerate() {
+                if let Some(slot) = slot {
+                    slot.audition = a.iter().flatten().find(|x| x.track == *id && x.slot == i).map(|x| x.band);
+                }
+            }
+        }
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed
