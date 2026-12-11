@@ -615,3 +615,51 @@ fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_po
     let m = named(&h, "Long");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 1000), "the point marker the dialog showed");
 }
+
+/// A name typed into a Memory Locations row and then typed back is not kept: a rename made
+/// elsewhere afterwards shows in the row, and leaving the field doesn't undo it.
+#[test]
+fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
+    use egui_kittest::kittest::NodeT;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let number = app.engine.session().markers[0].number;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let field = |h: &Harness<'_, SoundApp>, value: &str| {
+        h.query_all_by_role_and_label(Role::TextInput, "Name")
+            .find(|n| n.accesskit_node().value().as_deref() == Some(value))
+            .map(|n| n.rect().center())
+    };
+    let at = field(&h, "Verse").expect("the row's name field");
+    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    };
+    click(&mut h, at);
+    h.key_press(Key::End);
+    h.event(Event::Text("x".into()));
+    h.run_steps(1);
+    h.key_press(Key::Backspace);
+    h.run_steps(1);
+    // Leave the field with its name as it was: nothing is renamed.
+    click(&mut h, pos2(5.0, 995.0));
+    assert_eq!(h.state().engine.session().markers[0].name, "Verse");
+
+    h.state_mut().run("markers.edit", json!({"number": number, "rename": "Chorus"})).unwrap();
+    h.run_steps(2);
+    let at = field(&h, "Chorus").expect("the row shows the new name");
+    click(&mut h, at);
+    click(&mut h, pos2(5.0, 995.0));
+    assert_eq!(h.state().engine.session().markers[0].name, "Chorus");
+}

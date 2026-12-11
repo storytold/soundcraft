@@ -20,8 +20,11 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     if r.changed() {
         ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
     }
-    if r.lost_focus() && edit != name {
-        let _ = app.run("markers.edit", json!({"number": n, "rename": edit}));
+    if r.lost_focus() {
+        if edit != name {
+            let _ = app.run("markers.edit", json!({"number": n, "rename": edit}));
+        }
+        // Drop the typed text even when it ended as it was, so a later rename shows here.
         ui.ctx().memory_mut(|m| m.data.remove::<String>(key));
     }
     ui.label(egui::RichText::new(loc).font(mono(11.0)));
