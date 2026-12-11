@@ -131,6 +131,113 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
+/// Pre- and post-roll flags are green while Pre/Post-Roll is on and grey while it is off (Pro Tools
+/// Reference Guide, "Setting Pre- and Post-Roll").
+fn roll_flag_colour(t: &Tokens, on: bool) -> Color32 {
+    if on { t.meter_green } else { t.text_dim }
+}
+
+/// A roll flag at `x`: a pole down the ruler row and a pennant at its top pointing away from the
+/// selection, `outward` -1 for the pre-roll flag and +1 for the post-roll one.
+fn roll_flag(x: f32, row: Rect, outward: f32, fill: Color32) -> [Shape; 2] {
+    let top = row.min.y + 1.0;
+    [
+        Shape::line_segment([pos2(x, top), pos2(x, row.max.y)], Stroke::new(1.5, fill)),
+        Shape::convex_polygon(vec![pos2(x, top), pos2(x + outward * 7.0, top + 3.5), pos2(x, top + 7.0)], fill, Stroke::NONE),
+    ]
+}
+
+/// The pre-roll flag where playback starts before the selection (or insertion point) and, with a
+/// selection, the post-roll flag where it stops after the end. Dragging a flag sets its length,
+/// snapping in Grid mode; Alt-dragging sets both lengths to the dragged one (Pro Tools Reference
+/// Guide, "Dragging Pre- and Post-Roll Flags in the Timebase Ruler"). A flag dragged onto the
+/// selection edge sets its length to zero. The flags only set lengths; Options › Pre/Post-Roll turns
+/// them on.
+fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect) {
+    let t = Tokens::current();
+    let sel = s.edit.selection;
+    let on = s.edit.pre_post_roll;
+    let colour = roll_flag_colour(&t, on);
+    // Playback never starts before zero, so neither does the pre-roll flag.
+    let mut flags = vec![("options.pre_roll", "Pre-roll flag", (sel.start - s.edit.pre_roll).max(0), -1.0)];
+    if !sel.is_empty() {
+        flags.push(("options.post_roll", "Post-roll flag", sel.end.saturating_add(s.edit.post_roll), 1.0));
+    }
+    // Close together (a short selection, zero lengths), the flags split the space between them, so
+    // each stays draggable by its own pennant.
+    let between = (flags.len() == 2).then(|| (x_of(s, tl, flags[0].2) + x_of(s, tl, flags[1].2)) / 2.0);
+    let painter = ui.painter().with_clip_rect(row);
+    for (command, label, at, outward) in flags {
+        let x = x_of(s, tl, at);
+        let id = ui.scope_id().with(("roll_flag", command));
+        // A flag out of view takes no clicks, unless it is being dragged there.
+        if !tl.x_range().contains(x) && !ui.ctx().is_being_dragged(id) {
+            continue;
+        }
+        painter.extend(roll_flag(x, row, outward, colour));
+        let (mut left, mut right) = (x - 5.0, x + 5.0);
+        if let Some(mid) = between {
+            if outward < 0.0 { right = right.min(mid) } else { left = left.max(mid) }
+        }
+        let hit = Rect::from_x_y_ranges(left..=right, row.y_range());
+        let resp = ui.interact(hit, id, Sense::drag());
+        // The node says whether Pre/Post-Roll is on, as the flag's colour shows it.
+        resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::localization::text(label));
+            info.selected = Some(on);
+            info
+        });
+        let resp = resp
+            .on_hover_text(crate::localization::text("Drag to set the length. Alt-drag sets pre- and post-roll to the same length."))
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        // The release counts too: a quick drag whose last move comes with the release still lands there.
+        if (resp.dragged() || resp.drag_stopped())
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // Playback never starts before zero, so a pre-roll flag dragged past it stops there.
+            let to = snap(s, sample_at(s, tl, p.x));
+            let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
+            // An Alt-drag: Alt held now, or at the press that started the drag (kept for the rest
+            // of it). A gesture injected through the control port carries its modifiers on its
+            // button events only, so those count as well.
+            let alt_now =
+                ui.input(|i| i.modifiers.alt || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { modifiers, .. } if modifiers.alt)));
+            let latched = id.with("alt_at_press");
+            if resp.drag_started() {
+                ui.ctx().data_mut(|d| d.insert_temp(latched, alt_now));
+            }
+            let alt = alt_now || ui.ctx().memory(|m| m.data.get_temp::<bool>(latched)).unwrap_or(false);
+            // A press alone changes nothing: the length follows the pointer once it has moved.
+            let (press_x, moved) = (id.with("press_x"), id.with("moved"));
+            if resp.drag_started() {
+                ui.ctx().data_mut(|d| d.insert_temp(press_x, p.x));
+            }
+            let has_moved = ui.ctx().data_mut(|d| {
+                let now = d.get_temp::<bool>(moved).unwrap_or(false) || d.get_temp::<f32>(press_x).is_some_and(|x| x != p.x);
+                d.insert_temp(moved, now);
+                now
+            });
+            if resp.drag_stopped() {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<bool>(latched);
+                    d.remove::<f32>(press_x);
+                    d.remove::<bool>(moved);
+                });
+            }
+            if !has_moved {
+                continue;
+            }
+            if alt {
+                for both in ["options.pre_roll", "options.post_roll"] {
+                    let _ = app.run(both, json!({"length": length}));
+                }
+            } else {
+                let _ = app.run(command, json!({"length": length}));
+            }
+        }
+    }
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -318,6 +425,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             let reach = if x0 >= tl.min.x { ARROW_REACH } else { 0.0 };
             let markers = ui.painter().with_clip_rect(row.with_min_x(row.min.x - reach));
             markers.extend(selection_markers(x0, x1, row, marker, t.text_dark));
+            roll_flags(app, ui, &s, tl, row);
         }
         if id == "min_secs" || id == "bars_beats" || id == "timecode" || id == "samples" || id == "feet_frames" {
             // Main timebase marker (blue tick like a selected ruler).

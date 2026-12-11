@@ -1000,18 +1000,52 @@ fn loop_params(
 
 /// A duration typed in `format`, the way `format_length` writes it, for a span that starts at `start`.
 fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, start: Samples) -> Option<Samples> {
+    typed_length(s, text, format, start, false)
+}
+
+/// A duration typed in `format`, the way `format_length` writes it, or `None` when the text is not
+/// one. Bars|Beats are counted in the meter at the span's start, as `format_length` counts them:
+/// forward from `anchor` for a span that starts there, or back from it (`before`) for one that ends
+/// there, as a pre-roll does; a span that would reach back past the session start is counted forward
+/// from zero, the way the Transport window shows it.
+pub(crate) fn typed_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, anchor: Samples, before: bool) -> Option<Samples> {
     if format != soundcraft_time::TimeFormat::BarsBeats {
-        return soundcraft_time::parse_position(text, format, s.sample_rate, &s.tempo, s.frame_rate, 0, 0).ok();
+        return soundcraft_time::parse_position(text, format, s.sample_rate, &s.tempo, s.frame_rate, 0, 0).ok().filter(|l| *l >= 0);
     }
     let parts: Vec<i64> = text.split(['|', '.', ' ']).filter(|p| !p.is_empty()).map(str::parse::<i64>).collect::<Result<_, _>>().ok()?;
     if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| *p < 0) {
         return None;
     }
-    let from = s.tempo.samples_to_ticks(start, s.sample_rate);
-    let meter = s.tempo.meter_at_tick(from);
+    // Zero is zero samples, also from a point between two ticks, which the tick round trip would move.
+    if parts.iter().all(|p| *p == 0) {
+        return Some(0);
+    }
+    let at = s.tempo.samples_to_ticks(anchor, s.sample_rate);
     let part = |i: usize, unit: i64| parts.get(i).copied().unwrap_or(0).checked_mul(unit);
-    let ticks = part(0, meter.ticks_per_bar())?.checked_add(part(1, meter.ticks_per_beat())?)?.checked_add(part(2, 1)?)?;
-    Some(s.tempo.tick_to_samples(from.checked_add(ticks)?, s.sample_rate).saturating_sub(start))
+    let ticks_in =
+        |meter: soundcraft_time::MeterEvent| part(0, meter.ticks_per_bar())?.checked_add(part(1, meter.ticks_per_beat())?)?.checked_add(part(2, 1)?);
+    if before {
+        // `format_length` counts in the meter at the span's start, so the meter is the one whose
+        // stretch holds the start it gives; the meter at `anchor` when none does.
+        let meters = s.tempo.meters();
+        let counted = (0..meters.len()).rev().filter(|i| meters[*i].tick <= at).find_map(|i| {
+            let from = at.checked_sub(ticks_in(meters[i])?)?;
+            let next = meters.get(i + 1).map_or(i64::MAX, |m| m.tick);
+            (from < next && (i == 0 || from >= meters[i].tick)).then_some(from)
+        });
+        let from = match counted {
+            Some(from) => from,
+            None => at.checked_sub(ticks_in(s.tempo.meter_at_tick(at))?)?,
+        };
+        // Past the session start the span is counted forward from zero, in the meter there.
+        return Some(if from >= 0 {
+            anchor.saturating_sub(s.tempo.tick_to_samples(from, s.sample_rate))
+        } else {
+            s.tempo.tick_to_samples(ticks_in(s.tempo.meter_at_tick(0))?, s.sample_rate)
+        });
+    }
+    let ticks = ticks_in(s.tempo.meter_at_tick(at))?;
+    Some(s.tempo.tick_to_samples(at.checked_add(ticks)?, s.sample_rate).saturating_sub(anchor))
 }
 
 #[cfg(test)]
@@ -1530,6 +1564,67 @@ mod tests {
         assert_eq!(loop_length(s, "1| 0| 000", bars, start), loop_length(s, "1", bars, start));
         assert_eq!(loop_length(s, "-1| 0| 000", bars, start), None);
         assert_eq!(loop_length(s, "two bars", bars, start), None);
+    }
+
+    /// A pre-roll is read back from the span that ends at the selection start, the way the
+    /// Transport window writes it, and one reaching past zero is counted from zero.
+    #[test]
+    fn typed_length_reads_a_span_back_from_its_end() {
+        let e = soundcraft_engine::demo::demo_engine();
+        let s = e.session();
+        let end = s.sample_rate.samples(9.0);
+        for format in soundcraft_time::TimeFormat::ALL {
+            for len in [s.sample_rate.samples(0.5), s.sample_rate.samples(2.0), s.sample_rate.samples(7.5)] {
+                let text = soundcraft_time::format_length(end - len, len, format, s.sample_rate, &s.tempo, s.frame_rate);
+                assert_eq!(typed_length(s, &text, format, end, true), Some(len), "{format:?} {text}");
+            }
+        }
+        let bars = soundcraft_time::TimeFormat::BarsBeats;
+        let early = s.sample_rate.samples(1.0);
+        let text = soundcraft_time::format_length(0, s.sample_rate.samples(4.0), bars, s.sample_rate, &s.tempo, s.frame_rate);
+        assert_eq!(typed_length(s, &text, bars, early, true), Some(s.sample_rate.samples(4.0)));
+        let min_secs = soundcraft_time::TimeFormat::MinSecs;
+        assert_eq!(typed_length(s, "-0:01.000", min_secs, end, true), None, "a length is never negative");
+    }
+
+    /// A zero Bars|Beats length is zero samples, also from a point between two ticks.
+    #[test]
+    fn typed_length_reads_zero_bars_as_zero_samples() {
+        let e = soundcraft_engine::demo::demo_engine();
+        let mut s = e.session().clone();
+        let sr = s.sample_rate;
+        s.tempo = soundcraft_time::TempoMap::new(120.0, 4, 4).unwrap();
+        // 12 samples past a beat, half a tick at 120 bpm and 48 kHz.
+        let anchor = sr.samples(4.0) + 12;
+        assert_ne!(s.tempo.tick_to_samples(s.tempo.samples_to_ticks(anchor, sr), sr), anchor);
+        let bars = soundcraft_time::TimeFormat::BarsBeats;
+        for text in ["0", "0| 0| 000"] {
+            assert_eq!(typed_length(&s, text, bars, anchor, true), Some(0), "{text} back");
+            assert_eq!(typed_length(&s, text, bars, anchor, false), Some(0), "{text} forward");
+        }
+    }
+
+    /// A pre-roll in Bars|Beats is counted in the meter at its start, as the Transport window
+    /// writes it, also when the meter changes between that start and the selection start.
+    #[test]
+    fn typed_length_counts_a_pre_roll_in_the_meter_at_its_start() {
+        let e = soundcraft_engine::demo::demo_engine();
+        let mut s = e.session().clone();
+        let sr = s.sample_rate;
+        s.tempo = soundcraft_time::TempoMap::new(120.0, 4, 4).unwrap();
+        // 4/4 from zero, 3/4 from 2 s (one 4/4 bar at 120 bpm).
+        let change = s.tempo.samples_to_ticks(sr.samples(2.0), sr);
+        s.tempo.set_meter(change, 3, 4).unwrap();
+        let bars = soundcraft_time::TimeFormat::BarsBeats;
+        let end = sr.samples(3.5);
+        // 3.5 s back from 3.5 s starts at zero, in 4/4: one bar and three beats.
+        let text = soundcraft_time::format_length(0, end, bars, sr, &s.tempo, s.frame_rate);
+        assert_eq!(text, "1| 3| 000");
+        assert_eq!(typed_length(&s, &text, bars, end, true), Some(end));
+        for len in [sr.samples(0.5), sr.samples(1.5), sr.samples(2.5), sr.samples(3.0)] {
+            let text = soundcraft_time::format_length(end - len, len, bars, sr, &s.tempo, s.frame_rate);
+            assert_eq!(typed_length(&s, &text, bars, end, true), Some(len), "{text}");
+        }
     }
 
     #[test]
