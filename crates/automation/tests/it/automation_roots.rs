@@ -182,23 +182,48 @@ fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
         serde_json::from_str::<Value>(&result).unwrap()["imported"].as_array().unwrap().iter().map(|entry| entry["track"].clone()).collect()
     };
 
-    let auto = import(&mut srv, json!({"paths": paths}));
+    let auto = import(&mut srv, json!({"paths": paths, "at": 480}));
     assert_eq!(auto.len(), 2);
     let session = inspect(&mut srv);
     assert_eq!(session["tracks"].as_array().unwrap().len(), 4);
     assert_eq!(auto, [session["tracks"][2]["id"].clone(), session["tracks"][3]["id"].clone()]);
 
-    let on_explicit = import(&mut srv, json!({"path": s(&first), "track": explicit, "new_tracks": false}));
-    assert_eq!(on_explicit, [explicit]);
+    let on_explicit = import(&mut srv, json!({"path": s(&first), "at": 960, "track": explicit, "new_tracks": true}));
+    assert_eq!(on_explicit, [explicit.clone()]);
     ok(&mut srv, "edit.select", json!({"tracks": ["Selected"]}));
-    let on_selected = import(&mut srv, json!({"paths": paths, "new_tracks": false}));
-    assert_eq!(on_selected, [selected.clone(), selected]);
-    assert_eq!(inspect(&mut srv)["tracks"].as_array().unwrap().len(), 4);
+    let on_selected = import(&mut srv, json!({"paths": [s(&second)], "at": 1440, "new_tracks": false}));
+    assert_eq!(on_selected, [selected]);
 
     let before = inspect(&mut srv);
+    let tracks = before["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 4);
+    for (track, start) in tracks.iter().zip([960, 1440, 480, 480]) {
+        let clips = track["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["start"], start);
+    }
+
+    let files_before = listing(&f.base);
+    let single_target = "import one file at a time onto an existing track";
+    for (args, expected) in [
+        (json!({"paths": paths, "new_tracks": false}), single_target),
+        (json!({"paths": paths, "track": explicit, "new_tracks": true}), single_target),
+        (json!({"paths": [s(&first), 7, s(&second)]}), "entry 2 in `paths` must be a string"),
+        (json!({"paths": s(&first)}), "`paths` must be an array of strings"),
+        (json!({"path": 7}), "`path` must be a string"),
+        (json!({"path": s(&first), "paths": [s(&second)]}), "supply either `path` or `paths`, not both"),
+    ] {
+        let (failed, text) = call_tool(&mut srv, "import_audio", args);
+        assert!(failed && text.contains(expected), "{text}");
+        assert_eq!(inspect(&mut srv), before);
+    }
+    refused(&mut srv, "file.import_audio", json!({"paths": paths, "track": explicit}), single_target);
+    assert_eq!(inspect(&mut srv), before);
+
     let (failed, denied) = call_tool(&mut srv, "import_audio", json!({"paths": [s(f.outside.join("secret.wav"))]}));
     assert!(failed && denied.contains("outside the read root") && !denied.contains(SECRET), "{denied}");
     assert_eq!(inspect(&mut srv), before);
+    assert_eq!(listing(&f.base), files_before);
 }
 
 /// A clip of the demo session.
