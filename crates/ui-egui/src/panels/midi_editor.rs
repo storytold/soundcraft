@@ -2,7 +2,7 @@
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::{ClipContent, ClipId, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -34,10 +34,18 @@ impl MidiEditorState {
     }
 }
 
+/// The end of a note a drag trims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteEnd {
+    Start,
+    End,
+}
+
 #[derive(Debug, Clone)]
 pub struct NoteDrag {
     pub index: usize,
-    pub resize: bool,
+    /// The end being trimmed, or `None` when the drag moves the notes.
+    pub trim: Option<NoteEnd>,
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
@@ -68,6 +76,60 @@ fn is_black(p: i32) -> bool {
     matches!(p.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
 }
 
+/// How far into a note `width` points wide each end's trim zone reaches: a third of the note, at
+/// most 8 points. Wide notes get a zone easy to hit, and the middle third of every note still moves it.
+fn trim_zone(width: f32) -> f32 {
+    (width / 3.0).min(8.0)
+}
+
+/// A note's start and length after trimming `end` by `dx` ticks. The other end stays put, and the
+/// note keeps at least a grid step (or its own length, when shorter). `room` is the span the note
+/// may grow into: from the end of the previous note of its pitch (or 0) to the start of the next.
+fn trimmed(start: i64, length: i64, end: NoteEnd, dx: i64, grid_ticks: i64, room: (i64, i64)) -> (i64, i64) {
+    let min = grid_ticks.min(length).max(1);
+    let stop = start.saturating_add(length);
+    match end {
+        NoteEnd::End => (start, length.saturating_add(dx).max(min).min(room.1.max(stop).saturating_sub(start))),
+        NoteEnd::Start => {
+            let s = start.saturating_add(dx).min(stop.saturating_sub(min)).max(room.0.min(start).max(0));
+            (s, stop.saturating_sub(s))
+        }
+    }
+}
+
+/// The span note `i` may grow into by trimming: up to its neighbours of the same pitch and
+/// channel, so a trim never makes two notes overlap. Notes that already overlap keep doing so.
+fn trim_room(notes: &[soundcraft_midi::Note], i: usize) -> (i64, i64) {
+    let Some(n) = notes.get(i) else { return (0, i64::MAX) };
+    let same = notes.iter().enumerate().filter(|(j, m)| *j != i && m.pitch == n.pitch && m.channel == n.channel).map(|(_, m)| m);
+    let (mut lo, mut hi) = (0, i64::MAX);
+    for m in same {
+        if m.start < n.start {
+            lo = lo.max(m.start.saturating_add(m.length));
+            // `m` covers all of `n`: growing the end would only add overlap.
+            if m.start.saturating_add(m.length) > n.start.saturating_add(n.length) {
+                hi = hi.min(n.start.saturating_add(n.length));
+            }
+        } else {
+            hi = hi.min(m.start);
+        }
+    }
+    (lo, hi)
+}
+
+/// The selection after the engine re-sorted the notes: the edited one at `edited`, and each of
+/// `others` wherever it is now.
+fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note], edited: usize) -> Vec<usize> {
+    let mut selected = vec![edited];
+    for other in others {
+        if let Some(i) = notes.iter().enumerate().position(|(i, n)| n == other && !selected.contains(&i)) {
+            selected.push(i);
+        }
+    }
+    selected.sort_unstable();
+    selected
+}
+
 /// Draw the MIDI editor for the target clip, with an empty-state prompt that adds a clip on the selected MIDI track.
 /// The piano roll's geometry: where it is drawn and how ticks and pitches map onto it.
 #[derive(Clone, Copy)]
@@ -96,14 +158,25 @@ impl Roll<'_> {
         127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
     }
 
-    /// The note under `pos` and whether `pos` is on its resize edge.
-    fn hit(&self, pos: egui::Pos2) -> Option<(usize, bool)> {
+    /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
+    fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
+        let y = self.y_of(pitch);
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
+    }
+
+    /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
+    fn hit(&self, pos: egui::Pos2) -> Option<(usize, Option<NoteEnd>)> {
         self.sequence.notes.iter().enumerate().rev().find_map(|(i, n)| {
-            let r = Rect::from_min_max(
-                pos2(self.x_of(n.start), self.y_of(i32::from(n.pitch))),
-                pos2(self.x_of(n.start + n.length).max(self.x_of(n.start) + 3.0), self.y_of(i32::from(n.pitch)) + ROW_H),
-            );
-            r.contains(pos).then_some((i, pos.x > r.max.x - 5.0))
+            let r = self.note_rect(n.start, n.length, i32::from(n.pitch));
+            let zone = trim_zone(r.width());
+            let end = if pos.x >= r.max.x - zone {
+                Some(NoteEnd::End)
+            } else if pos.x <= r.min.x + zone {
+                Some(NoteEnd::Start)
+            } else {
+                None
+            };
+            r.contains(pos).then_some((i, end))
         })
     }
 
@@ -139,11 +212,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(
         pos2(header.min.x + 110.0, header.center().y),
         Align2::LEFT_CENTER,
-        format!(
-            "{} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove",
-            clip.name,
-            sequence.notes.len(),
-            app.midi.selected.len()
+        crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+            name = clip.name,
+            notes = sequence.notes.len(),
+            selected = app.midi.selected.len()
         ),
         regular(11.0),
         t.text_dim,
@@ -315,18 +388,17 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         if let Some(d) = &drag
-            && (d.index == i || (!d.resize && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
+            && (d.index == i || (d.trim.is_none() && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
         {
-            if d.resize {
-                if d.index == i {
-                    ln = (ln + d.dx_ticks).max(grid_ticks.min(ln).max(1));
+            match d.trim {
+                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
+                None => {
+                    st = (st + d.dx_ticks).max(0);
+                    p = (p + d.dy_semi as i32).clamp(0, 127);
                 }
-            } else {
-                st = (st + d.dx_ticks).max(0);
-                p = (p + d.dy_semi as i32).clamp(0, 127);
             }
         }
-        let r = Rect::from_min_max(pos2(g.x_of(st), g.y_of(p) + 1.0), pos2(g.x_of(st + ln).max(g.x_of(st) + 3.0), g.y_of(p) + ROW_H - 1.0));
+        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
@@ -343,14 +415,16 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
+    // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
     if resp.drag_started()
-        && let Some(p) = resp.interact_pointer_pos()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
-        if let Some((i, edge)) = g.hit(p) {
+        if let Some((i, trim)) = g.hit(p) {
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, resize: edge, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0 });
         } else {
             app.midi.band = Some(p);
         }
@@ -391,15 +465,31 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
     {
-        if d.resize {
-            if let Some(n) = sequence.notes.get(d.index) {
-                let _ = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "length_ticks": (n.length + d.dx_ticks).max(1)}));
+        if let Some(end) = d.trim {
+            if let Some(n) = sequence.notes.get(d.index)
+                && d.dx_ticks != 0
+            {
+                let (start, length) = trimmed(n.start, n.length, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, d.index));
+                // A trim held back by a neighbour changes nothing: no command, so no empty undo step.
+                if (start, length) != (n.start, n.length) {
+                    let others: Vec<_> =
+                        app.midi.selected.iter().filter(|&&i| i != d.index).filter_map(|&i| sequence.notes.get(i).copied()).collect();
+                    // One command, so a start trim (which moves both fields) is one undo step. The
+                    // engine re-sorts the notes: find the selected ones again.
+                    let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
+                    let at = edited.ok().and_then(|v| v["index"].as_u64()).and_then(|i| usize::try_from(i).ok());
+                    app.midi.selected = match (at, app.engine.session().find_clip(cid).map(|(_, c)| &c.content)) {
+                        (Some(at), Some(ClipContent::Midi { sequence })) => reselected(&sequence.notes, &others, at),
+                        _ => Vec::new(),
+                    };
+                }
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();
         }
     }
+    trim_feedback(app, ui, g, &resp);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -428,11 +518,40 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     }
 }
 
+/// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
+/// cursor and a bracket marks the end being trimmed. The bracket's shape, not only its colour, says
+/// which end it is.
+fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
+    let target = match &app.midi.drag {
+        Some(d) => d.trim.map(|end| (d.index, end, d.dx_ticks)),
+        None if app.midi.band.is_none() => resp.hover_pos().and_then(|p| g.hit(p)).and_then(|(i, end)| Some((i, end?, 0))),
+        None => None,
+    };
+    let Some((i, end, dx)) = target else { return };
+    let Some(n) = g.sequence.notes.get(i) else { return };
+    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    let (start, length) = trimmed(n.start, n.length, end, dx, g.grid_ticks, trim_room(&g.sequence.notes, i));
+    let r = g.note_rect(start, length, i32::from(n.pitch));
+    // A square bracket on the end, its arms pointing into the note: `[` on the start, `]` on the end.
+    let (x, inward) = match end {
+        NoteEnd::Start => (r.min.x, 1.0),
+        NoteEnd::End => (r.max.x, -1.0),
+    };
+    let arm = (4.0f32).min(r.width() / 2.0) * inward;
+    let (top, bottom) = (r.min.y - 1.0, r.max.y + 1.0);
+    let points = vec![pos2(x + arm, top), pos2(x, top), pos2(x, bottom), pos2(x + arm, bottom)];
+    let t = Tokens::current();
+    let painter = ui.painter().with_clip_rect(g.roll);
+    // A halo in the window background keeps the bracket visible on light and dark notes alike.
+    painter.add(Shape::line(points.clone(), Stroke::new(4.0, t.window_bg)));
+    painter.add(Shape::line(points, Stroke::new(2.0, t.text)));
+}
+
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !ui.ctx().egui_wants_keyboard_input() {
+    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
@@ -469,7 +588,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
-        && !ui.ctx().egui_wants_keyboard_input()
+        && !crate::framework::widget_has_keyboard(ui.ctx())
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {
         let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
@@ -522,6 +641,58 @@ mod tests {
         assert_eq!((step % dotted, step % (TICKS_PER_QUARTER * 4)), (0, 0), "lines are snap positions on bars: {step}");
         assert!((len / step) <= 251, "{} lines", len / step);
         assert!(grid_stride(0, 0.0) >= TICKS_PER_QUARTER * 4, "a zero grid or width still advances");
+    }
+
+    #[test]
+    fn a_trim_moves_only_the_dragged_end() {
+        let (start, length, grid) = (960, 480, 120);
+        for dx in [-2000, -240, 0, 240, 2000] {
+            let (s, l) = trimmed(start, length, NoteEnd::Start, dx, grid, (0, i64::MAX));
+            assert_eq!(s + l, start + length, "a start trim by {dx} keeps the end");
+            assert!(s >= 0 && l >= grid, "a start trim by {dx} keeps the note on the timeline and at least a grid step long");
+            let (s, l) = trimmed(start, length, NoteEnd::End, dx, grid, (0, i64::MAX));
+            assert_eq!(s, start, "an end trim by {dx} keeps the start");
+            assert!(l >= grid, "an end trim by {dx} keeps the note at least a grid step long");
+        }
+        // A note shorter than the grid can still be trimmed without growing past what was asked.
+        let (s, l) = trimmed(100, 30, NoteEnd::Start, -50, 120, (0, i64::MAX));
+        assert!(s < 100 && s + l == 130);
+    }
+
+    #[test]
+    fn a_trim_stops_at_the_next_note_of_the_same_pitch() {
+        let note = |pitch, start, length| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+        // C at 0–480, C at 960–1440, and a D across both that must not limit them.
+        let notes = [note(60, 0, 480), note(60, 960, 480), note(62, 0, 2000)];
+        let (s, l) = trimmed(0, 480, NoteEnd::End, 5000, 120, trim_room(&notes, 0));
+        assert!(s + l <= 960, "the first C stops before the second: ends at {}", s + l);
+        assert!(s + l > 480, "but still grows");
+        let (s, _) = trimmed(960, 480, NoteEnd::Start, -5000, 120, trim_room(&notes, 1));
+        assert!((480..960).contains(&s), "the second C stops after the first: starts at {s}");
+        let (_, l) = trimmed(0, 2000, NoteEnd::End, 500, 120, trim_room(&notes, 2));
+        assert!(l > 2000, "other pitches don't limit a trim");
+        // A C inside a longer C can't grow at either end.
+        let nested = [note(60, 0, 2000), note(60, 480, 480)];
+        let (_, l) = trimmed(480, 480, NoteEnd::End, 500, 120, trim_room(&nested, 1));
+        assert!(l <= 480, "a nested note's end adds no overlap: length {l}");
+        let (s, _) = trimmed(480, 480, NoteEnd::Start, -500, 120, trim_room(&nested, 1));
+        assert!(s >= 480, "nor does its start: starts at {s}");
+    }
+
+    #[test]
+    fn the_other_selected_notes_stay_selected_after_a_re_sort() {
+        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        // The note trimmed from 300 now sorts first; the selected note at 100 moved up a place.
+        let notes = [note(50), note(100), note(200)];
+        assert_eq!(reselected(&notes, &[note(200)], 0), [0, 2]);
+    }
+
+    #[test]
+    fn every_note_keeps_a_middle_that_moves_it() {
+        for width in [3.0f32, 10.0, 40.0, 400.0] {
+            assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
+        }
+        assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
     }
 
     #[test]

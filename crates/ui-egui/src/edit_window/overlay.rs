@@ -1,8 +1,7 @@
-use super::drag::drag_plan;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, Gesture, Rect, Samples, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, ops, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Samples, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, ops, pos2, rgb};
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
@@ -11,6 +10,7 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
 }
 
 /// Selection overlay, insertion point and playhead across rulers and tracks.
+/// The insertion point stays drawn while playing, beside the moving playhead.
 /// While playing, auto-scroll keeps the playhead in view for the follow
 /// modes (`page`/`continuous`/`center`) — but any outside view move (a manual
 /// pan, scrollbar, universe jump, or programmatic scroll) pauses it, so the
@@ -34,16 +34,9 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         }
     }
     let sel = s.edit.selection;
-    // Timeline selection markers on the main ruler.
-    if !sel.is_empty() {
-        for x in [x_of(s, tl, sel.start), x_of(s, tl, sel.end)] {
-            painter.add(Shape::convex_polygon(
-                vec![pos2(x - 5.0, area.min.y + 2.0), pos2(x + 5.0, area.min.y + 2.0), pos2(x, area.min.y + 9.0)],
-                t.accent,
-                Stroke::NONE,
-            ));
-        }
-    } else if !app.is_playing() {
+    // The insertion point blinks while playing too, standing still at its place
+    // while the playhead (its own colour) moves on, like the incumbent.
+    if sel.is_empty() {
         let x = x_of(s, tl, sel.start);
         let now = ui.input(|i| i.time);
         let (id, key) = (ui.scope_id().with("insertion_blink"), (sel.start, s.edit.selected_tracks.clone()));
@@ -91,12 +84,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         scroll_to = follow_to;
     }
     // Ghost of a clip move.
-    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture
-        && let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at)
-        && let Some(dest) = &plan.dest
+    if let Some(Gesture::MoveClips(drag)) = &app.gesture
+        && let Some(dest) = &drag.plan.dest
     {
-        for &(t, start, len) in &plan.moving {
-            let d = ops::lands(dest, t);
+        let (plan, delta) = (&drag.plan, drag.delta);
+        for clip in &plan.moving {
+            let (start, len) = (clip.start, clip.length);
+            let d = ops::lands(dest, clip.track);
             let start = plan
                 .groups
                 .iter()
@@ -121,11 +115,17 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         let ghost = Rect::from_min_max(pos2(x_of(s, tl, r.start), row[1] + 1.0), pos2(x_of(s, tl, r.end), row[3] - 1.0));
         painter.rect_stroke(ghost, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
     }
-    if let Some(Gesture::TrimStart { to, clip, .. } | Gesture::TrimEnd { to, clip, .. }) = &app.gesture
-        && let Some((tid, _)) = s.find_clip(*clip)
+    // The trimmed clip shows where the edge will land. Spot mode's dialog opens on the dragged
+    // position itself (kept at least a sample from the other edge, as `Spot::trim` does), which
+    // the file or a neighbour may stop short of, so mark that too.
+    if s.edit.edit_mode == EditMode::Spot
+        && let Some(gesture @ (Gesture::TrimStart { to, clip, .. } | Gesture::TrimEnd { to, clip, .. })) = &app.gesture
+        && let Some((tid, c)) = s.find_clip(*clip)
         && let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == tid.0)
     {
-        let x = x_of(s, tl, *to);
+        let to =
+            if matches!(gesture, Gesture::TrimStart { .. }) { (*to).min(c.end().saturating_sub(1)) } else { (*to).max(c.start.saturating_add(1)) };
+        let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
     }
     if let Some(at) = scroll_to {
