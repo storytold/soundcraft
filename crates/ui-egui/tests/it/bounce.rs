@@ -1,6 +1,9 @@
 //! Bounce Mix renders across frames behind a progress window instead of freezing the app.
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -209,8 +212,9 @@ fn the_bounce_dialog_dithers_only_when_dither_is_ticked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Opens Bounce Mix at `bit_depth`, presses Normalize, drags onto Dither and lets go. Returns (normalize, dither).
-fn drag_normalize_onto_dither(bit_depth: &str) -> (bool, bool) {
+/// Opens Bounce Mix at `bit_depth`, presses Normalize, drags onto Dither and lets go. Returns (normalize, dither,
+/// whether the accessibility tree said Dither was disabled).
+fn drag_normalize_onto_dither(bit_depth: &str) -> (bool, bool, bool) {
     let mut h = harness();
     let app = h.state_mut();
     assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
@@ -219,7 +223,9 @@ fn drag_normalize_onto_dither(bit_depth: &str) -> (bool, bool) {
     }
     h.run_steps(2);
     let from = h.get_by_label("Normalize to -0.1 dBFS").rect().center();
-    let to = h.get_by_label("Dither (TPDF)").rect().center();
+    let dither_node = h.get_by_label("Dither (TPDF)");
+    let to = dither_node.rect().center();
+    let disabled = dither_node.accesskit_node().is_disabled();
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.event(egui::Event::PointerMoved(from));
     h.run_steps(1);
@@ -230,16 +236,17 @@ fn drag_normalize_onto_dither(bit_depth: &str) -> (bool, bool) {
     h.event(button(to, false));
     h.run_steps(2);
     match &h.state().dialogs.open {
-        Some(Dialog::Bounce { normalize, dither, .. }) => (*normalize, *dither),
+        Some(Dialog::Bounce { normalize, dither, .. }) => (*normalize, *dither, disabled),
         other => panic!("{other:?}"),
     }
 }
 
 /// #399 in Bounce Mix: a drag from Normalize onto Dither ticks both, as a drag across any column of check boxes does.
-/// At 32-bit float Dither is disabled, and the drag leaves it off.
+/// At 32-bit float Dither is disabled, says so to assistive technology, and the drag leaves it off.
 #[test]
 fn dragging_from_normalize_onto_dither_ticks_both_unless_dither_is_disabled() {
-    assert_eq!(drag_normalize_onto_dither("24"), (true, true), "Dither takes Normalize's new state");
-    let (_, dither) = drag_normalize_onto_dither("32f");
+    assert_eq!(drag_normalize_onto_dither("24"), (true, true, false), "Dither is enabled and takes Normalize's new state");
+    let (_, dither, disabled) = drag_normalize_onto_dither("32f");
+    assert!(disabled, "the tree says Dither is disabled at 32-bit float");
     assert!(!dither, "a disabled Dither keeps its value");
 }

@@ -556,12 +556,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     {
         debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
     }
-    let mut toggle = None;
+    // A drag across the switches can change several in one frame: apply each of them.
+    let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
             if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
-                toggle = Some((p.name.clone(), on));
+                toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
                 (false, _) => ui.weak("off"),
@@ -575,7 +576,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    if let Some((name, on)) = toggle {
+    for (name, on) in toggles {
         app.set_midi_input_enabled(&name, on);
     }
     for p in &ports {
