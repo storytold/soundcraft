@@ -167,7 +167,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             window,
             "Import Session Data — AAF",
             false,
-            crate::os_dialog::Size::Free(egui::Vec2::from([1080.0, 690.0])),
+            crate::os_dialog::Size::Free(egui::Vec2::from([1080.0, 690.0]), egui::Vec2::from([850.0, 560.0])),
             |ui| {
                 ui.horizontal(|ui| {
                     ui.label("AAF file");
@@ -345,30 +345,37 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some(report) = &state.report {
         let mut open = true;
         let window = egui::Window::new("AAF Import Report").id(egui::Id::unique("aaf_import_report")).open(&mut open).default_size([640.0, 400.0]);
-        if crate::os_dialog::show(ctx, window, "AAF Import Report", false, crate::os_dialog::Size::Free(egui::Vec2::from([640.0, 400.0])), |ui| {
-            ui.heading("Session data imported");
-            ui.label(crate::localized_format!(
-                "{tracks} new tracks • {sources} audio sources",
-                tracks = report["tracks"].as_array().map_or(0, Vec::len),
-                sources = report["sources"].as_u64().unwrap_or(0)
-            ));
-            ui.label("Clips remain editable. Use Save Session to collect copied media.");
-            if ui.button("Go to first imported clip").clicked()
-                && let Some(at) = report["first_clip_sample"].as_i64()
-            {
-                let _ = app.run("transport.locate", json!({"at":at}));
-            }
-            if ui.button("Copy complete report").clicked() {
-                ctx.copy_text(serde_json::to_string_pretty(report).unwrap_or_default());
-            }
-            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                if let Some(warnings) = report["warnings"].as_array() {
-                    for w in warnings {
-                        ui.label(w.as_str().unwrap_or(""));
-                    }
+        if crate::os_dialog::show(
+            ctx,
+            window,
+            "AAF Import Report",
+            false,
+            crate::os_dialog::Size::Free(egui::Vec2::from([640.0, 400.0]), egui::Vec2::ZERO),
+            |ui| {
+                ui.heading("Session data imported");
+                ui.label(crate::localized_format!(
+                    "{tracks} new tracks • {sources} audio sources",
+                    tracks = report["tracks"].as_array().map_or(0, Vec::len),
+                    sources = report["sources"].as_u64().unwrap_or(0)
+                ));
+                ui.label("Clips remain editable. Use Save Session to collect copied media.");
+                if ui.button("Go to first imported clip").clicked()
+                    && let Some(at) = report["first_clip_sample"].as_i64()
+                {
+                    let _ = app.run("transport.locate", json!({"at":at}));
                 }
-            });
-        }) {
+                if ui.button("Copy complete report").clicked() {
+                    ctx.copy_text(serde_json::to_string_pretty(report).unwrap_or_default());
+                }
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    if let Some(warnings) = report["warnings"].as_array() {
+                        for w in warnings {
+                            ui.label(w.as_str().unwrap_or(""));
+                        }
+                    }
+                });
+            },
+        ) {
             open = false;
         }
         if !open {

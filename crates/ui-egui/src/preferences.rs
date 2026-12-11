@@ -825,7 +825,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
     let mut esc = false;
     let mut enter = false;
-    let title = crate::localization::text("SoundCraft Preferences");
+    let title = "SoundCraft Preferences";
     // In a window of its own Preferences is as wide as its tabs and as tall as the user makes it; the page scrolls.
     let native = crate::os_dialog::native(ctx);
     let size = crate::os_dialog::Size::Height(vec2(PREFERENCES_TABS_WIDTH + 12.0, window_height - 40.0));
@@ -865,7 +865,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
-        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(160.0) } else { body_height };
+        // In its own window the page scrolls in what the footer leaves, however short the user makes it.
+        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
         let body_top = ui.cursor().top();
         if page == PreferencesPage::Agents {
             // The shared page has no scroller of its own: keep the footer reachable on short screens.

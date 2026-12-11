@@ -14,9 +14,17 @@ fn modal_key() -> Id {
     Id::unique("soundcraft.os_dialog.modal")
 }
 
-/// The window of the modal dialog shown since the last call: the app's other windows wait for it.
+/// The window of the modal dialog shown in the last pass: the app's other windows wait for it. A frame that runs no pass
+/// (a minimised window's logic tick) keeps it.
 pub(crate) fn take_modal(ctx: &Context) -> Option<ViewportId> {
-    ctx.data_mut(|data| data.remove_temp::<ViewportId>(modal_key()))
+    let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data(|data| data.get_temp::<(ViewportId, u64)>(modal_key())).filter(|(_, shown)| shown + 1 >= pass).map(|(viewport, _)| viewport)
+}
+
+/// Notes `viewport` as the modal dialog's window in this pass.
+fn note_modal(ctx: &Context, viewport: ViewportId) {
+    let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data_mut(|data| data.insert_temp(modal_key(), (viewport, pass)));
 }
 
 /// Where a dialog's window is and how large, kept while it is open.
@@ -31,14 +39,14 @@ struct Placement {
 pub(crate) enum Size {
     /// As large as its content; not resizable.
     Content,
-    /// Opens at this size; the user resizes it either way.
-    Free(Vec2),
+    /// Opens at the first size; the user resizes it either way, down to the second.
+    Free(Vec2, Vec2),
     /// Opens at this size; the user resizes only its height.
     Height(Vec2),
 }
 
-/// Shows a dialog: `window` where dialogs are egui windows, otherwise an OS window titled `title`, in front of the main
-/// window, sized as `size` says. Returns whether the OS
+/// Shows a dialog: `window` where dialogs are egui windows, otherwise an OS window titled `title` (the source string,
+/// translated here; the window stays the same one in any language), in front of the main window, sized as `size` says. Returns whether the OS
 /// window was asked to close (its close button), which the dialog takes as Cancel or Close. `body` reads its keys from
 /// the window it is in; egui may draw it more than once a frame.
 pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: bool, size: Size, mut body: impl FnMut(&mut Ui)) -> bool {
@@ -47,8 +55,9 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         return false;
     }
     let viewport = ViewportId::from_hash_of(("soundcraft.dialog", title));
+    let title = crate::localization::text(title);
     if modal {
-        ctx.data_mut(|data| data.insert_temp(modal_key(), viewport));
+        note_modal(ctx, viewport);
     }
     let key = Id::unique(viewport);
     // A window that is not open yet is placed anew, over the middle of the main window, as its egui window was.
@@ -56,7 +65,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     let placement = ctx.data(|data| data.get_temp::<Placement>(key)).filter(|_| open).unwrap_or_else(|| {
         let size = match size {
             Size::Content => vec2(420.0, 180.0),
-            Size::Free(size) | Size::Height(size) => size,
+            Size::Free(size, _) | Size::Height(size) => size,
         };
         let main = ctx.input_for(ViewportId::ROOT, |input| input.viewport().outer_rect).unwrap_or(Rect::ZERO);
         Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size }
@@ -78,6 +87,9 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     if modal {
         builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     }
+    if let Size::Free(_, min) = size {
+        builder = builder.with_min_inner_size(min);
+    }
     if let Size::Height(size) = size {
         // A finite height taller than any screen: egui-winit drops a non-finite maximum when it updates the window.
         builder = builder.with_min_inner_size(vec2(size.x, 200.0)).with_max_inner_size(vec2(size.x, 10_000.0));
@@ -86,7 +98,8 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         // ⌘W closes the dialog's window, as its close button does.
-        closed = ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
+        // `|=`: a second pass in the frame sees the key no more.
+        closed |= ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
         if !open {
             ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -114,10 +127,33 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
             .frame(egui::Frame::window(&style).corner_radius(0.0).stroke(egui::Stroke::NONE).shadow(egui::Shadow::NONE))
             .show(ui.ctx(), |ui| body(ui));
         let size = shown.map_or(placement.size, |shown| shown.response.rect.size().round());
-        // A window that grows or shrinks keeps its centre, as a sheet keeps its top.
-        let position = if open { placement.position } else { placement.position - (size - placement.size) / 2.0 };
+        // A window that grows or shrinks keeps its centre, as a sheet keeps its top: from where it is, once open, as the
+        // user may have moved it.
+        let mut position = placement.position;
+        if size != placement.size {
+            let at = ui.ctx().input(|input| input.viewport().outer_rect).filter(|_| open).map_or(placement.position, |rect| rect.min);
+            position = at - (size - placement.size) / 2.0;
+            ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(position));
+        }
         ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size }));
         closed |= ui.ctx().input(|input| input.viewport().close_requested());
     });
     closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_modal_outlasts_frames_that_run_no_pass_but_not_a_pass_that_shows_it_no_more() {
+        let ctx = Context::default();
+        let viewport = ViewportId::from_hash_of("dialog");
+        let pass = |run: &dyn Fn(&mut Ui)| ctx.run_ui(egui::RawInput::default(), |ui| run(ui)).textures_delta.clear();
+        pass(&|ui| note_modal(ui.ctx(), viewport));
+        assert_eq!(take_modal(&ctx), Some(viewport));
+        assert_eq!(take_modal(&ctx), Some(viewport), "a minimised window's logic tick runs no pass");
+        pass(&|_| {});
+        assert_eq!(take_modal(&ctx), None);
+    }
 }

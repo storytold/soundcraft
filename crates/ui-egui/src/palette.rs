@@ -25,14 +25,13 @@ struct Command {
     id: &'static str,
     label: &'static str,
     path: Vec<&'static str>,
-    shortcut: Option<&'static str>,
 }
 
 /// The engine commands, then the UI commands; an id listed twice keeps its first row.
 fn commands() -> Vec<Command> {
     let mut seen = std::collections::HashSet::new();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
-    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec() });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, _)| Command { id, label, path: path.split(" > ").collect() });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
 }
 
@@ -51,7 +50,7 @@ pub(crate) fn catalog(mac: bool) -> Option<AppCatalog> {
                     let def = CommandDef::new(c.id, c.label, Scope::app())
                         .with_dispatch(Dispatch::App)
                         .with_path(c.path.iter().map(|p| p.to_string()).collect());
-                    let chord = c.shortcut.map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
+                    let chord = crate::menus::shortcut_on(c.id, mac).map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
                     match chord.and_then(|s| Binding::parse(&s).ok()) {
                         Some(binding) => def.with_default(binding),
                         None => def,

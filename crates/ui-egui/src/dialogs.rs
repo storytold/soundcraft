@@ -565,7 +565,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0));
-    let closed = crate::os_dialog::show(ctx, window, crate::localization::text(&title), true, crate::os_dialog::Size::Content, |ui| {
+    let closed = crate::os_dialog::show(ctx, window, &title, true, crate::os_dialog::Size::Content, |ui| {
         // The keys come from the window the dialog is in.
         let ctx = ui.ctx().clone();
         let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(&ctx) || ctx.text_edit_focused());
