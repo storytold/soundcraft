@@ -1153,6 +1153,8 @@ automation	trim	微调
 	Track Comments	轨道注释
 	Track Input	轨道输入
 	Track Output	轨道输出
+	Track MIDI Output	轨道 MIDI 输出
+	Delay Compensation for External MIDI Notes	外部 MIDI 音符延迟补偿
 	Track Timebase	轨道时基
 	Track View	轨道视图
 	Transport Status	走带状态
@@ -1259,6 +1261,14 @@ automation	trim	微调
 	Meter denominator	拍号分母
 	Meter numerator	拍号分子
 	No MIDI input device found	未找到 MIDI 输入设备
+	MIDI output	MIDI 输出
+	No MIDI output	无 MIDI 输出
+	No MIDI output port found	未找到 MIDI 输出端口
+	MIDI output for {}	{} 的 MIDI 输出
+	MIDI output: {output}	MIDI 输出：{output}
+	Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio.	按音频输出延迟和混音器的插件延迟推迟 MIDI 轨道和乐器轨道的外部 MIDI 输出，使其与音频同时发声。
+	MIDI output is not delay-compensated: the audio device reports no output timing.	MIDI 输出未做延迟补偿：音频设备未报告输出时序。
+	The audio driver stopped reporting output timing. Compensated MIDI outputs use the last measured lead ({ms} ms).	音频驱动已停止报告输出时序。经补偿的 MIDI 输出使用上次测得的提前量（{ms} 毫秒）。
 	No Video track — File › Import › Video…	没有视频轨道 — File › Import › Video…
 	No engine	没有引擎
 	Not available yet.	尚不可用。
@@ -1373,6 +1383,8 @@ automation	trim	微调
 	In 1-{}	输入 1-{}
 	In {}	输入 {}
 	{name} (not connected)	{name}（未连接）
+	{name} (unavailable)	{name}（不可用）
+	{n} (in use)	{n}（使用中）
 	Send {which} level for {track}	{track} 的发送 {which} 电平
 	Send {} for {}	{} 的发送 {}
 	Send {} · {}	发送 {} · {}

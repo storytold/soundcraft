@@ -709,7 +709,8 @@ fn closed_ports<'a>(before: &'a [MidiPort], after: &'a [MidiPort]) -> impl Itera
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 /// A port name without the parts that change between sessions or say things twice. ALSA names
 /// read `Client:Port name 28:0`: the address goes, and so does a client name the port repeats.
-fn tidy_port_name(raw: &str) -> String {
+/// The MIDI output list names its ports the same way (`sync_output::ports`).
+pub(crate) fn tidy_port_name(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some((head, tail)) = s.rsplit_once(' ')
         && let Some((client, port)) = tail.split_once(':')
@@ -726,6 +727,53 @@ fn tidy_port_name(raw: &str) -> String {
         s = port.trim();
     }
     if s.is_empty() { "MIDI input".to_string() } else { s.to_string() }
+}
+
+/// The ALSA clients SoundCraft makes: one per input connection ([`backend`], with a port "in"
+/// that takes input) and one per output connection (`sync_output::ports`, with a port of the
+/// client's name that gives output).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) const INPUT_CLIENT: &str = "SoundCraft";
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) const OUTPUT_CLIENT: &str = "SoundCraft MIDI output";
+
+/// Whether `raw`, as midir names an ALSA port (`client:port client_id:port_id`), is a port of a
+/// client SoundCraft made ([`INPUT_CLIENT`], [`OUTPUT_CLIENT`]). The ALSA sequencer lists those
+/// ports to every program, SoundCraft included: the port an input connection receives on would
+/// be offered as an output, and the port an output connection sends from as an input, each a
+/// MIDI loop straight back into SoundCraft. Neither list offers them. A CoreMIDI or WinMM name
+/// has no sequencer address and is never one: those systems do not list a connection's own port.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn own_alsa_port(raw: &str) -> bool {
+    let Some((head, tail)) = raw.trim().rsplit_once(' ') else { return false };
+    let address = tail
+        .split_once(':')
+        .is_some_and(|(client, port)| !client.is_empty() && !port.is_empty() && client.bytes().chain(port.bytes()).all(|b| b.is_ascii_digit()));
+    address && [INPUT_CLIENT, OUTPUT_CLIENT].iter().any(|c| head.strip_prefix(c).is_some_and(|rest| rest.starts_with(':')))
+}
+
+/// Whether a port the system lists is offered in SoundCraft's port lists: all of them but
+/// SoundCraft's own ALSA ports ([`own_alsa_port`]).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn offered_port(raw: &str) -> bool {
+    !(cfg!(target_os = "linux") && own_alsa_port(raw))
+}
+
+/// The names a list of ports goes by before repeated names get their number: each tidied
+/// ([`tidy_port_name`]), and the ALSA loopback port plain "Midi Through" while it is the only
+/// one, "Midi Through 0", "Midi Through 1" otherwise. The MIDI input and output lists both name
+/// their ports this way, so one ALSA port that is in both has one name.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn port_base_names<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let tidy: Vec<String> = raw.into_iter().map(tidy_port_name).collect();
+    let through = tidy.iter().filter(|n| through_number(n).is_some()).count();
+    tidy.into_iter()
+        .map(|base| match through_number(&base) {
+            Some(_) if through == 1 => "Midi Through".to_string(),
+            Some(n) => format!("Midi Through {n}"),
+            None => base,
+        })
+        .collect()
 }
 
 /// Close the connections in `open` (`(identity, name, connection)`) whose port is not in `listed`
@@ -766,24 +814,17 @@ fn through_number(name: &str) -> Option<&str> {
 /// happens to the others: with two keyboards called "Keys", unplugging the first leaves the
 /// second as "Keys (2)", connected, and the tracks that listen to it still do.
 ///
-/// A new port gets its tidy name, made unique among the names in use: a second "Keys" becomes
-/// "Keys (2)". The system's loopback port is plain "Midi Through" while it is the only one,
-/// "Midi Through 0", "Midi Through 1" otherwise. `known` holds `(identity, name)` and loses the
+/// A new port gets its tidy name ([`port_base_names`]), made unique among the names in use: a
+/// second "Keys" becomes "Keys (2)". `known` holds `(identity, name)` and loses the
 /// ports that went away.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -> Vec<String> {
     known.retain(|(identity, _)| found.iter().any(|(f, _)| f == identity));
-    let tidy: Vec<String> = found.iter().map(|(_, raw)| tidy_port_name(raw)).collect();
-    let through = tidy.iter().filter(|n| through_number(n).is_some()).count();
-    for ((identity, _), base) in found.iter().zip(tidy) {
+    let bases = port_base_names(found.iter().map(|(_, raw)| raw.as_str()));
+    for ((identity, _), base) in found.iter().zip(bases) {
         if known.iter().any(|(k, _)| k == identity) {
             continue;
         }
-        let base = match through_number(&base) {
-            Some(_) if through == 1 => "Midi Through".to_string(),
-            Some(n) => format!("Midi Through {n}"),
-            None => base,
-        };
         let mut name = base.clone();
         let mut n = 2;
         while known.iter().any(|(_, used)| *used == name) {
@@ -797,7 +838,7 @@ fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -
 
 /// The names a first scan gives the ports with these system names, in order.
 #[cfg(test)]
-fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(crate) fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     let found: Vec<(String, String)> = raw.into_iter().enumerate().map(|(i, r)| (i.to_string(), r)).collect();
     assign_names(&mut Vec::new(), &found)
 }
@@ -809,7 +850,7 @@ mod backend {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const CLIENT: &str = "SoundCraft";
+    const CLIENT: &str = super::INPUT_CLIENT;
 
     #[derive(Default)]
     pub(super) struct Backend {
@@ -851,14 +892,19 @@ mod backend {
                 Some(s) => s,
                 None => MidiInput::new(CLIENT).map_err(|e| format!("MIDI is not available: {e}"))?,
             };
-            let found: Vec<MidiInputPort> = scanner.ports();
-            let listed: Vec<(String, String)> = found
-                .iter()
-                .map(|p| {
-                    let raw = scanner.port_name(p).unwrap_or_default();
-                    (identity(p, &raw), raw)
+            // SoundCraft's own ALSA ports are left out ([`super::offered_port`]).
+            let (found, listed): (Vec<MidiInputPort>, Vec<(String, String)>) = scanner
+                .ports()
+                .into_iter()
+                .filter_map(|p| {
+                    let raw = scanner.port_name(&p).unwrap_or_default();
+                    if !super::offered_port(&raw) {
+                        return None;
+                    }
+                    let id = identity(&p, &raw);
+                    Some((p, (id, raw)))
                 })
-                .collect();
+                .unzip();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
             // A connection belongs to its port, not to a name: it stays while that port is there
@@ -940,6 +986,30 @@ mod tests {
             unique_names(["Midi Through:Midi Through Port-0 14:0".to_string(), "Midi Through:Midi Through Port-1 14:1".into()]),
             ["Midi Through 0", "Midi Through 1"]
         );
+    }
+
+    #[test]
+    fn soundcrafts_own_alsa_ports_are_told_from_other_ports() {
+        // midir names an ALSA port `client:port client_id:port_id`. Each input connection is a
+        // client "SoundCraft" with a port "in" that takes input, so the output list shows it;
+        // each output connection is a client "SoundCraft MIDI output" with a port of that name
+        // that gives output, so the input list shows it.
+        assert!(own_alsa_port("SoundCraft:in 128:0"));
+        assert!(own_alsa_port("SoundCraft MIDI output:SoundCraft MIDI output 129:0"));
+        // Other clients, a test device of ours included, are anyone's.
+        for raw in [
+            "Midi Through:Midi Through Port-0 14:0",
+            "SoundCraft test device:soundcraft-test-1 130:0",
+            "VMPK Output:out 130:0",
+            "SoundCraftX:in 131:0",
+        ] {
+            assert!(!own_alsa_port(raw), "{raw}");
+        }
+        // CoreMIDI and WinMM names have no sequencer address: never taken for ours, so those
+        // lists stay as they were, whatever a device calls itself.
+        for raw in ["SoundCraft", "SoundCraft:in", "SoundCraft MIDI output", "MIDIOUT2 (SoundCraft)", "IAC Driver Bus 1", ""] {
+            assert!(!own_alsa_port(raw), "{raw}");
+        }
     }
 
     #[test]
