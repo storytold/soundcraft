@@ -199,6 +199,55 @@ fn an_inactive_track_does_not_solo_its_aux() {
     }
 }
 
+/// A basic folder has no audio path: it gets no strip, so even a generator left in its inserts
+/// (as a session file may hold) stays silent, and its members play through their own outputs
+/// exactly as before.
+#[test]
+fn a_basic_folder_renders_nothing_and_leaves_its_members_alone() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let alone = render_range(&s, Range::new(0, 4800), 512);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let mut tone = Insert::new("signal_generator");
+    tone.params.insert("freq".into(), 440.0);
+    s.track_mut(folder).unwrap().mixer.inserts[0] = Some(tone);
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), alone);
+}
+
+/// A basic folder gets no strip at all: no buffer, no meter and no plug-in instance for an
+/// insert a session file left on it, hosted or built in.
+#[test]
+fn a_basic_folder_gets_no_strip_or_plugin_instances() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let inserts = &mut s.track_mut(folder).unwrap().mixer.inserts;
+    inserts[0] = Some(Insert::new("signal_generator"));
+    inserts[1] = Some(Insert::new("clap:test.fake"));
+    assert!(instance_specs(&s).iter().all(|spec| spec.track != folder), "no hosted instance is prepared for it");
+    let mut eng = MixEngine::new(48_000.0, 512);
+    render_block(&mut eng, &s, 0);
+    assert!(eng.strips.contains_key(&member));
+    assert!(!eng.strips.contains_key(&folder) && !eng.meters.contains_key(&folder));
+}
+
+/// Soloing or muting a basic folder changes nothing: it is no solo source, so its members and
+/// every other track play on as before.
+#[test]
+fn a_soloed_or_muted_basic_folder_leaves_playback_unchanged() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    add_dc_track(&mut s, 0.25, 4800);
+    let before = render_range(&s, Range::new(0, 4800), 512);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let flags = &mut s.track_mut(folder).unwrap().mixer;
+    flags.solo = true;
+    flags.mute = true;
+    assert!(!any_solo(&s));
+    assert!(s.tracks.iter().all(|t| !solo_mutes(&s, t)));
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), before);
+}
+
 #[test]
 fn mono_center_pan_is_minus_3db() {
     let (s, _) = session_with_dc(0.5, 4800);

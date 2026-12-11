@@ -61,9 +61,15 @@ pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
     lo + (hi - lo) * k
 }
 
+/// The automation view a track's lane shows and edits. A basic folder has no audio path, so none,
+/// whatever view a session file stored on it.
+pub(super) fn lane_automation(track: &Track) -> Option<AutoParam> {
+    AutoParam::parse(&track.view).filter(|_| track.kind != TrackKind::BasicFolder)
+}
+
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.
 pub(super) fn shown_automation(track: &Track) -> Option<AutoParam> {
-    AutoParam::parse(&track.view).or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
+    lane_automation(track).or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
 }
 
 /// The drawn breakpoint nearest `pos`, within grabbing distance.

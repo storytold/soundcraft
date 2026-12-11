@@ -277,6 +277,13 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
+/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
+/// folder loads, plays its members and saves, but creating one waits for the rest of the
+/// basic-folder feature.
+pub fn can_create_track(kind: TrackKind) -> bool {
+    kind != TrackKind::BasicFolder
+}
+
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128);
@@ -284,6 +291,9 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
+    if !can_create_track(kind) {
+        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
+    }
     let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
         ChannelFormat::Stereo
     } else {
@@ -641,8 +651,13 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
 }
 
+/// The bus a routing folder sums its members through. A basic folder has none, whatever its
+/// input says: its members keep their own outputs.
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
-    s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
+    s.track(folder)
+        .filter(|folder| folder.kind == TrackKind::Folder)
+        .map(|folder| folder.mixer.input.clone())
+        .filter(|route| matches!(route, Route::Bus(_)))
 }
 
 /// The summing bus owned by a routing folder.
@@ -929,6 +944,15 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
         || soundcraft_model::AutoParam::parse(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
+    }
+    // A basic folder has no audio path, so no automation lane to show or edit.
+    let mut tracks = tracks;
+    if soundcraft_model::AutoParam::parse(&v).is_some() {
+        let all = tracks.len();
+        tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
+        if tracks.is_empty() && all > 0 {
+            return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
+        }
     }
     let s = e.session_mut();
     for t in &tracks {

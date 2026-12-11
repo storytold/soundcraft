@@ -73,6 +73,26 @@ fn repeated_track_controls_are_named_and_valued_per_track() {
     assert!(h.query_by_label("Send A level for Snare").is_some(), "missing mix send A level for Snare");
 }
 
+/// A basic folder has no audio path yet, so its Edit header offers no solo, mute, voice, view
+/// or automation controls that would store settings with no effect; its member keeps them all.
+#[test]
+fn a_basic_folder_header_offers_no_audio_controls() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let s = engine.session_mut();
+    let kick = s.tracks.iter().find(|t| t.name == "Kick").unwrap().id;
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Drums"));
+    let at = s.track_index(folder).unwrap();
+    let track = s.tracks.remove(at);
+    s.tracks.insert(0, track);
+    s.track_mut(folder).unwrap().folder_open = true;
+    s.track_mut(kick).unwrap().folder = Some(folder);
+    let h = harness_with(engine);
+    for label in ["Track view", "Voice", "Automation mode", "Solo", "Mute"] {
+        assert!(h.query_by_label(&format!("{label} for Drums")).is_none(), "{label} for the basic folder");
+        assert!(h.query_by_label(&format!("{label} for Kick")).is_some(), "{label} for its member");
+    }
+}
+
 /// Every track's comments editor carries its own name, so label queries and screen readers can
 /// tell two tracks apart instead of seeing several identical "Comments" fields.
 #[test]
@@ -2741,6 +2761,9 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         frames: 480_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        reference: Default::default(),
+        original_media_identity: None,
         time_reference: 0,
         unsaved: false,
     });

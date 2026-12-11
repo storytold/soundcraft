@@ -60,7 +60,8 @@ pub fn separate_closed(app: &mut SoundApp) {
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
-    t.kind != TrackKind::Video && s.track_shown(t)
+    // Picture tracks and basic folders have no audio path, so no strip.
+    !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && s.track_shown(t)
 }
 
 /// The height of one row of folder bands over the strips.
@@ -838,7 +839,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Midi => "midi",
         TrackKind::Instrument => "inst",
         TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
+        TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);

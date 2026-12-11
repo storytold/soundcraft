@@ -519,6 +519,9 @@ impl Builder<'_> {
             frames,
             sample_rate: s.sample_rate,
             format: FileFormat::Wav,
+            media_identity: None,
+            reference: Default::default(),
+            original_media_identity: None,
             time_reference: 0,
             unsaved: true,
         });
