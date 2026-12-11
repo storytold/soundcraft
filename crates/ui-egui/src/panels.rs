@@ -11,6 +11,7 @@ mod cleanq_editor;
 mod clips;
 mod history;
 mod memory;
+mod plugin_view;
 mod plugins;
 mod tracks;
 mod transport;
