@@ -22,8 +22,9 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
 /// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in. `rows` are
 /// the listed tracks in order; a closed folder's members are not among them, so the gap is counted
 /// in rows and dropping before a row lands before that track in the session (after the members of
-/// a closed folder above it). A folder moves with its members, and the dragged track joins the
-/// folder of the row it lands before (`track.move`).
+/// a closed folder above it). A folder moves with its members, a selected track brings the rest of
+/// the selection in order, and the moved tracks join the folder of the row they land before
+/// (`track.move`).
 fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dropped: bool) {
     let s = app.engine.session();
     let (Some(_), Some(from_row), Some(p)) =
@@ -34,9 +35,10 @@ fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dro
     let spacing = ui.spacing().item_spacing.y;
     let pitch = row.height() + spacing;
     let gap = (from_row as f32 + ((p.y - row.center().y) / pitch).floor() + 1.0).clamp(0.0, rows.len() as f32);
-    // The gaps just above and just below the dragged row leave it where it is. Mapping the one below to
-    // the next listed row would put a closed folder after its own hidden members.
-    let stays = gap as usize == from_row || gap as usize == from_row + 1;
+    // The gap just above the dragged row leaves it where it is. The one just below lands before the
+    // next listed row, which takes a folder's last member out of the folder (a closed folder's hidden
+    // members move with it, so it can't land after them).
+    let stays = gap as usize == from_row;
     if dropped && stays {
         return;
     }
@@ -45,8 +47,11 @@ fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dro
             Some(next) => s.track_index(soundcraft_model::TrackId(*next)),
             None => Some(s.tracks.len()),
         };
-        if let Some(to) = before.and_then(|before| soundcraft_engine::folders::drop_index(s, soundcraft_model::TrackId(id), before)) {
-            let _ = app.run("track.move", json!({"track": id, "to": to}));
+        let dragged = soundcraft_model::TrackId(id);
+        let moving = if s.edit.selected_tracks.contains(&dragged) { s.edit.selected_tracks.clone() } else { vec![dragged] };
+        if let Some(to) = before.and_then(|before| soundcraft_engine::folders::drop_index(s, &moving, before)) {
+            let ids: Vec<u64> = moving.iter().map(|t| t.0).collect();
+            let _ = app.run("track.move", json!({"tracks": ids, "to": to}));
         }
     } else {
         let y = row.min.y + (gap - from_row as f32) * pitch - spacing / 2.0;

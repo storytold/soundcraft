@@ -46,7 +46,7 @@ fn folder_bus(e: &Engine, folder: &str) -> Route {
 /// Drop `track` just above `before` (or at the end), as the Edit window and Tracks list do.
 fn drop_before(e: &mut Engine, track: &str, before: Option<&str>) {
     let at = before.map_or(e.session().tracks.len(), |name| index(e, name));
-    let to = drop_index(e.session(), id(e, track), at).expect("a drop away from the track itself moves it");
+    let to = drop_index(e.session(), &[id(e, track)], at).expect("a drop away from the track itself moves it");
     e.execute("track.move", &json!({"track": track, "to": to})).unwrap();
 }
 
@@ -101,7 +101,7 @@ fn a_folder_dragged_into_another_nests_with_its_members() {
 fn a_folder_cannot_land_inside_its_own_block() {
     let mut e = session();
     for inside in ["Folder 2", "T5", "T6"] {
-        assert_eq!(drop_index(e.session(), id(&e, "Folder 2"), index(&e, inside)), None, "dropping on {inside} leaves it");
+        assert_eq!(drop_index(e.session(), &[id(&e, "Folder 2")], index(&e, inside)), None, "dropping on {inside} leaves it");
     }
     // A raw index means a place in the list without the folder, so even the folder's own place
     // can't split it from its members.
@@ -217,4 +217,87 @@ fn a_cyclic_folder_chain_keeps_every_track_when_opened_and_moved() {
         opened.execute("track.move", &json!({"track": "Folder 1", "to": to})).unwrap();
         assert_eq!(opened.session().tracks.len(), expected.len());
     }
+}
+
+#[test]
+fn a_duplicated_folder_lands_after_its_members() {
+    let mut e = session();
+    e.execute("track.duplicate", &json!({"tracks": ["Folder 1"]})).unwrap();
+    assert_blocks_whole(&e);
+    assert!(before(&e, "T2", "Folder 1.dup") && before(&e, "Folder 1.dup", "T3"), "{:?}", names(&e));
+    assert_eq!(parent(&e, "T1").as_deref(), Some("Folder 1"), "the members stay with the original");
+}
+
+#[test]
+fn a_drop_lands_before_the_row_it_names_even_when_the_order_is_split() {
+    let mut e = session();
+    // An order that splits Folder 1 from its members, as a command that inserts a row might leave it.
+    let s = e.session_mut();
+    let folder = s.tracks.remove(s.tracks.iter().position(|t| t.name == "Folder 1").unwrap());
+    let at = s.tracks.iter().position(|t| t.name == "T3").unwrap();
+    s.tracks.insert(at, folder);
+    drop_before(&mut e, "Folder 1", Some("T4"));
+    assert!(before(&e, "T3", "Folder 1") && before(&e, "T2", "T4"), "{:?}", names(&e));
+    assert_eq!(parent(&e, "Folder 1"), None);
+    assert_eq!(parent(&e, "T4"), None);
+    assert_blocks_whole(&e);
+}
+
+#[test]
+fn a_last_member_dropped_just_below_its_folder_leaves_it() {
+    let mut e = session();
+    drop_before(&mut e, "T2", Some("T3"));
+    assert_eq!(parent(&e, "T2"), None);
+    assert_eq!(output(&e, "T2"), Route::Main);
+    assert!(before(&e, "T1", "T2") && before(&e, "T2", "T3"), "{:?}", names(&e));
+
+    // A member dropped just below itself but still above a fellow member stays put.
+    let doc = e.session_arc();
+    let at = index(&e, "T5") + 1;
+    if let Some(to) = drop_index(e.session(), &[id(&e, "T5")], at) {
+        e.execute("track.move", &json!({"track": "T5", "to": to})).unwrap();
+    }
+    assert!(Arc::ptr_eq(&doc, &e.session_arc()), "nothing changed: {:?}", names(&e));
+}
+
+#[test]
+fn a_deep_folder_chain_cannot_be_moved_into_itself() {
+    let mut e = Engine::default();
+    let depth = 70;
+    for i in 0..depth {
+        e.execute("track.new", &json!({"kind": "folder", "name": format!("F{i}")})).unwrap();
+    }
+    let mut nested = e.session().clone();
+    for i in 1..depth {
+        let (outer, inner) = (nested.tracks[i - 1].id, nested.tracks[i].id);
+        nested.track_mut(inner).unwrap().folder = Some(outer);
+    }
+    e.replace_session(nested);
+    assert_eq!(track_block(e.session(), id(&e, "F0")).unwrap().len(), depth, "the outer folder's block holds every level");
+    let innermost = format!("F{}", depth - 1);
+    assert!(e.execute("track.move", &json!({"track": "F0", "to": 0, "folder": innermost})).is_err());
+    assert_eq!(parent(&e, "F0"), None);
+}
+
+#[test]
+fn several_tracks_move_together_in_order_and_join_the_folder_they_land_in() {
+    let mut e = session();
+    // T6 picked before T3: the move keeps their order in the list, not the order they were named in.
+    let picked = [id(&e, "T6"), id(&e, "T3")];
+    let to = drop_index(e.session(), &picked, index(&e, "T2")).unwrap();
+    e.execute("track.move", &json!({"tracks": ["T6", "T3"], "to": to})).unwrap();
+    assert!(before(&e, "T1", "T3") && before(&e, "T3", "T6") && before(&e, "T6", "T2"), "{:?}", names(&e));
+    assert_eq!([parent(&e, "T3"), parent(&e, "T6")], [Some("Folder 1".into()), Some("Folder 1".into())]);
+    assert_eq!(output(&e, "T6"), folder_bus(&e, "Folder 1"), "a member re-routes to its new folder");
+
+    // A folder picked with one of its own members carries it; the member keeps its folder.
+    let picked = [id(&e, "Folder 2"), id(&e, "T5")];
+    let to = drop_index(e.session(), &picked, index(&e, "Folder 1")).unwrap();
+    e.execute("track.move", &json!({"tracks": ["Folder 2", "T5"], "to": to})).unwrap();
+    assert_eq!(parent(&e, "T5").as_deref(), Some("Folder 2"));
+    assert!(before(&e, "Folder 2", "T5") && before(&e, "T5", "Folder 1"), "{:?}", names(&e));
+    assert_blocks_whole(&e);
+    assert!(e.undo());
+    assert_eq!(parent(&e, "T5").as_deref(), Some("Folder 2"));
+    assert!(before(&e, "T2", "Folder 2"), "one undo step puts the pair back: {:?}", names(&e));
 }

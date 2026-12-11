@@ -12,14 +12,12 @@ use std::ops::Range;
 
 use soundcraft_model::{Session, TrackId};
 
-/// How many folder levels a parent chain is followed: guards against a cyclic chain in a hostile
-/// session file.
-const MAX_DEPTH: usize = 64;
-
 /// Whether `track` sits inside `folder`, directly or through nested folders.
 pub fn is_inside(s: &Session, track: TrackId, folder: TrackId) -> bool {
     let mut current = s.track(track).and_then(|track| track.folder);
-    for _ in 0..MAX_DEPTH {
+    // A chain with no cycle has at most one link per track, so this bound only stops a cyclic chain
+    // in a hostile session file.
+    for _ in 0..=s.tracks.len() {
         match current {
             Some(parent) if parent == folder => return true,
             Some(parent) => current = s.track(parent).and_then(|track| track.folder),
@@ -91,13 +89,41 @@ pub fn normalize_folder_order(s: &mut Session) -> bool {
     true
 }
 
-/// The `track.move` `to` for dropping `track` (with its block) just before session row `before`
-/// (`Session::tracks.len()` for the end), or `None` when the drop leaves it where it is: on its own
-/// block, or in the gap just above or just below it. The Edit window and the Tracks list share it.
-pub fn drop_index(s: &Session, track: TrackId, before: usize) -> Option<usize> {
-    let block = track_block(s, track)?;
-    if (block.start..=block.end).contains(&before) {
+/// The tracks a move of `tracks` carries, in `order` (the session's [`folder_order`]): each one with
+/// its block, the descendants that follow it there. A track inside another one's block moves as
+/// part of it.
+pub(crate) fn moved_with(s: &Session, order: &[TrackId], tracks: &[TrackId]) -> Vec<TrackId> {
+    let picked: HashSet<TrackId> = tracks.iter().copied().collect();
+    let mut moved = Vec::new();
+    let mut head: Option<TrackId> = None;
+    for id in order {
+        if head.is_some_and(|h| is_inside(s, *id, h)) {
+            moved.push(*id);
+        } else if picked.contains(id) {
+            head = Some(*id);
+            moved.push(*id);
+        } else {
+            head = None;
+        }
+    }
+    moved
+}
+
+/// The `track.move` `to` for dropping `tracks` (each with its block) just before session row
+/// `before` (`Session::tracks.len()` for the end), or `None` when the drop is on a moved row or in
+/// the gap just above one, which leaves them where they are. `to` names the place by the row the
+/// tracks land before, so it holds even while the session order splits a folder. The Edit window and
+/// the Tracks list share it.
+pub fn drop_index(s: &Session, tracks: &[TrackId], before: usize) -> Option<usize> {
+    let order = folder_order(s);
+    let moved: HashSet<TrackId> = moved_with(s, &order, tracks).into_iter().collect();
+    if moved.is_empty() {
         return None;
     }
-    Some(if before > block.end { before - block.len() } else { before })
+    let mut rest = order.iter().filter(|id| !moved.contains(id));
+    match s.tracks.get(before) {
+        Some(next) if moved.contains(&next.id) => None,
+        Some(next) => rest.position(|id| *id == next.id),
+        None => Some(rest.count()),
+    }
 }

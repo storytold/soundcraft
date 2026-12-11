@@ -107,6 +107,8 @@ impl Rig {
 #[test]
 fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
     let mut r = Rig::new();
+    // `track.new` selects the tracks it makes, and a selected row brings the whole selection.
+    r.app.engine.session_mut().edit.selected_tracks.clear();
     let ids = r.order();
     let (from, lower_half_of_fifth) = (r.row(0), r.row(4) + vec2(0.0, 5.0));
     r.drag(from, lower_half_of_fifth);
@@ -221,6 +223,7 @@ fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
     let mut r = Rig::new();
     let [a, b] = nested_folders(&mut r);
     r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.app.engine.session_mut().edit.selected_tracks.clear();
     r.frame(vec![]);
     let first = r.names()[0].clone();
     let below_outer = r.dot("Outer") + vec2(30.0, 5.0);
