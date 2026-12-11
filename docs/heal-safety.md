@@ -18,7 +18,10 @@ around that position using saturating arithmetic.
 Cut gaps, matching stretch and gain envelopes are healed as before.
 A cut-gap join restores the intervening source material. A stretched join gives back the clip as it
 was before the split: it reads the source from the left clip's offset, so a split whose right
-offset was rounded to a whole source sample is undone exactly. Envelopes retain their existing join algorithm, including pins at both audible seam
+offset was rounded to a whole source sample is undone exactly. Each split rounds the right piece's
+offset from the piece it cut, so each piece is checked against its left neighbour: unstretched pieces
+must meet exactly, and stretched pieces may be up to one source sample from the exact position.
+A chain of splits, made in any order, heals back to the original clip. Envelopes retain their existing join algorithm, including pins at both audible seam
 edges. Their points must be ordered and finite, and shifted offsets must not overflow.
 
 The left clip keeps its identity and presentation metadata. Selection of a removed right clip
@@ -36,7 +39,8 @@ groups, loop identities and recognized per-clip processing or performance refere
 
 A fade-out on the left clip or a fade-in on the right clip sits at the seam; joining would drop
 it and change the sound, so that pair is refused. The outer fades (the left clip's fade-in and
-the right clip's fade-out) stay on the joined clip. Loop identities are refused so a later Unloop operation keeps its
+the right clip's fade-out) stay on the joined clip. A split inside a fade clamps that fade to the
+piece, and the original length is not stored, so a fade that fills its whole piece is refused too. Loop identities are refused so a later Unloop operation keeps its
 original meaning. These conditions are reported rather than silently flattened or discarded.
 
 When no pair is accepted, the command does not obtain mutable document access, reorder the
@@ -77,6 +81,7 @@ renderer, MIDI editing, file delivery or session formats.
 
 ## Revision history
 
+- 2026-12-11 (second round): Join chains of stretched splits; refuse a fade that fills its piece.
 - 2026-12-11: Keep the outer fades of joined clips and refuse only a fade at the seam; walk clips in time order; a stretched join gives back the clip before the split.
 - 2026-10-24: Retain current upstream cut-gap, matching-stretch and envelope joins with immutable preflight and checked arithmetic.
 - 2026-10-14: Document safe ordinary-audio Heal, explicit refusal reasons and unchanged-operation limits.

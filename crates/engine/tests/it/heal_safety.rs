@@ -246,6 +246,62 @@ fn heal_of_a_stretched_split_gives_back_the_clip_before_the_split() {
 }
 
 #[test]
+fn heal_of_a_stretched_clip_split_twice_gives_back_the_clip_before_the_splits() {
+    // Each split rounds the right piece's offset from the piece it cut, so a chain of splits
+    // drifts from where the unsplit clip reads; heal must still join the whole chain.
+    for splits in [[110, 210], [210, 110]] {
+        let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+        let id = s.new_clip_id();
+        let mut clip = Clip::audio(id, "Stretched", source, 0, 10, 300);
+        clip.stretch = 1.5;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+        let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+        for at in splits {
+            assert_eq!(edit::separate_at(&mut s, track, at), 1);
+        }
+        assert_eq!(s.track(track).unwrap().clips().len(), 3);
+        let mut e = Engine::new(s);
+        assert_eq!(e.execute("edit.heal", &json!({})).unwrap(), json!({"healed": 2, "skipped": []}), "{splits:?}");
+        let clips = e.session().track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1);
+        assert_eq!((clips[0].id, clips[0].start, clips[0].length, clips[0].source_offset()), (id, 10, 300, 0));
+        assert_eq!(render(&e, track), unsplit);
+    }
+    // More than the split's own rounding is a real gap in the source.
+    let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+    let mut clip = Clip::audio(s.new_clip_id(), "Stretched", source, 0, 10, 300);
+    clip.stretch = 1.5;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    assert_eq!(edit::separate_at(&mut s, track, 110), 1);
+    let right = s.track(track).unwrap().clips()[1].id;
+    let c = s.find_clip_mut(right).unwrap();
+    c.content = ClipContent::Audio { source, offset: c.source_offset() + 2 };
+    let mut e = Engine::new(s);
+    assert_noop(&mut e, track, json!({}), Some("not_contiguous"));
+}
+
+#[test]
+fn heal_refuses_an_outer_fade_a_split_may_have_shortened() {
+    // A split that lands inside a fade clamps that fade to the piece; joining the pieces
+    // would keep the short fade, so the joined clip would reach full gain early.
+    for fade_in in [true, false] {
+        let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+        let mut clip = Clip::audio(s.new_clip_id(), "Faded", source, 7, 20, 301);
+        let fade = Fade { len: 200, shape: FadeShape::Linear, curvature: 0.0 };
+        if fade_in {
+            clip.fade_in = fade;
+        } else {
+            clip.fade_out = fade;
+        }
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+        let at = if fade_in { 70 } else { 271 };
+        assert_eq!(edit::separate_at(&mut s, track, at), 1);
+        let mut e = Engine::new(s);
+        assert_noop(&mut e, track, json!({"start": at, "end": at}), Some("unsupported_fade"));
+    }
+}
+
+#[test]
 fn heal_refuses_every_known_per_id_reference_on_either_side() {
     for left in [true, false] {
         for kind in ["fx", "bypass", "elastic", "pitch", "bpm", "len0", "midi"] {
