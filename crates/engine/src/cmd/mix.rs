@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bypass Insert",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [0..9 | a..j], value?: bool (set all; absent flips each)} (empty slots are skipped)",
+            "{track? (absent: the first selected track) | tracks?: [ids] | \"selected\" | \"all\", slot | slots: [0..9 | a..j], value?: bool (set all; absent flips each)} (empty slots are skipped)",
             has_selection,
             insert_bypass
         ),
@@ -421,8 +421,8 @@ fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
 
 const BYPASS: &str = "mix.insert_bypass";
 
-/// The tracks `mix.insert_bypass` reaches: `tracks` as a list, `"selected"` or `"all"`, else
-/// `track` or the selected tracks.
+/// The tracks `mix.insert_bypass` reaches: `tracks` as a list, `"selected"` or `"all"`; without
+/// `tracks`, one track as before, `track` or the first selected track.
 fn bypass_tracks(e: &Engine, p: &Value) -> Result<Vec<TrackId>> {
     if p.get("track").is_some() && p.get("tracks").is_some() {
         return Err(bad(BYPASS, "pass `track` or `tracks`, not both"));
@@ -433,9 +433,15 @@ fn bypass_tracks(e: &Engine, p: &Value) -> Result<Vec<TrackId>> {
             let t = e.target_tracks();
             if t.is_empty() { Err(bad(BYPASS, "no tracks are selected")) } else { Ok(t) }
         }
-        None | Some(Value::Array(_)) => tracks_required(e, BYPASS, p),
+        Some(Value::Array(_)) => tracks_required(e, BYPASS, p),
+        None => single_track(e, p),
         Some(_) => Err(bad(BYPASS, "`tracks` must be a list of tracks, \"selected\" or \"all\"")),
     }
+}
+
+/// The single track a call without `tracks` reaches: `track`, or the first selected track.
+fn single_track(e: &Engine, p: &Value) -> Result<Vec<TrackId>> {
+    tracks_required(e, BYPASS, p)?.first().map(|&t| vec![t]).ok_or_else(|| bad(BYPASS, "no track"))
 }
 
 /// The slots `mix.insert_bypass` reaches: `slots` (a list) or `slot`, in order, without repeats.
