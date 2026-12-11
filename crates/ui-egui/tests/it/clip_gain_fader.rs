@@ -162,12 +162,16 @@ fn gain_value(h: &Harness<'_, SoundApp>) -> f64 {
     h.get_by_role_and_label(Role::Slider, GAIN_LABEL).accesskit_node().numeric_value().unwrap()
 }
 
-fn open_with_search(h: &mut Harness<'_, SoundApp>) {
+fn invoke_from_search(h: &mut Harness<'_, SoundApp>) {
     h.state_mut().run("window.search", json!({})).unwrap();
     h.run_steps(3);
     h.event(Event::Text(ADJUST.into()));
     h.run_steps(2);
     key(h, Key::Enter);
+}
+
+fn open_with_search(h: &mut Harness<'_, SoundApp>) {
+    invoke_from_search(h);
     assert_eq!(h.state().dialogs.open_name(), Some("clip_gain"));
 }
 
@@ -183,7 +187,8 @@ fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step
     h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
     assert!(soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
     open_with_search(&mut h);
-    assert!(h.get_by_role_and_label(Role::Slider, GAIN_LABEL).is_focused());
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Clip Gain");
+    assert!(dialog.get_by_role_and_label(Role::Slider, GAIN_LABEL).is_focused());
     assert_eq!(gain_value(&h), 0.0);
     key(&mut h, Key::ArrowRight);
     key(&mut h, Key::ArrowRight);
@@ -217,16 +222,60 @@ fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step
 fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
     use soundcraft_ui_egui::localization::Language;
 
-    let cases = [(Language::PortugueseBrazil, "Ganho do clipe (dB)"), (Language::SimplifiedChinese, "片段增益 (dB)")];
+    let cases = [(Language::PortugueseBrazil, "Ganho do clipe"), (Language::SimplifiedChinese, "片段增益")];
     for (language, label) in cases {
         let (mut h, [narrow, _], _control) = narrow_and_wide();
         h.state_mut().ui.language = language;
         h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
         soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
         h.run_steps(3);
-        let slider = h.get_by_role_and_label(Role::Slider, label);
+        let dialog = h.get_by_role_and_label(Role::Dialog, label);
+        let slider_label = format!("{label} (dB)");
+        let slider = dialog.get_by_role_and_label(Role::Slider, &slider_label);
         assert_eq!(slider.accesskit_node().numeric_value(), Some(0.0));
     }
+}
+
+#[test]
+fn clip_gain_search_reports_why_no_dialog_opened_for_an_invalid_selection() {
+    let (mut h, [narrow, wide], _control) = narrow_and_wide();
+    for clips in [vec![], vec![narrow.0, wide.0]] {
+        h.state_mut().run("edit.select", json!({"clips": clips})).unwrap();
+        h.state_mut().ui.status.clear();
+        invoke_from_search(&mut h);
+        assert!(!h.state().ui.show_search, "the requested result ran");
+        assert!(h.state().dialogs.open_name().is_none());
+        let message = "Select an audio clip.";
+        assert_eq!(h.state().ui.status, message);
+        assert!(h.output().shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.text().contains(message),
+            _ => false,
+        }));
+    }
+}
+
+#[test]
+fn clip_gain_menu_invoke_refuses_invalid_selection_and_opens_for_one_audio_clip() {
+    use soundcraft_ui_egui::localization::Language;
+
+    let (mut h, [narrow, wide], control) = narrow_and_wide();
+    h.state_mut().ui.language = Language::PortugueseBrazil;
+    let invoke = |h: &mut Harness<'_, SoundApp>| {
+        let (request, reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "ui.clip_gain_dialog"}));
+        control.send(request).unwrap();
+        h.run_steps(3);
+        reply.try_recv().unwrap()
+    };
+    for clips in [vec![], vec![narrow.0, wide.0]] {
+        h.state_mut().run("edit.select", json!({"clips": clips})).unwrap();
+        h.state_mut().ui.status.clear();
+        let message = "Selecione um clipe de áudio.";
+        assert_eq!(invoke(&mut h), json!({"ok": false, "error": message}));
+        assert_eq!(h.state().ui.status, message);
+        assert!(h.state().dialogs.open_name().is_none());
+    }
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    assert_eq!(invoke(&mut h), json!({"ok": true, "result": {"invoked": "ui.clip_gain_dialog", "dialog": "clip_gain"}}));
 }
 
 #[test]

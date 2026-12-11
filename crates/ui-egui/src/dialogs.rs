@@ -532,9 +532,11 @@ fn show_clip_gain(app: &mut SoundApp, ctx: &egui::Context, id: ClipId, pending_d
     // Until the slider is edited, it follows changes made through the control channel.
     let mut db = pending_db.unwrap_or(f64::from(clip.gain_db));
     let cancel_key = crate::framework::escape_pressed(ctx);
-    let (cancel, apply) = egui::Modal::new(egui::Id::unique("clip_gain_dialog"))
+    let title = crate::localization::text("Clip Gain");
+    let dialog_id = egui::Id::unique("clip_gain_dialog");
+    let (cancel, apply) = egui::Modal::new(dialog_id)
+        .area(egui::Modal::default_area(dialog_id).accessible_name(title))
         .show(ctx, |ui| {
-            let title = crate::localization::text("Clip Gain");
             ui.heading(title);
             ui.label(&clip.name);
             let label = format!("{title} (dB)");
