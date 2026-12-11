@@ -243,3 +243,56 @@ fn the_comments_box_stays_clear_of_deep_frames() {
         }
     }
 }
+
+/// The colour painted last at `p` by the rects and rect outlines the Mix draws, if any covers it.
+fn painted_at(h: &Harness<'_, SoundApp>, p: egui::Pos2) -> Option<Color32> {
+    let mut top = None;
+    for shape in shapes(h) {
+        let Shape::Rect(r) = shape else { continue };
+        if r.fill.a() > 0 && r.rect.contains(p) {
+            top = Some(r.fill);
+        }
+        let w = r.stroke.width;
+        if w > 0.0 {
+            let (outer, inner) = match r.stroke_kind {
+                egui::StrokeKind::Inside => (r.rect, r.rect.shrink(w)),
+                egui::StrokeKind::Middle => (r.rect.expand(w / 2.0), r.rect.shrink(w / 2.0)),
+                egui::StrokeKind::Outside => (r.rect.expand(w), r.rect),
+            };
+            if outer.contains(p) && !inner.contains(p) {
+                top = Some(r.stroke.color);
+            }
+        }
+    }
+    top
+}
+
+/// Each folder's row of a member's bands shows that folder's colour all the way down, frames painted: a nested
+/// folder's frame runs along its own row, not across its parent's. F1 > F2 > Lead, each in its own colour.
+#[test]
+fn each_folders_row_shows_its_colour_with_the_frames_painted() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Lead"})).unwrap();
+    app.run("track.move_to_new_folder", json!({"tracks": ["Lead"], "name": "F2"})).unwrap();
+    app.run("track.move_to_new_folder", json!({"tracks": ["F2"], "name": "F1"})).unwrap();
+    let palette = [("F1", [200, 40, 40]), ("F2", [40, 160, 60]), ("Lead", [170, 60, 200])];
+    for (name, c) in palette {
+        app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
+    }
+    let h = harness(app);
+    let x = rect_of(&h, "Lead level").center().x;
+    for top in [true, false] {
+        let rows = band_rows(&h, "Lead", top);
+        for (name, c) in &palette[..2] {
+            let want = colour(*c);
+            let row = rows.iter().find(|(_, fill)| *fill == want).unwrap_or_else(|| panic!("Lead's band has no {name} row")).0;
+            // Clear of the half-point gutters that part the rows.
+            let mut y = row.min.y + 0.55;
+            while y < row.max.y - 0.5 {
+                let got = painted_at(&h, egui::pos2(x, y));
+                assert_eq!(got, Some(want), "{} band: {name}'s row shows another colour at y {y} (row {row:?})", if top { "top" } else { "foot" });
+                y += 0.25;
+            }
+        }
+    }
+}

@@ -142,8 +142,9 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 // Looked up once a redraw, not per frame and member: a session can have hundreds of tracks.
                 let session = app.engine.session();
                 let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
+                let color = app.ui.mix_views.iter().any(|v| v == "color");
                 for level in 0..levels {
-                    for frame in folder_frames(&ids, &chains, &columns, level) {
+                    for frame in folder_frames(&ids, &chains, &columns, level, color) {
                         folder_frame(ui, &tracks, &frame);
                     }
                 }
@@ -169,10 +170,12 @@ struct FolderFrame {
 }
 
 /// The frames of folders nested `level` deep: each run of neighbouring strips inside the same such folder. A closed
-/// folder's members have no strips, so it gets no frame.
-fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<FolderFrame> {
+/// folder's members have no strips, so it gets no frame. With Track Color shown (`color`), a frame's top and bottom
+/// lines run along its folder's row of the colour bands, so they never cross an outer folder's row.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], level: usize, color: bool) -> Vec<FolderFrame> {
     let at = |i: usize| chains.get(i).and_then(|b| b.get(level)).copied();
-    let inset = FRAME_INSET + FRAME_STEP * level as f32;
+    let side = FRAME_INSET + FRAME_STEP * level as f32;
+    let inset = vec2(side, if color { band_line(level) } else { side });
     let mut frames = Vec::new();
     let mut i = 0;
     while i < ids.len() {
@@ -185,10 +188,23 @@ fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], lev
             i += 1;
         }
         let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
-        let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink(inset);
+        let rect = Rect::from_min_max(first.min + inset, pos2(last.max.x, first.max.y.max(last.max.y)) - inset);
         frames.push(FolderFrame { folder, level, rect, members: ids.get(start..i).unwrap_or_default().to_vec() });
     }
     frames
+}
+
+/// How far in from a strip's top and foot the lines of a frame `level` deep run with Track Color shown: along the
+/// middle of the folder's row of the colour bands. A folder nested past the bands' folder rows has none, so its lines
+/// run under them, one step further in per level, through the track's own row and the room left over the controls.
+fn band_line(level: usize) -> f32 {
+    let row_h = COLOR_BAND_H / BAND_ROWS as f32;
+    let rows = BAND_ROWS - 1;
+    if level < rows {
+        row_h * (level as f32 + 0.5)
+    } else {
+        rows as f32 * row_h + GUTTER / 2.0 + FRAME_STEP * (level - rows) as f32 + FRAME_STROKE / 2.0
+    }
 }
 
 /// A folder's frame in its colour, round its members' strips and inside their margin. It is decoration; its node names the folder and the members it holds, and each
