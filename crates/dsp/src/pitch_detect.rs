@@ -72,7 +72,7 @@ fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
     let n = frame.len() as f32;
     let mean = frame.iter().sum::<f32>() / n;
     let energy = frame.iter().map(|&sample| (sample - mean).powi(2)).sum::<f32>();
-    let minimum_amplitude = 0.1 * (energy / n).sqrt();
+    let ac_rms = (energy / n).sqrt();
 
     // Test a bounded set of low-order harmonics. A mere period multiple is not
     // enough: there must be a measurable spectral component at the lower frequency.
@@ -88,6 +88,9 @@ fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
             im += window * (sample - mean) * s;
         }
         // Hann coherent gain is 1/2: the single-sided amplitude is ~4 |X| / n.
+        // A dominant second harmonic can hide a fundamental 26 dB below it.
+        // Keep the more conservative gate for longer-period alternatives.
+        let minimum_amplitude = if harmonic == 2.0 { 0.06 } else { 0.1 } * ac_rms;
         if 4.0 * re.hypot(im) / n > minimum_amplitude {
             // Refine at the longer period: a small lag error at the harmonic
             // can move the divided estimate into the neighboring MIDI note.
@@ -151,6 +154,22 @@ mod tests {
 
     fn tone(f: f32, secs: f32, sr: f32) -> Vec<f32> {
         (0..(secs * sr) as usize).map(|i| (i as f32 * f * std::f32::consts::TAU / sr).sin() * 0.5).collect()
+    }
+
+    #[test]
+    fn weak_fundamental_survives_dominant_second_harmonic() {
+        for sr in [44_100.0, 48_000.0] {
+            for (fundamental_gain, expected) in [(0.02, 81), (0.0, 93)] {
+                let samples: Vec<_> = (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = std::f32::consts::TAU * i as f32 * 880.0 / sr;
+                        fundamental_gain * phase.sin() + 0.4 * (2.0 * phase).sin()
+                    })
+                    .collect();
+                let pitches: Vec<_> = audio_to_notes(&samples, sr).iter().map(|note| note.pitch).collect();
+                assert_eq!(pitches, [expected], "sample rate {sr}, fundamental gain {fundamental_gain}");
+            }
+        }
     }
 
     #[test]
