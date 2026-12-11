@@ -16,14 +16,20 @@
 //! state and prepared on the thread that calls [`Player::update_session`] (the UI thread), and
 //! travel to the audio thread together with the session snapshot that needs them; the mix
 //! engine adopts them (see `soundcraft_mix`'s crate docs). Instances the engine retires, and the
-//! session snapshots the callback replaces, come back in bounded publication envelopes and are
-//! dropped on the control thread ([`Player::idle`]). One latest snapshot can wait unprepared there.
-//! Plugin editors are driven, and plugin states for saving read
+//! session snapshots the callback replaces, come back in the single outstanding publication envelope and are dropped on the control
+//! thread ([`Player::idle`]). Plugin editors are driven, and plugin states for saving read
 //! ([`Player::capture_states`]), on the UI thread
 //! through handles taken from each instance before it leaves ([`Player::open_editor`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Whether playback goes round `range` as a loop: a range of 64 frames or less is too short,
+/// and is played once.
+pub fn loops(range: Range) -> bool {
+    range.len() > 64
+}
+
 pub mod devices;
+pub mod midi;
 pub mod record;
 
 pub use devices::AudioConfig;
@@ -33,17 +39,14 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BLOCK: usize = 512;
 
-/// Only one prepared publication may await control-owner collection.
-const PUBLICATIONS: usize = 1;
-
-/// The playback owner is no longer accepting session updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A playback owner has stopped accepting session updates.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PublicationClosed;
 
 impl std::fmt::Display for PublicationClosed {
@@ -53,10 +56,12 @@ impl std::fmt::Display for PublicationClosed {
 }
 impl std::error::Error for PublicationClosed {}
 
-/// Allocated by the control owner; returned intact with all displaced publication resources.
+/// Created on the control thread. The callback returns the same allocation, now holding
+/// any displaced media, plugins, engine and scratch buffers.
 struct Publication {
     session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
+    gone: Vec<TrackId>,
     old_session: Option<Arc<Session>>,
     old_pending: Option<Vec<Vec<f32>>>,
     old_mix: Option<MixEngine>,
@@ -65,26 +70,101 @@ struct Publication {
 
 impl Publication {
     fn new(session: Arc<Session>, instances: Vec<PreparedInstance>) -> Box<Self> {
-        Box::new(Self { session: Some(session), instances, old_session: None, old_pending: None, old_mix: None, retired: Vec::new() })
+        Box::new(Self {
+            session: Some(session),
+            instances,
+            gone: Vec::new(),
+            old_session: None,
+            old_pending: None,
+            old_mix: None,
+            retired: Vec::new(),
+        })
     }
 }
 
-/// The control owner keeps this slot alive after the device closure has stopped using it.
+// Player owns a strong reference until the stream is closed or the silent clock is joined.
+type StateSlot = Arc<Mutex<Option<OutputState>>>;
+
 struct OutputState {
     state: AudioState,
     scratch: Vec<f32>,
 }
-type StateSlot = Arc<Mutex<Option<OutputState>>>;
 
-/// The realtime audio thread marker lives in the mix engine, which carries it into the strips it
-/// renders on worker threads; the cpal callbacks here set it.
+fn reclaim_output(slot: &StateSlot) {
+    let state = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(state);
+}
+
+pub use callback::AudioHealth;
+/// The realtime audio thread marker lives in the mix engine, which renders every strip on the
+/// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
-/// Meter values for the UI.
+mod callback;
+mod stream;
+
+use callback::{AudioState, Fault, Side, take_meter_snapshot};
+#[cfg(test)]
+use callback::{STALL, copy_meter_snapshot};
+#[cfg(not(target_arch = "wasm32"))]
+use callback::{guarded_block, stalled};
+#[cfg(test)]
+use stream::pick_output_config;
+use stream::{Opened, build_output, first_started, open_device, running_buffer, start_stream};
+
+/// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
+/// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
+/// the UI draws (about 94 blocks a second at 512 frames and 48 kHz against 20-60 polls), so
+/// keeping only the latest block would miss most transients.
 #[derive(Debug, Clone, Default)]
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// Something was written since the UI last took the values.
+    fresh: bool,
+}
+
+impl MeterSnapshot {
+    /// Fold one rendered block's meters in (max). Allocation-free once the tracks are known.
+    fn accumulate(&mut self, main: &StripMeter, tracks: &HashMap<TrackId, StripMeter>) {
+        self.main.accumulate(main);
+        for (k, v) in tracks {
+            match self.tracks.get_mut(k) {
+                Some(d) => d.accumulate(v),
+                None => {
+                    self.tracks.insert(*k, v.clone());
+                }
+            }
+        }
+        self.fresh = true;
+    }
+
+    /// Start a new accumulation period, keeping every entry and its storage.
+    fn reset_levels(&mut self) {
+        self.main.reset_levels();
+        self.tracks.values_mut().for_each(StripMeter::reset_levels);
+        self.fresh = false;
+    }
+
+    /// Nothing is playing or monitored: every meter reads silence. Levels are zeroed in place,
+    /// so starting again does not allocate the tracks' entries anew.
+    fn silence(&mut self) {
+        self.reset_levels();
+        self.fresh = true;
+    }
+
+    /// Zero every level, keeping the entries and their storage: for a reader whose readings went
+    /// stale because no block has arrived for a while (the device stopped calling back).
+    pub fn clear_levels(&mut self) {
+        self.reset_levels();
+    }
+
+    /// Drop the entries of deleted tracks.
+    fn forget(&mut self, gone: &[TrackId]) {
+        for id in gone {
+            self.tracks.remove(id);
+        }
+    }
 }
 
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
@@ -94,10 +174,15 @@ pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// Ordered installation marker; its heavy payload travels through the bounded publication pipe.
+    /// Ordered marker for the one-slot publication pipe.
     InstallPublication,
+    #[cfg(test)]
+    Session(Box<Publication>),
     Input(Arc<record::InputRing>),
-    Recording(bool),
+    Midi(Arc<midi::MidiFeed>),
+    /// Recording on or off. Switching it off carries the number of the pass that ends
+    /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
+    Recording(bool, u64),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -105,6 +190,9 @@ enum Cmd {
     },
     Stop,
     Locate(Samples),
+    /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
+    #[cfg(test)]
+    Forget(Vec<TrackId>),
 }
 
 struct Shared {
@@ -113,6 +201,53 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// What the output stream's callbacks report (see [`OutputLatency`]).
+    output_latency: OutputLatency,
+}
+
+/// The output latency the stream's callbacks report: from a callback to when its first frame is
+/// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
+/// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
+/// [`OutputLatency::report_of`]). Written by the audio callback, read by it and the UI.
+#[derive(Debug, Default)]
+struct OutputLatency(
+    /// Nanoseconds + 1; 0 before the first plausible report (and for the silent clock and
+    /// WASAPI), so a zero report stays a report.
+    AtomicU64,
+);
+
+impl OutputLatency {
+    /// A report longer than this is treated as missing: it would come from a mismatched clock.
+    const PLAUSIBLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The report of one callback of a stream of the audio system `host` (cpal's host name), as it
+    /// is taken: `None` (not reported) on WASAPI and where the system is not known.
+    ///
+    /// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position,
+    /// plus the stream latency. The device position is already the sample playing at the
+    /// speakers (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum
+    /// was not the same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a
+    /// TASCAM Model 12, whose shared-mode period is 480). Taking nothing leaves the recorded
+    /// position where the engine rendered it, as before.
+    fn report_of(host: Option<&str>, report: Option<std::time::Duration>) -> Option<std::time::Duration> {
+        host.filter(|h| *h != "WASAPI").and(report)
+    }
+
+    /// Record one callback's report. A missing or implausible one keeps the last valid report.
+    fn observe(&self, report: Option<std::time::Duration>) {
+        if let Some(l) = report.filter(|l| *l <= Self::PLAUSIBLE) {
+            let nanos = u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1);
+            self.0.store(nanos + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// The last plausible report, `None` before the first.
+    fn get(&self) -> Option<std::time::Duration> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(std::time::Duration::from_nanos(v - 1)),
+        }
+    }
 }
 
 /// What stopped the audio output.
@@ -120,437 +255,10 @@ struct Shared {
 pub enum OutputTrouble {
     /// A block panicked; the output stays silent.
     Bug,
-    /// The device went away.
+    /// The device went away, or the stream was invalidated and must be rebuilt.
     Gone,
     /// The device stopped asking for audio while playing.
     Stalled,
-}
-
-/// How the audio output is doing, for the UI.
-#[derive(Default)]
-struct Fault {
-    /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
-    gone: AtomicBool,
-    /// Blocks so far, to tell a device that stopped asking for audio.
-    beats: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
-    reported: AtomicBool,
-}
-
-impl Fault {
-    /// What stopped the output, once.
-    fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
-        let trouble = if self.failed.load(Ordering::Relaxed) {
-            OutputTrouble::Bug
-        } else if self.gone.load(Ordering::Relaxed) {
-            OutputTrouble::Gone
-        } else if stalled {
-            OutputTrouble::Stalled
-        } else {
-            return None;
-        };
-        (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
-    }
-}
-
-/// How long a playing output may go without a block before it counts as stalled.
-#[cfg(not(target_arch = "wasm32"))]
-const STALL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// True once the block count `beats` has stood still for `STALL` while playing; `seen` is the
-/// count last seen and since when.
-#[cfg(not(target_arch = "wasm32"))]
-fn stalled(seen: &mut Option<(u64, std::time::Instant)>, beats: u64, playing: bool) -> bool {
-    match *seen {
-        Some((b, since)) if playing && b == beats => since.elapsed() >= STALL,
-        _ => {
-            *seen = Some((beats, std::time::Instant::now()));
-            false
-        }
-    }
-}
-
-/// Fill one block with `fill`. If it panics, the block and every later one are silent and the
-/// transport stops, rather than the panic taking the app down.
-fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fill: impl FnOnce(&mut [f32])) {
-    fault.beats.fetch_add(1, Ordering::Relaxed);
-    if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
-        fault.failed.store(true, Ordering::Relaxed);
-        shared.playing.store(false, Ordering::Relaxed);
-        out.fill(0.0);
-    }
-}
-
-/// State owned by the audio callback.
-struct AudioState {
-    rx: Receiver<Cmd>,
-    shared: Arc<Shared>,
-    session: Arc<Session>,
-    mix: MixEngine,
-    pos: Samples,
-    playing: bool,
-    end: Option<Samples>,
-    looped: Option<Range>,
-    /// Rendered frames waiting to be consumed (planar, main channels) and the fractional read index.
-    pending: Vec<Vec<f32>>,
-    /// Stereo fold-down gains per main channel (used when the device has fewer channels).
-    fold: [(f32, f32); MAX_CHANNELS],
-    pending_len: usize,
-    read: f64,
-    device_rate: f64,
-    input: Option<Arc<record::InputRing>>,
-    recording: bool,
-    /// Retired plugin instances go back to the UI thread to be dropped there.
-    garbage: SyncSender<Box<Publication>>,
-    returning: Option<Box<Publication>>,
-    publications: Receiver<Box<Publication>>,
-    install_pending: bool,
-}
-
-fn new_engine(sr: f32) -> MixEngine {
-    let mut m = MixEngine::new(sr, BLOCK);
-    m.set_external_instances(true);
-    m.metronome = true;
-    m
-}
-
-impl AudioState {
-    fn new(rx: Receiver<Cmd>, shared: Arc<Shared>, session: Arc<Session>, device_rate: f64, garbage: SyncSender<Box<Publication>>) -> Self {
-        let sr = session.sample_rate.as_f64() as f32;
-        let nch = main_channels(&session);
-        let (_, publications) = sync_channel(PUBLICATIONS);
-        AudioState {
-            garbage,
-            returning: None,
-            publications,
-            install_pending: false,
-            fold: fold_gains(&session),
-            rx,
-            shared,
-            mix: new_engine(sr),
-            session,
-            pos: 0,
-            playing: false,
-            end: None,
-            looped: None,
-            pending: vec![vec![0.0; BLOCK]; nch],
-            pending_len: 0,
-            read: 0.0,
-            device_rate,
-            input: None,
-            recording: false,
-        }
-    }
-
-    /// Connect the bounded publication pipe on the construction/control owner.
-    fn publication_sender(&mut self) -> SyncSender<Box<Publication>> {
-        let (sender, receiver) = sync_channel(PUBLICATIONS);
-        self.publications = receiver;
-        sender
-    }
-
-    fn install_publication(&mut self) {
-        if !self.install_pending || self.returning.is_some() {
-            return;
-        }
-        let Ok(mut publication) = self.publications.try_recv() else { return };
-        self.install_pending = false;
-        let Some(session) = publication.session.take() else {
-            self.returning = Some(publication);
-            self.return_publication();
-            return;
-        };
-        let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
-        let format_changed = session.main_format() != self.session.main_format();
-        if rate_changed {
-            publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(session.sample_rate.as_f64() as f32)));
-        }
-        self.mix.adopt_from(&mut publication.instances);
-        let nch = main_channels(&session);
-        if rate_changed || format_changed || self.pending.len() != nch {
-            publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
-            self.pending_len = 0;
-            self.read = 0.0;
-        }
-        self.fold = fold_gains(&session);
-        publication.old_session = Some(std::mem::replace(&mut self.session, session));
-        self.mix.ensure_synced(&self.session);
-        publication.retired = self.mix.take_retired();
-        self.returning = Some(publication);
-        self.return_publication();
-    }
-
-    fn drain(&mut self) {
-        self.return_publication();
-        self.install_publication();
-        while let Ok(c) = self.rx.try_recv() {
-            match c {
-                Cmd::Input(r) => self.input = Some(r),
-                Cmd::Recording(r) => self.recording = r,
-                Cmd::InstallPublication => {
-                    self.install_pending = true;
-                    self.install_publication();
-                }
-                Cmd::Play { from, end, looped } => {
-                    self.pos = from;
-                    self.end = end;
-                    self.looped = looped.filter(|r| r.len() > 64);
-                    self.playing = true;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
-                }
-                Cmd::Stop => {
-                    self.playing = false;
-                    self.end = None;
-                    self.looped = None;
-                    self.mix.reset();
-                }
-                Cmd::Locate(at) => {
-                    self.pos = at;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
-                }
-            }
-        }
-        self.shared.playing.store(self.playing, Ordering::Relaxed);
-    }
-
-    fn return_publication(&mut self) {
-        if let Some(publication) = self.returning.take()
-            && let Err(error) = self.garbage.try_send(publication)
-        {
-            self.returning = Some(match error {
-                TrySendError::Full(publication) | TrySendError::Disconnected(publication) => publication,
-            });
-        }
-    }
-
-    /// Render the next block at the session rate into `pending`.
-    fn render_next(&mut self, quantum: usize) {
-        let mut n = quantum.clamp(1, BLOCK);
-        if let Some(l) = self.looped
-            && self.pos >= l.end
-        {
-            self.pos = l.start;
-        }
-        if let Some(l) = self.looped {
-            n = n.min(usize::try_from((l.end - self.pos).max(1)).unwrap_or(BLOCK));
-        } else if let Some(e) = self.end {
-            if self.pos >= e {
-                self.playing = false;
-                self.end = None;
-                self.shared.playing.store(false, Ordering::Relaxed);
-                n = 0;
-            } else {
-                n = n.min(usize::try_from(e - self.pos).unwrap_or(BLOCK));
-            }
-        }
-        if n == 0 {
-            for c in &mut self.pending {
-                c.iter_mut().for_each(|x| *x = 0.0);
-            }
-            self.pending_len = BLOCK;
-            return;
-        }
-        if let Some(ring) = &self.input {
-            let ch = ring.channels.load(Ordering::Relaxed).max(1);
-            if self.mix.input.len() != ch {
-                self.mix.input = vec![vec![0.0; BLOCK]; ch];
-            }
-            ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
-        }
-        self.mix.monitor_only = !self.playing;
-        self.mix.recording = self.recording;
-        self.mix.render(&self.session, self.pos, n, &mut self.pending);
-        self.pending_len = n;
-        if let Ok(mut m) = self.shared.meters.try_lock() {
-            m.main.copy_from(&self.mix.main_meter);
-            for (k, v) in &self.mix.meters {
-                match m.tracks.get_mut(k) {
-                    Some(d) => d.copy_from(v),
-                    None => {
-                        m.tracks.insert(*k, v.clone());
-                    }
-                }
-            }
-        }
-        if self.playing {
-            self.pos += n as i64;
-            self.shared.position.store(self.pos, Ordering::Relaxed);
-        }
-    }
-
-    /// Fill an interleaved device buffer.
-    fn fill(&mut self, out: &mut [f32], channels: usize) {
-        self.drain();
-        let channels = channels.max(1);
-        let monitoring = self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm);
-        if !self.playing && !monitoring {
-            out.iter_mut().for_each(|x| *x = 0.0);
-            if let Ok(mut m) = self.shared.meters.try_lock() {
-                m.main = StripMeter::default();
-                m.tracks.clear();
-            }
-            return;
-        }
-        let speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
-        let step = self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed.clamp(0.1, 4.0);
-        let callback_frames = out.len() / channels;
-        let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
-        for frame in out.chunks_mut(channels) {
-            while self.read >= self.pending_len as f64 {
-                self.read -= self.pending_len as f64;
-                if !self.playing && !monitoring {
-                    break;
-                }
-                self.render_next(quantum);
-                if self.pending_len == 0 {
-                    break;
-                }
-            }
-            let i0 = self.read.floor() as usize;
-            let fr = (self.read - i0 as f64) as f32;
-            let sounding = self.playing || monitoring;
-            let nch = self.pending.len();
-            let sample = |c: usize| {
-                let ch = self.pending.get(c);
-                let a = ch.and_then(|v| v.get(i0)).copied().unwrap_or(0.0);
-                // `pending` is BLOCK long; only `pending_len` frames are valid. Hold the last one at the edge.
-                let b = if i0 + 1 < self.pending_len { ch.and_then(|v| v.get(i0 + 1)).copied().unwrap_or(a) } else { a };
-                a * (1.0 - fr) + b * fr
-            };
-            if channels < nch {
-                // Fold surround to stereo first; a mono device averages the two sides.
-                let (mut l, mut r) = (0.0f32, 0.0f32);
-                if sounding {
-                    if nch == 2 {
-                        (l, r) = (sample(0), sample(1));
-                    } else {
-                        for (c, (gl, gr)) in self.fold.iter().enumerate().take(nch) {
-                            let v = sample(c);
-                            l += v * gl;
-                            r += v * gr;
-                        }
-                    }
-                }
-                for (c, o) in frame.iter_mut().enumerate() {
-                    *o = match c {
-                        0 if channels == 1 => out_sample(0.5 * l + 0.5 * r),
-                        0 => out_sample(l),
-                        1 => out_sample(r),
-                        _ => 0.0,
-                    };
-                }
-            } else {
-                for (c, o) in frame.iter_mut().enumerate() {
-                    *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
-                }
-            }
-            self.read += step;
-        }
-    }
-}
-
-/// Clamp to the device range, mapping NaN and infinities to silence.
-fn out_sample(v: f32) -> f32 {
-    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
-}
-
-type SlotKey = (TrackId, usize);
-type SlotShadow = HashMap<SlotKey, (String, usize, bool)>;
-
-/// Control-owner bookkeeping of the third-party instances held by playback.
-struct Side {
-    /// What was last created for each slot: (plugin id, channels, created ok).
-    shadow: SlotShadow,
-    /// Session sample rate the instances were prepared for.
-    rate: f32,
-    /// Editor handles of the live instances.
-    editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
-    /// State readers of the live instances.
-    states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
-    /// Instances that refused their stored state: saves keep that state until the plugin's editor
-    /// is opened.
-    refused: HashSet<(TrackId, usize)>,
-    garbage: Receiver<Box<Publication>>,
-    outstanding: bool,
-    latest: Option<Arc<Session>>,
-    closed: bool,
-}
-
-impl Side {
-    fn new(rate: f32, garbage: Receiver<Box<Publication>>) -> Side {
-        Side {
-            shadow: HashMap::new(),
-            rate,
-            editors: HashMap::new(),
-            states: BTreeMap::new(),
-            refused: HashSet::new(),
-            garbage,
-            outstanding: false,
-            latest: None,
-            closed: false,
-        }
-    }
-
-    fn collect_garbage(&mut self) {
-        loop {
-            match self.garbage.try_recv() {
-                Ok(publication) => {
-                    drop(publication);
-                    self.outstanding = false;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.closed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    fn publish_latest(&mut self, tx: &Sender<Cmd>, publications: &SyncSender<Box<Publication>>) -> Result<bool, PublicationClosed> {
-        self.collect_garbage();
-        if self.closed {
-            self.latest = None;
-            return Err(PublicationClosed);
-        }
-        if self.outstanding {
-            return Ok(false);
-        }
-        let Some(session) = self.latest.take() else { return Ok(false) };
-        // No superseded/unaccepted session can advance the hosted-instance shadow.
-        let instances = self.prepare(&session);
-        if let Err(error) = publications.try_send(Publication::new(session, instances)) {
-            self.closed = true;
-            drop(error); // Unaccepted payload stays on this control caller.
-            return Err(PublicationClosed);
-        }
-        match tx.send(Cmd::InstallPublication) {
-            Ok(()) => {
-                self.outstanding = true;
-                Ok(true)
-            }
-            Err(error) => {
-                // The queued envelope remains with the control-retained state until teardown.
-                self.closed = true;
-                drop(error);
-                Err(PublicationClosed)
-            }
-        }
-    }
-
-    fn forget(&mut self, key: (TrackId, usize)) {
-        self.shadow.remove(&key);
-        self.states.remove(&key);
-        self.refused.remove(&key);
-        if let Some(mut e) = self.editors.remove(&key) {
-            e.close();
-        }
-    }
 }
 
 /// The transport and audio device.
@@ -561,12 +269,11 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
-    publication_tx: SyncSender<Box<Publication>>,
     side: Mutex<Side>,
-    state_slot: StateSlot,
-    stop_clock: Arc<AtomicBool>,
+    publication_tx: SyncSender<Box<Publication>>,
+    state_slot: Option<StateSlot>,
     #[cfg(not(target_arch = "wasm32"))]
-    clock: Option<std::thread::JoinHandle<()>>,
+    clock: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     #[cfg(not(target_arch = "wasm32"))]
     _stream: Option<cpal::Stream>,
     #[cfg(target_arch = "wasm32")]
@@ -577,26 +284,12 @@ pub struct Player {
     pub device_channels: u16,
     /// The device buffer in frames when one was chosen (`None`: the device default).
     pub device_buffer: Option<u32>,
+    /// The buffer range the output device's driver reports, when it reports one.
+    pub device_buffer_range: Option<(u32, u32)>,
+    /// The buffer the open output stream reports it runs at (`None` when it reports none).
+    pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
-}
-
-impl Drop for Player {
-    fn drop(&mut self) {
-        self.stop_clock.store(true, Ordering::Release);
-        drop(self._stream.take());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(clock) = self.clock.take() {
-            let _ = clock.join();
-        }
-        // A device may release its closure asynchronously. It owns only a clone of this empty
-        // slot after this control-side lock waits for any currently executing callback.
-        drop(self.state_slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-        // Late device closures also retain Shared. Empty its allocated meter snapshot now;
-        // after the state slot is empty no callback can publish another meter frame.
-        drop(std::mem::take(&mut *self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner)));
-        self.side.lock().unwrap_or_else(PoisonError::into_inner).collect_garbage();
-    }
 }
 
 impl Player {
@@ -627,23 +320,40 @@ impl Player {
         self.fault.trouble(stalled)
     }
 
+    /// How the realtime path has kept up since the output opened or the last
+    /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
+    /// worst callback load.
+    pub fn health(&self) -> AudioHealth {
+        self.fault.health()
+    }
+
+    /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
+    /// event is lost between the reading and the restart.
+    pub fn take_health(&self) -> AudioHealth {
+        self.fault.take_health()
+    }
+
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
         self.side.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Open the output device for `session`, trying the requested buffer size before the device default, then build
+    /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
+    /// the session rate.
     fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
         let side_rate = session.sample_rate.as_f64() as f32;
-        let new_side = |garbage: Receiver<Box<Publication>>| Mutex::new(Side::new(side_rate, garbage));
+        let new_side = |garbage| Mutex::new(Side::new(side_rate, garbage));
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name)) => {
+            Ok((device, config, format, name, buffer_range)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -655,44 +365,45 @@ impl Player {
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
                         let (tx, rx) = channel();
-                        let (gtx, grx) = sync_channel(PUBLICATIONS);
+                        let (gtx, grx) = sync_channel(1);
                         let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx);
                         let publication_tx = state.publication_sender();
                         let state_slot = Arc::new(Mutex::new(Some(OutputState { state, scratch: vec![0.0; 8192 * channels.max(1)] })));
                         let fault = Arc::new(Fault::default());
-                        let built = match format {
-                            cpal::SampleFormat::I32 => build_output::<i32>(&device, config, Arc::clone(&state_slot), channels, &fault, &shared),
-                            cpal::SampleFormat::I16 => build_output::<i16>(&device, config, Arc::clone(&state_slot), channels, &fault, &shared),
-                            _ => build_output::<f32>(&device, config, Arc::clone(&state_slot), channels, &fault, &shared),
+                        let stream = match format {
+                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, &state_slot, channels, &fault, &shared),
+                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, &state_slot, channels, &fault, &shared),
+                            _ => build_output::<f32>(&device, *config, &state_slot, channels, &fault, &shared),
                         };
-                        let stream = match built {
-                            Ok(stream) => stream,
+                        match stream {
+                            Ok(stream) => Ok(Opened { stream, tx, grx, fault, state_slot, publication_tx }),
                             Err(err) => {
-                                drop(state_slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-                                return Err(err);
+                                reclaim_output(&state_slot);
+                                Err(err)
                             }
-                        };
-                        Ok(Opened { stream, tx, publication_tx, grx, fault, state_slot })
+                        }
                     },
                     |opened| {
                         let started = start_stream(&opened.stream);
                         if !started {
-                            drop(opened.state_slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+                            reclaim_output(&opened.state_slot);
                         }
                         started
                     },
                 );
                 match opened {
-                    Some((config, Opened { stream, tx, publication_tx, grx, fault, state_slot })) => {
+                    Some((config, Opened { stream, tx, grx, fault, state_slot, publication_tx })) => {
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
                         let buffer = match config.buffer_size {
                             cpal::BufferSize::Fixed(n) => Some(n),
                             cpal::BufferSize::Default => None,
                         };
+                        let running = running_buffer(&stream);
                         log::info!(
-                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}",
-                            buffer.map_or("default".to_string(), |n| n.to_string())
+                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}{}",
+                            buffer.map_or("default".to_string(), |n| n.to_string()),
+                            running.map_or(String::new(), |n| format!(" (runs at {n})"))
                         );
                         Player {
                             shared,
@@ -700,24 +411,25 @@ impl Player {
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
                             tx,
+                            side: new_side(grx),
                             publication_tx,
-                            state_slot,
-                            stop_clock: Arc::new(AtomicBool::new(false)),
+                            state_slot: Some(state_slot),
                             #[cfg(not(target_arch = "wasm32"))]
                             clock: None,
-                            side: new_side(grx),
                             _stream: Some(stream),
                             device_name: name,
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
+                            device_buffer_range: buffer_range,
+                            device_buffer_running: running,
                             silent: false,
                         }
                     }
                     None => {
                         log::warn!("no usable audio stream; using a silent clock");
                         let (tx, rx) = channel();
-                        let (gtx, grx) = sync_channel(PUBLICATIONS);
+                        let (gtx, grx) = sync_channel(1);
                         Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
                     }
                 }
@@ -725,7 +437,7 @@ impl Player {
             Err(e) => {
                 log::warn!("no audio output: {e}; using a silent clock");
                 let (tx, rx) = channel();
-                let (gtx, grx) = sync_channel(PUBLICATIONS);
+                let (gtx, grx) = sync_channel(1);
                 Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), new_side(grx), gtx)
             }
         }
@@ -756,35 +468,33 @@ impl Player {
         let mut state = AudioState::new(rx, Arc::clone(&shared), session, f64::from(rate), gtx);
         let publication_tx = state.publication_sender();
         let state_slot = Arc::new(Mutex::new(Some(OutputState { state, scratch: vec![0.0; 4096] })));
-        let slot = Arc::clone(&state_slot);
-        let stop_clock = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stop_clock);
+        let running = Arc::clone(&state_slot);
         let fault = Arc::new(Fault::default());
         let failed = Arc::clone(&fault);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let spawn = std::thread::Builder::new().name("soundcraft-clock".into()).spawn(move || {
             let mut last = std::time::Instant::now();
-            while !stop.load(Ordering::Acquire) {
+            while !stopped.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let now = std::time::Instant::now();
-                if let Ok(mut owner) = slot.try_lock()
-                    && let Some(OutputState { state, scratch }) = owner.as_mut()
-                {
-                    let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
-                    let n = frames.saturating_mul(2).min(scratch.len());
-                    if let Some(buffer) = scratch.get_mut(..n) {
-                        let shared = Arc::clone(&state.shared);
-                        guarded_block(&failed, &shared, buffer, |buffer| state.fill(buffer, 2));
-                    }
-                }
+                let Ok(mut slot) = running.try_lock() else { continue };
+                let Some(OutputState { state, scratch }) = slot.as_mut() else { break };
+                let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
                 last = now;
+                let n = frames.saturating_mul(2).min(scratch.len());
+                if let Some(b) = scratch.get_mut(..n) {
+                    let shared = Arc::clone(&state.shared);
+                    guarded_block(&failed, &shared, b, |b| state.fill(b, 2));
+                }
             }
         });
         let clock = match spawn {
-            Ok(clock) => Some(clock),
-            Err(error) => {
-                log::warn!("clock thread failed: {error}");
-                drop(state_slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-                None
+            Ok(join) => Some((stop, join)),
+            Err(e) => {
+                log::warn!("clock thread failed: {e}");
+                // Disconnect publication instead of accepting work no owner can consume.
+                return Player::silent_without_worker(shared, tx, rate, side);
             }
         };
         Player {
@@ -792,16 +502,17 @@ impl Player {
             fault,
             watch: Mutex::new(None),
             tx,
-            publication_tx,
             side,
-            state_slot,
-            stop_clock,
+            publication_tx,
+            state_slot: Some(state_slot),
             clock,
             _stream: None,
             device_name: "No audio device (silent)".into(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
+            device_buffer_range: None,
+            device_buffer_running: None,
             silent: true,
         }
     }
@@ -810,50 +521,57 @@ impl Player {
     fn silent_clock_with(
         shared: Arc<Shared>,
         tx: Sender<Cmd>,
-        rx: Receiver<Cmd>,
+        _rx: Receiver<Cmd>,
         session: Arc<Session>,
         side: Mutex<Side>,
-        gtx: SyncSender<Box<Publication>>,
+        _gtx: SyncSender<Box<Publication>>,
     ) -> Player {
-        // Without a device there is no callback. Close the receivers on the construction owner.
-        let rate = session.sample_rate.hz();
-        drop(rx);
-        drop(gtx);
-        let (publication_tx, publication_rx) = sync_channel(PUBLICATIONS);
-        drop(publication_rx);
+        Player::silent_without_worker(shared, tx, session.sample_rate.hz(), side)
+    }
+
+    fn silent_without_worker(shared: Arc<Shared>, tx: Sender<Cmd>, rate: u32, side: Mutex<Side>) -> Player {
         Player {
             shared,
             fault: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watch: Mutex::new(None),
             tx,
-            publication_tx,
             side,
-            state_slot: Arc::new(Mutex::new(None)),
-            stop_clock: Arc::new(AtomicBool::new(false)),
+            publication_tx: sync_channel(1).0,
+            state_slot: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            clock: None,
             _stream: None,
             device_name: "No audio device".into(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
+            device_buffer_range: None,
+            device_buffer_running: None,
             silent: true,
         }
     }
 
-    /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
-    /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
-    pub fn update_session(&self, session: Arc<Session>) {
-        let _ = self.try_update_session(session);
+    /// Queue the latest snapshot for the audio thread. Call on the control thread.
+    pub fn update_session(&self, s: Arc<Session>) {
+        if self.try_update_session(s).is_err() {
+            log::debug!("playback no longer accepts session updates");
+        }
     }
 
-    /// Retain the latest update on the control owner. `false` means it is coalesced until
-    /// the prior publication returns; [`Player::idle`] retries it after collection.
-    pub fn try_update_session(&self, session: Arc<Session>) -> Result<bool, PublicationClosed> {
+    /// Prepare one publication at a time and retain only the latest waiting raw snapshot.
+    /// Returns true when admitted, false when coalesced, or an error when there is no receiver.
+    pub fn try_update_session(&self, s: Arc<Session>) -> Result<bool, PublicationClosed> {
         let mut side = self.side();
-        side.latest = Some(session);
-        side.publish_latest(&self.tx, &self.publication_tx)
+        side.latest = Some(s);
+        let result = side.publish_latest(&self.tx, &self.publication_tx);
+        if result.is_err() {
+            side.latest = None;
+        }
+        result
     }
 
-    /// Read eligible hosted state for saving, after attempting the latest waiting publication.
-    /// Slots that disagree with a deferred document are excluded.
+    /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         let mut side = self.side();
         let _ = side.publish_latest(&self.tx, &self.publication_tx);
@@ -863,12 +581,16 @@ impl Player {
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
-        self.side().changed_states()
+        let mut side = self.side();
+        let _ = side.publish_latest(&self.tx, &self.publication_tx);
+        side.changed_states()
     }
 
     /// Reads the state of the plugins in `slots`.
     pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.side().capture_states_of(slots)
+        let mut side = self.side();
+        let _ = side.publish_latest(&self.tx, &self.publication_tx);
+        side.capture_states_of(slots)
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns
@@ -876,13 +598,21 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         let _ = side.publish_latest(&self.tx, &self.publication_tx);
-        side.editor_edits()
+        let allowed = side.permitted_slots();
+        let mut out = Vec::new();
+        for (&key, e) in &mut side.editors {
+            let changes = e.idle();
+            if allowed.as_ref().is_none_or(|a| a.contains(&key)) {
+                out.extend(changes.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
+            }
+        }
+        out
     }
 
     /// True when the plugin in this slot has its own editor.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         let side = self.side();
-        side.identity_matches((track, slot)) && side.editors.contains_key(&(track, slot))
+        side.permitted_slots().as_ref().is_none_or(|a| a.contains(&(track, slot))) && side.editors.contains_key(&(track, slot))
     }
 
     /// Opens the plugin's own editor window. Main thread only.
@@ -896,7 +626,8 @@ impl Player {
         }
     }
 
-    /// Closes every plugin editor window on the control owner, including superseded windows.
+    /// Closes every plugin editor window (main thread). Call before replacing the player: its
+    /// instances may be dropped on the audio thread, where editor windows cannot be closed.
     pub fn close_editors(&self) {
         for e in self.side().editors.values_mut() {
             e.close();
@@ -904,8 +635,7 @@ impl Player {
     }
 
     pub fn editor_open(&self, track: TrackId, slot: usize) -> bool {
-        let side = self.side();
-        side.identity_matches((track, slot)) && side.editors.get(&(track, slot)).is_some_and(|e| e.is_open())
+        self.side().editors.get(&(track, slot)).is_some_and(|e| e.is_open())
     }
 
     pub fn any_editor_open(&self) -> bool {
@@ -915,7 +645,7 @@ impl Player {
     /// Shows a parameter change made elsewhere in the plugin's open editor.
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
         let mut side = self.side();
-        if side.identity_matches((track, slot))
+        if side.permitted_slots().as_ref().is_none_or(|a| a.contains(&(track, slot)))
             && let Some(e) = side.editors.get_mut(&(track, slot))
         {
             e.set_param(id, value);
@@ -925,7 +655,11 @@ impl Player {
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
-        self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
+        let mut side = self.side();
+        if side.permitted_slots().is_some_and(|a| !a.contains(&(track, slot))) {
+            return None;
+        }
+        side.editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
@@ -940,8 +674,20 @@ impl Player {
         let _ = self.tx.send(Cmd::Input(ring));
     }
 
+    /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
+    pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        let _ = self.tx.send(Cmd::Midi(feed));
+    }
+
     pub fn set_recording(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Recording(on));
+        let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The
+    /// audio thread answers on the feed once the MIDI played up to here is written down
+    /// ([`midi::MidiFeed::captured`]).
+    pub fn end_recording(&self, pass: u64) {
+        let _ = self.tx.send(Cmd::Recording(false, pass));
     }
 
     pub fn stop(&self) {
@@ -972,880 +718,51 @@ impl Player {
         self.shared.playing.load(Ordering::Relaxed)
     }
 
+    /// How far behind the audio engine's playhead the player hears, in session frames at
+    /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
+    /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
+    pub fn heard_lag(&self, rate: u32) -> Samples {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+    }
+
+    /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
+    /// place (for inspection; the UI takes them instead).
     pub fn meters(&self) -> MeterSnapshot {
         self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Copy meters into reusable UI storage. Once track/channel counts are stable this performs
-    /// no allocation, unlike cloning a new snapshot every video frame.
-    pub fn copy_meters(&self, out: &mut MeterSnapshot) {
-        let source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
-        copy_meter_snapshot(&source, out);
-    }
-}
-
-fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapshot) {
-    out.tracks.retain(|id, _| source.tracks.contains_key(id));
-    for (id, meter) in &source.tracks {
-        out.tracks.entry(*id).or_default().copy_from(meter);
-    }
-    out.main.copy_from(&source.main);
-}
-
-impl Side {
-    fn matches_deferred_identity(latest: Option<&Session>, rate: f32, shadow: &SlotShadow, key: SlotKey) -> bool {
-        let Some(latest) = latest else { return true };
-        if (latest.sample_rate.as_f64() as f32 - rate).abs() > 0.5 {
-            return false;
-        }
-        let Some((id, channels, _)) = shadow.get(&key) else { return false };
-        soundcraft_mix::instance_identity(latest, key.0, key.1).is_some_and(|(next_id, next_channels)| id == next_id && *channels == next_channels)
-    }
-
-    fn identity_matches(&self, key: SlotKey) -> bool {
-        Self::matches_deferred_identity(self.latest.as_deref(), self.rate, &self.shadow, key)
-    }
-
-    fn capture_states(&mut self) -> PluginStates {
-        let (latest, rate, shadow, refused) = (self.latest.as_deref(), self.rate, &self.shadow, &self.refused);
-        self.states
-            .iter_mut()
-            .filter(|(key, _)| !refused.contains(*key) && Self::matches_deferred_identity(latest, rate, shadow, **key))
-            .filter_map(|(&(track, slot), reader)| Some((track, slot, reader.save_state()?)))
-            .collect()
-    }
-
-    fn editor_edits(&mut self) -> Vec<EditorEdit> {
-        let (latest, rate, shadow) = (self.latest.as_deref(), self.rate, &self.shadow);
-        let mut out = Vec::new();
-        for (&(track, slot), editor) in &mut self.editors {
-            // Continue GUI maintenance even when the old identity cannot edit the new document.
-            let edits = editor.idle();
-            if Self::matches_deferred_identity(latest, rate, shadow, (track, slot)) {
-                out.extend(edits.into_iter().map(|(id, value)| (track, slot, id, value)));
-            }
-        }
-        out
-    }
-
-    fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
-        self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
-    }
-
-    fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
-            .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
-    }
-
-    /// A plugin that marks its state changed while it loads or restores it hasn't changed.
-    fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
-        let _ = e.state_changed();
-        self.editors.insert(key, e);
-    }
-
-    fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
-        if !self.identity_matches(key) {
-            return Err("this plugin editor does not match the current session".into());
-        }
-        let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
-        e.open()?;
-        self.refused.remove(&key);
-        Ok(())
-    }
-
-    /// Creates the third-party instances `s` needs that the audio thread does not have yet.
-    fn prepare(&mut self, s: &Session) -> Vec<PreparedInstance> {
-        self.collect_garbage();
-        let sr = s.sample_rate.as_f64() as f32;
-        if (sr - self.rate).abs() > 0.5 {
-            // The audio thread rebuilds its engine: everything is created anew.
-            let keys: Vec<(TrackId, usize)> = self.shadow.keys().copied().collect();
-            for k in keys {
-                self.forget(k);
-            }
-            self.rate = sr;
-        }
-        let specs = soundcraft_mix::instance_specs(s);
-        let stale: Vec<(TrackId, usize)> = self.shadow.keys().filter(|k| !specs.iter().any(|x| (x.track, x.slot) == **k)).copied().collect();
-        for k in stale {
-            self.forget(k);
-        }
-        let mut out = Vec::new();
-        for spec in specs {
-            let key = (spec.track, spec.slot);
-            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch) {
-                continue;
-            }
-            self.forget(key);
-            let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
-            log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
-            self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
-            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
-                if let Some(e) = plugin.editor() {
-                    self.add_editor(key, e);
-                }
-                if let Some(r) = plugin.state_reader() {
-                    self.states.insert(key, r);
-                }
-                if refused_state {
-                    self.refused.insert(key);
-                }
-                out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
-            }
-        }
-        out
-    }
-}
-
-/// ITU stereo fold-down gains for each main channel of a session.
-fn fold_gains(s: &Session) -> [(f32, f32); MAX_CHANNELS] {
-    let mut g = [(0.0, 0.0); MAX_CHANNELS];
-    let f = s.main_format();
-    let sp = f.speakers();
-    if sp.len() == f.channels() {
-        for (o, x) in g.iter_mut().zip(sp.iter()) {
-            *o = itu_stereo_fold(*x);
-        }
-    } else {
-        // Ambisonics: W only, at -3 dB per side.
-        g[0] = (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
-    }
-    g
-}
-
-/// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
-/// treats it like a stream that failed to build and tries the next configuration.
-fn start_stream(stream: &impl cpal::traits::StreamTrait) -> bool {
-    match stream.play() {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("audio stream failed to start: {e}");
-            false
-        }
-    }
-}
-
-/// A built output stream and the channels and fault flag its callback shares with the player.
-struct Opened {
-    stream: cpal::Stream,
-    tx: Sender<Cmd>,
-    grx: Receiver<Box<Publication>>,
-    publication_tx: SyncSender<Box<Publication>>,
-    state_slot: StateSlot,
-    fault: Arc<Fault>,
-}
-
-/// Build and start the attempts in order; the first that builds and starts wins. A build error or
-/// a stream that will not start is logged, and the next attempt is tried. `None` when none works.
-fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
-    attempts: impl IntoIterator<Item = A>,
-    mut build: impl FnMut(&A) -> Result<S, E>,
-    start: impl Fn(&S) -> bool,
-) -> Option<(A, S)> {
-    for attempt in attempts {
-        match build(&attempt) {
-            Ok(built) if start(&built) => return Some((attempt, built)),
-            // `start` has already logged why the stream would not start.
-            Ok(_) => {}
-            Err(e) => log::warn!("cannot open audio stream ({attempt:?}): {e}"),
-        }
-    }
-    None
-}
-
-/// The output stream borrows control-owned state and preallocated device scratch. Structural
-/// mixer synchronization and render workspace allocation remain separate concerns.
-fn build_output<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    slot: StateSlot,
-    channels: usize,
-    fault: &Arc<Fault>,
-    shared: &Arc<Shared>,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: cpal::SizedSample + cpal::FromSample<f32>,
-{
-    use cpal::traits::DeviceTrait;
-    let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
-    device.build_output_stream(
-        *config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            mark_audio_thread();
-            let Ok(mut owner) = slot.try_lock() else {
-                data.fill(T::from_sample(0.0f32));
-                return;
-            };
-            let Some(OutputState { state, scratch }) = owner.as_mut() else {
-                data.fill(T::from_sample(0.0f32));
-                return;
-            };
-            let chunk = scratch.len();
-            for out in data.chunks_mut(chunk) {
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
-                }
-            }
-        },
-        // cpal may call this on the audio thread (on ALSA in a loop while the device stays
-        // broken): marked, so the logger hands the record off instead of writing it.
-        move |e: cpal::Error| {
-            mark_audio_thread();
-            if e.kind() == cpal::ErrorKind::DeviceNotAvailable {
-                gone.gone.store(true, Ordering::Relaxed);
-            }
-            log::warn!("audio stream error: {e}");
-        },
-        None,
-    )
-}
-
-/// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
-/// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
-/// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it.
-fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String), String> {
-    use cpal::traits::DeviceTrait;
-    let host = devices::host(cfg);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
-    let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
-    // Prefer a config at the chosen (else session) rate; else the device default (we resample).
-    let want_ch = want_ch.max(2);
-    let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
-    let mut chosen: Option<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> = None;
-    // Better: a preferred format first, then more channels.
-    let better = |c: &cpal::SupportedStreamConfigRange, x: &(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)| {
-        let (rc, rx) = (devices::format_rank(c.sample_format()).unwrap_or(usize::MAX), devices::format_rank(x.2).unwrap_or(usize::MAX));
-        rc < rx || (rc == rx && c.channels() > x.0.channels)
-    };
-    if let Ok(configs) = device.supported_output_configs() {
-        let configs: Vec<cpal::SupportedStreamConfigRange> = configs.collect();
-        for rate in rates {
-            for c in &configs {
-                if devices::format_rank(c.sample_format()).is_some()
-                    && c.min_sample_rate() <= rate
-                    && c.max_sample_rate() >= rate
-                    && c.channels() >= 2
-                    && c.channels() <= want_ch
-                    && chosen.as_ref().is_none_or(|x| better(c, x))
-                {
-                    chosen = Some((c.with_sample_rate(rate).config(), *c.buffer_size(), c.sample_format()));
-                }
-            }
-            if chosen.is_some() {
-                break;
-            }
-        }
-    }
-    let (config, format) = match chosen {
-        Some((mut c, buffers, format)) => {
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
-            (c, format)
-        }
-        None => {
-            let d = device.default_output_config().map_err(|e| e.to_string())?;
-            if devices::format_rank(d.sample_format()).is_none() {
-                return Err(format!("unsupported device sample format {:?}", d.sample_format()));
-            }
-            let buffers = *d.buffer_size();
-            let format = d.sample_format();
-            let mut c = d.config();
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
-            (c, format)
-        }
-    };
-    Ok((device, config, format, name))
-}
-
-#[cfg(test)]
-mod tests {
-    fn session_command(
-        tx: &std::sync::mpsc::Sender<super::Cmd>,
-        publications: &std::sync::mpsc::SyncSender<Box<super::Publication>>,
-        session: std::sync::Arc<soundcraft_model::Session>,
-        instances: Vec<soundcraft_mix::PreparedInstance>,
-    ) {
-        publications.send(super::Publication::new(session, instances)).unwrap();
-        tx.send(super::Cmd::InstallPublication).unwrap();
-    }
-    use super::*;
-
-    /// A stream that builds; `starts` says whether the device lets it play (it can refuse after a
-    /// reconnect).
-    struct Fake {
-        starts: bool,
-    }
-
-    impl cpal::traits::StreamTrait for Fake {
-        /// Play reports the device's refusal when `starts` is false.
-        fn play(&self) -> Result<(), cpal::Error> {
-            if self.starts { Ok(()) } else { Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable)) }
-        }
-        /// Pause always succeeds on the fake stream.
-        fn pause(&self) -> Result<(), cpal::Error> {
-            Ok(())
-        }
-        /// The fake stream claims one fixed buffer.
-        fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
-            Ok(1024)
-        }
-        /// The fake stream has no clock.
-        fn now(&self) -> cpal::StreamInstant {
-            cpal::StreamInstant::new(0, 0)
-        }
-    }
-
-    #[test]
-    fn a_stream_that_will_not_start_is_reported_as_failed() {
-        assert!(!start_stream(&Fake { starts: false }));
-        assert!(start_stream(&Fake { starts: true }));
-    }
-
-    #[test]
-    fn the_first_config_that_starts_wins_and_later_ones_are_not_tried() {
-        let mut tried = Vec::new();
-        let won = first_started(
-            [1u32, 2, 3],
-            |&n| {
-                tried.push(n);
-                Ok::<_, String>(Fake { starts: n != 1 })
-            },
-            start_stream,
-        );
-        assert_eq!(won.map(|(n, _)| n), Some(2));
-        assert_eq!(tried, vec![1, 2]);
-    }
-
-    #[test]
-    fn a_config_that_fails_to_build_falls_through_to_the_next() {
-        let won =
-            first_started([1u32, 2], |&n| if n == 1 { Err("no such buffer size".to_string()) } else { Ok(Fake { starts: true }) }, start_stream);
-        assert_eq!(won.map(|(n, _)| n), Some(2));
-    }
-
-    #[test]
-    fn no_config_that_starts_yields_none_so_the_caller_falls_back_to_a_silent_clock() {
-        let mut tried = 0;
-        let won = first_started(
-            [1u32, 2],
-            |_| {
-                tried += 1;
-                Ok::<_, String>(Fake { starts: false })
-            },
-            start_stream,
-        );
-        assert!(won.is_none());
-        assert_eq!(tried, 2);
-    }
-
-    #[test]
-    fn reusable_meter_snapshot_updates_and_drops_stale_tracks() {
-        let keep = TrackId(1);
-        let stale = TrackId(2);
-        let mut source = MeterSnapshot::default();
-        source.tracks.insert(keep, StripMeter { peak: [0.5, 0.25], peaks: vec![0.5, 0.25], gain_reduction_db: 3.0, ..StripMeter::default() });
-        source.main.peaks = vec![0.75, 0.5];
-        let mut out = MeterSnapshot::default();
-        out.tracks.insert(stale, StripMeter::default());
-        copy_meter_snapshot(&source, &mut out);
-        assert_eq!(out.tracks.len(), 1);
-        assert_eq!(out.tracks[&keep], source.tracks[&keep]);
-        assert_eq!(out.main, source.main);
-    }
-
-    #[test]
-    fn a_block_that_panics_goes_silent_and_is_reported_once() {
-        let shared = Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(true),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        };
-        let fault = Fault::default();
-        let mut out = [0.5f32; 8];
-        guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
-        assert_eq!((out, fault.trouble(false)), ([0.25; 8], None));
-        guarded_block(&fault, &shared, &mut out, |_| std::panic::panic_any("a bug in the mix"));
-        guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
-        assert_eq!(out, [0.0; 8]);
-        assert!(!shared.playing.load(Ordering::Relaxed));
-        assert_eq!((fault.trouble(false), fault.trouble(false)), (Some(OutputTrouble::Bug), None));
-        assert_eq!(fault.beats.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
-    fn a_lost_or_stalled_device_is_reported_once() {
-        let ago = |seen: &mut Option<(u64, std::time::Instant)>| {
-            if let Some(s) = seen {
-                s.1 = std::time::Instant::now().checked_sub(STALL).unwrap();
-            }
-        };
-        let mut seen = None;
-        assert!(!stalled(&mut seen, 5, true));
-        ago(&mut seen);
-        assert!(stalled(&mut seen, 5, true));
-        assert!(!stalled(&mut seen, 6, true), "it asked again");
-        ago(&mut seen);
-        assert!(!stalled(&mut seen, 6, false), "stopped, so nothing to ask for");
-        assert_eq!(Fault::default().trouble(true), Some(OutputTrouble::Stalled));
-        let fault = Fault::default();
-        fault.gone.store(true, Ordering::Relaxed);
-        assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
-    }
-
-    #[test]
-    fn audio_state_plays_and_stops_at_end() {
-        let s = Arc::new(soundcraft_model::Session::default());
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, sync_channel(PUBLICATIONS).0);
-        tx.send(Cmd::Play { from: 0, end: Some(1000), looped: None }).unwrap();
-        let mut out = vec![0.0f32; 4096];
-        st.fill(&mut out, 2);
-        assert!(shared.position.load(Ordering::Relaxed) >= 1000);
-        assert!(!shared.playing.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn short_device_callbacks_render_short_mix_blocks() {
-        let s = Arc::new(soundcraft_model::Session::default());
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, sync_channel(PUBLICATIONS).0);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-        let mut out = vec![0.0f32; 2 * 64];
-        st.fill(&mut out, 2);
-        assert_eq!(shared.position.load(Ordering::Relaxed), 64);
-    }
-
-    fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> AudioState {
-        use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
-        let mut s = Session::default();
-        s.edit.click = false;
-        s.outputs[0].format = format;
-        let t = s.add_track(TrackKind::Audio, format, None);
-        let frames = channels[0].len();
-        s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels })));
-        let id = s.new_clip_id();
-        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "output", SourceId(5), 0, 0, frames as i64));
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, sync_channel(PUBLICATIONS).0);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-        st
-    }
-
-    #[test]
-    fn mono_device_averages_stereo_before_clipping() {
-        use soundcraft_model::ChannelFormat;
-        // Right only, left only, identical, opposite polarity, and levels that must be averaged
-        // before clipping either side to the device's range.
-        let left = [0.0, 0.8, 0.8, 0.8, 2.0, -2.0, 2.0];
-        let right = [0.8, 0.0, 0.8, -0.8, -0.5, 0.5, 2.0];
-        let expected = [0.4, 0.4, 0.8, 0.0, 0.75, -0.75, 1.0];
-        for callback in [1, 37, 512] {
-            let channels = [left, right].map(|pattern| (0..2048).map(|i| pattern[i % pattern.len()]).collect());
-            let mut st = audio_output_state(ChannelFormat::Stereo, channels.into());
-            let mut out = vec![0.0; callback];
-            for block in 0..3 {
-                st.fill(&mut out, 1);
-                for (i, actual) in out.iter().enumerate() {
-                    let at = block * callback + i;
-                    assert!((actual - expected[at % expected.len()]).abs() < 1e-6, "callback {callback}, sample {at}: {actual}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
-        use soundcraft_model::ChannelFormat;
-        // DC for the first long block, then silence. The device runs slower than the session, so
-        // reads land between frames; a short block leaves the long block's DC past `pending_len`.
-        let mut st = audio_output_state(ChannelFormat::Stereo, vec![vec![0.8; BLOCK]; 2]);
-        st.device_rate = 44_100.0;
-        let mut long = vec![0.0; 2 * 470];
-        st.fill(&mut long, 2);
-        assert_eq!(st.pending_len, BLOCK);
-        let mut short = [0.0; 2 * 8];
-        for call in 0..20 {
-            st.fill(&mut short, 2);
-            assert!(st.pending_len < BLOCK);
-            // The first frame of the first short call still reads the DC block's last frame.
-            let from = if call == 0 { 2 } else { 0 };
-            assert!(short[from..].iter().all(|x| x.abs() < 1e-6), "call {call}: {short:?}");
-        }
-    }
-
-    #[test]
-    fn mono_device_preserves_centered_mono_level_and_includes_surround_right_channels() {
-        use soundcraft_model::ChannelFormat;
-        let h = std::f32::consts::FRAC_1_SQRT_2;
-        let mut mono = audio_output_state(ChannelFormat::Mono, vec![vec![0.8; 512]]);
-        let mut out = [0.0; 128];
-        mono.fill(&mut out, 1);
-        let centered = 0.8 * soundcraft_dsp::db_to_gain(-3.0);
-        assert!(out.iter().all(|x| (*x - centered).abs() < 1e-6), "a centered mono track keeps its rendered level under the -3 dB pan law");
-
-        // Independently exercise each SMPTE 5.1 channel: L, R, C, LFE, Ls, Rs.
-        let channels = (0..6).map(|c| (0..512).map(|i| if i % 6 == c { 0.8 } else { 0.0 }).collect()).collect();
-        let mut surround = audio_output_state(ChannelFormat::Surround51, channels);
-        surround.fill(&mut out, 1);
-        let expected = [0.4, 0.4, 0.8 * h, 0.0, 0.4 * h, 0.4 * h];
-        for (i, actual) in out.iter().enumerate() {
-            assert!((actual - expected[i % expected.len()]).abs() < 1e-6, "surround sample {i}: {actual}");
-        }
-    }
-
-    #[test]
-    fn mono_device_contains_overflow_from_opposite_surround_sides() {
-        use soundcraft_model::ChannelFormat;
-        let channels = [f32::MAX, -f32::MAX, 0.0, 0.0, f32::MAX, -f32::MAX].map(|v| vec![v; 128]);
-        let mut st = audio_output_state(ChannelFormat::Surround51, channels.into());
-        let mut out = [0.5; 128];
-        st.fill(&mut out, 1);
-        assert!(out.iter().all(|x| *x == 0.0), "overflow in the stereo fold-down must not send NaN to a mono device");
-    }
-
-    #[test]
-    fn interpolation_overflow_between_huge_samples_never_reaches_the_device() {
-        use soundcraft_model::ChannelFormat;
-        let alternating: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { -3.4e38 } else { 3.4e38 }).collect();
-        for (format, nch, device) in [(ChannelFormat::Stereo, 2, 2), (ChannelFormat::Stereo, 2, 8), (ChannelFormat::Mono, 1, 1)] {
-            let mut st = audio_output_state(format, vec![alternating.clone(); nch]);
-            let mut out = vec![0.5; 64 * device];
-            st.fill(&mut out, device);
-            assert!(out.iter().all(|x| x.is_finite() && (-1.0..=1.0).contains(x)), "{format:?} on {device} channels: {out:?}");
-        }
-    }
-
-    #[test]
-    fn surround_main_maps_to_device_channels_or_folds_down() {
-        use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-        let mut s = soundcraft_model::Session::default();
-        s.outputs[0].format = ChannelFormat::Surround51;
-        let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround51, None);
-        let chans: Vec<Vec<f32>> = (0..6).map(|c| vec![0.1 * (c + 1) as f32; 48_000]).collect();
-        s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: chans })));
-        let id = s.new_clip_id();
-        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
-        let s = Arc::new(s);
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, sync_channel(PUBLICATIONS).0);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-        // An 8-channel device: channels in order, the rest silent.
-        let mut out = vec![0.0f32; 8 * 256];
-        st.fill(&mut out, 8);
-        let f = &out[8 * 100..8 * 101];
-        for c in 0..6 {
-            assert!((f[c] - 0.1 * (c + 1) as f32).abs() < 1e-5, "{f:?}");
-        }
-        assert!(f[6] == 0.0 && f[7] == 0.0);
-        // A stereo device: ITU fold-down.
-        let mut out = vec![0.0f32; 2 * 256];
-        st.fill(&mut out, 2);
-        let h = std::f32::consts::FRAC_1_SQRT_2;
-        let l = (0.1 + h * 0.3 + h * 0.5f32).min(1.0);
-        assert!((out[200] - l).abs() < 1e-4, "{} vs {l}", out[200]);
-        assert_eq!(shared.meters.lock().unwrap().main.peaks.len(), 6);
-    }
-
-    #[test]
-    fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
-        use soundcraft_model::{ChannelFormat, Insert, TrackKind};
-        let mut s = soundcraft_model::Session::default();
-        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:test.fake"));
-        let s = Arc::new(s);
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let (gtx, grx) = sync_channel(PUBLICATIONS);
-        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
-        let publication_tx = st.publication_sender();
-        let plugin = soundcraft_dsp::create("gain").unwrap();
-        session_command(
-            &tx,
-            &publication_tx,
-            Arc::clone(&s),
-            vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }],
-        );
-        let mut out = vec![0.0f32; 256];
-        st.fill(&mut out, 2);
-        assert!(grx.try_recv().unwrap().retired.is_empty(), "the initial empty session has no retired plugins");
-        // A session without the insert retires the instance to the return channel.
-        session_command(&tx, &publication_tx, Arc::new(soundcraft_model::Session::default()), Vec::new());
-        st.fill(&mut out, 2);
-        assert_eq!(grx.try_recv().unwrap().retired.len(), 1);
-        // A sample-rate change rebuilds the engine without dropping plugins on this thread.
-        session_command(
-            &tx,
-            &publication_tx,
-            Arc::clone(&s),
-            vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }],
-        );
-        st.fill(&mut out, 2);
-        drop(grx.try_recv().unwrap());
-        let mut s44 = (*s).clone();
-        s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-        session_command(&tx, &publication_tx, Arc::new(s44), Vec::new());
-        st.fill(&mut out, 2);
-        assert_eq!(grx.try_recv().unwrap().old_mix.as_mut().unwrap().drain_plugins().len(), 1);
-    }
-
-    #[test]
-    fn plugin_states_are_read_without_the_audio_thread() {
-        let mut side = Side::new(48_000.0, sync_channel(PUBLICATIONS).1);
-        let (a, b) = (TrackId(1), TrackId(2));
-        side.states.insert((b, 0), Box::new(|| Some(b"b0".to_vec())));
-        side.states.insert((a, soundcraft_mix::INSTRUMENT_SLOT), Box::new(|| Some(b"synth".to_vec())));
-        side.states.insert((a, 3), Box::new(|| Some(b"a3".to_vec())));
-        side.states.insert((a, 4), Box::new(|| None));
-        let want = vec![(a, 3, b"a3".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec()), (b, 0, b"b0".to_vec())];
-        assert_eq!(side.capture_states(), want);
-        side.forget((a, 3));
-        assert_eq!(side.capture_states(), want[1..]);
-    }
-
-    struct Window;
-
-    impl PluginEditor for Window {
-        fn open(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) {}
-        fn is_open(&self) -> bool {
-            false
-        }
-        fn idle(&mut self) -> Vec<(String, f32)> {
-            Vec::new()
-        }
-    }
-
-    #[test]
-    fn a_refused_state_is_kept_until_the_editor_opens() {
-        let mut side = Side::new(48_000.0, sync_channel(PUBLICATIONS).1);
-        let k = (TrackId(1), 0);
-        side.states.insert(k, Box::new(|| Some(b"defaults".to_vec())));
-        side.editors.insert(k, Box::new(Window));
-        side.refused.insert(k);
-        assert!(side.capture_states().is_empty());
-        side.open_editor(k).unwrap();
-        assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"defaults".to_vec())]);
-    }
-
-    /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
-    struct Dirty(bool);
-
-    impl PluginEditor for Dirty {
-        fn open(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) {}
-        fn is_open(&self) -> bool {
-            true
-        }
-        fn idle(&mut self) -> Vec<(String, f32)> {
-            Vec::new()
-        }
-        fn state_changed(&mut self) -> bool {
-            std::mem::take(&mut self.0)
-        }
-    }
-
-    #[test]
-    fn changed_states_are_reported_once_and_read_for_the_session() {
-        let mut side = Side::new(48_000.0, channel().1);
-        let (a, b) = (TrackId(1), TrackId(2));
-        let synth = (a, soundcraft_mix::INSTRUMENT_SLOT);
-        side.states.insert((a, 0), Box::new(|| Some(b"a0".to_vec())));
-        side.states.insert((a, 1), Box::new(|| Some(b"a1".to_vec())));
-        side.states.insert(synth, Box::new(|| Some(b"synth".to_vec())));
-        side.states.insert((b, 0), Box::new(|| Some(b"b0".to_vec())));
-        side.editors.insert((a, 0), Box::new(Dirty(true)));
-        side.editors.insert((a, 1), Box::new(Dirty(false)));
-        side.editors.insert((b, 0), Box::new(Dirty(true)));
-        side.refused.insert((b, 0));
-        let mut changed = side.changed_states();
-        changed.sort();
-        assert_eq!(changed, vec![(a, 0), (b, 0)]);
-        assert!(side.changed_states().is_empty(), "each change is reported once");
-        let want = vec![(a, 0, b"a0".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
-        assert_eq!(side.capture_states_of(&[(a, 0), synth, (b, 0)]), want);
-    }
-
-    #[test]
-    fn a_state_marked_changed_while_loading_is_not_a_change() {
-        let mut side = Side::new(48_000.0, channel().1);
-        let k = (TrackId(1), 0);
-        side.states.insert(k, Box::new(|| Some(b"loaded".to_vec())));
-        side.add_editor(k, Box::new(Dirty(true)));
-        assert!(side.changed_states().is_empty());
-    }
-
-    #[test]
-    fn side_creates_each_missing_instance_once() {
-        use soundcraft_model::{ChannelFormat, Insert, TrackKind};
-        let mut side = Side::new(48_000.0, sync_channel(PUBLICATIONS).1);
-        let mut s = soundcraft_model::Session::default();
-        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
-        s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
-        assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
-        assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, false)));
-        assert!(side.prepare(&s).is_empty());
-        assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
-        s.track_mut(t).unwrap().mixer.inserts[0] = None;
-        side.prepare(&s);
-        assert!(side.shadow.is_empty());
-    }
-
-    #[test]
-    fn replaced_sessions_are_freed_on_the_ui_thread() {
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let (gtx, grx) = sync_channel(PUBLICATIONS);
-        let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
-        let mut side = Side::new(48_000.0, grx);
-        let mut out = vec![0.0f32; 256];
-        let mut watched = Vec::new();
-        let publication_tx = st.publication_sender();
-        for _ in 0..48 {
-            let s = Arc::new(soundcraft_model::Session::default());
-            watched.push(Arc::downgrade(&s));
-            side.collect_garbage();
-            session_command(&tx, &publication_tx, s, Vec::new());
-            st.fill(&mut out, 2);
-            let replaced = watched.len().checked_sub(2).and_then(|i| watched.get(i));
-            assert!(replaced.is_none_or(|w| w.strong_count() == 1), "freed on the audio thread");
-        }
-        side.collect_garbage();
-        assert_eq!(watched.iter().filter(|w| w.strong_count() > 0).count(), 1, "only the live snapshot is left");
-    }
-
-    #[test]
-    fn looping_wraps() {
-        let s = Arc::new(soundcraft_model::Session::default());
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, sync_channel(PUBLICATIONS).0);
-        tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1000)) }).unwrap();
-        let mut out = vec![0.0f32; 20_000];
-        st.fill(&mut out, 2);
-        let p = shared.position.load(Ordering::Relaxed);
-        assert!(p <= 1000, "position {p} should stay inside the loop");
-        assert!(shared.playing.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn locate_while_playing_drops_the_old_position_audio() {
-        use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
-        for (plugin, params) in [("compressor", &[("lookahead", 5.0), ("ratio", 1.0)][..]), ("room_reverb", &[][..])] {
-            let mut s = soundcraft_model::Session::default();
-            s.edit.click = false;
-            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-            s.pool.insert(
-                SourceId(5),
-                Arc::new(SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4800]] })),
-            );
-            let id = s.new_clip_id();
-            let tr = s.track_mut(t).unwrap();
-            tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 4800));
-            let mut ins = Insert::new(plugin);
-            for (k, v) in params {
-                ins.params.insert((*k).into(), *v);
-            }
-            tr.mixer.inserts[0] = Some(ins);
-            let shared = Arc::new(Shared {
-                position: AtomicI64::new(0),
-                playing: AtomicBool::new(false),
-                speed: AtomicU32::new(1000),
-                meters: Mutex::new(MeterSnapshot::default()),
-            });
-            let (tx, rx) = channel();
-            let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, sync_channel(PUBLICATIONS).0);
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-            let mut out = vec![0.0f32; 2 * 512];
-            let mut before = 0.0f32;
-            for _ in 0..9 {
-                st.fill(&mut out, 2);
-                before = out.iter().fold(before, |m, x| m.max(x.abs()));
-            }
-            assert!(before > 0.1, "{plugin}: the clip plays before the locate");
-            tx.send(Cmd::Locate(1_000_000)).unwrap();
-            for _ in 0..8 {
-                st.fill(&mut out, 2);
-                assert!(out.iter().all(|x| x.abs() < 1e-6), "{plugin}: audio from before the locate");
-            }
-        }
-    }
-
-    #[test]
-    fn armed_tracks_are_heard_and_metered_after_playback_stops() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
-        let mut s = soundcraft_model::Session::default();
-        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        s.track_mut(t).unwrap().mixer.record_arm = true;
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-        });
-        let (tx, rx) = channel();
-        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, sync_channel(PUBLICATIONS).0);
-        let ring = record::InputRing::new(1, 48_000);
-        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
-        tx.send(Cmd::Play { from: 0, end: Some(1000), looped: None }).unwrap();
-        let mut out = vec![0.0f32; 4096];
-        st.fill(&mut out, 2);
-        assert!(!shared.playing.load(Ordering::Relaxed));
-        ring.push(&[0.5; 4096]);
-        st.fill(&mut out, 2);
-        assert!(out.iter().any(|x| x.abs() > 0.1), "the input is heard");
-        assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+    /// Take the meters accumulated since the last call into reusable UI storage and start a new
+    /// period: `out` gets the highest peak of every block rendered in between. If no block was
+    /// rendered since (a large device buffer renders several blocks per callback), `out` keeps
+    /// the previous values rather than dropping to silence, and the call returns `false`: when
+    /// that goes on for longer than any device buffer lasts, the device has stopped calling back
+    /// and the reader should clear the readings ([`MeterSnapshot::clear_levels`]). Call it from
+    /// one place only (two readers would split the peaks between them). Once track/channel
+    /// counts are stable this performs no allocation. The audio thread only ever `try_lock`s, so
+    /// holding the lock here never blocks it; blocks rendered meanwhile reach the next call.
+    pub fn take_meters(&self, out: &mut MeterSnapshot) -> bool {
+        let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
+        take_meter_snapshot(&mut source, out)
     }
 }
 
 #[cfg(test)]
-mod publication_tests;
+mod tests;
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.close_editors();
+        drop(self._stream.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((stop, join)) = self.clock.take() {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+        }
+        if let Some(slot) = self.state_slot.take() {
+            // Only teardown takes this lock on the owner. A device callback never waits.
+            reclaim_output(&slot);
+        }
+        self.side().collect_garbage();
+        *self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner) = MeterSnapshot::default();
+    }
+}

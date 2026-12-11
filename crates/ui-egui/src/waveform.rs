@@ -4,10 +4,76 @@ use egui::{Color32, Mesh, Painter, Rect, Shape, Stroke, pos2, vec2};
 use soundcraft_model::{Clip, Session, SourceAudio};
 use soundcraft_time::Samples;
 
+/// Where to draw: the painter, the session and the timeline rect that maps samples to x.
+#[derive(Clone, Copy)]
+pub struct Canvas<'a> {
+    pub painter: &'a Painter,
+    pub s: &'a Session,
+    pub tl: Rect,
+}
+
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
-pub fn draw(painter: &Painter, s: &Session, tl: Rect, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
+pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
+    if let Some(st) = soundcraft_mix::streamed(audio) {
+        overview(canvas, clip, (st.overview(), st.power(), st.frames()), channels, body, wave);
+        return;
+    }
     for (ch, band) in bands(body, channels.min(audio.peaks.len()).max(1)).enumerate() {
-        channel(painter, s, tl, clip, audio, ch, band, wave);
+        channel(canvas, clip, audio, ch, band, wave);
+    }
+}
+
+/// How many channel bands [`draw`] splits `audio` into.
+pub fn lanes(audio: &SourceAudio) -> usize {
+    soundcraft_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
+}
+
+/// The mean power of the overview runs from run `first` on, each weighted by its frames: every
+/// run holds [`soundcraft_mix::OVERVIEW_FRAMES`] frames except the last of a file of `frames`.
+fn mean_power(runs: &[f32], first: usize, frames: u64) -> Option<f32> {
+    let len = soundcraft_mix::OVERVIEW_FRAMES as u64;
+    let (sum, weight) = runs.iter().enumerate().fold((0.0, 0.0), |(sum, weight), (k, &m)| {
+        let w = frames.saturating_sub((first + k) as u64 * len).min(len) as f64;
+        (sum + f64::from(m) * w, weight + w)
+    });
+    (weight > 0.0).then(|| (sum / weight) as f32)
+}
+
+type Overview<'a> = (&'a [Vec<(f32, f32)>], &'a [Vec<f32>], u64);
+
+fn overview(canvas: Canvas<'_>, clip: &Clip, (blocks, power, frames): Overview<'_>, channels: usize, body: Rect, wave: Color32) {
+    let Canvas { painter, s, tl } = canvas;
+    let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
+    let show_power = s.edit.flag("waveform.power");
+    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let len = soundcraft_mix::OVERVIEW_FRAMES as f64;
+    let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
+    for ((blocks, power), band) in blocks.iter().zip(power).zip(bands(body, channels.min(blocks.len()).max(1))) {
+        let Some(g) = Grid::new(painter, s, tl, band) else { continue };
+        let base = g.cy + g.half;
+        let ys: Vec<Option<(f32, f32)>> = (0..g.cols)
+            .map(|c| {
+                let a = g.start() + c as f64 * g.step - origin;
+                let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + g.step + g.overlap()) / len).ceil().max(0.0) as usize);
+                let (lo, hi) = if show_power {
+                    // The RMS of the runs under the column, as the in-memory power view draws it.
+                    let rms = mean_power(power.get(i..j.min(power.len()))?, i, frames)?.sqrt();
+                    (-rms, rms)
+                } else {
+                    blocks.get(i..j.min(blocks.len()))?.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)))
+                };
+                if lo > hi {
+                    return None;
+                }
+                let k = gain((g.k0 + c as f64 + 0.5) * g.step);
+                Some(if rectified {
+                    (base - level(lo.abs().max(hi.abs()) * k) * g.half * 2.0, base)
+                } else {
+                    (g.cy - level(hi * k) * g.half, g.cy - level(lo * k) * g.half)
+                })
+            })
+            .collect();
+        g.paint(painter, &ys, wave, outlines, rectified);
     }
 }
 
@@ -16,7 +82,8 @@ fn bands(body: Rect, n: usize) -> impl Iterator<Item = Rect> {
     (0..n).map(move |k| Rect::from_min_size(pos2(body.min.x, body.min.y + h * k as f32), vec2(body.width(), h)))
 }
 
-fn channel(painter: &Painter, s: &Session, tl: Rect, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, wave: Color32) {
+fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band: Rect, wave: Color32) {
+    let Canvas { painter, s, tl } = canvas;
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
     let Some(g) = Grid::new(painter, s, tl, band) else { return };
     let (rectified, power, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.power"), s.edit.flag("waveform.outlines"));
@@ -59,7 +126,8 @@ fn channel(painter: &Painter, s: &Session, tl: Rect, clip: &Clip, audio: &Source
 /// Draw a take while it records across `body`, one band per channel: `blocks` holds each channel's
 /// (min, max) per block of input frames, the blocks `block_len` timeline samples long from
 /// timeline position `origin`.
-pub fn draw_live(painter: &Painter, s: &Session, tl: Rect, origin: f64, block_len: f64, blocks: &[Vec<(f32, f32)>], body: Rect, wave: Color32) {
+pub fn draw_live(canvas: Canvas<'_>, origin: f64, block_len: f64, blocks: &[Vec<(f32, f32)>], body: Rect, wave: Color32) {
+    let Canvas { painter, s, tl } = canvas;
     let zoom = s.edit.zoom.waveform_zoom;
     for (blocks, band) in blocks.iter().zip(bands(body, blocks.len())) {
         let Some(g) = Grid::new(painter, s, tl, band) else { continue };
@@ -205,5 +273,21 @@ impl Grid {
                 push(mesh, &mut prev, x + half, span);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mean_power;
+    use soundcraft_mix::OVERVIEW_FRAMES;
+
+    #[test]
+    fn a_short_last_run_weighs_by_its_frames_in_the_power_view() {
+        let len = OVERVIEW_FRAMES as u64;
+        // A silent run, then a last run of one full-scale frame.
+        let short = mean_power(&[0.0, 1.0], 0, len + 1).unwrap();
+        let full = mean_power(&[0.0, 1.0], 0, 2 * len).unwrap();
+        assert!(short < full / 10.0, "{short} against {full}");
+        assert!(mean_power(&[0.0], 4, len).is_none(), "runs past the end weigh nothing");
     }
 }

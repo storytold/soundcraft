@@ -182,6 +182,7 @@ fn writes(dir: &Path) -> Vec<(&'static str, Value)> {
         ("file.print_score", json!({"path": p("k.svg")})),
         ("file.export_clip_groups", json!({"path": p("l.scgrp"), "clips": [clip]})),
         ("track.save_preset", json!({"path": p("m.json"), "tracks": ["Kick"]})),
+        ("setup.disk_allocation", json!({"path": p("recordings")})),
     ]
 }
 
@@ -301,6 +302,7 @@ fn links_out_of_the_roots_are_refused() {
     refused(&mut srv, "file.bounce_mix", json!({"path": s(f.write.join("away/x.wav"))}), "outside the write root");
     refused(&mut srv, "file.bounce_stems", json!({"dir": s(f.write.join("away/stems"))}), "outside the write root");
     refused(&mut srv, "session.save_as", json!({"path": s(f.write.join("away/x.scraft"))}), "outside the write root");
+    refused(&mut srv, "setup.disk_allocation", json!({"path": s(f.write.join("away/rec"))}), "outside the write root");
     refused(&mut srv, "file.bounce_mix", json!({"path": s(f.write.join("dangling.wav"))}), "a link that leads nowhere");
     assert_eq!(listing(&f.outside), before, "nothing was written through a link");
     assert!(!f.outside.join("not-yet.wav").exists());
@@ -308,6 +310,36 @@ fn links_out_of_the_roots_are_refused() {
     symlink(f.read.join("."), f.base.join("in-alias")).unwrap();
     let mut via_alias = demo_server(Some(&f.base.join("in-alias")), None);
     ok(&mut via_alias, "file.import_audio", json!({"path": s(f.read.join("tone.wav"))}));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn exports_refuse_hard_links_without_changing_either_name() {
+    let f = fixture("hard-links");
+    let midi = f.write.join("linked.mid");
+    let preset = f.write.join("linked.json");
+    std::fs::hard_link(f.outside.join("secret.mid"), &midi).unwrap();
+    std::fs::hard_link(f.outside.join("secret.json"), &preset).unwrap();
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    let before = listing(&f.write);
+
+    // Refusal is the safe alternative allowed by #1359: neither the outside inode nor its
+    // in-root alias may be truncated, and no replacement or temporary file may be left behind.
+    refused(&mut srv, "file.export_midi", json!({"path": s(&midi)}), "hard-linked");
+    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"]}), "hard-linked");
+    for path in [&midi, &preset, &f.outside.join("secret.mid"), &f.outside.join("secret.json")] {
+        assert_eq!(std::fs::read(path).unwrap(), SECRET.as_bytes());
+    }
+    assert_eq!(listing(&f.write), before);
+
+    // The error offers a new export path; both commands must still work at ordinary paths.
+    let fresh_midi = f.write.join("fresh.mid");
+    ok(&mut srv, "file.export_midi", json!({"path": s(&fresh_midi)}));
+    assert!(std::fs::read(fresh_midi).unwrap().starts_with(b"MThd"));
+    let fresh_preset = f.write.join("fresh.json");
+    ok(&mut srv, "track.save_preset", json!({"path": s(&fresh_preset), "tracks": ["Kick"]}));
+    let preset_json: Value = serde_json::from_slice(&std::fs::read(fresh_preset).unwrap()).unwrap();
+    assert_eq!(preset_json["name"], "Kick");
 }
 
 /// A session file is hostile input too: media it names outside the read root is not loaded,
@@ -339,6 +371,56 @@ fn media_a_session_names_outside_the_read_root_is_not_loaded() {
     let mut free = server(None, None);
     ok(&mut free, "session.open", json!({"path": s(&session)}));
     assert!(inspect(&mut free)["sources"].as_array().unwrap().iter().all(|x| x["loaded"] == true));
+}
+
+/// `setup.disk_allocation` stores its path trimmed and cut to 200 characters, so that string is
+/// what gets checked. With the working folder as the write root, `" /abs/outside"` read as given
+/// would be `<cwd>/ /abs/outside` and pass, yet `/abs/outside` would be kept. The outside folder
+/// is the working directory's parent, so this does not depend on `TMPDIR`. A space at character
+/// 200 would be checked and then trimmed off again: `<pad>/link ` can sit inside the root while
+/// `<pad>/link` is a symlink out of it. An empty path still clears the setting.
+#[test]
+fn the_record_folder_is_checked_as_it_is_stored() {
+    let cwd = std::env::current_dir().unwrap();
+    let outside = cwd.parent().expect("the working directory has a parent");
+    let mut srv = demo_server(None, Some(&cwd));
+    let spaced = format!(" {}", s(outside.join("rec")));
+    refused(&mut srv, "setup.disk_allocation", json!({"path": spaced}), "outside the write root");
+    refused(&mut srv, "setup.disk_allocation", json!({"track": "Kick", "path": spaced}), "outside the write root");
+    ok(&mut srv, "setup.disk_allocation", json!({"path": "  rec  "}));
+    ok(&mut srv, "setup.disk_allocation", json!({"path": ""}));
+    ok(&mut srv, "setup.disk_allocation", json!({"path": "   "}));
+
+    // Character 200 is a space, and more follows so the first trim leaves it. The cut used to
+    // keep that space for the check and drop it when the same string was stored.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A folder of our own in the working folder: `create_dir` fails rather than reuse one that
+        // is already there, so only what this run made is removed, and parallel runs don't meet.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let own = format!("sc-record-{}-{nanos}", std::process::id());
+        std::fs::create_dir(cwd.join(&own)).unwrap();
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveDir(cwd.join(&own));
+        let tail = "/link";
+        let pad = "d".repeat(199 - own.len() - 1 - tail.len());
+        let rel = format!("{own}/{pad}{tail}");
+        assert_eq!(rel.chars().count(), 199, "the stored path is 199 characters");
+        let dir = cwd.join(&own).join(&pad);
+        std::fs::create_dir(&dir).unwrap();
+        symlink(outside, dir.join("link")).unwrap();
+        let input = format!("{rel} x");
+        assert_eq!(input.chars().nth(199), Some(' '), "character 200 is a space");
+        refused(&mut srv, "setup.disk_allocation", json!({"path": input}), "outside the write root");
+        let reported = ok(&mut srv, "setup.disk_allocation", json!({}));
+        assert!(!reported.contains(&pad), "a refused record folder was stored: {reported}");
+    }
 }
 
 #[test]
