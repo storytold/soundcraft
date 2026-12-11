@@ -64,19 +64,31 @@ pub(crate) fn fit_to(painter: &egui::Painter, name: &str, font: &egui::FontId, m
 /// A number glued to the end of a word, split off: "Vocal12" is "Vocal" and "12", "Vocal12a" is
 /// "Vocal" and "12a".
 fn glued_number(token: &str) -> Option<(&str, &str)> {
-    let without_suffix = token.trim_end_matches(char::is_alphabetic);
-    if token[without_suffix.len()..].chars().count() > 2 {
+    let graphemes: Vec<(usize, &str)> = token.grapheme_indices(true).collect();
+    let letters = graphemes.iter().rev().take_while(|(_, g)| is_letter(g)).count();
+    if letters > 2 {
         return None;
     }
-    let word = without_suffix.trim_end_matches(char::is_numeric);
-    (!word.is_empty() && word.len() < without_suffix.len()).then(|| (word, &token[word.len()..]))
+    let before_letters = &graphemes[..graphemes.len() - letters];
+    let digits = before_letters.iter().rev().take_while(|(_, g)| is_digit(g)).count();
+    let start = before_letters.len() - digits;
+    (digits > 0 && start > 0).then(|| token.split_at(graphemes[start].0))
 }
 
 /// Digits, then at most two letters: `12`, `2b`.
 fn is_number(word: &str) -> bool {
-    let digits = word.chars().take_while(|c| c.is_numeric()).count();
-    let rest = word.chars().skip(digits);
-    digits > 0 && rest.clone().count() <= 2 && rest.clone().all(char::is_alphabetic)
+    let graphemes: Vec<&str> = word.graphemes(true).collect();
+    let digits = graphemes.iter().take_while(|g| is_digit(g)).count();
+    digits > 0 && graphemes.len() - digits <= 2 && graphemes[digits..].iter().all(|g| is_letter(g))
+}
+
+/// A letter with any marks written after it, such as "a" plus a combining acute.
+fn is_letter(grapheme: &str) -> bool {
+    grapheme.chars().next().is_some_and(char::is_alphabetic)
+}
+
+fn is_digit(grapheme: &str) -> bool {
+    grapheme.chars().next().is_some_and(char::is_numeric)
 }
 
 /// The longest start of `text` that fits with `…` after it; just `…` when no letter does.
@@ -171,6 +183,13 @@ mod tests {
         // "Á" as "A" plus a combining acute: one letter, two code points.
         let fitted = fit_name("A\u{301}ngel Bass 1", 6.0, |s| s.graphemes(true).count() as f32);
         assert_eq!(fitted, "A\u{301}nBa 1");
+    }
+
+    #[test]
+    fn a_number_suffix_written_with_a_separate_mark_stays_whole() {
+        let graphemes = |s: &str| s.graphemes(true).count() as f32;
+        assert_eq!(fit_name("Background Vocal12a\u{301}", 8.0, graphemes), "BaVo 12a\u{301}");
+        assert_eq!(fit_name("Background Vocal 12a\u{301}", 8.0, graphemes), "BaVo 12a\u{301}");
     }
 
     #[test]
