@@ -63,6 +63,8 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
     t.kind != TrackKind::Video && s.track_shown(t)
 }
 
+/// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
+const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
@@ -471,7 +473,7 @@ fn strip(
     }
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
     let bg = strip_fill(track, selected);
-    vgradient(ui.painter(), column, shade(bg, 0.06), bg);
+    vgradient(ui.painter(), column, shade(bg, BODY_SHADE), bg);
     ui.painter().vline(column.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
     // With Track Color shown, every strip has a band of colour across its top and its foot, so a strip is found by
     // colour at a glance and the folders round it read across neighbouring strips. With it hidden, a folder's strip
@@ -1134,7 +1136,7 @@ fn strip_fill(track: &Track, selected: bool) -> Color32 {
         }
     }
     let reads = |fill: Color32| {
-        [(fill, base), (shade(fill, 0.06), shade(base, 0.06))]
+        [(fill, base), (shade(fill, BODY_SHADE), shade(base, BODY_SHADE))]
             .iter()
             .all(|(bg, plain)| [t.text, t.text_dim, t.section_label].iter().all(|ink| contrast(*ink, *bg) >= contrast(*ink, *plain).min(4.5)))
     };
@@ -1179,9 +1181,11 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
     crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
-    // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour.
+    // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour: from the whole
+    // of the strip's body, its lighter top as well as its foot, as the body is a gradient between them.
     let ring = resp.has_focus().then(|| {
-        let colour = if contrast(t.accent, strip_bg) >= 3.0 { t.accent } else { t.text };
+        let reads = [strip_bg, shade(strip_bg, BODY_SHADE)].iter().all(|bg| contrast(t.accent, *bg) >= 3.0);
+        let colour = if reads { t.accent } else { t.text };
         egui::Shape::rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, colour), StrokeKind::Outside)
     });
     let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });

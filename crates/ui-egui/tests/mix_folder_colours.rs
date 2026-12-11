@@ -439,3 +439,37 @@ fn a_folder_strip_has_a_folder_mark_by_its_name() {
     }
     h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
 }
+
+/// The folder button's focus ring stands out 3:1 from the whole of the selected, tinted body it is painted on, from
+/// the gradient's top to its foot: here a deep blue folder in the dark theme, whose body is lighter higher up.
+#[test]
+fn the_focus_ring_reads_on_a_selected_tinted_body_from_top_to_foot() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = mix();
+    h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+    h.state_mut().run("track.color", json!({"tracks": ["Drums"], "color": [0, 17, 170]})).unwrap();
+    let ids: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = ids;
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Slider, "Drums level").focus();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert_eq!(focused_label(&h).as_deref(), Some(button(true).as_str()), "Tab from the fader reaches the button");
+    let b = h.get_by_role_and_label(Role::Button, &button(true)).rect();
+    let ring = shapes(&h)
+        .into_iter()
+        .find_map(|s| match s {
+            Shape::Rect(r)
+                if r.fill.a() == 0 && (r.rect.min - b.expand(1.0).min).length() < 0.6 && (r.rect.max - b.expand(1.0).max).length() < 0.6 =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .expect("a focus ring round the button");
+    for bg in body(&h, "Drums") {
+        let ratio = contrast(ring.stroke.color, bg);
+        assert!(ratio >= 3.0, "the focus ring {:?} has {ratio:.3}:1 on the body's {bg:?}", ring.stroke.color);
+    }
+}
