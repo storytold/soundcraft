@@ -8,6 +8,8 @@ use soundcraft_ui_egui::{Services, SoundApp};
 #[test]
 fn input_trim_is_offered_on_audio_strips_only() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // The demo has no MIDI track: add one, so every kind without an audio input is covered.
+    app.run("track.new", json!({"name": "Seq", "kind": "midi"})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "mic_preamps"})).unwrap();
     let tracks: Vec<(String, TrackKind)> = app.engine.session().tracks.iter().map(|t| (t.name.clone(), t.kind)).collect();
@@ -36,4 +38,5 @@ fn input_trim_is_offered_on_audio_strips_only() {
         }
     }
     assert!(audio > 0 && other > 0, "the demo has audio and other strips");
+    assert!(tracks.iter().any(|(_, k)| *k == TrackKind::Midi), "a MIDI strip is checked too");
 }
