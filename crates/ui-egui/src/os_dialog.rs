@@ -68,6 +68,13 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         .with_resizable(size != Size::Content)
         .with_minimize_button(false)
         .with_maximize_button(false);
+    // A modal stands above the app's other windows while the app is active, as craft-libs' app-modal windows do
+    // (`WindowLevel::standing`): a press on a blocked window leaves it in front, not raised again after. With the app
+    // away it is an ordinary window, behind the other app's.
+    let active = ctx.input(|input| input.raw.viewports.values().any(|info| info.focused == Some(true)));
+    if modal {
+        builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+    }
     if let Size::Height(size) = size {
         // A finite height taller than any screen: egui-winit drops a non-finite maximum when it updates the window.
         builder = builder.with_min_inner_size(vec2(size.x, 200.0)).with_max_inner_size(vec2(size.x, 10_000.0));

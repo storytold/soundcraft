@@ -1699,7 +1699,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        harness.get_by_label("Preferences...").click();
+        harness.get_by_label_contains("Preferences...").click();
         harness.run_steps(2);
         assert!(harness.state().ui.show_preferences);
     }
@@ -1720,7 +1720,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        assert!(harness.get_by_label("Preferences...").accesskit_node().is_disabled());
+        assert!(harness.get_by_label_contains("Preferences...").accesskit_node().is_disabled());
     }
 
     /// Page declaration order remains identical to number-shortcut order.
