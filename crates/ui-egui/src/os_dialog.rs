@@ -61,13 +61,16 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         let main = ctx.input_for(ViewportId::ROOT, |input| input.viewport().outer_rect).unwrap_or(Rect::ZERO);
         Placement { position: main.center() - size / 2.0 - vec2(0.0, 80.0), size }
     });
-    let mut builder = crate::os_window::builder()
-        .with_title(title)
-        .with_position(placement.position)
-        .with_inner_size(placement.size)
-        .with_resizable(size != Size::Content)
-        .with_minimize_button(false)
-        .with_maximize_button(false);
+    let mut builder = crate::os_window::builder().with_title(title);
+    // Placed once, when it opens: an open window's place and size are the user's, and the last pass's size set again
+    // while they resize it pulls the edge back a step (the window trembles). A window as large as its content follows it.
+    if !open {
+        builder = builder.with_position(placement.position);
+    }
+    if !open || size == Size::Content {
+        builder = builder.with_inner_size(placement.size);
+    }
+    let mut builder = builder.with_resizable(size != Size::Content).with_minimize_button(false).with_maximize_button(false);
     // A modal stands above the app's other windows while the app is active, as craft-libs' app-modal windows do
     // (`WindowLevel::standing`): a press on a blocked window leaves it in front, not raised again after. With the app
     // away it is an ordinary window, behind the other app's.
@@ -82,6 +85,8 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     let mut closed = false;
     ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
+        // ⌘W closes the dialog's window, as its close button does.
+        closed = ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
         if !open {
             ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -92,7 +97,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
                 .show(ui, |ui| body(ui));
             let size = ui.ctx().input(|input| input.viewport().inner_rect).map_or(placement.size, |rect| rect.size());
             ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position: placement.position, size }));
-            closed = ui.ctx().input(|input| input.viewport().close_requested());
+            closed |= ui.ctx().input(|input| input.viewport().close_requested());
             return;
         }
         let style = ui.style().clone();
@@ -112,7 +117,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         // A window that grows or shrinks keeps its centre, as a sheet keeps its top.
         let position = if open { placement.position } else { placement.position - (size - placement.size) / 2.0 };
         ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size }));
-        closed = ui.ctx().input(|input| input.viewport().close_requested());
+        closed |= ui.ctx().input(|input| input.viewport().close_requested());
     });
     closed
 }
