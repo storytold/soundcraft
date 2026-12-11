@@ -34,7 +34,7 @@ impl Os {
 }
 
 /// The standard VST3 search locations for this OS (existing or not), followed by every entry of
-/// the `VST3_PATH` environment variable. With `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set (test runs:
+/// the `VST3_PATH` environment variable. In a debug build with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set (test runs:
 /// `cargo xtask ci` sets it), only `VST3_PATH`: tests must not load the machine's installed
 /// plugins, some of which never let the process exit once loaded.
 pub fn default_search_paths() -> Vec<PathBuf> {
@@ -44,7 +44,7 @@ pub fn default_search_paths() -> Vec<PathBuf> {
 /// [`default_search_paths`] with the environment lookup and executable path injected, so the
 /// Windows common-files fallback, `VST3_PATH` and the application-local folders are testable.
 fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsString>, executable: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut v = if var("SOUNDCRAFT_NO_SYSTEM_PLUGINS").is_some_and(|v| !v.is_empty()) {
+    let mut v = if skips_system_plugins(var("SOUNDCRAFT_NO_SYSTEM_PLUGINS"), cfg!(debug_assertions)) {
         Vec::new()
     } else {
         search_paths(
@@ -61,6 +61,18 @@ fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsSt
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
+}
+
+/// Whether a scan leaves out the machine's own plugin folders: only in a debug build (test runs;
+/// `cargo xtask ci` sets the variable) with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set and not empty. A
+/// release build ignores the variable, so a stray setting can't empty a user's plugin list, and
+/// a debug build that honours it says so in the log.
+fn skips_system_plugins(value: Option<std::ffi::OsString>, debug_build: bool) -> bool {
+    let skip = debug_build && value.is_some_and(|v| !v.is_empty());
+    if skip {
+        log::warn!("SOUNDCRAFT_NO_SYSTEM_PLUGINS is set: the system VST3 folders are not scanned");
+    }
+    skip
 }
 
 /// Builds the search list without reading process state, so every OS layout is testable anywhere.
@@ -348,6 +360,16 @@ mod tests {
         assert!(!default_search_paths_with(Os::current(), var, std::env::current_exe().ok()).is_empty());
     }
 
+    #[test]
+    fn only_a_debug_build_honours_the_no_system_plugins_switch() {
+        assert!(skips_system_plugins(Some("1".into()), true));
+        assert!(!skips_system_plugins(Some("1".into()), false), "a release build scans the system folders");
+        assert!(!skips_system_plugins(Some("".into()), true));
+        assert!(!skips_system_plugins(None, true));
+    }
+
+    // The switch works only in a debug build.
+    #[cfg(debug_assertions)]
     #[test]
     fn no_system_plugins_keeps_only_vst3_path() {
         let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
