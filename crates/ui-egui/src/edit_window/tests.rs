@@ -2511,6 +2511,69 @@ fn a_short_note_reaching_into_the_selection_is_drawn_there() {
     assert!(in_selected_part, "the note's 2-point mark reaches into the selected part and is drawn there");
 }
 
+/// A clip's name and marks are white text on a dark pill over the clip body. The selected bodies
+/// are lifted bright for their dark waveform, so the pill must keep its text readable on any body
+/// the clip palette gives, selected or not.
+#[test]
+fn clip_name_pills_read_on_every_clip_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        for selected in [false, true] {
+            let body = clip_colors(rgb, selected).0;
+            let pill = crate::theme::composite(PILL_BG, body);
+            let ratio = contrast(Color32::WHITE, pill);
+            assert!(ratio >= 4.5, "white on the pill over {body:?} (selected: {selected}) is only {ratio:.2}:1");
+        }
+    }
+}
+
+/// Where a tick is shorter than a sample and the view is zoomed in past one sample a point, a
+/// note's start can round onto a sample the tick cull reads back as the tick before. A note that
+/// starts inside the view, just short of its right edge, is still drawn.
+#[test]
+fn a_note_starting_just_inside_the_views_right_edge_is_drawn() {
+    let mut h = harness(1);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.sample_rate = soundcraft_time::SampleRate::new(8_000).unwrap();
+        s.tempo = soundcraft_time::TempoMap::new(900.0, 4, 4).unwrap();
+    }
+    let track = h.state().engine.session().tracks[0].id;
+    let mut missing = Vec::new();
+    // Zooms and scrolls that put the right edge at many places between two samples.
+    for (spp, scroll) in [0.25, 0.3, 0.37, 0.45].into_iter().flat_map(|spp| (0..8).map(move |scroll| (spp, scroll))) {
+        h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": spp})).unwrap();
+        h.state_mut().engine.session_mut().edit.zoom.scroll = scroll;
+        h.run_steps(2);
+        let tl = timeline(&h);
+        let s = h.state().engine.session();
+        let clip_start = sample_at(s, tl, tl.min.x + 20.0);
+        let base = s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+        let at = |t: i64| x_of(s, tl, s.tempo.tick_to_samples(base + t, s.sample_rate));
+        // Every one-tick note starting within 40 points of the view's right edge.
+        let first = s.tempo.samples_to_ticks(sample_at(s, tl, tl.max.x - 40.0), s.sample_rate) - base;
+        let ticks: Vec<_> = (first..first + 60).filter(|&t| at(t) < tl.max.x - 0.05).collect();
+        let xs: Vec<f32> = ticks.iter().map(|&t| at(t)).collect();
+        let s = h.state_mut().engine.session_mut();
+        let mut seq = soundcraft_midi::Sequence::default();
+        for &start in &ticks {
+            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 1 });
+        }
+        let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 4_000, seq);
+        s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips = vec![clip];
+        h.run_steps(2);
+        // Two ticks can start on the same sample, so the notes are counted, not looked up by x.
+        let near_edge =
+            |r: &egui::epaint::RectShape| r.rect.height() <= 6.01 && r.rect.width() < 6.0 && xs.iter().any(|&x| (r.rect.min.x - x).abs() < 0.01);
+        let drawn = h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Rect(r) if near_edge(r))).count();
+        if drawn < xs.len() {
+            missing.push((spp, scroll, xs.len() - drawn, tl.max.x));
+        }
+        assert!(!xs.is_empty(), "{spp}: some notes start near the right edge");
+    }
+    assert!(missing.is_empty(), "notes not drawn (zoom, scroll, how many, view's right edge): {missing:?}");
+}
+
 /// On a track in Playlists view, the selection shows on the alternate lanes too.
 #[test]
 fn the_selection_edge_shows_on_alternate_playlist_lanes() {

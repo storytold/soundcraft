@@ -346,9 +346,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
             let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
             // Only the notes that can show under `vis` (one part of a partly selected clip) are
             // converted. A note is drawn at least 2 points wide, so one ending up to 2 points
-            // before `vis` may still reach into it.
-            let ticks_at = |x: f32| s.tempo.samples_to_ticks(sample_at(s, tl, x).max(0), s.sample_rate) - base;
-            let shown = ticks_at(vis.min.x - 2.0)..=ticks_at(vis.max.x);
+            // before `vis` may still reach into it. A note's ends round to the nearest sample, so the
+            // window reaches one sample further each way, then the drawn x decides.
+            let ticks_at = |x: f32, pad: Samples| s.tempo.samples_to_ticks((sample_at(s, tl, x) + pad).max(0), s.sample_rate) - base;
+            let shown = ticks_at(vis.min.x - 2.0, -1)..=ticks_at(vis.max.x, 1);
             let p = painter.with_clip_rect(vis);
             for n in &sequence.notes {
                 if n.start > *shown.end() || n.start + n.length < *shown.start() {
@@ -577,8 +578,9 @@ pub(super) const PILL_HEIGHT: f32 = 14.0;
 pub(super) const PILL_PAD: f32 = 3.0;
 /// The narrowest name pill worth drawing: its padding plus about one letter.
 pub(super) const PILL_MIN_WIDTH: f32 = 12.0;
-/// Half-transparent black behind white text, readable on the light and the dark clip bodies alike.
-pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(125);
+/// Black, a little over half opaque, behind white text: dark enough for 4.5:1 even over a white
+/// selected body, so it reads on the light and the dark clip bodies alike.
+pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 
 /// Width of the name pill: the text plus its padding, capped to the `room` the clip leaves it (the text is then
 /// cut cleanly at the pill's edge, with no ellipsis). `None` when there is no room for anything useful.
