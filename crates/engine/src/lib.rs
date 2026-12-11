@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackHeight, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -419,23 +419,6 @@ impl Engine {
         true
     }
 
-    /// Track heights a view command (Zoom Toggle) set are part of the view, so Undo and Redo must
-    /// not bring the old ones back: give each track in every undo and redo snapshot the height
-    /// `resize(snapshot, track)` returns, if any.
-    pub(crate) fn resize_in_history(&mut self, resize: impl Fn(&Session, &soundcraft_model::Track) -> Option<TrackHeight>) {
-        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            let heights: Vec<_> = entry.doc.tracks.iter().map(|t| resize(&entry.doc, t).filter(|h| *h != t.height)).collect();
-            if heights.iter().all(Option::is_none) {
-                continue;
-            }
-            for (t, h) in Arc::make_mut(&mut entry.doc).tracks.iter_mut().zip(heights) {
-                if let Some(h) = h {
-                    t.height = h;
-                }
-            }
-        }
-    }
-
     /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all).
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
@@ -451,7 +434,7 @@ impl Engine {
     }
 
     /// Undo and Redo revert edits, not the view: zoom, scroll and the Zoom Toggle memory stay as
-    /// they are now. (Track heights Zoom Toggle sets are kept by [`Engine::resize_in_history`].)
+    /// they are now. Track heights are part of the document and undo as they always have.
     fn keep_view(&mut self, from: &Session) {
         let ed = &self.doc.edit;
         if ed.zoom == from.edit.zoom && ed.zoom_toggle == from.edit.zoom_toggle {

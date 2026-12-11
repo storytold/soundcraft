@@ -525,12 +525,12 @@ fn undo_and_redo_leave_the_view_alone() {
     run(&mut e, "view.zoom_in", json!({}));
     run(&mut e, "view.scroll", json!({"by_px": 300}));
     run(&mut e, "view.zoom_toggle", json!({}));
-    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone(), heights(&e));
+    let view = (e.session().edit.zoom, e.session().edit.zoom_toggle.clone());
     assert_ne!(view.0, before, "the view changed after the edit");
     let cut = clips(&e, t);
     for step in [Engine::undo, Engine::redo] {
         assert!(step(&mut e));
-        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone(), heights(&e)), view);
+        assert_eq!((e.session().edit.zoom, e.session().edit.zoom_toggle.clone()), view);
     }
     assert_eq!(clips(&e, t), cut, "redo brought the cut back");
     // A height change the user made is still an edit that undoes.
@@ -580,47 +580,24 @@ fn a_height_edit_on_a_toggled_track_still_undoes_after_cancel() {
 }
 
 #[test]
-fn heights_zoom_toggle_set_survive_cancel_and_undo() {
+fn undo_across_two_zoom_toggle_rounds_restores_each_saved_height() {
     let (mut e, t, _) = engine("slip");
     let height = |e: &Engine| e.session().track(t).map(|t| t.height);
-    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    let start = height(&e);
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "small"}));
     run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    // First round: fit, then cancel, keeping the fitted height.
     run(&mut e, "view.zoom_toggle", json!({}));
-    let fitted = height(&e);
     run(&mut e, "view.zoom_toggle_cancel", json!({}));
-    assert!(e.undo());
-    assert_eq!(height(&e), fitted, "undoing the cut kept the fitted height");
-}
-
-#[test]
-fn undoing_an_unrelated_edit_keeps_the_height_zoom_toggle_put_back() {
-    let (mut e, t, _) = engine("slip");
-    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
-    let medium = height(&e);
-    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
-    run(&mut e, "view.zoom_toggle", json!({}));
+    let fitted = height(&e);
     run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
-    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    // Second round: fit, then toggle off back to Large.
     run(&mut e, "view.zoom_toggle", json!({}));
-    assert_eq!(height(&e), medium, "turning the toggle off put the height back");
-    assert!(e.undo());
-    assert_eq!(height(&e), medium, "undoing the rename left the height alone");
-}
-
-#[test]
-fn turning_zoom_toggle_off_leaves_heights_saved_before_it_alone() {
-    let (mut e, t, _) = engine("slip");
-    let height = |e: &Engine| e.session().track(t).map(|t| t.height);
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
-    let large = height(&e);
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "medium"}));
-    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
-    run(&mut e, "view.zoom_toggle", json!({}));
-    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
     run(&mut e, "view.zoom_toggle", json!({}));
     assert!(e.undo());
+    assert_eq!(height(&e), fitted, "undo brought back the height before the Large edit");
     assert!(e.undo());
-    assert_eq!(height(&e), large, "the height before the first edit came back");
+    assert_eq!(height(&e), start, "undo brought back the height before the Small edit");
 }
 
 #[test]
