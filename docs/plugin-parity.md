@@ -13,7 +13,7 @@ scratch (clean-room rule): Avid plugin names are not used here, only categories.
 
 | Category | Pro Tools bundles (approx., by category) | SoundCraft (ids) | Gap |
 |---|---|---|---|
-| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency) | Vintage models, linear phase; CleanQ's presets and its own window (#2341, #2195) |
+| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency) | Vintage models, linear phase; parametric UI (#139); CleanQ's presets and its own window (#2341, #2195) |
 | Dynamics | compressor/limiter, expander/gate, de-esser, maximizer, vintage compressors, multiband | `compressor`, `expander_gate`, `de_esser`, `maximizer` | Vintage/opto models, multiband, sidechain input (no key input anywhere) |
 | Reverb | algorithmic room/plate/hall; convolution (paid tier) | `room_reverb`, `plate_reverb` | Hall/chamber, convolution, early-reflection editor |
 | Delay | modulated delay, tape/analog delays | `mod_delay` | Tape, ping-pong, multi-tap, tempo-sync depth |

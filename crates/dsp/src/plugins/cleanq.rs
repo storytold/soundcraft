@@ -202,7 +202,7 @@ fn params_from(overrides: &[(&str, f32)]) -> Params {
 
 fn response_at(freqs: &[f32], sr: f32, mut db: impl FnMut(f64) -> f64) -> Vec<f32> {
     let fs = f64::from(sane_sr(sr));
-    freqs.iter().map(|&f| if f.is_finite() && f > 0.0 { db(2.0 * std::f64::consts::PI * f64::from(f) / fs) as f32 } else { 0.0 }).collect()
+    freqs.iter().map(|&f| if f.is_finite() && f >= 0.0 { db(2.0 * std::f64::consts::PI * f64::from(f) / fs) as f32 } else { 0.0 }).collect()
 }
 
 /// CleanQ's static magnitude response in dB at `freqs` (Hz), for curve drawing: the sum of the
@@ -327,7 +327,7 @@ impl Plugin for CleanQ {
     }
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
-        self.channels = sane_channels(channels).min(2);
+        self.channels = sane_channels(channels);
         self.sample_rate = f64::from(sane_sr(sample_rate));
         if self.processed {
             self.live();

@@ -733,6 +733,9 @@ pub struct CleanQDsp {
     auto_db: f64,
     solo_slot: i32,
     solo_last: i32,
+    /// The slot the solo filter was last designed for, -1 when none is valid (the selected band is
+    /// off, or nothing was designed yet).
+    solo_designed: i32,
     invert_s: f64,
     solo_mix: f64,
     solo_f: f64,
@@ -772,6 +775,7 @@ impl CleanQDsp {
             auto_db: 0.0,
             solo_slot: -1,
             solo_last: -1,
+            solo_designed: -1,
             invert_s: 1.0,
             solo_mix: 0.0,
             solo_f: 1000.0,
@@ -846,6 +850,7 @@ impl CleanQDsp {
         self.auto_counter = 0;
         self.solo_slot = -1;
         self.solo_last = -1;
+        self.solo_designed = -1;
         self.solo_f = 1000.0;
         self.solo_q = 1.0;
         self.solo_mix = 0.0;
@@ -905,11 +910,13 @@ impl CleanQDsp {
         self.solo_slot = self.solo_slot_from_knob();
         clear_bq(&mut self.solo_bq);
         self.solo_mix = 0.0;
+        self.solo_designed = -1;
         if let Some(&Band { used: true, freq_s, q_s, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
             self.solo_mix = 1.0;
             self.solo_f = freq_s;
             self.solo_q = q_s;
             self.design_solo();
+            self.solo_designed = self.solo_slot;
         }
         self.solo_last = self.solo_slot;
 
@@ -932,16 +939,19 @@ impl CleanQDsp {
     }
 
     // ------------------------------------------------------------------ main
-    /// In place on the first `num_channels` (1 or 2) buffers; `num_samples` is clipped to the
-    /// buffers' length. With one channel the right input is the left.
+    /// In place on the first `num_channels` buffers. The bands and the solo act on the first two
+    /// (with one channel the right input is the left); the output stage (trim, invert, auto gain,
+    /// bypass) also applies to any further channels, so a surround strip keeps its balance.
+    /// Frames run up to `num_samples` or the longest channel; a channel shorter than that reads
+    /// as the other one of the pair past its end (as silence beyond the pair) and is not written there.
     pub fn process(&mut self, io: &mut [Vec<f32>], num_channels: usize, num_samples: usize) {
-        if num_channels < 1 {
-            return;
-        }
-        let Some((first, rest)) = io.split_first_mut() else { return };
+        let nc = num_channels.min(io.len());
+        let n = num_samples.min(io.iter().take(nc).map(Vec::len).max().unwrap_or(0));
+        let (pair, extra) = io.split_at_mut(nc.min(2));
+        let extra = &mut extra[..nc.saturating_sub(2)];
+        let Some((first, rest)) = pair.split_first_mut() else { return };
         let ch_l: &mut [f32] = first.as_mut_slice();
-        let mut ch_r: Option<&mut [f32]> = if num_channels > 1 { rest.first_mut().map(Vec::as_mut_slice) } else { None };
-        let n = num_samples.min(ch_l.len()).min(ch_r.as_ref().map_or(usize::MAX, |r| r.len()));
+        let mut ch_r: Option<&mut [f32]> = rest.first_mut().map(Vec::as_mut_slice);
 
         for i in 0..n {
             self.ctl_counter += 1;
@@ -950,16 +960,26 @@ impl CleanQDsp {
                 self.control();
             }
 
-            let xl = f64::from(ch_l[i]);
-            let xr = match &ch_r {
-                Some(r) => f64::from(r[i]),
-                None => xl,
-            };
+            let l_in = ch_l.get(i).copied();
+            let r_in = ch_r.as_deref().and_then(|r| r.get(i).copied());
+            let xl = f64::from(l_in.or(r_in).unwrap_or(0.0));
+            let xr = f64::from(r_in.or(l_in).unwrap_or(0.0));
             let (yl, yr) = self.process_sample(xl, xr);
 
-            ch_l[i] = yl as f32;
-            if let Some(rr) = ch_r.as_deref_mut() {
-                rr[i] = yr as f32;
+            if let Some(v) = ch_l.get_mut(i) {
+                *v = yl as f32;
+            }
+            if let Some(v) = ch_r.as_deref_mut().and_then(|r| r.get_mut(i)) {
+                *v = yr as f32;
+            }
+
+            if !extra.is_empty() {
+                let k = self.out_gain_s * self.invert_s * self.auto_s * (1.0 - self.bypass_s) + self.bypass_s;
+                for ch in extra.iter_mut() {
+                    if let Some(v) = ch.get_mut(i) {
+                        *v = (f64::from(*v) * k) as f32;
+                    }
+                }
             }
 
             self.dyn_counter += 1;
@@ -1202,17 +1222,21 @@ impl CleanQDsp {
         if let Some(&Band { used: true, freq_s, q_s, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
             solo_t = 1.0;
 
-            if self.solo_slot != self.solo_last
-                || (freq_s - self.solo_f).abs() > self.solo_f * 1.0e-4
-                || (q_s - self.solo_q).abs() > self.solo_q * 1.0e-4
-            {
+            // Designed for this slot or not, rather than "selected last tick": a band soloed
+            // while off and switched on later still gets its filter.
+            let fresh = self.solo_slot != self.solo_designed;
+            if fresh || (freq_s - self.solo_f).abs() > self.solo_f * 1.0e-4 || (q_s - self.solo_q).abs() > self.solo_q * 1.0e-4 {
                 self.solo_f = freq_s;
                 self.solo_q = q_s;
                 self.design_solo();
-                if self.solo_slot != self.solo_last {
+                if fresh {
                     clear_bq(&mut self.solo_bq);
                 }
+                self.solo_designed = self.solo_slot;
             }
+        } else if self.solo_slot >= 0 {
+            // The selected band is off: its filter is no longer valid.
+            self.solo_designed = -1;
         }
 
         self.solo_last = self.solo_slot;

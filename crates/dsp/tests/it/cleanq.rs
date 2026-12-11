@@ -212,3 +212,52 @@ fn stacked_boosts_and_hostile_values_stay_finite() {
     let heard = gain_db(p.as_mut(), 1000.0, 0.25);
     assert!((heard - 6.0).abs() < 0.3, "after hostile values: {heard} dB");
 }
+
+#[test]
+fn the_response_at_0_hz_is_the_filter_at_dc() {
+    let cut = [("b01_on", 2.0), ("b01_type", 3.0), ("b01_freq", 100.0)];
+    let shelf = [("b01_on", 2.0), ("b01_type", 1.0), ("b01_freq", 200.0), ("b01_gain", 6.0)];
+    let dc_cut = cleanq_response(&cut, &[0.0], SR)[0];
+    let dc_shelf = cleanq_band_response(&shelf, 0, &[0.0], SR)[0];
+    assert!(dc_cut < -60.0, "a low cut passes DC at {dc_cut} dB");
+    assert!((dc_shelf - 6.0).abs() < 0.1, "a +6 dB low shelf shows {dc_shelf} dB at DC");
+    // Below zero and not a number stay flat.
+    assert_eq!(cleanq_response(&cut, &[-1.0, f32::NAN], SR), vec![0.0, 0.0]);
+}
+
+#[test]
+fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
+    // Band 1 soloed while Off, then switched on at the defaults (a 1 kHz bell, Q 1).
+    let mut p = cleanq(&[("solo", 1.0)]);
+    let mut io = vec![tone(1000.0, 0.5, 4800), tone(1000.0, 0.5, 4800)];
+    run(p.as_mut(), &mut io, 256);
+    assert!(p.set_param("b01_on", 2.0));
+    let g = gain_db(p.as_mut(), 1000.0, 0.5);
+    assert!(g > -1.0, "the soloed band's own centre plays at {g} dB");
+}
+
+#[test]
+fn output_gain_reaches_every_channel_of_a_surround_strip() {
+    let mut p = create("cleanq").unwrap();
+    p.prepare(SR, 512, 6);
+    assert!(p.set_param("output_gain", 6.0));
+    let src = tone(1000.0, 0.25, 48_000);
+    let mut io = vec![src.clone(); 6];
+    run(p.as_mut(), &mut io, 256);
+    for (ch, out) in io.iter().enumerate() {
+        let g = db(rms(&out[24_000..]) / rms(&src[24_000..]));
+        assert!((g - 6.0).abs() < 0.05, "channel {ch} got {g} dB");
+    }
+}
+
+#[test]
+fn a_shorter_channel_does_not_stop_the_longer_one() {
+    let mut p = cleanq(&[("output_gain", 6.0)]);
+    let mut warm = vec![tone(1000.0, 0.25, 4800), tone(1000.0, 0.25, 4800)];
+    run(p.as_mut(), &mut warm, 256);
+    let mut io = vec![vec![0.25f32; 32], vec![0.25f32; 16]];
+    p.process(&mut io, 32);
+    let want = 0.25 * 10f32.powf(6.0 / 20.0);
+    assert!(io[0].iter().all(|v| (v - want).abs() < 1e-3), "left {:?}", io[0]);
+    assert!(io[1].iter().all(|v| (v - want).abs() < 1e-3), "right {:?}", io[1]);
+}
