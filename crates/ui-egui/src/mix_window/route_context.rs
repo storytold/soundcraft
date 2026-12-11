@@ -365,6 +365,31 @@ mod tests {
         }
     }
 
+    /// Enter on the unchanged name leaves Rename Bus and Rename Output open, since OK waits for a
+    /// new name, and Name keeps the keyboard: typing a replacement, with no Tab or click, renames.
+    #[test]
+    fn enter_on_the_unchanged_name_keeps_typing_in_the_rename_bus_and_rename_output_dialogs() {
+        let (mut h, _) = harness(MainWindow::Edit);
+        let exists = |h: &Harness<'_, SoundApp>, name: &str| {
+            let s = h.state().engine.session();
+            s.bus_by_name(name).is_some() || s.outputs.iter().any(|o| o.name == name)
+        };
+        for (selector, new) in [("Output for Kick", "Kit"), ("Output for Vox", "Monitor")] {
+            let old = h.get_by_role_and_label(Role::ComboBox, selector).value().expect("the selector shows its path");
+            open_rename_by_keyboard(&mut h, selector);
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), Some("rename_path"), "{selector}: Enter on the unchanged name keeps the dialog open");
+            assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "{selector}: Name has the keyboard after Enter");
+            h.event(egui::Event::Text(new.into()));
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            assert_eq!(h.state().dialogs.open_name(), None, "{selector}: Enter on the new name closes the dialog");
+            assert!(exists(&h, new) && !exists(&h, &old), "{selector}: renamed from {old} to {new}");
+        }
+    }
+
     /// When the only tracks not using the path sit in a closed folder whose row is hidden, Show
     /// only is still enabled, since it hides them (so they stay out of view when the folder
     /// opens), as the command does.
