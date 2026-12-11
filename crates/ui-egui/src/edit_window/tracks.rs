@@ -287,7 +287,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     // A clip drag draws the clips it carries where the drop will leave them, waveform included,
     // see-through over everything the lane drew for the clips as they are now, video thumbnails
     // too. A video clip's preview is its body only.
-    let moving = move_lane_preview(app, ui.ctx(), &s, id, view);
+    let moving = move_lane_preview(app, &s, id, view);
     if !moving.is_empty() {
         let mut ghost = painter.clone();
         ghost.multiply_opacity(MOVE_PREVIEW_OPACITY);

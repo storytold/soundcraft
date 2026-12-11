@@ -1,4 +1,4 @@
-use super::drag::{drag_plan, move_landings};
+use super::drag::move_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::scroll::{FollowFrame, follow_update};
@@ -85,9 +85,10 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         scroll_to = follow_to;
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there).
-    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at }) = &app.gesture {
-        let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at);
-        for (&(_, _, _, len), (_, d, start)) in plan.moving.iter().zip(move_landings(&plan, *delta)) {
+    if let Some(Gesture::MoveClips(drag)) = &app.gesture {
+        let plan = &drag.plan;
+        for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta)) {
+            let len = clip.length;
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
                 let x0 = x_of(s, tl, start);
                 let x1 = x_of(s, tl, start + len);
