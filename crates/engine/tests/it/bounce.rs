@@ -228,3 +228,102 @@ fn demo_bounce_levels_are_pinned() {
         assert!(g.iter().zip(pin).all(|(v, p)| (v - f32::from_bits(p)).abs() < 1e-3), "{got:?}");
     }
 }
+
+#[test]
+fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let sr = e.session().sample_rate.hz();
+    let before = e.session_arc();
+    let dir = scratch("bounce-delivery-rate");
+    for normalize in [false, true] {
+        let mut outcomes = Vec::new();
+        for explicit in [false, true] {
+            let path = dir.join(format!("default-{normalize}-{explicit}.wav"));
+            let mut p = serde_json::json!({
+                "path": path, "bit_depth": "32f", "dither": false,
+                "normalize": normalize, "start": 1001, "end": 14003,
+            });
+            if explicit {
+                p["sample_rate"] = serde_json::json!(sr);
+            }
+            let mut result = e.execute("file.bounce_mix", &p).unwrap();
+            result.as_object_mut().unwrap().remove("path");
+            outcomes.push((std::fs::read(&path).unwrap(), result));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn converted_bounce_preserves_channels_output_meter_and_timecode() {
+    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    let rate = 48_000u32;
+    let mut e = soundcraft_engine::Engine::default();
+    let s = e.session_mut();
+    s.timecode_start = i64::from(rate) * 60;
+    s.outputs[0].format = ChannelFormat::Surround60;
+    let n = rate as usize + 7;
+    let channels: Vec<Vec<f32>> = (0..6)
+        .map(|ch| {
+            (0..n).map(|i| (std::f32::consts::TAU * (220.0 + ch as f32 * 71.0) * i as f32 / rate as f32).sin() * (ch + 1) as f32 / 24.0).collect()
+        })
+        .collect();
+    let id = soundcraft_engine::io::add_source(s, "synthetic", craft_audio::AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround60, Some("Test"));
+    let c = Clip::audio(s.new_clip_id(), "Test", id, 0, 0, i64::try_from(n).unwrap());
+    soundcraft_engine::edit::place_clip(s, t, c);
+    let dir = scratch("bounce-converted-surround");
+    let path = dir.join("Converted.wav");
+    let delivery = 44_100;
+    let from = 1001i64;
+    let to = 46_813i64;
+    let result = e
+        .execute(
+            "file.bounce_mix",
+            &serde_json::json!({
+                "path":path, "sample_rate":delivery, "start":from, "end":to, "bit_depth":"32f", "dither":false,
+            }),
+        )
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let info = craft_audio::probe(&bytes, Some("wav")).unwrap();
+    let convert = |count: i64| u64::try_from((count * i64::from(delivery) + i64::from(rate / 2)) / i64::from(rate)).unwrap();
+    assert_eq!(decoded.sample_rate, delivery);
+    assert_eq!(decoded.frames() as u64, convert(to - from));
+    assert_eq!(result["frames"].as_u64(), Some(decoded.frames() as u64));
+    assert_eq!(info.bwf.unwrap().time_reference, convert(i64::from(rate) * 60 + from));
+    assert_eq!(decoded.channels.len(), 6);
+    let peaks: Vec<_> = decoded.channels.iter().map(|ch| ch.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+    assert!(peaks.windows(2).all(|p| p[1] > p[0]));
+    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(delivery as f32, 6);
+    meter.process(&decoded.channels, decoded.frames());
+    assert_eq!(result["lufs"].as_f64(), Some(f64::from(meter.integrated_lufs())));
+    assert_eq!(result["true_peak_db"].as_f64(), Some(f64::from(meter.true_peak_db())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_converted_bounce_preserves_destination() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-conversion-cancel");
+    let path = dir.join("Mix.wav");
+    std::fs::write(&path, b"existing file").unwrap();
+    let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
+    let delivery = soundcraft_engine::io::BounceDelivery {
+        sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(),
+        normalize: false,
+        fold_stereo: false,
+    };
+    let mut job = Bounce::new_at_rate(e.session_arc(), &path, Range::new(0, 12_003), &opts, None, delivery).unwrap();
+    while job.progress() <= 0.36 {
+        assert!(job.step(|| false).unwrap().is_none());
+    }
+    assert!(job.progress() < 0.85);
+    drop(job);
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
