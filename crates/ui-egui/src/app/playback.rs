@@ -310,6 +310,142 @@ impl SoundApp {
         }
     }
 
+    /// Punch-out while playing: stop the capture now and decode the takes off the UI thread, so a
+    /// large or multitrack take cannot lock up Stop or Record while the transport keeps rolling
+    /// (#1265). The clips are placed on this thread — as one "Record" undo step, exactly as
+    /// [`Self::finish_recording`] places them — by [`Self::poll_placement`] once the decode hands
+    /// its buffers back. The plan stays in `take_plan` until then, so a crash during the decode
+    /// still recovers the take; everything else matches [`Self::finish_recording`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_recording_async(&mut self) {
+        self.engine.transport.recording = false;
+        // The MIDI pass ends here too, as at Stop: without it, a punch-out while playing would
+        // place the audio takes but lose the MIDI, and a MIDI-only pass would place nothing.
+        let midi_pass = self.end_midi_pass();
+        if let Some(p) = &self.player {
+            match midi_pass {
+                Some(pass) => p.end_recording(pass),
+                None => p.set_recording(false),
+            }
+        }
+        // The plan is cloned, not taken: autosave keeps writing it until placement completes, so
+        // a crash while the take decodes still leaves a RECORDING file that recovers it.
+        let plan = self.take_plan.clone().unwrap_or_else(|| soundcraft_engine::io::Recording {
+            start: self.record_start,
+            pass: None,
+            punch: self.punch,
+            rate: 0,
+            takes: Vec::new(),
+        });
+        // The audio input stops taking in before the MIDI wait below, as at Stop. The recorder
+        // can already be gone (tests run headless): the plan still names the takes to decode.
+        let (takes, problem) = match &mut self.recorder {
+            Some(r) => r.finish(),
+            None => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
+        };
+        let midi_confirmed = self.await_midi_capture(midi_pass);
+        // The pass stopped here: the transport keeps rolling, so where the MIDI goes is taken
+        // down now, not when the decode hands its buffers back — the playhead has moved on by then.
+        let engine_at = self.player.as_ref().map(|p| p.position());
+        let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
+        let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
+        // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it.
+        let midi_loop = match plan.pass {
+            Some(len) => Some(Range::new(plan.start, plan.start.saturating_add(len))),
+            None => self.play_loop,
+        };
+        let (midi_range, midi_kind) =
+            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
+        self.punch = None;
+        self.autosaved_rev = 0;
+        let tracks = takes.len().max(1);
+        let midi = Some((midi_range, midi_kind, midi_confirmed));
+        let rate = self.engine.session().sample_rate.hz();
+        if takes.is_empty() {
+            // A MIDI-only pass, or nothing recordable: no decode to wait for, so the take lands
+            // now, as at Stop.
+            self.place_decoded_takes(&plan, tracks, problem, Vec::new(), midi);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work = takes.clone();
+        let spawned = std::thread::Builder::new()
+            .name("take-decode".into())
+            .spawn(move || {
+                let _ = tx.send(decode_all(work, rate));
+            })
+            .is_ok();
+        if spawned {
+            self.placing.push(crate::PlacingTake { plan, tracks, problem, rx, midi });
+        } else {
+            // No thread to spare: decode on this one, as when the transport has already stopped.
+            self.place_decoded_takes(&plan, tracks, problem, decode_all(takes, rate), midi);
+        }
+    }
+
+    /// Place the takes whose off-thread decodes have finished. Called from transport handling every
+    /// frame: the transport answered Stop and Record throughout the decode, and each take lands,
+    /// as one "Record" undo step, the moment its buffers are back — several landing in the same
+    /// poll in recording order, not completion order, so undo peels them back deterministically.
+    fn poll_placement(&mut self) {
+        let mut done = Vec::new();
+        // `placing` is handed back frame by frame: finished takes leave in recording order and
+        // the still-decoding ones keep both their slots and their order.
+        for p in std::mem::take(&mut self.placing) {
+            match p.rx.try_recv() {
+                Ok(takes) => done.push((p, takes)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.placing.push(p),
+                // The decode thread ended without an answer: place nothing for this take.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done.push((p, Vec::new())),
+            }
+        }
+        for (p, takes) in done {
+            self.place_decoded_takes(&p.plan, p.tracks, p.problem, takes, p.midi);
+        }
+    }
+
+    /// Places a finished take's decoded buffers — and the MIDI take of the same punch-out, right
+    /// after them, as at Stop — as one "Record" undo step, reporting on the status line exactly
+    /// as the stop-time path does.
+    fn place_decoded_takes(
+        &mut self,
+        plan: &soundcraft_engine::io::Recording,
+        tracks: usize,
+        problem: Option<String>,
+        takes: Vec<soundcraft_engine::io::DecodedTake>,
+        midi: Option<(Range, soundcraft_engine::io::MidiPass, bool)>,
+    ) {
+        // The "Record" step must stand alone even when a Write-mode pass reopened its merge while
+        // the take decoded: end the merge before placing, as the punch-out itself does.
+        self.engine.end_merge();
+        let ids = soundcraft_engine::io::place_recording_decoded(&mut self.engine, plan, takes);
+        // The MIDI of the same pass goes where the audio of the pass goes, and after it: with
+        // audio clips placed, it joins their undo step, exactly as at Stop.
+        let (midi_clips, midi_problem) = match midi {
+            Some((range, kind, confirmed)) => self.finish_midi_take(range, !ids.is_empty(), confirmed, kind),
+            None => (0, None),
+        };
+        // The plan kept the take recoverable through the decode; drop it now that the take is
+        // placed — unless a later punch-in has already replaced it with a new plan.
+        if self.take_plan.as_ref() == Some(plan) {
+            self.take_plan = None;
+        }
+        self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
+            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+        } else if ids.is_empty() && midi_clips == 0 {
+            crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
+        } else {
+            crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
+        };
+        if let Some(p) = midi_problem {
+            self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        if let Some(p) = problem {
+            log::warn!("recording: {p}");
+            self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+    }
+
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
@@ -435,6 +571,10 @@ impl SoundApp {
                     self.sim = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
+                    // A pending take's placement — and the plan its decode kept recoverable in
+                    // autosave — belongs to the replaced document, never to the new one.
+                    self.placing.clear();
+                    self.take_plan = None;
                     self.recorder_failed = false;
                     self.punch = None;
                     self.gesture = None;
@@ -476,11 +616,23 @@ impl SoundApp {
                 }
                 TransportRequest::Record => {
                     if self.engine.transport.recording {
-                        // Punching out ends the take; while playing, the transport keeps
-                        // running, like QuickPunch. `finish_recording` places the take
-                        // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
+                            // Quick Punch: punching out ends the take; the transport keeps rolling (#1265).
+                            // The take's "Record" undo step must stand alone: end the automation
+                            // pass's merge first, so automation written after the punch-out gets
+                            // its own undo step instead of joining the step before the take.
+                            self.engine.end_merge();
+                            // Reading, decoding and resampling the takes is slow and the transport
+                            // is still rolling: decode off the UI thread, so Stop and a new Record
+                            // stay answerable, and place the clips here once the buffers are back.
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.finish_recording_async();
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                self.finish_recording();
+                            }
                         } else {
                             self.stop_play();
                         }
@@ -517,6 +669,9 @@ impl SoundApp {
                 TransportRequest::AllNotesOff => {}
             }
         }
+        // Placements poll after the requests: a reset in this batch must drop a pending take's
+        // placement before the poll could place it into the document it is about to replace.
+        self.poll_placement();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -572,6 +727,13 @@ impl SoundApp {
     }
 }
 
+/// Decodes a punch-out's takes for a session at `rate`: the decode thread's whole job, shared with
+/// the no-thread fallback.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_all(takes: Vec<(TrackId, std::path::PathBuf)>, rate: u32) -> Vec<soundcraft_engine::io::DecodedTake> {
+    takes.into_iter().map(|(track, path)| soundcraft_engine::io::decode_take(track, path, rate)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +782,16 @@ mod tests {
         assert!(app.punch.is_none(), "the punch clears");
         assert!(app.is_playing(), "playback continues after the punch-out");
         assert!(app.engine.transport.position >= 96_000, "the playhead keeps its place instead of restarting");
-        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        // The take decodes off the UI thread: it lands on a later poll, the transport rolling on.
+        let mut clips = Vec::new();
+        for _ in 0..600 {
+            app.handle_transport(1.0 / 60.0);
+            clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            if !clips.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
