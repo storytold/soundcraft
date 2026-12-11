@@ -67,6 +67,41 @@ fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
 }
 
 #[test]
+fn a_settled_timeline_clip_describes_mute_and_both_lock_states() {
+    use egui::accesskit::Action;
+    use egui_kittest::kittest::NodeT;
+
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let session = h.state().engine.session();
+    let clip = &session.track_by_name("Kick").unwrap().clips()[0];
+    let id = clip.id;
+    let label = expected_timeline_clip_label(session, clip, "Audio");
+    let original = h.get_by_role_and_label(Role::ListItem, &label).accesskit_node().id();
+    for (muted, edit_locked, time_locked, expected) in [
+        (false, false, false, None),
+        (true, false, false, Some("Mute")),
+        (false, true, false, Some("Edit locked")),
+        (false, false, true, Some("Time locked")),
+        (false, true, true, Some("Edit locked, Time locked")),
+        (true, true, true, Some("Mute, Edit locked, Time locked")),
+        (false, false, false, None),
+    ] {
+        let clip = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+        clip.muted = muted;
+        clip.edit_locked = edit_locked;
+        clip.time_locked = time_locked;
+        h.run_steps(2);
+        let item = h.get_by_role_and_label(Role::ListItem, &label);
+        let node = item.accesskit_node();
+        assert_eq!(node.id(), original);
+        assert_eq!(node.description().as_deref(), expected);
+        assert!(node.is_read_only());
+        assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
+        assert!(!node.data().supports_action(Action::Click));
+    }
+}
+
+#[test]
 fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
     use egui_kittest::kittest::NodeT;
     use soundcraft_model::{ChannelFormat, SourceId, VideoSource};

@@ -269,8 +269,17 @@ pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui
         let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
         node.set_role(Role::ListItem);
         node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
-        if clip.muted {
-            node.set_description(text("Mute"));
+        let mut states =
+            [clip.muted.then(|| text("Mute")), clip.edit_locked.then(|| text("Edit locked")), clip.time_locked.then(|| text("Time locked"))]
+                .into_iter()
+                .flatten();
+        if let Some(state) = states.next() {
+            let mut description = state.to_owned();
+            for state in states {
+                description.push_str(", ");
+                description.push_str(state);
+            }
+            node.set_description(description);
         }
         node.set_read_only();
         node.set_selected(clip_selected(s, cl.track, clip));
