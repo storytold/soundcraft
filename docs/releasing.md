@@ -63,15 +63,13 @@ kept ready for a Flathub submission; the release's `.flatpak` bundles come from
 ### Audio libraries
 
 SoundCraft plays and records through [cpal](https://github.com/RustAudio/cpal): CoreAudio on
-macOS, WASAPI on Windows, ALSA on Linux and FreeBSD (PulseAudio and PipeWire through their ALSA
-plugins), and WebAudio in the browser.
+macOS, WASAPI on Windows, ALSA on Linux, PulseAudio on FreeBSD, and WebAudio in the browser.
 
 - **Linux** builds need the ALSA headers (`libasound2-dev` and `pkg-config` on Ubuntu). The binary
   links `libasound.so.2`, so the `.deb` depends on `libasound2 | libasound2t64` and the `.rpm` on
   `alsa-lib`; the AppImage and tarball expect it on the host (every desktop distro has it).
-- **FreeBSD** builds need `alsa-lib` (`pkg install alsa-lib`); at runtime `alsa-plugins-oss`
-  routes ALSA to the OSS `sound(4)` devices. Without a device the player falls back to its
-  silent clock, so the transport still runs.
+- **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
+  output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the
   manifests grant `--socket=pulseaudio` (PipeWire's pulse server answers on it). No raw ALSA
   devices and no JACK: SoundCraft doesn't use either.
@@ -229,3 +227,15 @@ those tools. `apps/soundcraft/src/main.rs` sets the runtime window/Dock/taskbar 
 workflows or the icons: actionlint, shellcheck, a PowerShell parse, xmllint (WiX, plists,
 AppStream, MIME), `desktop-file-validate`, `appstreamcli validate`, and a check that the two
 Flatpak manifests agree on runtime, finish-args and plugin extensions.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/soundcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.
