@@ -123,6 +123,7 @@ impl SoundApp {
             quit_requested: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),
+            keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
@@ -233,12 +234,13 @@ impl SoundApp {
             import::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
+            if !self.wants_keyboard && !keep_merge && self.touched.is_empty() && self.touched_sends.is_empty() {
                 self.engine.end_merge();
             }
         }

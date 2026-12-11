@@ -488,6 +488,9 @@ pub struct SoundApp {
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
+    /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
+    /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
+    keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.

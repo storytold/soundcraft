@@ -20,7 +20,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
             .id(egui::Id::unique(("plugin", tid.0, slot)))
             .open(&mut open)
-            .default_width(340.0)
+            .default_width(if info.id == soundcraft_dsp::plugins::cleanq::CLEANQ_INFO.id { super::cleanq_editor::SIZE.x + 20.0 } else { 340.0 })
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -64,6 +64,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                     crate::sampler_window::sample_strip(app, ui, tid, &ins);
+                    ui.add_space(4.0);
+                }
+                if !instrument && info.id == soundcraft_dsp::plugins::cleanq::CLEANQ_INFO.id {
+                    // CleanQ's own editor; its parameter list stays below it.
+                    super::cleanq_editor::editor(app, ui, tid, slot, &ins);
                     ui.add_space(4.0);
                 }
                 if info.id == "eq_7band" || info.id == "eq_1band" {
