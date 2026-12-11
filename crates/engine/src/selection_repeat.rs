@@ -103,17 +103,20 @@ fn metadata_owner(key: &str) -> Option<u64> {
 fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
     let mut points = c.gain_env.len();
     let mut bytes = std::mem::size_of::<Clip>().checked_add(c.name.len()).ok_or_else(|| unsupported("clip size overflow"))?;
-    if let ClipContent::Midi { sequence } = &c.content {
-        points = points
-            .checked_add(sequence.notes.len())
-            .and_then(|n| n.checked_add(sequence.ctrls.len()))
-            .ok_or_else(|| unsupported("MIDI count overflow"))?;
-    }
-    if let Some(seq) = s.midi_originals.get(&c.id.0) {
+    // SysEx events count as events, and their payloads, which a copy duplicates, as bytes.
+    let sequences = match &c.content {
+        ClipContent::Midi { sequence } => Some(sequence),
+        _ => None,
+    };
+    for seq in sequences.into_iter().chain(s.midi_originals.get(&c.id.0)) {
         points = points
             .checked_add(seq.notes.len())
             .and_then(|n| n.checked_add(seq.ctrls.len()))
-            .ok_or_else(|| unsupported("performance count overflow"))?;
+            .and_then(|n| n.checked_add(seq.sysex.len()))
+            .ok_or_else(|| unsupported("MIDI count overflow"))?;
+        for event in &seq.sysex {
+            bytes = bytes.checked_add(event.data.len()).ok_or_else(|| unsupported("SysEx size overflow"))?;
+        }
     }
     bytes = bytes
         .checked_add(points.checked_mul(64).ok_or_else(|| unsupported("event size overflow"))?)
@@ -251,6 +254,15 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
         }
     }
     out.start = start;
+    // Events that start after the piece belong to the part left behind, as at the front.
+    let ticks = s.tempo.samples_to_ticks(out.end(), s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(out.start, s.sample_rate));
+    if range.end < c.end()
+        && let ClipContent::Midi { sequence } = &mut out.content
+    {
+        sequence.notes.retain(|n| n.start < ticks);
+        sequence.ctrls.retain(|c| c.tick < ticks);
+        sequence.sysex.retain(|e| e.tick < ticks);
+    }
     Ok(out)
 }
 
@@ -380,6 +392,7 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
         if p.at < destination.start {
             points.insert(p.at, p.value);
         } else if shuffle {
+            // `cost_lane` refused any point that would move onto or past the barrier.
             points.insert(if p.at < limit { add(p.at, destination.len())? } else { p.at }, p.value);
         } else if p.at >= destination.end {
             points.insert(p.at, p.value);
@@ -402,6 +415,11 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
     }
     points.insert(destination.end, lane.value_at(if shuffle && destination.end < limit { destination.start } else { destination.end }, default));
     if shuffle && limit != i64::MAX {
+        // The moved curve ends just before the barrier with the value it had there before it
+        // moved, so the moved material keeps the slope it heard instead of ramping to the barrier.
+        if limit - 1 > destination.end {
+            points.insert(limit - 1, lane.value_at(limit - 1 - destination.len(), default));
+        }
         points.insert(limit, lane.value_at(limit, default));
     }
     Ok(AutomationLane {

@@ -818,3 +818,60 @@ fn a_selection_through_a_midi_clip_copies_the_piece() {
     assert_eq!(sequence.notes.len(), 1);
     assert!(sequence.notes[0].start < 10, "note tick {} was not rebased", sequence.notes[0].start);
 }
+
+#[test]
+fn a_piece_of_a_midi_clip_drops_the_events_after_it() {
+    let (mut e, _, midi, _) = fixture(false, false);
+    e.session_mut().midi_originals.clear();
+    // Events in the second half of the first MIDI clip (1000..3000), past the piece repeated.
+    let s = e.session();
+    let late = s.tempo.samples_to_ticks(2500, s.sample_rate) - s.tempo.samples_to_ticks(1000, s.sample_rate);
+    let clip = s.track(midi).unwrap().clips().iter().find(|c| c.start == 1000).unwrap().id;
+    let ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(clip).unwrap().content else { panic!("not MIDI") };
+    sequence.notes.push(Note { pitch: 64, velocity: 90, release_velocity: 64, channel: 0, start: late, length: 30 });
+    sequence.ctrls.push(CtrlEvent { tick: late, channel: 0, kind: CtrlKind::Cc(1), value: 20 });
+    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: late, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] });
+    e.execute("edit.duplicate", &json!({"tracks": [midi], "start": 1000, "end": 2000})).unwrap();
+    let copy = e.session().track(midi).unwrap().clips().iter().find(|c| c.start == 2000 && c.id != clip).unwrap().clone();
+    assert_eq!(copy.length, 1000);
+    let ClipContent::Midi { sequence } = &copy.content else { panic!("not MIDI") };
+    // The note at tick 10 and the controller at tick 0 are inside the piece; the late events are not.
+    assert_eq!((sequence.notes.len(), sequence.ctrls.len(), sequence.sysex.len()), (1, 1, 0), "{sequence:?}");
+}
+
+#[test]
+fn shuffle_toward_a_locked_barrier_keeps_the_automation_the_moved_clip_hears() {
+    for command in ["edit.duplicate", "edit.repeat"] {
+        // A clip at 100..200 moves to 200..300; its automation ramps from 150 up to the barrier at 500.
+        let (mut e, track, _, _, moving) = barrier_fixture(1, false, true);
+        let moving = moving.unwrap();
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().find_clip(moving).unwrap().1.start, 200);
+        let old_lanes = &before.track(track).unwrap().automation;
+        let new_lanes = &e.session().track(track).unwrap().automation;
+        for (old, new) in old_lanes.iter().zip(new_lanes) {
+            for offset in [0, 1, 50, 51, 70, 99] {
+                let (heard, was) = (new.value_at(200 + offset, 0.0), old.value_at(100 + offset, 0.0));
+                assert!((heard - was).abs() < 0.00002, "{command} {:?} at {offset}: {heard} != {was}", old.param);
+            }
+            // The barrier and everything after it hear what they heard before.
+            for at in [500, 501, 700, 900] {
+                assert!((new.value_at(at, 0.0) - old.value_at(at, 0.0)).abs() < 0.00002, "{command} {:?} at {at}", old.param);
+            }
+        }
+    }
+}
+
+#[test]
+fn sysex_payloads_count_toward_the_plan_budget() {
+    let (mut e, _, midi, _) = fixture(false, false);
+    e.session_mut().midi_originals.clear();
+    let clip = e.session().track(midi).unwrap().clips().iter().find(|c| c.start == 1000).unwrap().id;
+    let ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(clip).unwrap().content else { panic!("not MIDI") };
+    // 256 KiB in one clip, copied 999 times, is far past the 128 MiB a plan may add.
+    let mut data = vec![0x7D; 256 * 1024];
+    data.push(0xF7);
+    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 0, status: 0xF0, data });
+    assert_refused(e, "edit.repeat", json!({"count": 999}));
+}
