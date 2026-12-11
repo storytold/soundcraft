@@ -10,7 +10,10 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
+    // A filled slot's name starts with the plugin name it shows.
+    let whose = crate::localized_format!("Instrument for {}", track.name);
+    let name = info.map_or_else(|| whose.clone(), |info| format!("{}, {whose}", info.short_name));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     match info {
         Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
@@ -21,9 +24,43 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     }
     let menu_resp =
         if hosted { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
-    let popup = if hosted { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
+    // A hosted instrument's click opens its window, so its menu is a right-click away; from the keyboard,
+    // Shift+F10 or the Menu key opens that menu under the slot instead of at the pointer.
+    let by_key_id = resp.id.with("menu-by-key");
+    let key_open = hosted
+        && resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
+    if key_open {
+        ui.ctx().data_mut(|d| d.insert_temp(by_key_id, true));
+    }
+    let by_key = ui.ctx().data(|d| d.get_temp::<bool>(by_key_id)).unwrap_or(false);
+    let popup = if by_key {
+        egui::Popup::menu(&menu_resp).open_memory(key_open.then_some(egui::SetOpenCommand::Bool(true)))
+    } else if hosted {
+        egui::Popup::context_menu(&menu_resp)
+    } else {
+        egui::Popup::menu(&menu_resp)
+    };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| instrument_menu(app, ui, id));
+    // Read before the menu runs, which may take the key.
+    let escape = by_key && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape_id = resp.id.with("menu-by-key-escape");
+    if escape {
+        ui.ctx().data_mut(|d| d.insert_temp(escape_id, true));
+    }
+    let shown = popup.show(|ui| instrument_menu(app, ui, id));
+    if by_key && shown.is_none() {
+        // Escape gives the keyboard back to the slot, so its keys work again; a click elsewhere keeps
+        // the focus where it went.
+        let escaped = ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id)).unwrap_or(false);
+        if escaped {
+            resp.request_focus();
+        }
+        ui.ctx().data_mut(|d| d.remove::<bool>(by_key_id));
+    } else if !escape {
+        // An Escape the menu kept open (it cleared the search) counts no longer.
+        ui.ctx().data_mut(|d| d.remove::<bool>(escape_id));
+    }
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
 }
 

@@ -1,0 +1,80 @@
+//! #2337: an instrument or MIDI track's insert menu also offers the instruments, in a group of
+//! their own; picking one loads it as the track's instrument and shows the Instrument section.
+//! Tracks that host no instrument keep the effects-only menu.
+
+use egui::vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+
+fn harness(kind: &str) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Keys", "kind": kind})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.window = MainWindow::Mix;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn open_insert_menu(h: &mut Harness<SoundApp>) {
+    h.get_by_label("Insert A for Keys").click();
+    h.run_steps(3);
+}
+
+/// A built-in instrument other than the one a new instrument track starts with.
+fn other_instrument(h: &Harness<SoundApp>) -> &'static soundcraft_dsp::PluginInfo {
+    let current = h.state().engine.session().tracks[0].instrument.as_ref().map(|i| i.plugin.clone());
+    soundcraft_dsp::plugins().iter().copied().find(|p| p.is_instrument && Some(p.id) != current.as_deref()).unwrap()
+}
+
+#[test]
+fn an_instrument_or_midi_tracks_insert_menu_loads_an_instrument() {
+    for kind in ["instrument", "midi"] {
+        let mut h = harness(kind);
+        let pick = other_instrument(&h);
+        assert!(!h.state().ui.mix_views.iter().any(|v| v == "instruments"), "the Instrument section starts hidden");
+        open_insert_menu(&mut h);
+        h.get_by_label("Instruments").hover();
+        h.run_steps(3);
+        h.get_by_label("Built-in").hover();
+        h.run_steps(3);
+        h.get_by_label(pick.name).click();
+        h.run_steps(3);
+        let track = &h.state().engine.session().tracks[0];
+        assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(pick.id), "{kind}: loaded as the track's instrument");
+        assert!(track.mixer.inserts.iter().all(Option::is_none), "{kind}: not placed in the insert slot");
+        assert!(h.state().ui.mix_views.iter().any(|v| v == "instruments"), "{kind}: the Instrument section is shown");
+    }
+}
+
+#[test]
+fn searching_a_midi_tracks_insert_menu_finds_instruments() {
+    let mut h = harness("midi");
+    let pick = other_instrument(&h);
+    open_insert_menu(&mut h);
+    h.event(egui::Event::Text(pick.name.into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(pick.id));
+    assert!(track.mixer.inserts.iter().all(Option::is_none));
+}
+
+#[test]
+fn tracks_without_an_instrument_keep_the_effects_menu() {
+    for kind in ["audio", "aux"] {
+        let mut h = harness(kind);
+        open_insert_menu(&mut h);
+        assert!(h.query_by_label("Instruments").is_none(), "a {kind} track's insert menu lists no instruments");
+    }
+}

@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument",
+            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again",
             has_selection,
             load_preset
         ),
@@ -268,6 +268,14 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
+    // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
+    // its audio, which another session (or this one, after a save renames the file) can look up.
+    let s = e.session();
+    let sample = tr.instrument.as_ref().and_then(|i| i.sample).and_then(|id| Some((s.sources.iter().find(|x| x.id == id)?, s.pool.get(id)?)));
+    let sample = sample.map(|(x, audio)| {
+        let b = &audio.buffer;
+        json!({"name": x.name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)})
+    });
     let preset = json!({
         "format": PRESET_FORMAT,
         "version": 1,
@@ -277,6 +285,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "color": tr.color,
         "mixer": tr.mixer,
         "instrument": tr.instrument,
+        "sample": sample,
         "elastic": tr.elastic,
         "comments": tr.comments,
     });
@@ -298,7 +307,25 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut mixer: soundcraft_model::Mixer =
         serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     mixer.sanitize();
-    let instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
+    let mut instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
+    // A preset from a track that hosts an instrument gives its instrument, or its lack of one.
+    let gives_instrument = matches!(v.get("kind").and_then(Value::as_str), Some("instrument" | "midi")) || instrument.is_some();
+    // The sampler's sample was a source of the session that saved the preset: find the same audio
+    // here, or play nothing and say so, rather than whatever source holds that id or file name here.
+    let mut missing = Vec::new();
+    if let Some(ins) = instrument.as_mut().filter(|i| i.sample.is_some()) {
+        let saved = v.get("sample");
+        let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
+        let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        ins.sample = match (want, size("frames"), size("channels")) {
+            (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
+            _ => None,
+        };
+        if ins.sample.is_none() {
+            let name = v.get("sample").and_then(|x| x.get("name")).and_then(Value::as_str);
+            missing.push(name.unwrap_or("sample").to_string());
+        }
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -314,12 +341,48 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             if tr.mixer.pan.len() != keep.5.len() {
                 tr.mixer.pan = keep.5;
             }
-            if tr.kind == TrackKind::Instrument && instrument.is_some() {
+            // Instrument and MIDI tracks both play `Track::instrument` from their notes.
+            if matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi) && gives_instrument {
                 tr.instrument = instrument.clone();
             }
         }
     }
-    Ok(json!({"tracks": tracks}))
+    if missing.is_empty() {
+        return Ok(json!({"tracks": tracks}));
+    }
+    let note = format!("the sampler's sample isn't in this session: load {} again", missing.join(", "));
+    Ok(json!({"tracks": tracks, "missing_samples": missing, "warning": note}))
+}
+
+/// A fingerprint of decoded audio, the same in any session that holds the same samples: its rate,
+/// channel count, length and every sample (FNV-1a, 64-bit, as hex).
+fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(&sample_rate.to_le_bytes());
+    eat(&(channels.len() as u64).to_le_bytes());
+    for ch in channels {
+        eat(&(ch.len() as u64).to_le_bytes());
+        for x in ch {
+            eat(&x.to_bits().to_le_bytes());
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// The source in `s` whose audio, decoded and in the pool, has fingerprint `want`. Only audio of
+/// the same length and channel count is fingerprinted, so a long session isn't read through.
+fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels: usize) -> Option<soundcraft_model::SourceId> {
+    s.sources
+        .iter()
+        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
+        .filter(|(_, a)| a.buffer.frames() == frames && a.buffer.channels.len() == channels)
+        .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
+        .map(|(id, _)| id)
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {
@@ -649,6 +712,50 @@ mod tests {
         assert_eq!(hats.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some("compressor"));
         assert_eq!(hats.mixer.volume_db, -5.0);
         assert!(hats.mixer.record_arm && hats.mixer.input_monitor, "loading a preset keeps live input state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A MIDI track's instrument travels in its preset, as an instrument track's does.
+    #[test]
+    fn preset_carries_a_midi_tracks_instrument() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["Seq", "Fresh"] {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, fresh) = (id(&e, "Seq"), id(&e, "Fresh"));
+        e.execute("mix.instrument", &json!({"track": seq.0, "plugin": "subtractive_synth"})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
+        assert!(e.session().track(fresh).unwrap().instrument.is_none());
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [fresh.0]})).unwrap();
+        let got = e.session().track(fresh).unwrap().instrument.as_ref().map(|i| i.plugin.clone());
+        assert_eq!(got.as_deref(), Some("subtractive_synth"), "the fresh MIDI track gets the preset's instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset saved from a MIDI track without an instrument leaves the destination without one.
+    #[test]
+    fn preset_from_an_empty_midi_track_clears_the_instrument() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-empty-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for (name, kind) in [("Empty", "midi"), ("Seq", "midi"), ("Vox", "audio")] {
+            e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (empty, seq, vox) = (id(&e, "Empty"), id(&e, "Seq"), id(&e, "Vox"));
+        let audio = dir.join("vox.json").to_string_lossy().into_owned();
+        e.execute("track.save_preset", &json!({"path": audio, "track": vox.0})).unwrap();
+        e.execute("mix.instrument", &json!({"track": seq.0, "plugin": "subtractive_synth"})).unwrap();
+        e.execute("track.load_preset", &json!({"path": audio, "tracks": [seq.0]})).unwrap();
+        assert!(e.session().track(seq).unwrap().instrument.is_some(), "an audio track's preset has no instrument to give");
+        e.execute("track.save_preset", &json!({"path": path, "track": empty.0})).unwrap();
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
+        assert!(e.session().track(seq).unwrap().instrument.is_none(), "the empty MIDI preset clears the instrument");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

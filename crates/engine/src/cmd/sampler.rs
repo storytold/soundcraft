@@ -1,6 +1,6 @@
 //! The built-in Sampler's sample: `mix.sampler_load` decodes an audio file (WAV, AIFF, FLAC, MP3,
 //! OGG, anything `file.import_audio` reads) into a session source, resampled to the session rate,
-//! and makes it the sample an instrument track's Sampler plays; `mix.sampler_clear` removes it.
+//! and makes it the sample an instrument or MIDI track's Sampler plays; `mix.sampler_clear` removes it.
 //! The source is saved in `Audio Files/` with the session like any other audio, so a session that
 //! uses a sample reopens with it. Sampler parameters (root note, key range, ADSR, loop…) are set
 //! with `mix.instrument_param`, or all at once with `params` here.
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Sampler Sample",
             [],
             None,
-            "{track?, path, params?: {root_note, key_low, key_high, attack, loop_mode, …}}: an instrument track plays the file through the built-in Sampler (made its instrument if it is not already) → {track, source, name, frames, channels, sample_rate}",
+            "{track?, path, params?: {root_note, key_low, key_high, attack, loop_mode, …}}: an instrument or MIDI track plays the file through the built-in Sampler (made its instrument if it is not already) → {track, source, name, frames, channels, sample_rate}",
             has_selection,
             load
         ),
@@ -31,11 +31,17 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The instrument track a sampler command acts on.
+/// Whether track `t` plays an instrument from its notes, so a Sampler on it is heard: an
+/// instrument or MIDI track.
+fn hosts_sampler(e: &Engine, t: TrackId) -> bool {
+    e.session().track(t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// The instrument or MIDI track a sampler command acts on.
 fn instrument_track(e: &Engine, id: &str, p: &Value) -> Result<TrackId> {
     let t = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad(id, "only instrument tracks have a sampler"));
+    if !hosts_sampler(e, t) {
+        return Err(bad(id, "only instrument and MIDI tracks have a sampler"));
     }
     Ok(t)
 }
@@ -65,8 +71,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
 /// already; `values` are sampler parameters to set. Fails before touching the session.
 pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path: Option<&str>, values: Vec<(String, f32)>) -> Result<Value> {
     let id = "mix.sampler_load";
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad(id, "only instrument tracks have a sampler"));
+    if !hosts_sampler(e, t) {
+        return Err(bad(id, "only instrument and MIDI tracks have a sampler"));
     }
     let info = soundcraft_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
     let ext = Path::new(name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -194,6 +200,101 @@ mod tests {
         assert_eq!(back.plugin, "subtractive_synth");
         assert!(back.sample.is_none());
         assert!(e.session().sources.is_empty(), "undo removes the source too");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_midi_track_plays_its_sampler() {
+        let d = dir("midi");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 2.0, 1);
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        add_notes(&mut e, t, &[(60, 0, 1)]);
+        let before = peak(&render(&e, 1)[0]);
+        e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        assert_eq!(e.session().track(t).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
+        assert!(peak(&render(&e, 1)[0]) > before + 0.05, "the note plays the sample: {before}");
+        e.execute("mix.sampler_clear", &json!({"track": t.0})).unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A track preset names its sampler's sample by file, not by this session's source id: in another
+    /// session it finds the same file, or says the sample is missing instead of keeping a stale id.
+    #[test]
+    fn a_preset_sampler_finds_its_sample_or_says_it_is_missing() {
+        let d = dir("preset");
+        let (wav, other) = (d.join("tone.wav"), d.join("other.wav"));
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        tone_wav(&other, 220.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let midi = |e: &mut Engine| {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            e.session().tracks.last().unwrap().id
+        };
+        let mut a = Engine::default();
+        let t = midi(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let sample = |e: &Engine, t: TrackId| {
+            let id = e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample)?;
+            e.session().sources.iter().find(|s| s.id == id).map(|s| s.name.clone())
+        };
+        // Another session whose pool holds a different file, then the same one.
+        let mut b = Engine::default();
+        let u = midi(&mut b);
+        b.execute("mix.sampler_load", &json!({"track": u.0, "path": other.to_string_lossy()})).unwrap();
+        let v = midi(&mut b);
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [v.0]})).unwrap();
+        assert_eq!(b.session().track(v).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
+        assert_eq!(sample(&b, v), None, "no other file stands in for the preset's sample");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "the result says the sample is missing: {r}");
+        b.execute("mix.sampler_load", &json!({"track": u.0, "path": wav.to_string_lossy()})).unwrap();
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [v.0]})).unwrap();
+        assert_eq!(sample(&b, v).as_deref(), Some("tone"), "the same file in this session is found: {r}");
+        assert!(r.get("missing_samples").is_none(), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A saved session moves its sources to its own `Audio Files/` folder, under names it picks.
+    /// A preset still finds its sample after that, and two sessions with different audio under the
+    /// same file name don't stand in for each other.
+    #[test]
+    fn a_preset_sample_is_the_same_audio_not_the_same_file_name() {
+        let d = dir("preset-saved");
+        let (one, two) = (d.join("one"), d.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        tone_wav(&one.join("tone.wav"), 440.0, 48_000, 0.5, 1);
+        tone_wav(&two.join("tone.wav"), 220.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let with_sample = |wav: &std::path::Path| {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id;
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            (e, t)
+        };
+        let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        // Saved before the session: the session save renames the source's file.
+        let (mut a, t) = with_sample(&one.join("tone.wav"));
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        a.execute("session.save_as", &json!({"path": one.join("A.scraft").to_string_lossy()})).unwrap();
+        let fresh = a.session().tracks.last().unwrap().id;
+        let r = a.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&a, fresh), sample(&a, t), "the same audio, under its new file: {r}");
+        // Saved after: its file is now `Audio Files/...`, a name another session can use for other audio.
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let (mut b, u) = with_sample(&two.join("tone.wav"));
+        b.execute("session.save_as", &json!({"path": two.join("B.scraft").to_string_lossy()})).unwrap();
+        let path_of = |e: &Engine, t: TrackId| e.session().sources.iter().find(|x| Some(x.id) == sample(e, t)).map(|x| x.path.clone());
+        assert_eq!(path_of(&a, t), path_of(&b, u), "both sessions keep their sample under the same name");
+        let fresh = b.session().tracks.last().unwrap().id;
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&b, fresh), None, "other audio under the same name doesn't stand in: {r}");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
         let _ = std::fs::remove_dir_all(d);
     }
 
