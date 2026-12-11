@@ -220,6 +220,24 @@ fn a_cyclic_folder_chain_keeps_every_track_when_opened_and_moved() {
 }
 
 #[test]
+fn moving_one_folder_of_a_cycle_leaves_the_other_folders_members_in_it() {
+    let mut e = Engine::default();
+    for (name, kind) in [("F1", "folder"), ("F2", "folder"), ("T1", "audio")] {
+        e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    let mut cyclic = e.session().clone();
+    let (f1, f2, t1) = (id(&e, "F1"), id(&e, "F2"), id(&e, "T1"));
+    cyclic.track_mut(f1).unwrap().folder = Some(f2);
+    cyclic.track_mut(f2).unwrap().folder = Some(f1);
+    cyclic.track_mut(t1).unwrap().folder = Some(f1);
+    e.replace_session(cyclic);
+    assert!(before(&e, "F2", "T1"), "T1 shows after F2: {:?}", names(&e));
+    e.execute("track.move", &json!({"track": "F2", "to": 10})).unwrap();
+    assert_eq!(parent(&e, "T1"), Some("F1".into()), "T1 belongs to F1, not to the folder that moved: {:?}", names(&e));
+    assert_eq!(e.session().tracks.len(), 3);
+}
+
+#[test]
 fn a_duplicated_folder_lands_after_its_members() {
     let mut e = session();
     e.execute("track.duplicate", &json!({"tracks": ["Folder 1"]})).unwrap();
