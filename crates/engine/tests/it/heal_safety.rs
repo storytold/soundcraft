@@ -281,6 +281,27 @@ fn heal_of_a_stretched_clip_split_twice_gives_back_the_clip_before_the_splits() 
 }
 
 #[test]
+fn heal_of_a_stretched_clip_split_left_of_an_earlier_split_gives_back_the_clip() {
+    // Splitting the left piece again and again builds rounding up on that side, while the piece
+    // right of the first split keeps the offset it was given from the whole clip.
+    let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "Stretched", source, 0, 0, 30);
+    clip.stretch = 3.0;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    for at in [12, 2, 4, 6, 8, 10] {
+        assert_eq!(edit::separate_at(&mut s, track, at), 1);
+    }
+    assert_eq!(s.track(track).unwrap().clips().len(), 7);
+    let mut e = Engine::new(s);
+    assert_eq!(e.execute("edit.heal", &json!({"start": 0, "end": 30})).unwrap(), json!({"healed": 6, "skipped": []}));
+    let clips = e.session().track(track).unwrap().clips();
+    assert_eq!((clips.len(), clips[0].id, clips[0].start, clips[0].length, clips[0].source_offset()), (1, id, 0, 30, 0));
+    assert_eq!(render(&e, track), unsplit);
+}
+
+#[test]
 fn heal_refuses_an_outer_fade_a_split_may_have_shortened() {
     // A split that lands inside a fade clamps that fade to the piece; joining the pieces
     // would keep the short fade, so the joined clip would reach full gain early.

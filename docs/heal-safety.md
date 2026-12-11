@@ -19,9 +19,10 @@ Cut gaps, matching stretch and gain envelopes are healed as before.
 A cut-gap join restores the intervening source material. A stretched join gives back the clip as it
 was before the split: it reads the source from the left clip's offset, so a split whose right
 offset was rounded to a whole source sample is undone exactly. Each split rounds the right piece's
-offset from the piece it cut, so each piece is checked against its left neighbour: unstretched pieces
-must meet exactly, and stretched pieces may be up to one source sample from the exact position.
-A chain of splits, made in any order, heals back to the original clip. Envelopes retain their existing join algorithm, including pins at both audible seam
+offset from the piece it cut, and that piece's start and offset stay on the leftmost piece cut from
+it. So a stretched piece must match, exactly, the offset a split would give it from one of the pieces
+already joined on its left; unstretched pieces must meet their left neighbour exactly. A chain of
+splits, made in any order, heals back to the original clip, and any other offset is refused. Envelopes retain their existing join algorithm, including pins at both audible seam
 edges. Their points must be ordered and finite, and shifted offsets must not overflow.
 
 The left clip keeps its identity and presentation metadata. Selection of a removed right clip
@@ -81,6 +82,7 @@ renderer, MIDI editing, file delivery or session formats.
 
 ## Revision history
 
+- 2026-12-11 (third round): Check stretched pieces exactly against the split rounding from any piece joined on the left, so splits that subdivide the left side of an earlier split heal too.
 - 2026-12-11 (second round): Join chains of stretched splits; refuse a fade that fills its piece.
 - 2026-12-11: Keep the outer fades of joined clips and refuse only a fade at the seam; walk clips in time order; a stretched join gives back the clip before the split.
 - 2026-10-24: Retain current upstream cut-gap, matching-stretch and envelope joins with immutable preflight and checked arithmetic.

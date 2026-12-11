@@ -576,21 +576,24 @@ pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     n
 }
 
-/// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
-/// Whether a piece starting at `start` and reading from `offset` carries on the source where the
-/// piece at `neighbour` (its start and offset) leaves off. Unstretched pieces must meet exactly; a
-/// stretched split rounds the right piece's offset, so the two pieces' offsets may each be up to
-/// half a source sample from the exact position, and up to one sample apart.
-fn continues_source(neighbour: (Samples, Samples), start: Samples, offset: Samples, stretch: f64) -> Option<bool> {
-    let (at, from) = neighbour;
-    let distance = start.checked_sub(at)?;
-    if (stretch - 1.0).abs() < 1e-9 {
-        return Some(from.checked_add(distance)? == offset);
+/// Whether a piece starting at `start` and reading from `offset` carries on the source of the
+/// pieces in `chain` (each piece's start and offset, left to right). A split gives the right piece
+/// its parent's offset plus the parent-relative distance, rounded to a whole source sample when
+/// the clip is stretched. The parent's start and offset stay on the leftmost piece cut from it, so
+/// a piece split from this chain matches one of its pieces exactly, however the splits were ordered.
+/// Unstretched pieces only need to meet their left neighbour, since nothing is rounded.
+fn continues_source(chain: &[(Samples, Samples)], start: Samples, offset: Samples, stretch: f64) -> Option<bool> {
+    let unstretched = (stretch - 1.0).abs() < 1e-9;
+    let candidates = if unstretched { &chain[chain.len().saturating_sub(1)..] } else { chain };
+    for &(at, from) in candidates.iter().rev() {
+        if from.checked_add(source_len(start.checked_sub(at)?, stretch)?)? == offset {
+            return Some(true);
+        }
     }
-    let exact = from as f64 + distance as f64 / stretch;
-    exact.is_finite().then(|| (offset as f64 - exact).abs() <= 1.0 + 1e-9)
+    Some(false)
 }
 
+/// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
 fn source_len(length: Samples, stretch: f64) -> Option<Samples> {
     if (stretch - 1.0).abs() < 1e-9 {
         return Some(length);
@@ -656,16 +659,15 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
         let mut order: Vec<&Clip> = pl.clips.iter().collect();
         order.sort_by_key(|c| (c.start, c.id.0));
         let mut out: Vec<Clip> = Vec::with_capacity(pl.clips.len());
-        // Where the last piece joined into `out.last()` starts and reads its source from: a split
-        // rounds each right piece's offset from the piece it cut, so the next piece is checked
-        // against its neighbour rather than against the start of the chain.
-        let mut neighbour = (0, 0);
+        // The start and source offset of every piece joined into `out.last()`: a split rounds each
+        // right piece's offset from the piece it cut, so the next piece is checked against them.
+        let mut chain: Vec<(Samples, Samples)> = Vec::new();
         for c in order {
             if let Some(prev) = out.last_mut()
                 && prev.end() >= range.start
                 && c.start <= range.end
             {
-                match heal_pair(s, prev, neighbour, c, &duplicates) {
+                match heal_pair(s, prev, &chain, c, &duplicates) {
                     Ok(length) => {
                         if !prev.gain_env.is_empty() || !c.gain_env.is_empty() {
                             join_gain_env(prev, c);
@@ -674,13 +676,14 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
                         prev.fade_out = c.fade_out;
                         plan.survivors.insert(c.id, prev.id);
                         plan.report.healed += 1;
-                        neighbour = (c.start, c.source_offset());
+                        chain.push((c.start, c.source_offset()));
                         continue;
                     }
                     Err(reason) => plan.report.skipped.push(HealSkip { track, left: prev.id, right: c.id, reason }),
                 }
             }
-            neighbour = (c.start, c.source_offset());
+            chain.clear();
+            chain.push((c.start, c.source_offset()));
             out.push(c.clone());
         }
         if plan.report.healed > before {
@@ -693,7 +696,7 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
 fn heal_pair(
     s: &Session,
     a: &Clip,
-    neighbour: (Samples, Samples),
+    chain: &[(Samples, Samples)],
     b: &Clip,
     duplicates: &std::collections::BTreeSet<ClipId>,
 ) -> Result<Samples, &'static str> {
@@ -729,7 +732,7 @@ fn heal_pair(
     oa.checked_add(source_len(seam, a.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
     ob.checked_add(source_len(b.length, b.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
     oa.checked_add(source_len(length, a.stretch).ok_or("arithmetic_overflow")?).ok_or("arithmetic_overflow")?;
-    if !continues_source(neighbour, b.start, *ob, a.stretch).ok_or("arithmetic_overflow")? {
+    if !continues_source(chain, b.start, *ob, a.stretch).ok_or("arithmetic_overflow")? {
         return Err("not_contiguous");
     }
     // A fade at the seam would be lost by joining; the outer fades stay on the joined clip.
