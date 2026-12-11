@@ -938,33 +938,23 @@ fn back_up(file: &Path) {
     // Only regular files are backups: a folder or link named like one can't be pruned, so it
     // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
     // look wrapped). Its name is still taken, so the next backup steps past it.
-    let mut numbers = std::collections::BTreeSet::new();
-    let mut other = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    let mut taken = std::collections::BTreeSet::new();
     for f in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
         let Some(n) = f.file_name().to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
             continue;
         };
         if (1..=BACKUP_RUN_LIMIT).contains(&n) {
+            taken.insert(n);
             if f.file_type().is_ok_and(|t| t.is_file()) {
-                numbers.insert(n)
-            } else {
-                other.insert(n)
-            };
+                found.push((n, f.metadata().and_then(|m| m.modified()).ok()));
+            }
         }
     }
-    let numbers: Vec<u32> = numbers.into_iter().collect();
-    let Some((mut next, prune)) = backup_plan(&numbers) else {
+    let Some((next, prune)) = backup_plan(&found, &taken) else {
         log::warn!("no backup of {}: backup numbers are exhausted", file.display());
         return;
     };
-    // Each step passes one name held by something else, so this ends.
-    while other.contains(&next) {
-        next = if next == BACKUP_RUN_LIMIT { 1 } else { next + 1 };
-        if numbers.binary_search(&next).is_ok() {
-            log::warn!("no backup of {}: backup numbers are exhausted", file.display());
-            return;
-        }
-    }
     let dest = backups.join(format!("{prefix}{next}{suffix}"));
     if let Err(err) = crate::file_access::check_write(&dest) {
         log::warn!("no backup of {}: {err}", file.display());
@@ -985,30 +975,30 @@ const BACKUPS_KEPT: usize = 10;
 const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 
 /// The number the next backup takes and the backups to prune once it is written, given the
-/// sorted numbers already in `Backups/` (all within `1..=BACKUP_RUN_LIMIT`). `None` only when
+/// backups already in `Backups/` (number and modification time, all within
+/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range, backup or not. `None` only when
 /// every number is taken.
 ///
-/// Numbering counts up from the highest number and wraps only from `BACKUP_RUN_LIMIT` itself back
-/// to 1. So while `BACKUP_RUN_LIMIT` is still there, numbering has wrapped and the newest backup
-/// ends the run that starts at 1; otherwise the highest number is the newest, however far it sits from
-/// the others (an older history can have gaps). The lowest free number would not do: after the
-/// first prune it points back at the start of the run, so a new backup would sort as the oldest.
-fn backup_plan(numbers: &[u32]) -> Option<(u32, Vec<u32>)> {
-    let Some(&highest) = numbers.last() else {
-        return Some((1, Vec::new()));
-    };
-    let wrapped = highest == BACKUP_RUN_LIMIT;
-    // The end of the run from 1, while wrapped: 0 when 1 is still free.
-    let run_end = if wrapped { (1..BACKUP_RUN_LIMIT).take_while(|n| numbers.binary_search(n).is_ok()).last().unwrap_or(0) } else { 0 };
-    let next = if wrapped { run_end + 1 } else { highest + 1 };
-    if numbers.binary_search(&next).is_ok() || next > BACKUP_RUN_LIMIT {
-        return None;
-    }
-    // Most recent first: after a wrap, the run from 1 comes before the numbers left from before it.
-    let mut by_age = numbers.to_vec();
-    by_age.sort_by_key(|&n| std::cmp::Reverse(if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) }));
+/// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
+/// number alone can't say which is newest. Where times tie (or can't be read), the numbering
+/// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
+/// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
+/// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
+/// any names held by something else. The lowest free number would not do: after the first prune
+/// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
+fn backup_plan(found: &[(u32, Option<std::time::SystemTime>)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<u32>)> {
+    let wrapped = found.iter().any(|&(n, _)| n == BACKUP_RUN_LIMIT);
+    // The end of the run from 1, while wrapped: 0 when 1 is not a backup.
+    let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, _)| n).collect();
+    let run_end = if wrapped { (1..BACKUP_RUN_LIMIT).take_while(|n| numbers.contains(n)).last().unwrap_or(0) } else { 0 };
+    let by_number = |n: u32| if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) };
+    // Most recent first.
+    let mut by_age = found.to_vec();
+    by_age.sort_by_key(|&(n, modified)| std::cmp::Reverse((modified, by_number(n))));
+    let newest = by_age.first().map_or(0, |&(n, _)| n);
+    let next = (newest + 1..=BACKUP_RUN_LIMIT).chain(1..=newest).find(|n| !taken.contains(n))?;
     // The new backup makes the tenth.
-    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len()))))
+    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len())).into_iter().map(|(n, _)| n).collect()))
 }
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no

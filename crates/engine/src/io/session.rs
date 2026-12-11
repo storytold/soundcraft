@@ -774,6 +774,80 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Writes backup `n` of `Song.scraft` in `dir` holding `version`, last modified `hours_ago`.
+    fn old_backup(dir: &std::path::Path, n: u32, version: &[u8], hours_ago: u64) {
+        let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+        std::fs::write(&file, version).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+    }
+
+    /// Backups copied in from another project can sit at the top of the range without a million
+    /// saves. They are older than this project's own backups, so they are the ones pruned, and
+    /// every save keeps the ten most recent versions.
+    #[test]
+    fn backups_copied_in_at_the_top_of_the_range_are_pruned_as_the_oldest() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 1..=BACKUP_RUN_LIMIT {
+            let version = format!("copied {n}").into_bytes();
+            old_backup(&dir, n, &version, 1000);
+            replaced.push(version);
+        }
+        for n in 20..=29 {
+            let version = format!("ours {n}").into_bytes();
+            old_backup(&dir, n, &version, u64::from(40 - n));
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After numbering wrapped, a folder at the next number with an older backup just past it used
+    /// to make every save report the numbers exhausted and write nothing. A save now takes the next
+    /// free number, however many names in a row are held.
+    #[test]
+    fn a_held_name_after_a_wrap_does_not_stop_backups() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups/Song backup 3.scraft")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for (n, hours_ago) in [(4, 50), (5, 49), (BACKUP_RUN_LIMIT, 10), (1, 9), (2, 8)] {
+            let version = format!("old {n}").into_bytes();
+            old_backup(&dir, n, &version, hours_ago);
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().is_file())
+                .map(|f| std::fs::read(f.path()).unwrap())
+                .collect();
+            found.sort();
+            assert_eq!(found, newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `Backups/` that is a link to a folder elsewhere gets no backup and no prune: nothing is
     /// written or deleted where the link points.
     #[test]
