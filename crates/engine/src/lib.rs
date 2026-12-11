@@ -230,6 +230,8 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// Where in the undo history the gesture `merge_key` names put its step, if it put one.
+    merge_step: Option<usize>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -275,6 +277,7 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            merge_step: None,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -558,6 +561,9 @@ impl Engine {
             // Drop the step just pushed; the earlier one still holds the pre-gesture document.
             self.undo.pop();
         }
+        if !continuing {
+            self.merge_step = (self.undo.len() == before_len + 1).then_some(before_len);
+        }
         self.merge_key = Some(key);
         Ok(r)
     }
@@ -578,6 +584,20 @@ impl Engine {
     /// End a gesture started with `execute_merged`.
     pub fn end_merge(&mut self) {
         self.merge_key = None;
+    }
+
+    /// End the gesture in progress and drop its undo step, for a passing change that the caller
+    /// has already put back (a solo held only while a button is down). Nothing is dropped when
+    /// another step has come after the gesture's own, or while `hold_merge` folds gestures into a
+    /// longer one, whose step this is not.
+    pub fn discard_merge(&mut self) {
+        if self.merge_key.take().is_some()
+            && self.merge_hold.is_none()
+            && let Some(at) = self.merge_step.take()
+            && at + 1 == self.undo.len()
+        {
+            self.undo.pop();
+        }
     }
 
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the

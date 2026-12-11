@@ -361,3 +361,120 @@ fn every_control_is_named_and_the_tab_key_reaches_the_card() {
         assert!(reached.contains(&n), "Tab reaches {n}: {reached:?}");
     }
 }
+
+fn wheel_event(lines: f32) -> Event {
+    Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, lines),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn a_drag_right_after_the_wheel_stays_one_undo_step() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    move_to(&mut h, at);
+    h.event(wheel_event(1.0));
+    h.run_steps(1);
+    let n = steps(&h);
+    // A slow drag that outlasts the wheel's pause.
+    button(&mut h, at, PointerButton::Primary, true, Modifiers::NONE);
+    for i in 1..=60 {
+        h.event(Event::PointerMoved(at + vec2(i as f32, -(i as f32) * 0.5)));
+        h.run_steps(1);
+    }
+    button(&mut h, at + vec2(60.0, -30.0), PointerButton::Primary, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(params(&h, track)["b01_gain"] > 0.0);
+    assert_eq!(steps(&h), n + 1, "{:?}", h.state().engine.undo_history());
+}
+
+#[test]
+fn two_wheel_notches_in_one_frame_turn_q_twice() {
+    let (mut h, track) = harness();
+    let q = params(&h, track)["b01_q"];
+    let at = node(&h, 1).center();
+    move_to(&mut h, at);
+    h.input_mut().events.extend([wheel_event(1.0), wheel_event(1.0)]);
+    h.run_steps(1);
+    let turned = params(&h, track)["b01_q"] / q;
+    assert!(turned > 1.08f32.powf(1.5), "two notches, one step: x{turned}");
+}
+
+#[test]
+fn a_node_outside_a_narrow_range_stays_on_the_graph_and_can_be_moved() {
+    let (mut h, track) = harness();
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_gain": 12.0}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("\u{00B1}18, gain range").click();
+    h.run_steps(2);
+    h.get_by_label("\u{00B1}6 dB").click();
+    h.run_steps(3);
+    let (n, g) = (node(&h, 1), graph(&h));
+    assert!(g.contains(n.center()), "the node {n:?} is on the graph {g:?}");
+    // Across: the gain stays where it is, not at the edge it is drawn on.
+    drag(&mut h, n.center(), vec2(60.0, 0.0), Modifiers::NONE);
+    let p = params(&h, track);
+    assert!((p["b01_gain"] - 12.0).abs() < 0.01, "{}", p["b01_gain"]);
+    // Down a little: the gain eases down from +12 instead of jumping to the edge.
+    let at = node(&h, 1).center();
+    drag(&mut h, at, vec2(0.0, 20.0), Modifiers::NONE);
+    let g = params(&h, track)["b01_gain"];
+    assert!(g < 12.0 && g > 9.0, "{g}");
+}
+
+#[test]
+fn a_held_solo_leaves_no_undo_step() {
+    let (mut h, track) = harness();
+    let n = steps(&h);
+    let at = node(&h, 1).center();
+    move_to(&mut h, at);
+    button(&mut h, at, PointerButton::Primary, true, Modifiers::ALT);
+    assert_eq!(params(&h, track)["solo"], 1.0);
+    button(&mut h, at, PointerButton::Primary, false, Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(params(&h, track)["solo"], 0.0);
+    assert_eq!(steps(&h), n, "{:?}", h.state().engine.undo_history());
+}
+
+#[test]
+fn an_undone_sweep_starts_again() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_some());
+    h.get_by_label("Undo").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["b01_gain"], 0.0);
+    assert!(h.query_by_label("Cut it").is_none(), "the card offers Sweep again");
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["b01_gain"], 12.0, "a new sweep, not the cut");
+}
+
+#[test]
+fn a_notch_or_band_pass_has_no_slope() {
+    let (mut h, _) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    for kind in ["Notch", "Band Pass"] {
+        h.get_by_role_and_label(Role::RadioButton, kind).click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Slope").is_none(), "{kind}");
+    }
+    h.get_by_role_and_label(Role::RadioButton, "Low Cut").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Slope").is_some(), "a cut keeps its slope");
+}
+
+#[test]
+fn the_add_button_is_named_by_its_label() {
+    let (h, _) = harness();
+    assert!(h.query_by_label("+ Band, add a band").is_some());
+}

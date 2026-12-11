@@ -212,6 +212,8 @@ struct Editor {
     /// The band the wheel last turned and when: a run of turns is one undo step.
     wheel: Option<(usize, f64)>,
     wheel_run: u64,
+    /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
+    wheel_rest: f32,
     curves: Vec<BandCurve>,
     total: Vec<f32>,
     /// A node to give the keyboard focus to on the next frame.
@@ -232,6 +234,7 @@ impl Default for Editor {
             message: None,
             wheel: None,
             wheel_run: 0,
+            wheel_rest: 0.0,
             curves: Vec::new(),
             total: Vec::new(),
             focus_node: None,
@@ -260,8 +263,15 @@ impl Geo {
         let t = f64::from(y - self.plot.top()) / f64::from(self.plot.height().max(1.0));
         (0.5 - t) * 2.0 * self.range
     }
+    /// Where a band's node is drawn: a gain beyond the range shown puts it on the edge, where it
+    /// can still be grabbed.
     fn node(&self, b: &BandV) -> Pos2 {
-        pos2(self.fx(b.freq), self.gy(if b.has_gain() { b.gain } else { 0.0 }))
+        let y = self.gy(if b.has_gain() { b.gain } else { 0.0 }).clamp(self.plot.top(), self.plot.bottom());
+        pos2(self.fx(b.freq), y)
+    }
+    /// The gain one point up the graph is worth.
+    fn db_per_point(&self) -> f64 {
+        2.0 * self.range / f64::from(self.plot.height().max(1.0))
     }
 }
 
@@ -308,7 +318,7 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     }
     let p = json!({"track": cx.tid.0, "slot": cx.slot, "params": Value::Object(set)});
     let r = match merge {
-        Some(key) => app.engine.execute_merged("mix.insert_params", &p, &format!("cleanq:{}:{}:{key}", cx.tid.0, cx.slot)),
+        Some(key) => app.engine.execute_merged("mix.insert_params", &p, &merge_key(cx, key)),
         None => {
             app.engine.end_merge();
             app.engine.execute("mix.insert_params", &p)
@@ -317,6 +327,16 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     if let Err(e) = r {
         app.ui.status = e.to_string();
     }
+}
+
+/// The engine's merge key for the gesture `key` on this insert.
+fn merge_key(cx: &Cx, key: &str) -> String {
+    format!("cleanq:{}:{}:{key}", cx.tid.0, cx.slot)
+}
+
+/// The gesture key of the current wheel run.
+fn wheel_key(st: &Editor, band: usize) -> String {
+    format!("wheel-{band}-{}", st.wheel_run)
 }
 
 fn params(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)]) {
@@ -384,6 +404,10 @@ fn toggle_solo(app: &mut SoundApp, cx: &Cx, slot: usize) {
 
 /// The sweep: the first press parks a narrow +12 dB boost and solos it, to find a problem by ear;
 /// the second turns it into a -6 dB cut at least as narrow as Q 6 and ends the solo.
+/// The boost a sweep parks: its gain and Q.
+const SWEEP_DB: f32 = 12.0;
+const SWEEP_Q: f32 = 12.0;
+
 fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     let Some(b) = cx.band(slot) else { return };
     if !b.has_gain() {
@@ -397,7 +421,7 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     } else {
         sw.active = true;
         sw.q = pv(cx.ins, bp(slot, cq::F_Q));
-        params(app, cx, &[(bp(slot, cq::F_GAIN), 12.0), (bp(slot, cq::F_Q), 12.0), ("solo", (slot + 1) as f32)]);
+        params(app, cx, &[(bp(slot, cq::F_GAIN), SWEEP_DB), (bp(slot, cq::F_Q), SWEEP_Q), ("solo", (slot + 1) as f32)]);
     }
 }
 
@@ -421,6 +445,12 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;
     }
+    // A sweep is over once its band no longer holds the boost it parked (undone, redone or edited).
+    for (slot, sw) in st.sweeps.iter_mut().enumerate() {
+        if sw.active && !cx.band(slot).is_some_and(|b| b.gain == f64::from(SWEEP_DB) && b.q == f64::from(SWEEP_Q)) {
+            sw.active = false;
+        }
+    }
 
     let p = ui.painter_at(ed);
     p.rect_filled(ed, CornerRadius::ZERO, c.ground);
@@ -437,10 +467,16 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
 
     // A wheel run on a node ends once the wheel rests.
     let now = ui.input(|i| i.time);
-    if st.wheel.is_some_and(|(_, at)| now - at > 0.4) {
+    if let Some((band, at)) = st.wheel
+        && now - at > 0.4
+    {
+        // Only the wheel's own step ends here: a drag begun since keeps its merge.
+        if app.engine.merge_key() == Some(merge_key(&cx, &wheel_key(&st, band)).as_str()) {
+            end_gesture(app);
+        }
         st.wheel = None;
         st.wheel_run += 1;
-        end_gesture(app);
+        st.wheel_rest = 0.0;
     }
     app.keep_merge |= st.wheel.is_some();
     if let Some((_, at)) = st.message.as_mut().filter(|(_, at)| *at == 0.0) {
@@ -483,7 +519,7 @@ fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect)
 
     let add_label = format!("+ {}", tr("Band"));
     let add = take(widgets::pref_w(ui, &add_label, 18.0));
-    if button(ui, add, &c, Btn::new(&add_label).name(tr("Add a band"))).clicked() {
+    if button(ui, add, &c, Btn::new(&add_label).name(&format!("{add_label}, {}", tr("add a band")))).clicked() {
         add_band(app, cx, st, q::TYPE_BELL, 1000.0, 0.0);
     }
     take(BTN_GAP);

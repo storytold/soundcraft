@@ -285,7 +285,7 @@ impl CleanQColours {
         text_bright: Self::hex(0xEEF1F4),
         text_dim: Self::hex(0x8FA1B3),
         // Lighter than the original's faint grey, for 4.5:1 on the ground.
-        text_faint: Self::hex(0x7C8794),
+        text_faint: Self::hex(0x8893A0),
         danger: Self::hex(0xFFB4B4),
         graph: [Self::hex(0x1A2530), Self::hex(0x12161B), Self::hex(0x0D1013)],
         grid: Self::hex(0xFFFFFF),
@@ -318,7 +318,7 @@ impl CleanQColours {
         warn: Self::hex(0x9A5B00),
         text_bright: Self::hex(0x14181D),
         text_dim: Self::hex(0x3F4A56),
-        text_faint: Self::hex(0x56616D),
+        text_faint: Self::hex(0x505B67),
         danger: Self::hex(0xB3261E),
         graph: [Self::hex(0xD5DEE7), Self::hex(0xE6EBF0), Self::hex(0xF3F5F8)],
         grid: Self::hex(0x14181D),

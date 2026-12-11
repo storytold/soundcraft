@@ -189,7 +189,8 @@ fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV, inn
     field(app, ui, cx, slot, row[0], Field::Freq, b.freq);
     if b.has_gain() {
         field(app, ui, cx, slot, row[1], Field::Gain, b.gain);
-    } else {
+    } else if b.kind <= q::TYPE_HIGH_CUT {
+        // Notch and band pass are one filter whatever the slope: they have none to set.
         slope_box(app, ui, cx, slot, b.slope, row[1]);
     }
     field(app, ui, cx, slot, row[2], Field::Q, b.q);

@@ -6,7 +6,8 @@ use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, W
 use super::{
     Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
     Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq, format_gain,
-    format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2, widgets,
+    format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, toggle_dyn, toggle_sweep, tr, vec2, wheel_key,
+    widgets,
 };
 
 /// The hit square around a node, and the node's radius.
@@ -14,6 +15,8 @@ const NODE_HIT: f32 = 26.0;
 const NODE_R: f32 = 8.0;
 /// One wheel notch or Page key turns a band's Q by this ratio.
 const Q_STEP: f64 = 1.08;
+/// The points of trackpad scrolling that make one wheel notch.
+const WHEEL_POINTS: f32 = 50.0;
 
 /// Fills between `line` and the height `base`.
 fn fill_to(p: &Painter, line: &[Pos2], base: f32, col: Color32) {
@@ -141,6 +144,14 @@ pub(super) fn paint(ui: &Ui, cx: &Cx, st: &mut Editor) {
         let col = cx.band_colour(b.slot);
         let sel = st.selected == Some(b.slot);
         let alpha = if b.active() { 1.0 } else { 0.4 };
+        // A gain beyond the range shown: the node sits on the edge, with an arrow on its inner
+        // side pointing out the way the gain lies.
+        if b.has_gain() && b.gain.abs() > f64::from(st.range) {
+            let s = if b.gain > 0.0 { 1.0 } else { -1.0 };
+            let tip = at + vec2(0.0, s * (NODE_R + 3.0));
+            let base = at + vec2(0.0, s * (NODE_R + 9.0));
+            p.add(Shape::convex_polygon(vec![tip, base + vec2(-5.0, 0.0), base + vec2(5.0, 0.0)], al(col, alpha), Stroke::NONE));
+        }
         if b.dyn_ && b.has_gain() {
             let ring: Vec<Pos2> = (0..=48).map(|i| i as f32 / 48.0 * std::f32::consts::TAU).map(|a| at + vec2(a.cos(), a.sin()) * 13.0).collect();
             p.extend(Shape::dashed_line(&ring, Stroke::new(1.0, al(col, 0.8 * alpha)), 3.0, 3.0));
@@ -196,7 +207,9 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     if ui.input(|i| i.pointer.any_released())
         && let Some((_, prev)) = st.soloing.take()
     {
-        params(app, cx, &[("solo", prev)]);
+        // The solo was only held: put it back and leave no undo step.
+        params_merged(app, cx, &[("solo", prev)], "held-solo");
+        app.engine.discard_merge();
     }
 }
 
@@ -301,11 +314,17 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         resp.request_focus();
         if mods.alt {
             st.soloing = Some((slot, pv(cx.ins, "solo")));
-            params(app, cx, &[("solo", (slot + 1) as f32)]);
+            end_gesture(app);
+            params_merged(app, cx, &[("solo", (slot + 1) as f32)], "held-solo");
         }
     }
     if resp.drag_started() && st.soloing.is_none() {
         end_gesture(app);
+        // A drag ends any wheel run, so the run's pause cannot end the drag's undo step.
+        if st.wheel.take().is_some() {
+            st.wheel_run += 1;
+            st.wheel_rest = 0.0;
+        }
         let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
         st.drag = Some(NodeDrag { slot, start, freq: b.freq, gain: b.gain, axis: 0 });
     }
@@ -329,7 +348,9 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         let f = geo.xf(geo.fx(d.freq) + delta.x).clamp(FREQ_MIN, BAND_FREQ_MAX);
         let mut list = vec![(bp(slot, cq::F_FREQ), f as f32)];
         if b.has_gain() {
-            list.push((bp(slot, cq::F_GAIN), geo.yg(geo.gy(d.gain) + delta.y).clamp(-30.0, 30.0) as f32));
+            // Relative to where the gain was, so a node pinned to the edge moves from its own value.
+            let g = d.gain - f64::from(delta.y) * geo.db_per_point();
+            list.push((bp(slot, cq::F_GAIN), g.clamp(-30.0, 30.0) as f32));
         }
         params_merged(app, cx, &list, "node");
     }
@@ -348,16 +369,32 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     }
     // The wheel over the node turns its Q; a run of turns over one node is one undo step.
     if resp.hovered() {
-        let dy: f32 = ui.input(|i| i.raw.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum());
-        if dy != 0.0 {
+        // Whole notches, however many came this frame; a trackpad's points add up to notches.
+        let moved: f32 = ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / WHEEL_POINTS,
+                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if moved != 0.0 {
+            st.wheel_rest += moved;
+        }
+        let notches = st.wheel_rest.trunc();
+        st.wheel_rest -= notches;
+        if moved != 0.0 {
             // The wheel is the node's: the window under it does not scroll.
             ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             if st.wheel.is_some_and(|(s, _)| s != slot) {
                 st.wheel_run += 1;
                 end_gesture(app);
             }
-            let qv = (b.q * Q_STEP.powf(if dy > 0.0 { 1.0 } else { -1.0 })).clamp(0.025, 40.0);
-            params_merged(app, cx, &[(bp(slot, cq::F_Q), qv as f32)], &format!("wheel-{slot}-{}", st.wheel_run));
+            let qv = (b.q * Q_STEP.powf(f64::from(notches))).clamp(0.025, 40.0);
+            params_merged(app, cx, &[(bp(slot, cq::F_Q), qv as f32)], &wheel_key(st, slot));
             st.wheel = Some((slot, ui.input(|i| i.time)));
         }
     }
