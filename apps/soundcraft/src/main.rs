@@ -24,6 +24,8 @@ mod launch_profile;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+#[cfg(all(test, target_os = "macos"))]
+mod native_menu_tests;
 mod nightly_session;
 mod process_identity;
 mod switch;
@@ -475,9 +477,8 @@ fn main() -> eframe::Result {
             }
             // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
             #[cfg(target_os = "macos")]
-            let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
+            let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
                 Ok(m) => {
-                    let m = m.with_other_viewports(other_viewports);
                     app.native_menu_bar = true;
                     Some(m)
                 }

@@ -7,11 +7,10 @@
 //! open menu. In a focused text field, ⌘C, ⌘X, ⌘V and ⌘Z edit the text, and the session's own
 //! Undo doesn't run.
 
-// The app's own module, built into this test. Without libtest's harness its `#[test]` functions
-// aren't built, so their imports are unused here.
+// The app's own module, built into this test. Its unit tests are in `native_menu_tests.rs`, which
+// this test doesn't build.
 #[cfg(target_os = "macos")]
 #[path = "../src/native_menu.rs"]
-#[allow(dead_code, unused_imports)]
 mod native_menu;
 
 /// The menu bar is macOS's: elsewhere there is nothing to check.
@@ -49,7 +48,8 @@ fn main() {
     // their commands from it.
     soundcraft_ui_egui::framework::install_headless(&ctx);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
-    let mut menu = NativeMenu::new(&app, &ctx).expect("the menu bar installed");
+    // No other window here: the main window has the keyboard, so no key waits for one.
+    let mut menu = NativeMenu::new(&app, &ctx, std::sync::Arc::default()).expect("the menu bar installed");
     let bar = nsapp.mainMenu().expect("a main menu");
 
     // Every leaf shows the shortcut the in-window menus show, wherever it can be a key equivalent,
