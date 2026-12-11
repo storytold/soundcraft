@@ -75,9 +75,14 @@ fn shift_clips(app: &SoundApp) -> Vec<ClipId> {
 }
 
 /// The colour a click would replace: the first selected track's, or with Shift held the first Shift clip that still
-/// exists (`clip.color` skips a selected clip that is gone, so the chip does too).
+/// exists (`clip.color` skips a selected clip that is gone, so the chip does too). It stops at that clip rather than
+/// checking every selected clip first, since it runs on each draw.
 fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
-    if shift { shift_clips(app).into_iter().find_map(|c| clip_color(app, c)) } else { selected_track_color(app) }
+    if shift {
+        soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
+    } else {
+        selected_track_color(app)
+    }
 }
 
 /// Gives the Shift clips `color` (`null`: their track's). With none to colour it says so in the status bar and
