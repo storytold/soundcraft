@@ -115,6 +115,16 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             // The grid cell's painted label is not an accesskit name; tie the
                             // combo box or slider to it so screen readers and label queries find it.
                             let resp = resp.labelled_by(label.id);
+                            // A built-in continuous parameter's value takes typed text; a third-party
+                            // plugin's keeps the plugin's own readout.
+                            let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params;
+                            if typed && let Some(entered) = value_field(ui, label_text, p, x) {
+                                x = entered;
+                                // A typed value is an undo step of its own, apart from a drag before or after it.
+                                if (x - v).abs() > f32::EPSILON {
+                                    app.engine.end_merge();
+                                }
+                            }
                             if (x - v).abs() > f32::EPSILON && instrument {
                                 let _ = app.engine.execute_merged(
                                     "mix.instrument_param",
@@ -133,12 +143,16 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                             }
                             let _ = resp;
-                            let shown = if instrument {
-                                crate::sampler_window::format_param(&ins.plugin, p, x)
+                            if typed {
+                                app.engine.end_merge();
                             } else {
-                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
-                            };
-                            ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                                let shown = if instrument {
+                                    crate::sampler_window::format_param(&ins.plugin, p, x)
+                                } else {
+                                    app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                                };
+                                ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                            }
                             ui.end_row();
                         }
                     });
@@ -155,6 +169,50 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.plugin_windows = keep;
+}
+
+/// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
+/// Enter applies it and Escape leaves the value as it was. Returns the value an Enter (or leaving
+/// the field) applied, held to the parameter's range. Text that is no value is refused and said so.
+fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> Option<f32> {
+    use craft_ui::contract::{Bind, Show as _};
+    use soundcraft_dsp::Unit;
+    let (unit, most, least) = match p.unit {
+        Unit::Db => (Some("dB"), 1, 1),
+        Unit::Hz => (Some("Hz"), 1, 0),
+        Unit::Ms => (Some("ms"), 1, 1),
+        Unit::Percent => (Some("%"), 0, 0),
+        Unit::Ratio => (Some(":1"), 1, 1),
+        Unit::Semitones => (Some("st"), 0, 0),
+        Unit::Cents => (Some("ct"), 0, 0),
+        Unit::Seconds => (Some("s"), 2, 2),
+        _ => (None, 2, 2),
+    };
+    let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
+    let parse = p.clone();
+    let codec = craft_behavior::NumberCodec::new(reader, most).at_least(least).parse_with(move |text| parse.parse(text).map(f64::from));
+    // An arrow press moves the value by a round step near a hundredth of the range.
+    let step = 10f64.powf((f64::from(p.max - p.min) / 100.0).log10().floor());
+    let mut field = craft_ui::text::NumberField::new(name.to_string(), Bind::given(Some(f64::from(x))))
+        .codec(codec)
+        .range(f64::from(p.min)..=f64::from(p.max))
+        .step(step)
+        .commit_typed(true)
+        .submits()
+        .cancel_rejected_submit()
+        .select_on_focus();
+    if let Some(unit) = unit {
+        field = field.unit(unit);
+    }
+    let out = field.show(ui);
+    if out.edit.rejected {
+        let said = format!("{name}: {}", crate::localization::text("Not a value for this parameter"));
+        craft_ui::runtime::access::announce(ui.ctx(), said, craft_ui::runtime::access::Politeness::Polite);
+    }
+    if out.edit.escaped {
+        return None;
+    }
+    out.edit.events.landed().copied().flatten().map(|v| p.clamp(v as f32))
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
