@@ -30,10 +30,14 @@ pub(crate) fn message(error: &eframe::Error) -> String {
 
 /// Logs the failure and shows it in a dialog, which stays until the user closes it. Where no
 /// dialog can be shown (on Linux, without zenity or a display), the log record is all there is and
-/// the process exits at once, as it did before.
+/// the process exits at once, as it did before. On macOS the log record is all there is too: rfd's
+/// alert needs an AppKit run loop, and once the window's event loop has failed there may be none,
+/// so the alert would wait unseen and the app would hang instead of exiting (the launch-profile
+/// refusal in `main.rs` keeps macOS to standard error for the same reason).
 pub(crate) fn report(error: &eframe::Error) {
     let message = message(error);
     log::error!("{message}");
+    #[cfg(not(target_os = "macos"))]
     let _ = rfd::MessageDialog::new().set_title("SoundCraft").set_description(&message).set_level(rfd::MessageLevel::Error).show();
 }
 
