@@ -875,3 +875,45 @@ fn sysex_payloads_count_toward_the_plan_budget() {
     sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 0, status: 0xF0, data });
     assert_refused(e, "edit.repeat", json!({"count": 999}));
 }
+
+/// A MIDI track holding one clip at `start..start + length` with the given notes, in a session at
+/// `rate` and 120 BPM, with the clip's own span selected.
+fn midi_fixture(rate: u32, start: i64, length: i64, notes: &[i64]) -> (Engine, TrackId, ClipId) {
+    let mut s = Session::new("MIDI", SampleRate::new(rate).unwrap());
+    let midi = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("MIDI"));
+    let notes = notes.iter().map(|&tick| Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: tick, length: 5 }).collect();
+    let id = s.new_clip_id();
+    s.track_mut(midi).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "MIDI", start, length, Sequence { notes, ..Default::default() }));
+    s.edit.selected_tracks = vec![midi];
+    s.edit.selection = Range::new(start, start + length);
+    (Engine::new(s), midi, id)
+}
+
+fn copy_notes(e: &Engine, track: TrackId, at: i64) -> Vec<i64> {
+    let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == at).unwrap().clone();
+    let ClipContent::Midi { sequence } = &copy.content else { panic!("not MIDI") };
+    sequence.notes.iter().map(|n| n.start).collect()
+}
+
+#[test]
+fn a_midi_clip_trimmed_without_cutting_its_events_still_duplicates() {
+    // Trim End keeps the sequence; the hidden note past the end goes with a whole copy.
+    let s = Session::new("MIDI", SampleRate::new(48_000).unwrap());
+    let late = s.tempo.samples_to_ticks(1500, s.sample_rate);
+    let (mut e, midi, _) = midi_fixture(48_000, 0, 1000, &[10, late]);
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    assert_eq!(copy_notes(&e, midi, 1000), vec![10, late]);
+}
+
+#[test]
+fn midi_events_inside_the_source_piece_stay_in_its_copy() {
+    // At 44.1 kHz the source piece and its copy round to different tick widths; a note that plays
+    // inside the source piece plays inside the copy too.
+    let s = Session::new("MIDI", SampleRate::new(44_100).unwrap());
+    let tick = s.tempo.samples_to_ticks(988, s.sample_rate);
+    for (length, range) in [(1100, json!({"start": 0, "end": 1000})), (1000, json!({}))] {
+        let (mut e, midi, _) = midi_fixture(44_100, 0, length, &[tick]);
+        e.execute("edit.duplicate", &range).unwrap();
+        assert_eq!(copy_notes(&e, midi, 1000), vec![tick], "clip length {length}");
+    }
+}

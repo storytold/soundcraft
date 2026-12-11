@@ -131,10 +131,11 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
     Ok((points, bytes, metadata))
 }
 
-fn check_sequence(sequence: &soundcraft_midi::Sequence, ticks: i64) -> Result<()> {
+/// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
+/// sequence hides them, and playback skips them, so a whole copy keeps them hidden too.
+fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
     if sequence.notes.iter().any(|n| {
         n.start < 0
-            || n.start >= ticks
             || n.length <= 0
             || n.start.checked_add(n.length).is_none()
             || n.pitch > 127
@@ -143,7 +144,6 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence, ticks: i64) -> Result<()
             || n.channel > 15
     }) || sequence.ctrls.iter().any(|c| {
         c.tick < 0
-            || c.tick >= ticks
             || c.channel > 15
             || match c.kind {
                 soundcraft_midi::CtrlKind::Cc(number) => number > 127 || !(0..=127).contains(&c.value),
@@ -152,7 +152,7 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence, ticks: i64) -> Result<()
                 _ => !(0..=127).contains(&c.value),
             }
     }) {
-        return Err(unsupported("MIDI content crosses its clip boundary or contains invalid events"));
+        return Err(unsupported("MIDI content contains invalid events"));
     }
     Ok(())
 }
@@ -194,10 +194,10 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         ClipContent::Midi { sequence } => {
             let start = s.tempo.samples_to_ticks(c.start, s.sample_rate);
             let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
-            let ticks = end.checked_sub(start).filter(|n| *n > 0).ok_or_else(|| unsupported("MIDI clip has no positive tick span"))?;
-            check_sequence(sequence, ticks)?;
+            end.checked_sub(start).filter(|n| *n > 0).ok_or_else(|| unsupported("MIDI clip has no positive tick span"))?;
+            check_sequence(sequence)?;
             if let Some(original) = s.midi_originals.get(&c.id.0) {
-                check_sequence(original, ticks)?;
+                check_sequence(original)?;
             }
         }
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
@@ -253,9 +253,11 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             out.gain_env.push((last, last_db));
         }
     }
+    // Events that start after the piece belong to the part left behind, as at the front. The piece's
+    // tick span is measured where it was cut from, so where the copy lands can't change which
+    // events it holds.
+    let ticks = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(range.start, s.sample_rate));
     out.start = start;
-    // Events that start after the piece belong to the part left behind, as at the front.
-    let ticks = s.tempo.samples_to_ticks(out.end(), s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(out.start, s.sample_rate));
     if range.end < c.end()
         && let ClipContent::Midi { sequence } = &mut out.content
     {
@@ -641,14 +643,6 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         add(start, piece.len())?;
         let copied = fragment(s, c, piece, start, fresh)?;
         check_clip(s, &copied)?;
-        if let Some(original) = s.midi_originals.get(&c.id.0) {
-            let ticks = s
-                .tempo
-                .samples_to_ticks(copied.end(), s.sample_rate)
-                .checked_sub(s.tempo.samples_to_ticks(copied.start, s.sample_rate))
-                .ok_or_else(|| unsupported("copied performance timing overflow"))?;
-            check_sequence(original, ticks)?;
-        }
         clips.push(copied);
         plan.mappings.push((c.id, fresh));
         copied_ids.push(fresh);
