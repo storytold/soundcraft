@@ -519,7 +519,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
     if first_frame {
-        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+        });
     }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
@@ -949,22 +952,49 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
         let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
-        if ui.add_enabled(ready, b).clicked() {
+        let r = ui.add_enabled(ready, b);
+        // egui presses a focused button on every Enter or Space it reads, a held key's repeats among them, so a key
+        // still held from before the dialog opened could press OK once Tab reaches it. Only a fresh press, a pointer
+        // click or an assistive-technology click counts.
+        let repeats_only = ui.input(|i| {
+            let mut keys = i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+                _ => None,
+            });
+            keys.clone().next().is_some() && keys.all(|repeat| repeat)
+        });
+        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || !repeats_only) {
             pressed = true;
         }
     });
     pressed && !canceled
 }
 
-/// A name field that takes the focus with its text selected, so typing replaces the old name.
+/// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
+fn name_field_focused_id() -> egui::Id {
+    egui::Id::unique("dialog_name_field_focused")
+}
+
+/// A name field that takes the focus with its text selected when its dialog opens, so typing replaces the old name.
+/// It takes the focus only then, and after an Enter in it that leaves the dialog open: Tab can move it to Cancel or
+/// OK, and Enter presses the button it is on.
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    if !out.response.has_focus() {
+    // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that
+    // opened the dialog can still be in its first frame's input.
+    let focused = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id())).unwrap_or(false);
+    if !focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), true));
         out.response.request_focus();
         let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
         out.state.cursor.set_char_range(Some(all));
         out.state.store(ui.ctx(), out.response.id);
+    }
+    // Enter in the field gives the focus up. When OK isn't ready the dialog stays open, so the field takes the focus
+    // back next frame and typing goes on in it; a dialog that closes isn't drawn again. A Tab or a click away is kept.
+    if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), false));
     }
 }
 
@@ -1546,5 +1576,102 @@ mod tests {
         assert_eq!(send(LoopBy::Length, "soon"), None);
         assert_eq!(send(LoopBy::Fill, "soon"), Some(json!({"fill": true})));
         assert!(soundcraft_engine::command_specs().iter().any(|c| c.id == "clip.loop"));
+    }
+
+    /// A dialog body like Rename Bus: Name, a spare button to click, and an OK that waits for a new name.
+    struct NameDialog {
+        name: String,
+        submitted: Option<String>,
+    }
+
+    fn name_dialog() -> egui_kittest::Harness<'static, NameDialog> {
+        let mut h =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
+                |ui, d: &mut NameDialog| {
+                    name_field(ui, &mut d.name);
+                    let _ = ui.button("Elsewhere");
+                    // As `show` reads it: a fresh Enter, while no widget or a text field has the keyboard.
+                    let fresh = ui.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+                    });
+                    let enter = fresh && (!crate::framework::widget_has_keyboard(ui.ctx()) || ui.ctx().text_edit_focused());
+                    let ready = !d.name.trim().is_empty() && d.name.trim() != "Bus 1";
+                    if buttons_enabled(ui, "OK", enter, ready) {
+                        d.submitted = Some(d.name.clone());
+                    }
+                },
+                NameDialog { name: "Bus 1".into(), submitted: None },
+            );
+        h.run_steps(3);
+        h
+    }
+
+    /// Enter in Name while OK is not ready leaves the dialog open, and Name keeps the keyboard, so typing
+    /// goes on replacing the name without a Tab or a click.
+    #[test]
+    fn enter_on_an_unchanged_name_keeps_typing_in_name() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        let name = || egui::accesskit::Role::TextInput;
+        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "the dialog opens in Name");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().submitted, None, "OK is not ready on the unchanged name");
+        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "Name has the keyboard again after Enter");
+        h.event(egui::Event::Text("Drums".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().name, "Drums", "the typed name replaced the old one");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "Enter on the new name presses OK");
+    }
+
+    /// Only Enter in Name brings the focus back to it: a click elsewhere or a Tab keeps the focus where it went.
+    #[test]
+    fn a_click_or_a_tab_away_from_name_is_not_undone() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        let (input, button) = (egui::accesskit::Role::TextInput, egui::accesskit::Role::Button);
+        h.get_by_role_and_label(button, "Elsewhere").click();
+        h.run_steps(3);
+        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "a click away from Name keeps it away");
+
+        let mut h = name_dialog();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(input, "Name").is_focused());
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "Tab after the Enter moves on and stays moved");
+    }
+
+    /// A held Enter's repeats don't press OK once Tab has moved the focus there; a fresh Enter does.
+    #[test]
+    fn a_held_enters_repeats_do_not_press_a_focused_ok() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        h.event(egui::Event::Text("Drums".into()));
+        h.run_steps(2);
+        let enter =
+            |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        // Enter goes down on another button and stays held while Tab moves on to OK.
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        h.event(enter(true, false));
+        h.run_steps(2);
+        assert_eq!(h.state().submitted, None, "Enter on another button is not OK");
+        for _ in 0..2 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+        }
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "Tab reached OK");
+        h.event(enter(true, true));
+        h.run_steps(2);
+        assert_eq!(h.state().submitted, None, "a repeat of a held Enter is not a press of OK");
+        h.event(enter(false, false));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "a fresh Enter on OK presses it");
     }
 }
