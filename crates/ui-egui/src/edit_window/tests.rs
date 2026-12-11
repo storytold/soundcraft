@@ -2979,3 +2979,209 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+/// Two audio tracks; on the first, clips A (48_000..144_000) and B (192_000..240_000) from a 10 s
+/// file, in view at 400 samples a pixel, with the Grabber in `mode`.
+fn move_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
+    let (mut h, a, b) = trim_harness(mode, 96_000);
+    {
+        let s = h.state_mut().engine.session_mut();
+        let pl = s.tracks[0].playlist_mut().unwrap();
+        let c = pl.clips.iter_mut().find(|c| c.id == b).unwrap();
+        c.start = 192_000;
+        c.length = 48_000;
+    }
+    h.state_mut().run("track.new", json!({"count": 1})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+    (h, a, b)
+}
+
+/// The filled clip bodies painted in row `i` that start at `x0`, with their fill (the drop
+/// outline, which is only stroked, is not one).
+fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32)> {
+    let r = row(h, i);
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(b)
+                if b.fill.a() > 0
+                    && (b.rect.min.x - x0).abs() < 1.0
+                    && b.rect.height() > 20.0
+                    && r.contains(b.rect.center())
+                    && b.rect.width() > 4.0 =>
+            {
+                Some((b.rect, b.fill))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the current clip drag will leave `clip`: its track and start.
+fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    (t, start)
+}
+
+#[test]
+fn a_clip_drag_paints_the_clip_where_the_drop_will_leave_it() {
+    for mode in ["slip", "grid"] {
+        let (mut h, a, _) = move_harness(mode);
+        let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let original = bodies_in_row(&h, 0, clip_x(&h, old_a.start))[0];
+        let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+        let to = from + vec2(57.0, 0.0);
+        hold_drag(&mut h, from, to);
+        assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "{mode}: the session changes only on release");
+        let (t, start) = move_landing(&h, a);
+        assert!(start > old_a.start, "{mode}: the clip moves right");
+        let ghost = bodies_in_row(&h, 0, clip_x(&h, start));
+        let &(r, fill) = ghost.first().unwrap_or_else(|| panic!("{mode}: the moving clip is painted where it lands"));
+        assert!((r.max.x - clip_x(&h, start + old_a.length)).abs() < 1.5, "{mode}: at its full length");
+        assert!(fill.a() < original.1.a(), "{mode}: see-through, over the lane");
+        // The original stays where it is until the drop.
+        assert!(!bodies_in_row(&h, 0, clip_x(&h, old_a.start)).is_empty(), "{mode}");
+        h.drop_at(to);
+        h.step();
+        let s = h.state().engine.session();
+        let (t2, c) = s.find_clip(a).unwrap();
+        assert_eq!((t2, c.start), (t, start), "{mode}: the drop lands where the preview was drawn");
+    }
+}
+
+#[test]
+fn a_clip_dragged_to_another_track_is_painted_on_that_track() {
+    let (mut h, a, b) = move_harness("slip");
+    h.state_mut().run("edit.select", json!({"clips": [a.0, b.0]})).unwrap();
+    h.step();
+    let s = h.state().engine.session_arc();
+    let old_a = s.find_clip(a).unwrap().1.clone();
+    let second = s.tracks[1].id;
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(from.x + 30.0, row(&h, 1).center().y);
+    hold_drag(&mut h, from, to);
+    for clip in [a, b] {
+        let (t, start) = move_landing(&h, clip);
+        assert_eq!(t, second, "both selected clips go to the track below");
+        assert!(!bodies_in_row(&h, 1, clip_x(&h, start)).is_empty(), "{clip:?} is painted on the track below");
+    }
+    let landings = [move_landing(&h, a), move_landing(&h, b)];
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    for (clip, want) in [a, b].into_iter().zip(landings) {
+        let (t, c) = s.find_clip(clip).unwrap();
+        assert_eq!((t, c.start), want, "{clip:?} lands where it was drawn");
+    }
+}
+
+#[test]
+fn a_clip_dragged_past_the_session_start_is_painted_where_the_drop_stops_it() {
+    let (mut h, a, b) = move_harness("slip");
+    h.state_mut().run("edit.select", json!({"clips": [a.0, b.0]})).unwrap();
+    h.step();
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    // Grabbed 40 px into A and taken to the left edge: the pointer asks for more than A's start.
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(timeline(&h).min.x + 1.0, from.y);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    assert!(drag.delta < -old_a.start, "the drag goes past the session start");
+    let (_, start) = move_landing(&h, a);
+    assert_eq!(start, 0, "A stops at the session start");
+    assert!(!bodies_in_row(&h, 0, clip_x(&h, 0)).is_empty(), "A is painted from the session start");
+    let b_at = move_landing(&h, b).1;
+    assert_eq!(b_at - old_b.start, -old_a.start, "B moves as far as A");
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).unwrap().1.start, start, "A lands where it was drawn");
+    assert_eq!(s.find_clip(b).unwrap().1.start, b_at, "B lands where it was drawn");
+}
+
+#[test]
+fn a_shuffle_drag_is_painted_on_the_slot_the_drop_takes() {
+    // Along the track, and onto the empty track below.
+    let mut slots = Vec::new();
+    for (dx, down) in [(70.0, false), (-90.0, false), (-330.0, false), (35.0, true)] {
+        let (mut h, a, _) = move_harness("shuffle");
+        let old_b = {
+            let s = h.state().engine.session();
+            s.tracks[0].clips().iter().find(|c| c.id != a).unwrap().clone()
+        };
+        let from = pos2(clip_x(&h, old_b.start) + 20.0, row(&h, 0).center().y);
+        let to = pos2(from.x + dx, row(&h, usize::from(down)).center().y);
+        hold_drag(&mut h, from, to);
+        let (t, start) = move_landing(&h, old_b.id);
+        assert!(!bodies_in_row(&h, usize::from(down), clip_x(&h, start)).is_empty(), "{dx} {down}: B is painted on its slot");
+        slots.push((t, start));
+        h.drop_at(to);
+        h.step();
+        let s = h.state().engine.session();
+        let (t2, c) = s.find_clip(old_b.id).unwrap();
+        assert_eq!((t2, c.start), (t, start), "{dx} {down}: the drop lands where the preview was drawn");
+    }
+    slots.dedup();
+    assert!(slots.len() > 2, "the drags reach different slots: {slots:?}");
+}
+
+#[test]
+fn a_shuffle_drag_that_has_not_moved_is_painted_where_the_clip_is() {
+    // Clips at 0..48_000, 96_000..192_000 and 384_000..480_000: the middle one sits off the slot
+    // at 48_000, which a vertical drag inside its own row must not draw it on.
+    let (mut h, a, b) = move_harness("shuffle");
+    let c = h.state_mut().engine.session_mut().new_clip_id();
+    {
+        let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+        for (id, start, len) in [(a, 0, 48_000), (b, 96_000, 96_000)] {
+            let k = pl.clips.iter_mut().find(|k| k.id == id).unwrap();
+            k.start = start;
+            k.length = len;
+        }
+        pl.clips.push(Clip::audio(c, "C", soundcraft_model::SourceId(900), 0, 384_000, 96_000));
+        pl.sort();
+    }
+    h.step();
+    let from = pos2(clip_x(&h, 96_000) + 40.0, row(&h, 0).min.y + 8.0);
+    let to = pos2(from.x, row(&h, 0).max.y - 8.0);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    assert_eq!(drag.delta, 0, "the drag stays where it started");
+    let (track, start) = move_landing(&h, b);
+    assert_eq!(track, h.state().engine.session().tracks[0].id, "the preview stays on the original track");
+    assert_eq!(start, 96_000, "the clip is previewed where it is");
+    h.drop_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().find_clip(b).unwrap().1.start, start, "and the drop leaves it there");
+}
+
+#[test]
+fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
+    let (mut h, a, _) = move_harness("slip");
+    {
+        let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+        // A movie the session does not hold: the lane writes a notice where the thumbnails go.
+        pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    }
+    h.step();
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(30.0, 0.0));
+    let (_, start) = move_landing(&h, a);
+    let r = row(&h, 0);
+    let x0 = clip_x(&h, start);
+    let shapes = &h.output().shapes;
+    let notice = shapes
+        .iter()
+        .position(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text().contains("movie missing") && r.contains(t.pos)))
+        .expect("the original's thumbnail area is painted");
+    let preview = shapes
+        .iter()
+        .position(|c| matches!(&c.shape, Shape::Rect(b) if b.fill.a() > 0 && (b.rect.min.x - x0).abs() < 1.0 && b.rect.height() > 20.0 && r.contains(b.rect.center())))
+        .expect("the preview is painted");
+    assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
+}
