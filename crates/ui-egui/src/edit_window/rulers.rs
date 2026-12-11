@@ -292,9 +292,13 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     } else if resp.clicked()
                         && let Some(m) = hit
                     {
-                        let command = if ui.input(|i| i.modifiers.alt) { "markers.delete" } else { "markers.recall" };
-                        let _ = app.run(command, json!({"number": m.number}));
-                        crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+                        if ui.input(|i| i.modifiers.alt) {
+                            let _ = app.run("markers.delete", json!({"number": m.number}));
+                        } else {
+                            // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
+                            let _ = app.run("markers.recall", json!({"number": m.number}));
+                            crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+                        }
                     }
                 }
             }

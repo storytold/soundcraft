@@ -2697,6 +2697,41 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
+/// A plain click, which recalls the marker, does pick it.
+#[test]
+fn alt_click_delete_leaves_the_palette_pick_alone() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 1_200_000, "name": "Alt-delete me"})).unwrap();
+    engine.execute("markers.add", &json!({"at": 1_300_000, "name": "Pick me"})).unwrap();
+    let mut h = harness_with(engine);
+    // Both are well right of the palette window, which opens over the left of the timeline.
+    let id_of = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.id.0);
+    // Where the marker's flag is, measured with the palette open, since it can move the timeline.
+    let at_of = |h: &Harness<'_, SoundApp>, name: &str| {
+        let s = h.state().engine.session_arc();
+        let m = s.markers.iter().find(|m| m.name == name).unwrap();
+        pos2(x_of(&s, timeline(h), m.start), timeline(h).min.y - 11.5)
+    };
+    let picked = id_of(&h, "Pick me");
+    let app = h.state_mut();
+    app.ui.show_color_palette = true;
+    app.ui.color_palette_target = crate::panels::PaletteTarget::Markers;
+    app.ui.color_palette_item = picked;
+    h.run_steps(2);
+
+    let at = at_of(&h, "Alt-delete me");
+    click_with(&mut h, at, egui::Modifiers::ALT);
+    assert_eq!(id_of(&h, "Alt-delete me"), None, "the Alt-click deleted the marker");
+    assert_eq!(h.state().ui.color_palette_item, picked, "and left the palette's pick alone");
+
+    h.state_mut().ui.color_palette_item = None;
+    let at = at_of(&h, "Pick me");
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.color_palette_item, picked, "a plain click picks the marker");
+}
+
 #[test]
 fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     let mut h = harness(2);
