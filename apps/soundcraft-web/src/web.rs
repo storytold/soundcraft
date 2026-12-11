@@ -183,13 +183,18 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
+    /// Imports one file; true when it was MIDI whose tempo or meter replaced the session's.
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) -> bool {
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
+        let mut tempo_replaced = false;
         let result = match purpose {
             // Asks first when the open session has changes: the bytes wait for the answer.
-            Purpose::Session => return soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes),
+            Purpose::Session => {
+                soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes);
+                return false;
+            }
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
@@ -201,12 +206,14 @@ impl WebShell {
             Purpose::Midi => {
                 let before = e.session_arc();
                 io::import_midi_bytes(e, &bytes, at, true).map(|_| {
+                    tempo_replaced = e.session().tempo != before.tempo;
                     e.push_undo(localization::text("Import MIDI"), before);
                     localized_format!("Imported {name}", name = name)
                 })
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        tempo_replaced
     }
 }
 
@@ -215,8 +222,16 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
+        let mut tempo_replaced = false;
         for (purpose, name, bytes) in pending {
-            self.handle(purpose, name, bytes);
+            tempo_replaced |= self.handle(purpose, name, bytes);
+        }
+        if tempo_replaced {
+            // #1702: say so when a MIDI file's tempo or meter replaced the session's, as the desktop app does.
+            // The notice goes first, so a long file name can't push it off the status bar, and once per batch,
+            // so a later file in the same drop can't overwrite it.
+            let _language = localization::enter(self.app.ui.language);
+            self.app.ui.status = format!("{} {}", soundcraft_ui_egui::import::midi_tempo_replaced(), self.app.ui.status);
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {

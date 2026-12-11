@@ -8,6 +8,12 @@ use crate::SoundApp;
 use serde_json::Value;
 use std::collections::VecDeque;
 
+/// What the status line says when a MIDI import replaced the session's tempo or meter map
+/// (#1702). The desktop command path and the browser's import both use it.
+pub fn midi_tempo_replaced() -> &'static str {
+    crate::localization::text("The MIDI file's tempo and meter replaced the session's.")
+}
+
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
 pub struct Imports {
