@@ -74,24 +74,39 @@ fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
     let energy = frame.iter().map(|&sample| (sample - mean).powi(2)).sum::<f32>();
     let ac_rms = (energy / n).sqrt();
 
-    // Test a bounded set of low-order harmonics. A mere period multiple is not
-    // enough: there must be a measurable spectral component at the lower frequency.
-    // Start low so a measurable middle harmonic cannot hide the fundamental.
-    for harmonic in [5.0, 4.0, 3.0, 2.0] {
-        let candidate = hz / harmonic;
+    let amplitude_at = |frequency: f32| {
         let (mut re, mut im) = (0.0, 0.0);
         for (i, &sample) in frame.iter().enumerate() {
             let phase = std::f32::consts::TAU * i as f32;
             let window = 0.5 - 0.5 * (phase / (n - 1.0)).cos();
-            let (s, c) = (phase * (candidate / sr)).sin_cos();
+            let (s, c) = (phase * (frequency / sr)).sin_cos();
             re += window * (sample - mean) * c;
             im += window * (sample - mean) * s;
         }
         // Hann coherent gain is 1/2: the single-sided amplitude is ~4 |X| / n.
+        4.0 * re.hypot(im) / n
+    };
+
+    // Test a bounded set of low-order harmonics. A mere period multiple is not
+    // enough: there must be a measurable spectral component at the lower frequency.
+    // Start low so a measurable middle harmonic cannot hide the fundamental.
+    for harmonic in [5.0, 4.0, 3.0, 2.0] {
+        let center = hz / harmonic;
+        let center_amplitude = amplitude_at(center);
         // A dominant second harmonic can hide a fundamental 26 dB below it.
         // Keep the more conservative gate for longer-period alternatives.
         let minimum_amplitude = if harmonic == 2.0 { 0.06 } else { 0.1 } * ac_rms;
-        if 4.0 * re.hypot(im) / n > minimum_amplitude {
+        let candidate = if center_amplitude > minimum_amplitude {
+            Some(center)
+        } else if harmonic == 2.0 && center_amplitude > 0.5 * minimum_amplitude {
+            // At high pitches, the short YIN lag can bias the half-frequency
+            // probe. Check only its immediate neighbors, at half a DFT bin.
+            let half_bin = 0.5 * sr / n;
+            [center - half_bin, center + half_bin].into_iter().find(|&candidate| amplitude_at(candidate) > minimum_amplitude)
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate {
             // Refine at the longer period: a small lag error at the harmonic
             // can move the divided estimate into the neighboring MIDI note.
             return yin(frame, sr, candidate * 0.9, candidate * 1.1, 0.15).unwrap_or(candidate);
@@ -154,6 +169,21 @@ mod tests {
 
     fn tone(f: f32, secs: f32, sr: f32) -> Vec<f32> {
         (0..(secs * sr) as usize).map(|i| (i as f32 * f * std::f32::consts::TAU / sr).sin() * 0.5).collect()
+    }
+
+    #[test]
+    fn biased_second_harmonic_estimate_still_recovers_a_weak_high_note() {
+        let sr = 48_000.0;
+        for (gain, expected) in [(0.02, 98), (0.0, 110)] {
+            let samples: Vec<_> = (0..4800)
+                .map(|i| {
+                    let phase = std::f32::consts::TAU * i as f32 * 2349.318 / sr;
+                    gain * phase.sin() + 0.4 * (2.0 * phase).sin()
+                })
+                .collect();
+            let pitches: Vec<_> = audio_to_notes(&samples, sr).iter().map(|note| note.pitch).collect();
+            assert_eq!(pitches, [expected], "fundamental gain {gain}");
+        }
     }
 
     #[test]
