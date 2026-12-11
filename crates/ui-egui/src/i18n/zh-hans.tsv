@@ -1431,11 +1431,6 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
-	{}, bypassed	{}，已旁通
-	{}, active	{}，已启用
-	{}: click to open · right-click to change	{}：单击打开 · 右键单击更换
-	Insert bypass: {} bypassed, {} active	插入旁通：{} 个已旁通，{} 个已启用
-	Enter on a focused slot, with the same keys, acts as a click	在获得焦点的插槽上按 Enter（配合相同按键）等同于单击
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件
