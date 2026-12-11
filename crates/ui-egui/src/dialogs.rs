@@ -99,6 +99,10 @@ pub struct Dialogs {
     /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
     /// controls from the rest of the app's.
     pub(crate) floating_layer: Option<egui::LayerId>,
+    /// Set by the shortcuts, before any widget runs, when a control outside the floating window
+    /// has the focus: an Enter this pass is that control's (a panel's text field gives the focus
+    /// up on Enter and leaves the key), never the window's default action.
+    pub(crate) focus_elsewhere: bool,
 }
 
 impl Dialogs {
@@ -570,7 +574,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
+    let enter = !first_frame
+        && ctx.input(fresh_enter)
+        && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
+        && !(d.floats() && app.dialogs.focus_elsewhere);
     let esc = crate::framework::escape_pressed(ctx);
     let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))

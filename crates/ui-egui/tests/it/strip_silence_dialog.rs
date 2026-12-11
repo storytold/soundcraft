@@ -1,6 +1,9 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::dialogs::Dialog;
@@ -293,4 +296,34 @@ fn ctrl_arrow_shortcuts_work_while_a_strip_silence_slider_has_focus() {
     h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
     h.run_steps(2);
     assert_ne!(height(&h), before, "Ctrl+Up makes the selected track taller");
+}
+
+/// Enter in another panel's field is that field's: it never confirms Strip Silence, which would
+/// remove audio.
+#[test]
+fn enter_in_another_panels_field_does_not_strip() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder().is_some_and(|p| p.contains("Find clips")))
+        .expect("the Clips panel's find field")
+        .click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the find field has the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Enter in the find field strips nothing");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// Ctrl+Tab (Tab back to the previous clip boundary off macOS) still moves the edit cursor while
+/// Strip Silence is open: only plain Tab and Shift+Tab move the focus in its window.
+#[test]
+fn ctrl_tab_moves_to_the_previous_boundary_while_strip_silence_is_open() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let at = before[0].1 + 1000;
+    h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": at, "end": at})).unwrap();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selection.start < at, "Ctrl+Tab moved the cursor back");
 }

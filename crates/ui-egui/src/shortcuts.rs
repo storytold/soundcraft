@@ -80,6 +80,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // a value box being typed in (below). Elsewhere any focused widget blocks them: a click or arrow
     // key would reach both the widget and its shortcut, and a text field takes letters as text.
     let in_window = floating && focus_in_floating_window(app, ctx);
+    app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
     let wants_keys = if floating { ctx.text_edit_focused() && !in_window } else { crate::framework::widget_has_keyboard(ctx) };
     if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;
@@ -107,9 +108,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
-        // Enter, Escape and Tab belong to a floating window's own controls, and so do the keys a
-        // focused control acts on itself (see `kept_by_focus`).
-        if floating && (matches!(key, Key::Enter | Key::Escape | Key::Tab) || (focused && kept_by_focus(key, mods, typing))) {
+        // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
+        // the keys a focused control acts on itself (see `kept_by_focus`). Tab with Ctrl, Alt or
+        // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
+        let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
+        if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
         let ran = if repeat {
