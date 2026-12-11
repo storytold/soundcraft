@@ -520,7 +520,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Instrument" => "乐器",
         "Instrument Track" => "乐器轨道",
         "Instrument for {}" => "{} 的乐器",
-        "The sampler's sample isn't in this session: load {} again" => "采样器的采样不在此会话中：请重新载入 {}",
         "Instruments" => "乐器",
         "Interface scale" => "界面缩放",
         "Invert" => "反相",
