@@ -52,6 +52,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 mod bundle;
 mod events;
 mod gui;
+pub(crate) use gui::on_main_thread;
 mod host;
 mod instance;
 /// The timers and descriptors a plugin registered through `clap.timer-support` and
