@@ -162,7 +162,7 @@ fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudi
 
 #[cfg(test)]
 mod save_tests {
-    use super::super::{AudioBuffer, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new};
+    use super::super::{AudioBuffer, BACKUP_RUN_LIMIT, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new};
     use super::*;
     use serde_json::json;
 
@@ -660,6 +660,60 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The contents of every backup of `Song.scraft` in `dir`, in no particular order.
+    fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups")).unwrap().flatten().map(|f| std::fs::read(f.path()).unwrap()).collect();
+        found.sort();
+        found
+    }
+
+    /// #917 review: whatever numbers the backups get, after every save exactly the ten most
+    /// recent versions remain, even long after the first ten names were reused.
+    #[test]
+    fn every_save_keeps_exactly_the_ten_most_recent_versions() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for i in 0..30 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #917 review: numbering that reaches the top of the recognised range starts again from 1
+    /// rather than giving up, and still keeps the ten most recent versions.
+    #[test]
+    fn backup_numbers_wrap_around_instead_of_running_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 4..=BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn backup_never_overwrites_an_existing_entry_when_numbers_run_out() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-full-{}", std::process::id()));
@@ -721,8 +775,8 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #917: a planted name inside the run still occupies its number, so pruning cannot be
-    /// talked into deleting the real backups around it.
+    /// #917: a planted name inside the range still occupies its number, so a save never
+    /// overwrites it, and pruning cannot be talked into deleting the real backups around it.
     #[test]
     fn a_planted_number_inside_the_run_does_not_prune_the_real_backups() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-run-{}", std::process::id()));
@@ -733,12 +787,13 @@ mod save_tests {
             std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
             back_up(&path);
         }
-        // Plant a high in-run name, then save again: the newest ten are kept and the planted
-        // entry does not shift the numbering.
         std::fs::write(dir.join("Backups/Song backup 900.scraft"), b"planted").unwrap();
         std::fs::write(&path, b"version 5").unwrap();
         back_up(&path);
-        assert_eq!(std::fs::read(dir.join("Backups/Song backup 1.scraft")).unwrap(), b"version 1");
+        let found = backup_contents(&dir);
+        for n in 1..=5 {
+            assert!(found.contains(&format!("version {n}").into_bytes()), "version {n} was kept");
+        }
         assert_eq!(std::fs::read(dir.join("Backups/Song backup 900.scraft")).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
     }

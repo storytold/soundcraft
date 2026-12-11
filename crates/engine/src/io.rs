@@ -930,19 +930,21 @@ fn back_up(file: &Path) {
         log::warn!("no backup of {}: {} is a link", file.display(), backups.display());
         return;
     }
-    let numbers: std::collections::BTreeSet<u32> = std::fs::read_dir(&backups)
+    // #917: only names in `1..=BACKUP_RUN_LIMIT` take part. A planted
+    // `Song backup 4294967295.scraft` used to make every save bail out (`checked_add` overflows)
+    // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
+    // save prune the real backups, because pruning kept only the ten highest. Names outside the
+    // range are now never numbered from and never pruned.
+    let numbers: Vec<u32> = std::fs::read_dir(&backups)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|f| f.file_name().to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse().ok())
+        .filter(|n| (1..=BACKUP_RUN_LIMIT).contains(n))
+        .collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
         .collect();
-    // #917: the next number comes from the run the app itself wrote, not from the highest
-    // number on disk. A planted `Song backup 4294967295.scraft` used to make every save bail
-    // out (`checked_add` overflows) and turn backups off for good, and a planted
-    // `Song backup 4294967285.scraft` made every save prune the real backups, because pruning
-    // kept only the ten highest. Walk up from 1 while the name is taken, bounded by the run we
-    // actually recognise.
-    let Some(next) = (1..=BACKUP_RUN_LIMIT).find(|n| !numbers.contains(n)) else {
+    let Some((next, prune)) = backup_plan(&numbers) else {
         log::warn!("no backup of {}: backup numbers are exhausted", file.display());
         return;
     };
@@ -955,17 +957,41 @@ fn back_up(file: &Path) {
         log::warn!("no backup of {}: {err}", file.display());
         return;
     }
-    // Keep the newest ten of the run, pruning only numbers this save could have written.
-    for n in numbers.range(..next).rev().skip(BACKUPS_KEPT - 1) {
+    for n in prune {
         let _ = std::fs::remove_file(backups.join(format!("{prefix}{n}{suffix}")));
     }
 }
 
 /// How many backups of a session are kept (#426).
 const BACKUPS_KEPT: usize = 10;
-/// The highest backup number a save will look for. Ten backups cannot legitimately reach this,
-/// so anything at or above it came from outside the run this app writes.
-const BACKUP_RUN_LIMIT: u32 = 10_000;
+/// The highest backup number. Numbering counts up to it and then starts again from 1.
+const BACKUP_RUN_LIMIT: u32 = 1_000_000;
+
+/// The number the next backup takes and the backups to prune once it is written, given the
+/// sorted numbers already in `Backups/` (all within `1..=BACKUP_RUN_LIMIT`). `None` only when
+/// every number is taken.
+///
+/// Numbering counts up and wraps from `BACKUP_RUN_LIMIT` to 1, so the numbers on disk form a
+/// circle and the newest backup is the one followed by the widest free stretch: that stretch is
+/// where the older backups were pruned. The lowest free number would not do: after the first
+/// prune it points back at the start of the run, so a new backup would sort as the oldest.
+fn backup_plan(numbers: &[u32]) -> Option<(u32, Vec<u32>)> {
+    let count = numbers.len();
+    if count >= BACKUP_RUN_LIMIT as usize {
+        return None;
+    }
+    let free_after = |i: usize| {
+        let (here, after) = (numbers[i], numbers[(i + 1) % count]);
+        if after > here { after - here } else { after + BACKUP_RUN_LIMIT - here }
+    };
+    let Some(newest) = (0..count).max_by_key(|&i| free_after(i)) else {
+        return Some((1, Vec::new()));
+    };
+    let next = numbers[newest] % BACKUP_RUN_LIMIT + 1;
+    // Walk back from the newest; the new backup makes the tenth.
+    let prune = (0..count).map(|k| numbers[(newest + count - k) % count]).skip(BACKUPS_KEPT - 1).collect();
+    Some((next, prune))
+}
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
 /// extension and isn't an existing file.
