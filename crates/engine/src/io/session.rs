@@ -714,6 +714,58 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A history from before backups wrapped can have a gap: backups 1 to 9 and one far above them
+    /// (restored from an archive, say). The highest is the newest, so a save keeps it and numbers on
+    /// from it.
+    #[test]
+    fn a_sparse_older_history_keeps_its_newest_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in (1..=9).chain([500_010]) {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `Backups/` that is a link to a folder elsewhere gets no backup and no prune: nothing is
+    /// written or deleted where the link points.
+    #[test]
+    fn a_linked_backups_folder_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-linked-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(dir.join("Project")).unwrap();
+        for n in 1..=12 {
+            std::fs::write(elsewhere.join(format!("Song backup {n}.scraft")), b"theirs").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("Project/Backups")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&elsewhere, dir.join("Project/Backups")).unwrap();
+        let path = dir.join("Project/Song.scraft");
+        std::fs::write(&path, b"session").unwrap();
+        back_up(&path);
+        let names = |d: &std::path::Path| std::fs::read_dir(d).unwrap().flatten().map(|f| f.file_name()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names(&elsewhere).len(), 12, "nothing was added or pruned through the link");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().flatten().all(|f| std::fs::read(f.path()).unwrap() == b"theirs"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn backup_never_overwrites_an_existing_entry_when_numbers_run_out() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-full-{}", std::process::id()));

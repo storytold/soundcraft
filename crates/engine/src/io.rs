@@ -971,26 +971,27 @@ const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 /// sorted numbers already in `Backups/` (all within `1..=BACKUP_RUN_LIMIT`). `None` only when
 /// every number is taken.
 ///
-/// Numbering counts up and wraps from `BACKUP_RUN_LIMIT` to 1, so the numbers on disk form a
-/// circle and the newest backup is the one followed by the widest free stretch: that stretch is
-/// where the older backups were pruned. The lowest free number would not do: after the first
-/// prune it points back at the start of the run, so a new backup would sort as the oldest.
+/// Numbering counts up from the highest number and wraps only from `BACKUP_RUN_LIMIT` itself back
+/// to 1. So while `BACKUP_RUN_LIMIT` is still there, numbering has wrapped and the newest backup
+/// ends the run that starts at 1; otherwise the highest number is the newest, however far it sits from
+/// the others (an older history can have gaps). The lowest free number would not do: after the
+/// first prune it points back at the start of the run, so a new backup would sort as the oldest.
 fn backup_plan(numbers: &[u32]) -> Option<(u32, Vec<u32>)> {
-    let count = numbers.len();
-    if count >= BACKUP_RUN_LIMIT as usize {
-        return None;
-    }
-    let free_after = |i: usize| {
-        let (here, after) = (numbers[i], numbers[(i + 1) % count]);
-        if after > here { after - here } else { after + BACKUP_RUN_LIMIT - here }
-    };
-    let Some(newest) = (0..count).max_by_key(|&i| free_after(i)) else {
+    let Some(&highest) = numbers.last() else {
         return Some((1, Vec::new()));
     };
-    let next = numbers[newest] % BACKUP_RUN_LIMIT + 1;
-    // Walk back from the newest; the new backup makes the tenth.
-    let prune = (0..count).map(|k| numbers[(newest + count - k) % count]).skip(BACKUPS_KEPT - 1).collect();
-    Some((next, prune))
+    let wrapped = highest == BACKUP_RUN_LIMIT;
+    // The end of the run from 1, while wrapped: 0 when 1 is still free.
+    let run_end = if wrapped { (1..BACKUP_RUN_LIMIT).take_while(|n| numbers.binary_search(n).is_ok()).last().unwrap_or(0) } else { 0 };
+    let next = if wrapped { run_end + 1 } else { highest + 1 };
+    if numbers.binary_search(&next).is_ok() || next > BACKUP_RUN_LIMIT {
+        return None;
+    }
+    // Most recent first: after a wrap, the run from 1 comes before the numbers left from before it.
+    let mut by_age = numbers.to_vec();
+    by_age.sort_by_key(|&n| std::cmp::Reverse(if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) }));
+    // The new backup makes the tenth.
+    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len()))))
 }
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
