@@ -334,7 +334,7 @@ impl MixEngine {
         }
         let mut cx =
             SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
-        let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();
+        let gone: Vec<TrackId> = self.strips.keys().filter(|id| !s.track(**id).is_some_and(has_strip)).copied().collect();
         for id in gone {
             self.meters.remove(&id);
             if let Some(mut st) = self.strips.remove(&id) {
@@ -344,7 +344,7 @@ impl MixEngine {
                 cx.retire(st.instrument.take());
             }
         }
-        for t in &s.tracks {
+        for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
@@ -754,10 +754,16 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Tracks that get a strip of their own. A basic folder only groups tracks and has no audio
-/// path: it renders nothing, and its members play through their own outputs.
+/// Tracks the engine keeps a strip for (buffers, meters, plugin instances). A basic folder only
+/// groups tracks and has no audio path: it gets none, and its members play through their own
+/// outputs.
+pub(crate) fn has_strip(t: &Track) -> bool {
+    t.kind != TrackKind::BasicFolder
+}
+
+/// Tracks whose strip renders this block.
 fn is_live(t: &Track) -> bool {
-    !(matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder) || t.inactive)
+    has_strip(t) && !(matches!(t.kind, TrackKind::Master | TrackKind::Vca) || t.inactive)
 }
 
 fn is_aux(t: &Track) -> bool {

@@ -29,6 +29,10 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     view_selector(app, ui, track, head, inset);
     voice_row(app, ui, track, head, inset);
     field_row(app, ui, track, head, head_bg, inset);
+    // A basic folder has no audio path yet, so no level to meter.
+    if track.kind == TrackKind::BasicFolder {
+        return;
+    }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let channels = meter_channels(app.engine.session(), track);
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
@@ -274,7 +278,8 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     let is_master = track.kind == TrackKind::Master;
     let view_y = if is_master { 20.0 } else { 39.0 };
     let view_min_h = if is_master { 37.0 } else { 58.0 };
-    if h >= view_min_h {
+    // A basic folder has no clips and no audio path yet: no view to pick.
+    if h >= view_min_h && track.kind != TrackKind::BasicFolder {
         let vresp = header_selector(
             ui,
             at(17.0 + inset, view_y, 105.0 - inset, 17.0),
@@ -315,9 +320,9 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     }
 }
 
-/// Freeze, voice and automation mode.
+/// Freeze, voice and automation mode. A basic folder has no audio path yet, so none of them.
 fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
-    if track.kind == TrackKind::Master {
+    if matches!(track.kind, TrackKind::Master | TrackKind::BasicFolder) {
         return;
     }
     let t = Tokens::current();
@@ -338,7 +343,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
                 let _ = app.run("track.freeze", json!({"tracks": [id.0]}));
             }
         }
-        if !matches!(track.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Folder | TrackKind::BasicFolder) {
+        if !matches!(track.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Folder) {
             let (voice, color) = if track.inactive { ("off", t.text_dim) } else { ("dyn", t.text) };
             let voice_name = crate::localized_format!("Voice for {}", track.name);
             let resp = header_selector(

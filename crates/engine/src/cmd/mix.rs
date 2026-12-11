@@ -5,20 +5,14 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
+use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("mix.volume", "Set Volume", [], None, "{tracks?, db: -144..12 | delta_db}", has_selection, volume),
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
-        cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
-            "mix.mute",
-            |s, t, v| set_grouped(s, t, "mute", |tr| tr.mixer.mute = v),
-            |tr| tr.mixer.mute
-        )),
+        cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, mute),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
         cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
@@ -209,6 +203,32 @@ fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcra
     }
 }
 
+/// The targets of a solo or mute without the basic folders, which have no audio path: an error
+/// when they were all basic folders, so the command never reports a change it did not make.
+fn audible_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
+    let tracks = tracks_required(e, cmd, p)?;
+    let s = e.session();
+    let kept: Vec<TrackId> = tracks.iter().copied().filter(|t| s.track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder)).collect();
+    if kept.is_empty() && !tracks.is_empty() {
+        return Err(bad(cmd, "a Basic Folder Track has no audio path to solo or mute"));
+    }
+    Ok(kept)
+}
+
+fn mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = audible_tracks(e, "mix.mute", p)?;
+    let s = e.session_mut();
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.mute)));
+    for t in &tracks {
+        set_grouped(s, *t, "mute", |tr| {
+            if tr.kind != TrackKind::BasicFolder {
+                tr.mixer.mute = v;
+            }
+        });
+    }
+    Ok(json!({"value": v}))
+}
+
 fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     let s = e.session_mut();
@@ -310,7 +330,7 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.solo", p)?;
+    let tracks = audible_tracks(e, "mix.solo", p)?;
     let exclusive = bool_or(p, "exclusive", e.session().edit.solo_mode.contains("xor"));
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.solo)));
@@ -320,7 +340,11 @@ fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     for t in &tracks {
-        set_grouped(s, *t, "solo", |tr| tr.mixer.solo = v);
+        set_grouped(s, *t, "solo", |tr| {
+            if tr.kind != TrackKind::BasicFolder {
+                tr.mixer.solo = v;
+            }
+        });
     }
     Ok(json!({"value": v}))
 }

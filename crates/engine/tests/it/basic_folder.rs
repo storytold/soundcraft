@@ -105,3 +105,28 @@ fn track_new_refuses_a_basic_folder() {
         assert!(!e.can_undo(), "{params}");
     }
 }
+
+/// Solo and mute skip a basic folder, which has no audio path, and refuse when it is all they
+/// were given, rather than storing a flag that does nothing.
+#[test]
+fn solo_and_mute_skip_a_basic_folder() {
+    for cmd in ["mix.solo", "mix.mute"] {
+        let mut e = Engine::default();
+        let s = e.session_mut();
+        let kick = dc_track(s, "Kick", 0.25);
+        let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+        s.track_mut(kick).unwrap().folder = Some(drums);
+        let before = e.session().to_json().unwrap();
+        let err = e.execute(cmd, &json!({"tracks": [drums.0]})).unwrap_err().to_string();
+        assert!(err.contains("no audio path"), "{cmd}: {err}");
+        assert_eq!(e.session().to_json().unwrap(), before, "{cmd}");
+
+        e.execute(cmd, &json!({"tracks": [drums.0, kick.0], "value": true})).unwrap();
+        let flag = |t: TrackId| {
+            let m = &e.session().track(t).unwrap().mixer;
+            if cmd == "mix.solo" { m.solo } else { m.mute }
+        };
+        assert!(flag(kick), "{cmd}: the member takes it");
+        assert!(!flag(drums), "{cmd}: the folder does not");
+    }
+}
