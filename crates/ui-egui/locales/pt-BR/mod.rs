@@ -2,34 +2,6 @@
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
         "AAF with embedded audio" => "AAF com áudio incorporado",
-        "Media Catalog" => "Catálogo de mídia",
-        "Enable Media Catalog" => "Ativar o catálogo de mídia",
-        "Media Folders" => "Pastas de mídia",
-        "Add Media Folder…" => "Adicionar pasta de mídia…",
-        "Find identified recordings in folders on this computer when they aren't where a session saved them." => {
-            "Encontrar gravações identificadas em pastas deste computador quando não estão onde a sessão as salvou."
-        }
-        "Prefer" => "Preferir",
-        "Prefer {folder}" => "Preferir {folder}",
-        "Play from this folder when several hold the same recording." => "Reproduzir desta pasta quando várias contêm a mesma gravação.",
-        "Remove {folder}" => "Remover {folder}",
-        "Linked Media" => "Mídia vinculada",
-        "Linked Media ({n} offline)" => "Mídia vinculada ({n} off-line)",
-        "Scan Media Folders" => "Verificar pastas de mídia",
-        "Scanning Media Folders…" => "Verificando pastas de mídia…",
-        "The search of the Media Folders stopped." => "A busca nas pastas de mídia parou.",
-        "Not connected: {folder}" => "Não conectada: {folder}",
-        "Brought {n} recording(s) online." => "{n} gravação(ões) de volta on-line.",
-        "Found {n} recording(s) in the Media Folders." => "{n} gravação(ões) encontrada(s) nas pastas de mídia.",
-        "Link" => "Vincular",
-        "Link {name}" => "Vincular {name}",
-        "Linked {name}" => "Vinculado: {name}",
-        "{name}: offline" => "{name}: off-line",
-        "{path}: its name isn't valid Unicode" => "{path}: o nome não é Unicode válido",
-        "Link to the file instead of copying it" => "Vincular ao arquivo em vez de copiá-lo",
-        "The session plays the file from where it is. Moving or changing the file changes the session." => {
-            "A sessão reproduz o arquivo de onde ele está. Mover ou alterar o arquivo altera a sessão."
-        }
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
         "Cannot import: {}" => "Não é possível importar: {}",
         "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
