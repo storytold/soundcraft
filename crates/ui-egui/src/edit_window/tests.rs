@@ -2918,3 +2918,26 @@ fn coarse_timecode_grid_keeps_the_line_at_a_late_left_edge() {
         }
     }
 }
+
+/// After a tempo change the bars a coarsened Grid steps over are not all as long as the one at the
+/// view's start. The Grid takes the smallest stride whose real gaps are wide enough, so a fast first
+/// bar followed by slow ones still shows every 2nd bar rather than skipping to every 4th.
+#[test]
+fn coarse_bar_grid_measures_real_gaps_across_a_tempo_change() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    // One 240 BPM bar is under the drawing spacing (and two of them nominally too), while a bar and
+    // a 60 BPM bar together are well over it.
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let width = 1600.0;
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(0), bar(2)], "every 2nd bar is wide enough here, so it is the spacing drawn");
+}

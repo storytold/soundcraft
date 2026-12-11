@@ -5,7 +5,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
-use soundcraft_time::{FeetFramesValue, FrameRate, GridScale, SampleRate, Timecode, TimecodeValue};
+use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -113,10 +113,9 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
     }
     match grid {
         GridValue::Note { .. } => {
-            let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
             let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
             let bar_start = |b| map.tick_to_samples(map.bar_start_tick(b), sr);
-            every_nth(view, max, spp, bar.step_samples(view.start, sr, map, rate), map.bar_beat_at_tick(0).bar, at_start, bar_start)
+            every_nth(view, max, spp, map.bar_beat_at_tick(0).bar, at_start, bar_start)
         }
         GridValue::FeetFrames(_) => {
             // Foot `i` starts at frame 16 i less the counter's frame origin, as the ruler counts it.
@@ -126,18 +125,15 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             let foot = (frame + i128::from(ff_origin)).div_euclid(16);
             let at_start = i64::try_from(foot).unwrap_or(if foot < 0 { i64::MIN } else { i64::MAX });
             let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
-            let step = GridValue::FeetFrames(FeetFramesValue::Foot).step_samples(view.start, sr, map, rate);
-            every_nth(view, max, spp, step, 0, at_start, foot_start)
+            every_nth(view, max, spp, 0, at_start, foot_start)
         }
         GridValue::Timecode(_) | GridValue::Frames(_) => {
             // Whole timecode seconds, every 2nd, 4th… counted from timecode zero as the ruler counts
             // them. Second `k` is the label k seconds after zero, mapped to its frame and sample
             // exactly, and the index at the view's start is read from the label there, so nothing
             // is divided by a rounded second and late positions do not drift at fractional rates.
-            let second = GridValue::Timecode(TimecodeValue::Second);
-            let unit = second.step_samples(view.start, sr, map, rate);
             let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
-            every_nth(view, max, spp, unit, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
+            every_nth(view, max, spp, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
         }
         _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
     }
@@ -182,23 +178,25 @@ fn spaced(lines: &[Samples], spp: f64) -> bool {
 }
 
 /// The lines at `at(i)` across `view` for every `n`th index `i` counted from `first`, with `n` the
-/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `unit` is the nominal
-/// distance in samples between neighbouring indices and `at_start` the index at `view.start`.
-fn every_nth(view: Range, max: usize, spp: f64, unit: Samples, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
+/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `at_start` is the index at
+/// `view.start`. Gaps are measured, not taken from a nominal length, since bars change length with
+/// the tempo; a stride is dropped at its first narrow gap, so trying the finer ones costs little.
+fn every_nth(view: Range, max: usize, spp: f64, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
     const LIMIT: i64 = 1 << 40;
     let mut n: i64 = 2;
-    while (n as f64) * unit as f64 / spp <= GRID_MIN_PX && n < LIMIT {
-        n *= 2;
-    }
-    loop {
+    'stride: loop {
         let mut i = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
-        let mut out = Vec::new();
+        let mut out: Vec<Samples> = Vec::new();
         while out.len() < max {
             let line = at(i);
             if line >= view.end {
                 break;
             }
             if line >= view.start {
+                if n < LIMIT && out.last().is_some_and(|&last| line.saturating_sub(last) as f64 / spp <= GRID_MIN_PX) {
+                    n *= 2;
+                    continue 'stride;
+                }
                 out.push(line);
             }
             match i.checked_add(n) {
@@ -206,10 +204,7 @@ fn every_nth(view: Range, max: usize, spp: f64, unit: Samples, first: i64, at_st
                 None => break,
             }
         }
-        if n >= LIMIT || spaced(&out, spp) {
-            return out;
-        }
-        n *= 2;
+        return out;
     }
 }
 
