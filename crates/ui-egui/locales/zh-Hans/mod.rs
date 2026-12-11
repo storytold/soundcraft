@@ -507,6 +507,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Insert Time..." => "插入时间...",
         "Insert {slot} {param}" => "插入 {slot} {param}",
         "Insert {} for {}" => "插入 {}（{}）",
+        "Replace Insert {} for {}" => "替换插入 {}（{}）",
+        "Click to replace the plugin" => "单击以替换插件",
         "Insertion Follows Playback" => "插入点跟随播放",
         "Inserts A-E" => "插入 A-E",
         "Inserts F-J" => "插入 F-J",
