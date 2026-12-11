@@ -326,7 +326,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     }
     let humanize = tb
         .small_button(crate::localization::text("Humanize…"))
-        .on_hover_text(crate::localization::text("Randomize velocity, timing and duration a little"));
+        .on_hover_text(crate::localization::text("Add random variation to velocity, timing and duration"));
     let preview = humanize_popup(app, &humanize, cid);
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);

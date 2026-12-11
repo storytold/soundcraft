@@ -987,7 +987,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "New Variation" => "Nova variação",
         "Try another random pattern with the same amounts" => "Experimentar outro padrão aleatório com as mesmas quantidades",
         "Set velocity, timing or duration above 0." => "Defina velocidade, tempo ou duração acima de 0.",
-        "Randomize velocity, timing and duration a little" => "Variar um pouco, ao acaso, a velocidade, o tempo e a duração",
+        "Add random variation to velocity, timing and duration" => "Adicionar variação aleatória à velocidade, ao tempo e à duração",
         "Timing" => "Tempo",
         " ticks" => " ticks",
         "960 ticks = one quarter note" => "960 ticks = uma semínima",
