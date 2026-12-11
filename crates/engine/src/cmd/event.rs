@@ -321,12 +321,18 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
 const HUMANIZE: &str = "event.humanize";
 
 /// Humanizes `clip`'s `notes` as `event.humanize` does (the `indices` notes, or all of them),
-/// without re-sorting; returns the indices it changed. Notes stay where the clip plays them
-/// (`clip_end`). The seed mixes the requested `seed`, the clip and the notes, so the same state and
-/// parameters give the same result, applying again gives a new one, and copies of a clip differ.
+/// without re-sorting; returns the indices it was asked to change, ascending and each once. Notes
+/// stay where the clip plays them (`clip_end`). The seed mixes the requested `seed`, the clip and
+/// the notes, so the same state and parameters give the same result, applying again gives a new
+/// one, and copies of a clip differ.
 fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams, clip_end: Option<ClipEnd>) -> Vec<usize> {
     let targets: Vec<usize> = match &hp.indices {
-        Some(idx) => idx.iter().copied().filter(|&i| i < notes.len()).collect(),
+        Some(idx) => {
+            let mut t: Vec<usize> = idx.iter().copied().filter(|&i| i < notes.len()).collect();
+            t.sort_unstable();
+            t.dedup();
+            t
+        }
         None => (0..notes.len()).collect(),
     };
     if !targets.is_empty() {
@@ -338,13 +344,16 @@ fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &Humani
 }
 
 /// What `event.humanize` with `p` would make of `clip`'s notes, without changing anything: its
-/// notes in their current order (not re-sorted, so indices still match), for a live preview.
+/// notes in their current order (not re-sorted, so indices still match), for a live preview. It
+/// refuses what `event.humanize` refuses.
 pub fn humanize_preview(s: &soundcraft_model::Session, clip: ClipId, p: &Value) -> Result<Vec<soundcraft_midi::Note>> {
     let hp = humanize_params(p)?;
     match s.find_clip(clip).map(|(_, c)| &c.content) {
         Some(ClipContent::Midi { sequence }) => {
             let mut notes = sequence.notes.clone();
-            humanize_notes(&mut notes, clip, &hp, playing_end(s, clip));
+            if humanize_notes(&mut notes, clip, &hp, playing_end(s, clip)).is_empty() {
+                return Err(no_notes(&hp, true));
+            }
             Ok(notes)
         }
         _ => Err(bad(HUMANIZE, "not a MIDI clip")),
@@ -360,31 +369,48 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
         (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
         (None, _) => clip_ids_param(e, p),
     };
-    let limits: Vec<_> = ids.iter().map(|&id| playing_end(e.session(), id)).collect();
-    let s = e.session_mut();
-    let (mut changed, mut indices) = (0, Vec::new());
-    for (id, clip_end) in ids.into_iter().zip(limits) {
-        let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        let targets = humanize_notes(&mut sequence.notes, id, &hp, clip_end);
-        let edited: Vec<_> = targets.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
-        sequence.sort();
-        changed += edited.len();
-        if hp.indices.is_some() {
-            indices = super::midi::positions_after_sort(sequence, &edited);
-        }
+    // Humanize copies first: only clips whose notes change are written, so a pass that changes
+    // nothing (amounts too small to move a note, say) leaves the undo history alone.
+    let (mut picked, mut changed, mut edits) = (0, 0, Vec::new());
+    for id in ids {
+        let Some(ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else { continue };
+        let mut notes = sequence.notes.clone();
+        let targets = humanize_notes(&mut notes, id, &hp, playing_end(e.session(), id));
+        let moved = targets.iter().filter(|&&i| notes.get(i) != sequence.notes.get(i)).count();
+        (picked, changed) = (picked + targets.len(), changed + moved);
+        edits.push((id, notes, targets, moved > 0));
     }
-    if changed == 0 {
+    if picked == 0 {
         // Given no clips, it acts on the clips selected or under the edit selection (as
         // `clip_ids_param` picks them), so that, not a parameter, has no notes. Only `indices`
         // picks notes: notes selected in an editor are not part of the selection.
         let given = p.get("clips").and_then(Value::as_array).is_some() || p.get("clip").and_then(Value::as_u64).is_some();
-        return Err(match (&hp.indices, given) {
-            (Some(_), _) => bad(HUMANIZE, "no note at those `indices` of the clip"),
-            (None, true) => bad(HUMANIZE, "no MIDI notes in the given clip or clips"),
-            (None, false) => crate::EngineError::Disabled(HUMANIZE.into(), "no MIDI notes in the selected clips or under the edit selection".into()),
-        });
+        return Err(no_notes(&hp, given));
+    }
+    let mut indices = Vec::new();
+    for (id, notes, targets, moved) in edits {
+        // Unchanged, the picked notes are still where they were.
+        indices.clone_from(&targets);
+        if !moved {
+            continue;
+        }
+        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        let edited: Vec<_> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
+        sequence.notes = notes;
+        sequence.sort();
+        indices = super::midi::positions_after_sort(sequence, &edited);
     }
     Ok(if hp.indices.is_some() { json!({"notes": changed, "indices": indices}) } else { json!({"notes": changed}) })
+}
+
+/// Why `event.humanize` has no note to change: none at its `indices`, none in the clips it was
+/// `given`, or, given none, none selected.
+fn no_notes(hp: &HumanizeParams, given: bool) -> crate::EngineError {
+    match (&hp.indices, given) {
+        (Some(_), _) => bad(HUMANIZE, "no note at those `indices` of the clip"),
+        (None, true) => bad(HUMANIZE, "no MIDI notes in the given clip or clips"),
+        (None, false) => crate::EngineError::Disabled(HUMANIZE.into(), "no MIDI notes in the selected clips or under the edit selection".into()),
+    }
 }
 
 /// Where the clip `clip` stops playing its notes. Its first start, in ticks into the clip, at which
@@ -831,6 +857,10 @@ mod tests {
         let untouched = |v: &[serde_json::Value]| v.iter().filter(|n| ![62, 65].contains(&n["pitch"].as_u64().unwrap())).cloned().collect::<Vec<_>>();
         assert_eq!(untouched(&after), untouched(&before));
         assert_ne!(after, before);
+        // Each index counts once, in any order.
+        assert!(e.undo());
+        let again = e.execute("event.humanize", &json!({"clip": clip, "indices": [5, 2, 5], "velocity": 40, "timing": 200, "duration": 50})).unwrap();
+        assert_eq!((notes_of(&mut e, clip), again), (after, r), "a repeated index changed the result");
     }
 
     /// The same state and seed give the same result; another seed or a second pass gives another.
@@ -875,13 +905,32 @@ mod tests {
         let clip = humanize_rig(&mut e);
         let before = e.session().clone();
         assert!(e.execute("event.humanize", &json!({"velocity": 0, "timing": 0, "duration": 0})).is_err());
-        assert!(e.execute("event.humanize", &json!({"clip": clip, "indices": [], "velocity": 10})).is_err());
+        let no_notes = json!({"clip": clip, "indices": [], "velocity": 10});
+        assert!(e.execute("event.humanize", &no_notes).is_err());
+        assert!(super::humanize_preview(e.session(), soundcraft_model::ClipId(clip), &no_notes).is_err(), "the preview showed what Apply refuses");
         assert!(*e.session() == before);
         // A selection after the clip: nothing in it to humanize, though no parameter is wrong.
         let track = e.session().tracks.first().map(|t| t.id.0).unwrap();
         e.execute("edit.select", &json!({"clips": [], "tracks": [track], "start": 200_000, "end": 300_000})).unwrap();
         let r = e.execute("event.humanize", &json!({"velocity": 10}));
         assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    }
+
+    /// A Humanize whose amounts change no note says so, and leaves the undo history alone.
+    #[test]
+    fn humanize_that_changes_no_note_adds_no_undo_step() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        // ±1% of one tick rounds back to one tick.
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 1})).unwrap();
+        let (before, step) = (e.session().clone(), e.undo_label().map(str::to_owned));
+        let r = e.execute("event.humanize", &json!({"clips": [clip], "duration": 1})).unwrap();
+        assert_eq!(r["notes"], 0, "{r}");
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": [0], "duration": 1})).unwrap();
+        assert_eq!((&r["notes"], &r["indices"]), (&json!(0), &json!([0])), "{r}");
+        assert!(*e.session() == before);
+        assert_eq!(e.undo_label().map(str::to_owned), step, "a Humanize that changed nothing is on the undo history");
     }
 
     /// Constant replaces the tempo over [start, end) only; the tempo at the old end tick carries on after it.
