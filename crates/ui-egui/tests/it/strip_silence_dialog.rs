@@ -94,7 +94,7 @@ fn enter_on_a_focused_cancel_closes_the_dialog_and_strips_nothing() {
 
 #[test]
 fn enter_right_after_switching_between_strip_silence_and_rename_presses_the_new_default_button() {
-    let (mut h, _, _) = strip_silence_dialog();
+    let (mut h, track, before) = strip_silence_dialog();
     let enter = |h: &mut Harness<'static, SoundApp>| {
         for pressed in [true, false] {
             h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
@@ -117,7 +117,8 @@ fn enter_right_after_switching_between_strip_silence_and_rename_presses_the_new_
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"));
     enter(&mut h);
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None, "the next Enter presses Strip in Strip Silence");
+    assert_ne!(clips(&h, track), before, "the next Enter presses Strip in Strip Silence");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "which stays open after it");
 }
 
 #[test]
@@ -205,4 +206,28 @@ fn zoom_keys_work_while_a_strip_silence_slider_has_focus() {
     h.run_steps(2);
     assert!(spp(&h) < before, "T zooms in while a slider rail has focus");
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// An arrow key on a focused slider rail moves that slider and leaves the timeline alone: the
+/// floating window keeps the arrows for the control that has the focus (#1380).
+#[test]
+fn arrow_keys_move_a_focused_strip_silence_slider() {
+    let (mut h, _, _) = strip_silence_dialog();
+    let threshold = |h: &Harness<'_, SoundApp>| match h.state().dialogs.open {
+        Some(Dialog::StripSilence { threshold, .. }) => threshold,
+        _ => panic!("Strip Silence is not open"),
+    };
+    let selection = |h: &Harness<'_, SoundApp>| {
+        let e = &h.state().engine.session().edit;
+        (e.selection.start, e.selection.end, e.zoom.scroll)
+    };
+    h.get_by_role_and_label(Role::Slider, "Threshold dB").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused(), "the Threshold rail has focus");
+    let (before, view) = (threshold(&h), selection(&h));
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert!(threshold(&h) > before, "Right moves the focused slider");
+    assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused(), "and the rail keeps the focus");
+    assert_eq!(selection(&h), view, "the arrow does not also move the selection or the view");
 }

@@ -104,14 +104,20 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     for (key, physical, mods, repeat) in events {
-        // Enter, Escape and Tab belong to a floating window's own controls. Any other key leaves
-        // them, so a focused button or field doesn't also act on it.
+        // Enter, Escape and Tab belong to a floating window's own controls, and so do the arrow keys
+        // while one of its controls has the focus (they move a slider). Any other key makes that control
+        // give up the focus, so it doesn't also act on the key. The session view keeps its focus.
         if floating {
             if matches!(key, Key::Enter | Key::Escape | Key::Tab) {
                 continue;
             }
-            if let Some(id) = ctx.memory(|m| m.focused()) {
-                ctx.memory_mut(|m| m.surrender_focus(id));
+            if crate::framework::widget_has_keyboard(ctx) {
+                if matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown) {
+                    continue;
+                }
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
             }
         }
         if repeat {
