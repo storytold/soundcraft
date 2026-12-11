@@ -295,14 +295,14 @@ impl Plugin for ClapPlugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&cid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
-        }
-        // Coalesce with a pending change of the same parameter.
+        // Coalesce a pending change even when the non-release queue has no room.
         if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
             *value = f64::from(v);
-        } else {
-            self.push(Event::Param { time: 0, id: cid, value: f64::from(v) });
+        } else if !push_event(&mut self.queue, Event::Param { time: 0, id: cid, value: f64::from(v) }, false) {
+            return false;
+        }
+        if let Some(slot) = self.values.get_mut(i) {
+            *slot = v;
         }
         true
     }

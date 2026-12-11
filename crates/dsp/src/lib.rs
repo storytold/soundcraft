@@ -201,7 +201,9 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
-    /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
+    /// Sets a parameter (clamped into range; NaN becomes the default).
+    /// Returns `false` if the ID is unknown or the setter refuses the target.
+    /// Acceptance does not mean later processing has consumed the target.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
     fn param(&self, id: &str) -> Option<f32>;
     /// In-place processing of `channels` planar buffers each `frames` long.

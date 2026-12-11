@@ -626,8 +626,7 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
     }
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
-        if val.to_bits() != last.to_bits() {
-            slot.plugin.set_param(k, val);
+        if val.to_bits() != last.to_bits() && slot.plugin.set_param(k, val) {
             *last = val;
         }
     }
@@ -643,6 +642,7 @@ mod apply_params_tests {
     struct Recorder {
         inner: Box<dyn Plugin>,
         sets: Arc<Mutex<Vec<(String, f32)>>>,
+        refuse_first: bool,
     }
 
     impl Plugin for Recorder {
@@ -657,7 +657,7 @@ mod apply_params_tests {
         }
         fn set_param(&mut self, id: &str, v: f32) -> bool {
             self.sets.lock().unwrap().push((id.to_string(), v));
-            true
+            !std::mem::take(&mut self.refuse_first)
         }
         fn param(&self, id: &str) -> Option<f32> {
             self.inner.param(id)
@@ -668,8 +668,12 @@ mod apply_params_tests {
     }
 
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        recorder_with_refusal(false)
+    }
+
+    fn recorder_with_refusal(refuse_first: bool) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
+        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets), refuse_first });
         (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
     }
 
@@ -706,6 +710,22 @@ mod apply_params_tests {
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn retries_the_same_target_after_a_setter_refusal() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("gain".into(), 0.5);
+        let (mut slot, attempts) = recorder_with_refusal(true);
+
+        for _ in 0..3 {
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        let attempted = attempts.lock().unwrap();
+        assert_eq!(attempted.as_slice(), &[("gain".to_string(), 0.5), ("gain".to_string(), 0.5)]);
     }
 
     #[test]
