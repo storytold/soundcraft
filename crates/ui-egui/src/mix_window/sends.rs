@@ -587,19 +587,106 @@ mod tests {
         (app, track)
     }
 
-    #[test]
-    fn send_pre_fader_changes_announce_once_away_from_the_focused_toggle() {
-        let (mut app, track) = app_with_send();
-        app.ui.send_window = Some((track, 0));
-        let (tx, rx) = std::sync::mpsc::channel();
+    fn send_harness(app: SoundApp) -> Harness<'static, SoundApp> {
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
             },
-            app.with_control(rx),
+            app,
         );
         h.run_steps(4);
+        h
+    }
+
+    fn assert_send_status(h: &mut Harness<'_, SoundApp>, expected: Option<&str>) {
+        h.step();
+        let messages = craft_ui::runtime::frame::take_output(&h.ctx).announcements;
+        if let Some(label) = expected {
+            assert_eq!(messages, [label]);
+            let status = h.get_by_role_and_label(Role::Status, label);
+            assert_eq!(status.accesskit_node().data().live(), Some(Live::Polite));
+        } else {
+            assert!(messages.is_empty(), "unexpected announcements: {messages:?}");
+        }
+    }
+
+    #[test]
+    fn send_configuration_announces_pre_fader_only_for_an_existing_slot() {
+        let (mut app, track) = app_with_send();
+        app.run("mix.new_bus", json!({"name": "Delay"})).unwrap();
+        let mut h = send_harness(app);
+        let pre = "Send A for Vox: Pre-fader";
+        let post = "Send A for Vox: Post-fader";
+
+        for (params, expected_slot, status) in [
+            (json!({"track": "Vox", "slot": "a", "bus": "Verb", "pre_fader": true}), 0, Some(pre)),
+            (json!({"slot": 0, "bus": "Delay", "pre_fader": true}), 0, None),
+            (json!({"track": track.0, "slot": "A", "bus": "Verb", "pre_fader": false}), 0, Some(post)),
+            (json!({"slot": 2, "bus": "Verb", "pre_fader": true}), 2, None),
+            (json!({"bus": "Verb", "pre_fader": true}), 1, None),
+            (json!({"slot": null, "bus": "Verb", "pre_fader": true}), 3, None),
+        ] {
+            assert_eq!(h.state_mut().run("mix.send", params).unwrap()["slot"], expected_slot);
+            assert_send_status(&mut h, status);
+        }
+        for params in [json!({"slot": "a", "bus": "Missing", "pre_fader": true}), json!({"slot": "invalid", "bus": "Verb", "pre_fader": true})] {
+            assert!(h.state_mut().run("mix.send", params).is_err());
+            assert_send_status(&mut h, None);
+        }
+        let sends = &h.state().engine.session().track(track).unwrap().mixer.sends;
+        assert!(!sends[0].as_ref().unwrap().pre_fader);
+        assert!(sends[1..=3].iter().all(|send| send.as_ref().is_some_and(|send| send.pre_fader)));
+    }
+
+    #[test]
+    fn undo_and_redo_announce_only_restored_pre_fader_changes() {
+        let (mut app, track) = app_with_send();
+        app.engine = soundcraft_engine::Engine::new(app.engine.session().clone());
+        let mut h = send_harness(app);
+        let pre = "Send A for Vox: Pre-fader";
+        let post = "Send A for Vox: Post-fader";
+
+        h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
+        assert_send_status(&mut h, Some(pre));
+        h.state_mut().run("mix.volume", json!({"track": track.0, "db": -5.0})).unwrap();
+        assert_send_status(&mut h, None);
+
+        for (command, result, restored, status) in [
+            ("edit.undo", "undone", true, None),
+            ("edit.undo", "undone", true, Some(post)),
+            ("edit.undo", "undone", false, None),
+            ("edit.redo", "redone", true, Some(pre)),
+            ("edit.redo", "redone", true, None),
+            ("edit.redo", "redone", false, None),
+        ] {
+            let outcome = h.state_mut().run(command, json!({}));
+            if restored {
+                assert_eq!(outcome.unwrap()[result], true);
+            } else {
+                assert!(outcome.is_err(), "empty history disables {command}");
+            }
+            assert_send_status(&mut h, status);
+        }
+
+        h.state_mut().run("mix.send", json!({"track": track.0, "slot": "b", "bus": "Verb", "pre_fader": true})).unwrap();
+        assert_send_status(&mut h, None);
+        let occupied = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.sends[1].is_some();
+        assert!(occupied(&h));
+        assert_eq!(h.state_mut().run("edit.undo", json!({})).unwrap()["undone"], true);
+        assert_send_status(&mut h, None);
+        assert!(!occupied(&h));
+        assert_eq!(h.state_mut().run("edit.redo", json!({})).unwrap()["redone"], true);
+        assert_send_status(&mut h, None);
+        assert!(occupied(&h));
+    }
+
+    #[test]
+    fn send_pre_fader_changes_announce_once_away_from_the_focused_toggle() {
+        let (mut app, track) = app_with_send();
+        app.ui.send_window = Some((track, 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut h = send_harness(app.with_control(rx));
         h.get_by_role_and_label(Role::Button, "Mute send").focus();
         h.step();
         let mute_has_focus = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Mute send").accesskit_node().is_focused();

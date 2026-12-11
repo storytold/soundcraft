@@ -488,10 +488,15 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// Resolve the track and optional explicit slot used by `mix.send`. No slot means first free.
+pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>)> {
+    let t = tracks_required(e, "mix.send", p)?.first().copied().ok_or_else(|| bad("mix.send", "no track"))?;
+    Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
+}
+
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
-    let t = tracks_required(e, "mix.send", p)?.first().copied().ok_or_else(|| bad("mix.send", "no track"))?;
-    let explicit = optional_slot(p, "mix.send", SEND_SLOTS)?;
+    let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;

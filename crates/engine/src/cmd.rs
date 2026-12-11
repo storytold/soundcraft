@@ -42,7 +42,7 @@ mod view_more;
 mod vst3;
 mod zoom_toggle;
 
-pub use mix::send_level_target;
+pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
 mod panic_probe {
