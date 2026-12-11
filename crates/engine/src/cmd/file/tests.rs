@@ -483,3 +483,26 @@ fn save_copy_leaves_the_open_session_alone() {
     assert!(from_copy.session().track_by_name("Extra").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
+    let info = |e: &Engine| e.session().edit.flag("view.clip.gain_info");
+    let mut e = Engine::default();
+    assert!(info(&e));
+    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+        e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
+        e.execute(id, &p).unwrap();
+        assert!(info(&e), "{id} {p}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("sc-gain-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Off.scraft");
+    e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
+    e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
