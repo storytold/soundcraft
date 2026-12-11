@@ -359,17 +359,6 @@ fn a_shift_click_into_the_box_selects_from_the_caret() {
     h.state_mut().run("track.comments", json!({"track": keys, "comments": "alpha beta"})).unwrap();
     h.run_steps(4);
     let (rows, _, _) = painted_rows(&h, "alpha beta");
-    let click = |h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers| {
-        h.event(egui::Event::ModifiersChanged(modifiers));
-        h.event(egui::Event::PointerMoved(at));
-        h.run_steps(1);
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
-            h.run_steps(1);
-        }
-        h.run_steps(2);
-        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-    };
     // The caret goes before the first letter, then the box lets go of focus.
     click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::NONE);
     h.key_press(Key::Escape);
@@ -379,4 +368,38 @@ fn a_shift_click_into_the_box_selects_from_the_caret() {
     h.run_steps(2);
     let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
     assert_eq!(saved, "Z", "the typing replaced the Shift-click selection");
+}
+
+#[test]
+fn a_shift_click_into_the_box_moves_the_clicked_end() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": "alpha beta"})).unwrap();
+    h.run_steps(4);
+    let (rows, _, _) = painted_rows(&h, "alpha beta");
+    // The caret goes after the last letter, the box lets go of focus, and a Shift-click selects back to the start.
+    click(&mut h, egui::pos2(rows[0].1.max.x + 3.0, rows[0].1.center().y), Modifiers::NONE);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::SHIFT);
+    // Shift+Right moves the end that was clicked, leaving the old caret where it was.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    h.run_steps(1);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "aZ", "Shift+Right moved the clicked end and kept the old caret as the anchor");
+}
+
+/// Clicks at `at` with `modifiers` held, letting the box settle after.
+fn click(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
 }
