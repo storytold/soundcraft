@@ -1430,3 +1430,4 @@ automation	trim	微调
 	AI Agents	AI 代理
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+Folder preview	Collapsed folder. Clips in view are on hidden preview rows.	文件夹已折叠。当前视图中的片段位于隐藏的预览行。
