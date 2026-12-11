@@ -1035,7 +1035,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "@{}: {} PRs, {} commits, +{} / −{} linhas (Δ {}), +{} / −{} recursos binários, {} – {}"
         }
         "Instrument for {}" => "Instrumento de {}",
-        "The sampler's sample isn't in this session: load {} again" => "A amostra do sampler não está nesta sessão: carregue {} de novo",
         "Insert {} for {}" => "Insert {} para {}",
         "Group for {}" => "Grupo da faixa {}",
         "{} folder" => "{} (pasta)",
