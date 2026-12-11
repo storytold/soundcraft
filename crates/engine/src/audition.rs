@@ -5,7 +5,8 @@
 //!
 //! The session gives inserts no identity of their own, so an audition stays on its slot. It moves
 //! only with `mix.insert_move`, and lasts through a change only while its slot holds the same
-//! insert, or one a parameter or bypass command edited in place. Anything else that touches the
+//! insert, or one a parameter or bypass command edited in place. `mix.insert` on its slot ends it,
+//! even with identical settings: that is a new insert. Anything else that touches the
 //! slot (removing, replacing, Undo or Redo changing it) ends it: an edit can't be told from a
 //! replacement there, and a released button ends it anyway.
 
@@ -209,6 +210,16 @@ mod tests {
         let (mut e, t) = engine();
         audition(&mut e, t, 0, Some(2.0));
         e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq", "params": {"output_gain": -6.0}})).unwrap();
+        assert!(playing(&e).is_empty());
+    }
+
+    #[test]
+    fn an_identical_replacement_ends_the_audition() {
+        let (mut e, t) = engine();
+        let was = insert(e.session(), t, 0).cloned();
+        audition(&mut e, t, 0, Some(2.0));
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
+        assert_eq!(insert(e.session(), t, 0).cloned(), was, "set exactly like the last");
         assert!(playing(&e).is_empty());
     }
 

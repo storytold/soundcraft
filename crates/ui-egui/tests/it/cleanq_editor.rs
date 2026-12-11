@@ -610,3 +610,37 @@ fn releasing_a_held_solo_leaves_another_audition_on_the_track() {
     h.run_steps(2);
     assert_eq!(auditioned(&h), [(5, 3.0)], "only the editor's own audition ended");
 }
+
+#[test]
+fn deleting_a_swept_band_puts_back_the_solo_it_replaced() {
+    let (mut h, track) = harness();
+    h.state_mut()
+        .engine
+        .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"solo": 1.0, "b02_on": 2.0, "b02_freq": 3000.0}}))
+        .unwrap();
+    h.run_steps(1);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 2.0, "the sweep solos band 2");
+    let n = steps(&h);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Secondary);
+    let p = params(&h, track);
+    assert_eq!(p["solo"], 1.0, "band 1's solo again, not the deleted band's");
+    assert_eq!(steps(&h), n + 1, "one step");
+}
+
+#[test]
+fn deleting_a_soloed_band_ends_its_solo() {
+    let (mut h, track) = harness();
+    h.state_mut()
+        .engine
+        .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"solo": 2.0, "b02_on": 2.0, "b02_freq": 3000.0}}))
+        .unwrap();
+    h.run_steps(1);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Secondary);
+    assert_eq!(params(&h, track)["solo"], 0.0);
+}

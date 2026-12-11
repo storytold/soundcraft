@@ -34,9 +34,9 @@ pub(crate) struct PluginSlot {
     /// The band an audition holds soloed on this instance, over the stored `solo` (see
     /// [`crate::Audition`]).
     pub(crate) audition: Option<f32>,
-    /// What was last sent for an audition on an insert whose map has no `solo` (a session saved
-    /// before it was stored), which the stored-values pass never visits.
-    audition_sent: Option<f32>,
+    /// The `solo` value last sent to the plugin, by any path, so a change to what it should play
+    /// is sent even when the stored map no longer holds `solo` (an older session, or Undo).
+    solo_sent: Option<f32>,
     pub(crate) failed: bool,
     /// A failed plugin is retried once on the next reset; a second failure keeps it out for the
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
@@ -47,7 +47,7 @@ pub(crate) struct PluginSlot {
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), audition: None, audition_sent: None, failed: false, retried: false }
+        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), audition: None, solo_sent: None, failed: false, retried: false }
     }
 }
 
@@ -239,7 +239,7 @@ impl SlotCtx<'_> {
             applied: Vec::new(),
             lanes: Vec::new(),
             audition: None,
-            audition_sent: None,
+            solo_sent: None,
             failed: false,
             retried: false,
         })
@@ -633,13 +633,16 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         val
     });
     slot.lanes = order;
-    // An insert stored without `solo` still hears its audition, and the default once it ends.
-    if !ins.params.contains_key(crate::AUDITION_PARAM) && slot.audition != slot.audition_sent {
-        let v = slot.audition.or_else(|| slot.plugin.info().params.iter().find(|p| p.id == crate::AUDITION_PARAM).map(|p| p.default));
-        if let Some(v) = v {
+    // An insert stored without `solo` plays its audition, or the plugin's default, whatever was
+    // last sent (the stored-values pass never visits a key the map lacks).
+    if !ins.params.contains_key(crate::AUDITION_PARAM) {
+        let v = audition.or_else(|| slot.plugin.info().params.iter().find(|p| p.id == crate::AUDITION_PARAM).map(|p| p.default));
+        if let Some(v) = v
+            && slot.solo_sent.map(f32::to_bits) != Some(v.to_bits())
+        {
             slot.plugin.set_param(crate::AUDITION_PARAM, v);
+            slot.solo_sent = Some(v);
         }
-        slot.audition_sent = slot.audition;
     }
 }
 
@@ -653,6 +656,9 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
         if val.to_bits() != last.to_bits() {
             slot.plugin.set_param(k, val);
             *last = val;
+            if k == crate::AUDITION_PARAM {
+                slot.solo_sent = Some(val);
+            }
         }
     }
 }
@@ -706,7 +712,7 @@ mod apply_params_tests {
                 applied: Vec::new(),
                 lanes: Vec::new(),
                 audition: None,
-                audition_sent: None,
+                solo_sent: None,
                 failed: false,
                 retried: false,
             },
@@ -782,14 +788,39 @@ mod apply_params_tests {
             sets.lock().unwrap().iter().filter(|(k, _)| k == crate::AUDITION_PARAM).map(|(_, v)| *v).collect::<Vec<_>>()
         };
         apply_params(&mut slot, &ins, tr, 0, 0);
-        assert!(solo(&sets).is_empty(), "nothing held, nothing sent");
+        assert_eq!(solo(&sets), [0.0], "nothing held: the default, once");
         slot.audition = Some(3.0);
         apply_params(&mut slot, &ins, tr, 0, 0);
         apply_params(&mut slot, &ins, tr, 0, 0);
-        assert_eq!(solo(&sets), [3.0], "sent once");
+        assert_eq!(solo(&sets), [0.0, 3.0], "sent once");
         slot.audition = None;
         apply_params(&mut slot, &ins, tr, 0, 0);
-        assert_eq!(solo(&sets), [3.0, 0.0], "ended: the plugin's default");
+        assert_eq!(solo(&sets), [0.0, 3.0, 0.0], "ended: the plugin's default");
+    }
+
+    #[test]
+    fn a_solo_that_leaves_the_stored_params_goes_back_to_the_default() {
+        // An older insert without `solo`; an edit stores it; an audition plays band 2; Undo takes
+        // the edit (and its key) away and ends the audition.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut legacy = Insert::new("cleanq");
+        legacy.params.insert("output_gain".into(), 0.0);
+        let mut edited = legacy.clone();
+        edited.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder_of("cleanq");
+        let solo = |sets: &Arc<Mutex<Vec<(String, f32)>>>| {
+            sets.lock().unwrap().iter().filter(|(k, _)| k == crate::AUDITION_PARAM).map(|(_, v)| *v).next_back()
+        };
+        apply_params(&mut slot, &legacy, tr, 0, 0);
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        slot.audition = Some(2.0);
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        assert_eq!(solo(&sets), Some(2.0));
+        slot.audition = None;
+        apply_params(&mut slot, &legacy, tr, 0, 0);
+        assert_eq!(solo(&sets), Some(0.0), "the plugin no longer plays band 2");
     }
 
     #[test]

@@ -398,10 +398,23 @@ fn select(st: &mut Editor, slot: Option<usize>) {
     st.selected = slot;
 }
 
+/// Delete a band, in one step with the solo: a solo on it goes, and its sweep puts back the solo it
+/// replaced (none, if that was this band too). A sweep elsewhere forgets a saved solo on it.
 fn remove_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
-    params(app, cx, &[(bp(slot, cq::F_ON), q::ON_FREE as f32)]);
+    let this = (slot + 1) as f32;
+    let cur = pv(cx.ins, "solo");
+    let mut solo = if cur == this { 0.0 } else { cur };
+    if let Some(sw) = st.sweeps.get(slot).filter(|sw| sw.active && cur == this) {
+        solo = if sw.solo == this { 0.0 } else { sw.solo };
+    }
+    params(app, cx, &[(bp(slot, cq::F_ON), q::ON_FREE as f32), ("solo", solo)]);
     if let Some(s) = st.sweeps.get_mut(slot) {
         *s = Sweep::default();
+    }
+    for sw in &mut st.sweeps {
+        if sw.solo == this {
+            sw.solo = 0.0;
+        }
     }
     if st.selected == Some(slot) {
         select(st, None);

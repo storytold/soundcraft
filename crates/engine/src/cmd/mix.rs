@@ -402,6 +402,8 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
         *sl = Some(ins);
     }
+    // A new insert, even one set like the last: an audition on the slot was the old one's.
+    e.set_audition(t, slot, None);
     Ok(json!({"track": t, "slot": slot, "plugin": info.id}))
 }
 
