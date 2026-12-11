@@ -314,7 +314,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             if tr.mixer.pan.len() != keep.5.len() {
                 tr.mixer.pan = keep.5;
             }
-            if tr.kind == TrackKind::Instrument && instrument.is_some() {
+            // Instrument and MIDI tracks both play `Track::instrument` from their notes.
+            if matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi) && instrument.is_some() {
                 tr.instrument = instrument.clone();
             }
         }
@@ -649,6 +650,27 @@ mod tests {
         assert_eq!(hats.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some("compressor"));
         assert_eq!(hats.mixer.volume_db, -5.0);
         assert!(hats.mixer.record_arm && hats.mixer.input_monitor, "loading a preset keeps live input state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A MIDI track's instrument travels in its preset, as an instrument track's does.
+    #[test]
+    fn preset_carries_a_midi_tracks_instrument() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["Seq", "Fresh"] {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, fresh) = (id(&e, "Seq"), id(&e, "Fresh"));
+        e.execute("mix.instrument", &json!({"track": seq.0, "plugin": "subtractive_synth"})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
+        assert!(e.session().track(fresh).unwrap().instrument.is_none());
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [fresh.0]})).unwrap();
+        let got = e.session().track(fresh).unwrap().instrument.as_ref().map(|i| i.plugin.clone());
+        assert_eq!(got.as_deref(), Some("subtractive_synth"), "the fresh MIDI track gets the preset's instrument");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
