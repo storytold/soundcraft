@@ -587,6 +587,10 @@ fn cost_lane(lane: &AutomationLane, span: Span, limit: i64, budget: &mut Budget)
             }
         }
     }
+    // An empty lane stays empty (`lane_plan`), so it costs only the lane itself, no events.
+    if lane.points.is_empty() {
+        return budget.charge(0, 0, lane.param.label().len(), 0, 1);
+    }
     let new_points =
         lane.points.len().checked_add(3).and_then(|n| n.checked_mul(span.count + 1)).ok_or_else(|| unsupported("automation count overflow"))?;
     budget.charge(0, new_points, new_points.saturating_mul(64).saturating_add(lane.param.label().len()), 0, 1)

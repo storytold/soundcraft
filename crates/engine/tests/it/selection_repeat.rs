@@ -945,3 +945,21 @@ fn a_midi_track_in_regions_view_repeats() {
     e.execute("edit.duplicate", &json!({})).unwrap();
     assert_eq!(copy_notes(&e, midi, 1000), vec![10]);
 }
+
+#[test]
+fn empty_automation_lanes_do_not_use_up_the_event_budget() {
+    // 334 empty lanes, each charged 3000 events for 999 copies it never makes, passed the limit.
+    let mut s = Session::default();
+    let tracks: Vec<TrackId> = (0..334)
+        .map(|_| {
+            let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            s.track_mut(id).unwrap().automation.push(AutomationLane::new(AutoParam::Volume));
+            id
+        })
+        .collect();
+    s.edit.selected_tracks = tracks;
+    s.edit.selection = Range::new(0, 100);
+    s.edit.automation_follows_edit = true;
+    let mut e = Engine::new(s);
+    assert_eq!(e.execute("edit.repeat", &json!({"count": 999})).unwrap()["repeats"], 999);
+}
