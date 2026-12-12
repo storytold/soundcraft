@@ -2,7 +2,8 @@
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -52,8 +53,13 @@ fn type_into(h: &mut Harness<'_, SoundApp>, label: &str, text: &str, end: Key) {
     h.run_steps(2);
     h.event(Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
     h.run_steps(1);
-    h.event(Event::Text(text.into()));
-    h.run_steps(2);
+    if text.is_empty() {
+        // Empty text replaces nothing; Backspace clears the selected value.
+        key(h, Key::Backspace);
+    } else {
+        h.event(Event::Text(text.into()));
+        h.run_steps(2);
+    }
     key(h, end);
 }
 
@@ -110,4 +116,84 @@ fn a_value_past_the_range_is_held_to_its_end() {
     let input = soundcraft_dsp::plugin_info("eq_7band").unwrap().param("input_gain").unwrap();
     type_into(&mut h, "Input", "99 dB", Key::Enter);
     assert_eq!(value(&h, kick, "input_gain"), input.max);
+}
+
+/// Whether the window said that the entry was refused.
+fn said_refused(h: &Harness<'_, SoundApp>) -> bool {
+    h.state().ui.status.contains("Not a value for this parameter")
+}
+
+#[test]
+fn a_drag_on_a_slider_is_one_undo_step() {
+    let (mut h, kick) = kick_eq();
+    let from = h.get_by_role_and_label(Role::Slider, "Input").rect().center();
+    let steps = undo_steps(&h);
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_ne!(value(&h, kick, "input_gain"), 6.0, "the drag did not move Input");
+    assert_eq!(undo_steps(&h), steps + 1, "a drag is not one undo step");
+}
+
+#[test]
+fn blank_text_is_refused_and_said_so() {
+    let (mut h, kick) = kick_eq();
+    let steps = undo_steps(&h);
+    type_into(&mut h, "Input", "", Key::Enter);
+    assert_eq!(value(&h, kick, "input_gain"), 6.0, "blank text changed Input");
+    assert_eq!(undo_steps(&h), steps, "blank text added an undo step");
+    assert!(said_refused(&h), "blank text was not said to be refused");
+}
+
+#[test]
+fn refused_text_is_said_so() {
+    let (mut h, _) = kick_eq();
+    type_into(&mut h, "Input", "loud", Key::Enter);
+    assert!(said_refused(&h), "refused text was not said to be refused");
+}
+
+#[test]
+fn a_ratio_with_more_after_it_is_refused() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows = vec![(kick, 1)];
+    let mut h = harness(app);
+    let ratio =
+        |h: &Harness<'_, SoundApp>| h.state().engine.session().track(kick).unwrap().mixer.inserts[1].as_ref().unwrap().params.get("ratio").copied();
+    let before = ratio(&h);
+    type_into(&mut h, "Ratio", "4:1:1", Key::Enter);
+    assert_eq!(ratio(&h), before, "4:1:1 changed Ratio");
+    type_into(&mut h, "Ratio", "8:1", Key::Enter);
+    assert_eq!(ratio(&h), Some(8.0), "8:1 did not set Ratio");
+}
+
+/// The sampler's note and velocity parameters move in whole steps and read a note by name, so
+/// they keep their readout and take no typed fraction.
+#[test]
+fn whole_number_parameters_take_no_fraction() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
+    app.ui.plugin_windows = vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)];
+    let mut h = harness(app);
+    for label in ["Root Note", "Lowest Key", "Highest Key", "Lowest Velocity", "Highest Velocity"] {
+        if h.query_by_role_and_label(Role::SpinButton, label).is_some() {
+            type_into(&mut h, label, "60.5", Key::Enter);
+        }
+        let id = soundcraft_dsp::plugin_info("sampler").unwrap().params.iter().find(|p| p.name == label).unwrap().id;
+        let ins = h.state().engine.session().track(keys).unwrap().instrument.clone().unwrap();
+        let v = ins.params.get(id).copied().unwrap_or(0.0);
+        assert_eq!(v, v.round(), "{label} holds {v}");
+    }
+    let root = h.state().engine.session().track(keys).unwrap().instrument.clone().unwrap();
+    let n = root.params.get("root_note").copied().unwrap_or(60.0).round() as u8;
+    let _ = h.get_by_label(&format!("{} ({n})", soundcraft_midi::note_name(n)));
 }

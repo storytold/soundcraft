@@ -42,6 +42,10 @@ fn a_unit_that_does_not_fit_is_refused() {
     assert_eq!(param(Unit::Hz).parse("5 ms"), None);
     assert_eq!(param(Unit::Db).parse("3 Hz"), None);
     assert_eq!(param(Unit::Ms).parse("2 dB"), None);
+    // A unit is read whole, once: nothing may follow it.
+    assert_eq!(param(Unit::Ratio).parse("4:1:1"), None);
+    assert_eq!(param(Unit::Db).parse("-6 dB dB"), None);
+    assert_eq!(param(Unit::Hz).parse("2.5kk"), None);
 }
 
 #[test]
