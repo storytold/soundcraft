@@ -88,6 +88,9 @@ pub struct SlotPanel {
     /// Aimed at a slot while docked behind another tab: the dock brings it to the front, in the window the click
     /// came from (`Some(Some(window))`), or the first that has the panel (`Some(None)`, a command with no pointer).
     pub(crate) reveal: Option<Option<egui::ViewportId>>,
+    /// Opened by a click in one window: only that window opens the panel (another that has it already keeps it).
+    /// `None` when opened by the menu or a command, which open it wherever the panels are shown.
+    pub(crate) window: Option<egui::ViewportId>,
 }
 
 impl SlotPanel {
@@ -101,6 +104,7 @@ impl SlotPanel {
     pub fn open_for_here(app: &mut SoundApp, ctx: &egui::Context, track: TrackId, slot: usize) {
         Self::open(app, Some((track, slot)));
         app.plugin_slot.reveal = Some(Some(ctx.viewport_id()));
+        app.plugin_slot.window = Some(ctx.viewport_id());
         app.plugin_slot.focus_search.here(ctx);
     }
 
@@ -116,6 +120,7 @@ impl SlotPanel {
         let s = &mut app.plugin_slot;
         s.slot = slot;
         s.reveal = Some(None);
+        s.window = None;
         s.selected = None;
         s.selected_preset = None;
         s.note.clear();
