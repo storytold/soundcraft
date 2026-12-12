@@ -275,8 +275,9 @@ fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    let edit_visible = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
     if let Some(part) = audition_part(key, m, mac)
-        && !piano_roll_has_pointer(app)
+        && !(edit_visible && midi_editor_drawn(app) && piano_roll_has_pointer(app))
     {
         let _ = app.run("transport.audition", json!({"part": part}));
         return true;
@@ -676,19 +677,45 @@ mod tests {
     }
 
     #[test]
-    fn plain_arrows_centre_selection_but_modified_arrows_do_not() {
-        for mac in [false, true] {
+    fn plain_arrows_centre_selection_and_unbound_arrow_chords_do_nothing() {
+        for (mac, command) in [(false, PC_CTRL), (true, MAC_CMD)] {
+            let mut app = app_with_selection();
             for (key, expected) in [(Key::ArrowLeft, 1500), (Key::ArrowRight, 3500)] {
-                let mut app = app_with_selection();
                 assert!(super::fixed_more(&mut app, key, Modifiers::NONE, mac));
                 assert_eq!(app.engine.session().edit.zoom.scroll, expected);
-                for modifiers in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL, Modifiers::COMMAND, PC_CTRL, MAC_CMD] {
-                    app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
-                    assert!(!super::fixed_more(&mut app, key, modifiers, mac));
-                    assert_eq!(app.engine.session().edit.zoom.scroll, 123, "{key:?} {modifiers:?}");
+                app.run("view.scroll", serde_json::json!({"to": 123})).unwrap();
+                for modifiers in
+                    [Modifiers::SHIFT, Modifiers::CTRL, Modifiers { shift: true, ..Modifiers::ALT }, Modifiers { shift: true, ..command }]
+                {
+                    assert!(!super::fixed_more(&mut app, key, modifiers, mac), "{key:?} {modifiers:?}");
                 }
+                if mac {
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..MAC_CMD }, mac));
+                    assert!(!super::fixed_more(&mut app, key, Modifiers { ctrl: true, ..Modifiers::ALT }, mac));
+                }
+                assert_eq!(app.engine.session().edit.zoom.scroll, 123);
+                assert!(app.engine.transport_requests.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn audition_in_mix_ignores_the_last_edit_piano_roll_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.ui.show_midi_editor = true;
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        app.run("options.post_roll", serde_json::json!({"length": 20})).unwrap();
+        app.ui.window = crate::MainWindow::Mix;
+        let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(body.center())], ..Default::default() }, |_| {
+            assert!(super::piano_roll_has_pointer(&app), "the last Edit bounds still contain the pointer");
+            assert!(super::fixed_more(&mut app, Key::ArrowRight, PC_CTRL, false));
+            assert_eq!(app.engine.transport_requests, [soundcraft_engine::TransportRequest::Audition(soundcraft_time::Range::new(4000, 4020))]);
+            assert_eq!(app.engine.session().edit.zoom.scroll, 0);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
