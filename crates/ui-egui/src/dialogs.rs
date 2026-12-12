@@ -61,12 +61,32 @@ pub enum Dialog {
         message: String,
     },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
-    Unloop { clips: Vec<ClipId> },
+    Unloop {
+        clips: Vec<ClipId>,
+    },
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
-    DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
-    PathPrompt { cmd: String, title: String, path: String, key: String },
-    Number { cmd: String, title: String, key: String, value: f64, suffix: String },
-    TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
+    DeleteTracks {
+        tracks: Vec<TrackId>,
+        names: Vec<String>,
+        message: String,
+    },
+    PathPrompt {
+        cmd: String,
+        title: String,
+        path: String,
+        key: String,
+    },
+    Number {
+        cmd: String,
+        title: String,
+        key: String,
+        value: f64,
+        suffix: String,
+    },
+    TempoChange {
+        at: Samples,
+        bpm: f64,
+    }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
     Fades {
         shape: String,
