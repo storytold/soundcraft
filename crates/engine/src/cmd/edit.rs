@@ -303,6 +303,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         for t in &tracks {
             cut_track(s, *t, range, sh, follow);
         }
+        retain_existing_clip_selection(s);
         s.edit.selection = soundcraft_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
     }
@@ -369,6 +370,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A Shuffle replacement can remove clips even when the clipboard held only silence.
+    if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
+        retain_existing_clip_selection(s);
+    }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
     Ok(json!({"pasted": pasted}))
@@ -383,13 +388,19 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     if range.is_empty() && !ids.is_empty() {
         n = ops::remove_clips(s, &ids, sh);
-        s.edit.selected_clips.clear();
     } else {
         for t in &tracks {
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
+    retain_existing_clip_selection(s);
     Ok(json!({"removed": n}))
+}
+
+fn retain_existing_clip_selection(s: &mut Session) {
+    let mut selected = std::mem::take(&mut s.edit.selected_clips);
+    selected.retain(|&id| s.find_clip(id).is_some());
+    s.edit.selected_clips = selected;
 }
 
 fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {

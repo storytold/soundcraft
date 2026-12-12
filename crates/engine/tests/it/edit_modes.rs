@@ -417,12 +417,130 @@ fn shuffle_automation_stops_at_locked_clips_and_needs_automation_follows_edit() 
 }
 
 #[test]
+fn clearing_grabbed_clip_lets_mute_find_the_pasted_clip() {
+    let (mut e, track, [selected, other]) = engine("slip");
+    run(&mut e, "edit.select", json!({"clips": [selected.0]}));
+    let span = e.session().edit.selection;
+    let undo_depth = e.undo_history().len();
+    run(&mut e, "edit.copy", json!({}));
+    let result = e.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(result["removed"], 1);
+    assert!(e.session().find_clip(selected).is_none());
+    assert!(e.session().edit.selected_clips.is_empty());
+    assert_eq!(e.session().edit.selection, span);
+    assert_eq!(e.session().edit.selected_tracks, [track]);
+    assert_eq!(e.undo_history().len(), undo_depth + 1);
+
+    assert!(e.undo());
+    assert!(e.session().find_clip(selected).is_some());
+    assert_eq!(e.session().edit.selected_clips, [selected]);
+    assert!(e.redo());
+    assert!(e.session().edit.selected_clips.is_empty());
+
+    run(&mut e, "edit.paste", json!({}));
+    let pasted = e.session().track(track).unwrap().clips().iter().find(|clip| clip.range() == span).unwrap().id;
+    assert_ne!(pasted, selected);
+    run(&mut e, "edit.mute_clips", json!({}));
+    assert!(e.session().find_clip(pasted).unwrap().1.muted);
+    assert!(!e.session().find_clip(other).unwrap().1.muted);
+}
+
+#[test]
+fn pasting_after_explicit_clear_lets_mute_find_both_replacement_clips() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, track, [a, b]) = engine(mode);
+        run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+        let span = e.session().edit.selection;
+        run(&mut e, "edit.copy", json!({}));
+        run(&mut e, "edit.clear", json!({"clips": [b.0], "tracks": [track.0], "start": 0}));
+        assert_eq!(e.session().edit.selected_clips, [a]);
+        assert!(e.session().find_clip(b).is_none());
+
+        let undo_depth = e.undo_history().len();
+        let result = e.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(result["pasted"], 2);
+        assert!(e.session().find_clip(a).is_none());
+        assert!(e.session().edit.selected_clips.is_empty());
+        assert_eq!(e.session().edit.selection, span);
+        assert_eq!(e.session().edit.selected_tracks, [track]);
+        assert_eq!(e.undo_history().len(), undo_depth + 1);
+        assert_eq!(clips(&e, track), [(0, 1000), (2000, 1000)]);
+        let pasted = material(&e, track);
+
+        assert!(e.undo());
+        assert!(e.session().find_clip(a).is_some());
+        assert!(e.session().find_clip(b).is_none());
+        assert_eq!(e.session().edit.selected_clips, [a]);
+        assert_eq!(e.session().edit.selection, span);
+        assert!(e.redo());
+        assert!(e.session().edit.selected_clips.is_empty());
+        assert_eq!(e.session().edit.selection, span);
+        assert_eq!(material(&e, track), pasted);
+
+        run(&mut e, "edit.mute_clips", json!({}));
+        assert!(e.session().track(track).unwrap().clips().iter().all(|clip| clip.muted), "{mode}");
+    }
+}
+
+#[test]
+fn paste_keeps_selected_clips_that_survive_overwrite_or_shuffle_insert() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, track, ids) = long(mode, &[(0, 1000, 0), (2000, 1000, 0), (4000, 1000, 0)]);
+        run(&mut e, "edit.select", json!({"clips": [ids[1].0]}));
+        run(&mut e, "edit.copy", json!({}));
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0, ids[2].0]}));
+        run(&mut e, "edit.paste", json!({"at": 0}));
+
+        if mode == "shuffle" {
+            assert_eq!(e.session().edit.selected_clips, [ids[0], ids[2]]);
+            assert_eq!(start(&e, ids[0]), 1000);
+            assert_eq!(start(&e, ids[2]), 5000);
+        } else {
+            assert!(e.session().find_clip(ids[0]).is_none());
+            assert_eq!(e.session().edit.selected_clips, [ids[2]]);
+            assert_eq!(start(&e, ids[2]), 4000);
+        }
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(0, 1000));
+        assert_eq!(e.session().edit.selected_tracks, [track]);
+    }
+}
+
+#[test]
+fn pasting_silence_over_a_shuffle_selection_drops_the_removed_clip_id() {
+    let (mut e, track, [a, b]) = engine("shuffle");
+    run(&mut e, "edit.copy", json!({"tracks": [track.0], "start": 1000, "end": 2000}));
+    run(&mut e, "edit.select", json!({"clips": [a.0]}));
+
+    let result = e.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(result["pasted"], 0);
+    assert!(e.session().find_clip(a).is_none());
+    assert!(e.session().edit.selected_clips.is_empty());
+    assert_eq!(start(&e, b), 2000);
+    assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(0, 1000));
+}
+
+#[test]
+fn clearing_a_range_keeps_selected_clips_whose_ids_survive() {
+    let (mut e, track, ids) = long("slip", &[(0, 1000, 0), (1500, 100, 0), (3000, 1000, 0)]);
+    run(&mut e, "edit.select", json!({"clips": [ids[2].0, ids[0].0, ids[1].0]}));
+    let span = e.session().edit.selection;
+    run(&mut e, "edit.clear", json!({"tracks": [track.0], "start": 500, "end": 2000}));
+
+    assert_eq!(clips(&e, track), [(0, 500), (3000, 1000)]);
+    assert!(e.session().find_clip(ids[1]).is_none());
+    assert_eq!(e.session().edit.selected_clips, [ids[2], ids[0]]);
+    assert_eq!(e.session().edit.selection, span);
+    assert_eq!(e.session().edit.selected_tracks, [track]);
+}
+
+#[test]
 fn shuffle_clear_moves_automation_with_the_clips() {
     let (mut e, t, _) = long("shuffle", &[(0, 10_000, 0), (20_000, 10_000, 0)]);
     set_points(&mut e, t, &[0, 9_000, 20_000, 29_000]);
     run(&mut e, "edit.clear", json!({"track": t.0, "start": 4_000, "end": 6_000}));
     assert_eq!(clips(&e, t), [(0, 4_000), (4_000, 4_000), (18_000, 10_000)]);
     assert_eq!(points(&e, t), [0, 7_000, 18_000, 27_000]);
+    assert!(e.session().edit.selected_clips.is_empty());
 }
 
 /// Clearing selected clips by id closes their gaps in Shuffle, as clearing their ranges does, and moves the
@@ -435,9 +553,11 @@ fn shuffle_clear_by_clip_id_closes_each_gap() {
     ] {
         let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (20_000, 10_000, 0), (30_000, 10_000, 0), (40_000, 10_000, 0)]);
         set_points(&mut e, t, &[0, 9_000, 40_000, 49_000]);
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0, ids[1].0, ids[3].0]}));
         run(&mut e, "edit.clear", json!({"clips": [ids[1].0, ids[2].0], "tracks": [t.0], "start": 0}));
         assert_eq!(clips(&e, t), want, "{mode}");
         assert_eq!(points(&e, t), want_points, "{mode}");
+        assert_eq!(e.session().edit.selected_clips, [ids[0], ids[3]], "{mode}");
     }
 }
 
@@ -750,6 +870,52 @@ fn cut_time_removes_a_locked_clip_inside_the_range() {
         run(&mut e, "event.cut_time", json!({"start": 6_000, "end": 30_000}));
         assert_eq!(clips(&e, t), [(16_000, 5_000)], "{lock}");
     }
+}
+
+#[test]
+fn cut_prunes_removed_clip_ids_but_keeps_the_selected_left_fragment() {
+    for (mode, next_start) in [("slip", 3000), ("shuffle", 1500)] {
+        let (mut e, track, ids) = long(mode, &[(0, 1000, 0), (1500, 100, 2000), (3000, 1000, 0)]);
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0, ids[1].0]}));
+        let before = e.session().edit.selection;
+        let undo_depth = e.undo_history().len();
+
+        let result = e.execute("edit.cut", &json!({"start": 500, "end": 2000})).unwrap();
+        assert_eq!(result, json!({"clips": 2, "length": 1500}), "{mode}");
+        assert!(e.session().find_clip(ids[1]).is_none(), "{mode}");
+        assert_eq!(e.session().find_clip(ids[0]).unwrap().1.length, 500);
+        let inspected = e.execute("session.inspect", &json!({})).unwrap();
+        assert_eq!(inspected["selection"], json!({"start": 500, "end": 500, "tracks": [track], "clips": [ids[0]]}), "{mode}");
+        assert_eq!(clips(&e, track), [(0, 500), (next_start, 1000)]);
+        assert_eq!(start(&e, ids[2]), next_start);
+        assert_eq!((e.clipboard.length, e.clipboard.cut_from), (1500, Some(500)));
+        let copied: Vec<_> = e.clipboard.tracks[0].iter().map(|c| (c.start, c.length, c.source_offset())).collect();
+        assert_eq!(copied, [(0, 500, 500), (1000, 100, 2000)]);
+        assert_eq!(e.undo_history().len(), undo_depth + 1);
+
+        assert!(e.undo());
+        assert_eq!(e.session().edit.selection, before);
+        assert_eq!(e.session().edit.selected_clips, [ids[0], ids[1]]);
+        assert_eq!(clips(&e, track), [(0, 1000), (1500, 100), (3000, 1000)]);
+        assert!(e.redo());
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::point(500));
+        assert_eq!(e.session().edit.selected_clips, [ids[0]]);
+        assert_eq!(e.session().edit.selected_tracks, [track]);
+        assert_eq!(clips(&e, track), [(0, 500), (next_start, 1000)]);
+    }
+}
+
+#[test]
+fn shuffle_cut_lets_mute_find_the_next_clip_at_the_cursor() {
+    let (mut e, track, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000)]);
+    run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+    run(&mut e, "edit.cut", json!({}));
+    assert_eq!(e.session().edit.selection, soundcraft_time::Range::point(0));
+    assert_eq!(e.session().edit.selected_tracks, [track]);
+    assert_eq!(start(&e, ids[1]), 0);
+
+    run(&mut e, "edit.mute_clips", json!({}));
+    assert!(e.session().find_clip(ids[1]).unwrap().1.muted);
 }
 
 /// Cut is a move: it puts on the clipboard only what it removes. A time- or edit-locked clip it leaves in place,
