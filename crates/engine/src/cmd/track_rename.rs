@@ -425,7 +425,7 @@ mod tests {
         let before = e.session_arc();
         let revision = e.revision;
         let params = json!({"add":{"prefix":"Drum "}});
-        assert!(find_command(APPLY).unwrap().info(&e).disabled_reason.is_some());
+        assert!(crate::cmd::find_command(APPLY).unwrap().info(&e).disabled_reason.is_some());
         assert!(e.execute(PREVIEW, &params).is_err());
         assert!(e.execute(APPLY, &params).is_err());
         assert!(Arc::ptr_eq(&before, &e.session_arc()));
