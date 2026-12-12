@@ -109,7 +109,14 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     if rresp.has_focus() {
         ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, focus_ring_on(strip, &Tokens::current())));
     }
-    egui::Popup::menu(&rresp.on_hover_text(options)).show(|ui| track_context_menu(app, ui, id));
+    // It opens a menu, and reports whether the menu is open: the popup closes itself on Escape,
+    // an outside click or a choice, and the next frame reads it shut.
+    let rresp = rresp.on_hover_text(options);
+    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id)).is_some();
+    rresp.ctx.accesskit_node_builder(rresp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
