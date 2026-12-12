@@ -701,6 +701,23 @@ fn undoing_the_only_edit_with_zoom_toggle_on_leaves_the_session_unmodified() {
 }
 
 #[test]
+fn setting_a_fitted_track_to_its_own_height_ends_the_fit_without_an_undo_step() {
+    let (mut e, t, _) = engine("slip");
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    assert!(e.undo());
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert_ne!(shown(&e, t), Some(TrackHeight::Large));
+    let steps = e.undo_history().len();
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    assert_eq!(shown(&e, t), Some(TrackHeight::Large), "the track shows its own height again");
+    assert_eq!(e.undo_history().len(), steps, "no undo step for a height that didn't change");
+    assert!(e.redo(), "the rename can still be redone");
+    assert_eq!(e.session().track(t).map(|t| t.name.as_str()), Some("Renamed"));
+}
+
+#[test]
 fn a_session_saved_with_zoom_toggle_on_reopens_with_it_off() {
     let (mut e, t, _) = engine("slip");
     let (zoom, own) = (e.session().edit.zoom, shown(&e, t));

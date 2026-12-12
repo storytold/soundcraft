@@ -894,10 +894,16 @@ fn height(e: &mut Engine, p: &Value) -> Result<Value> {
         None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
     e.zoom_fit.release(&tracks);
-    let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.height = h;
+    // Ending a fit alone is a view change: no undo step when no stored height changes.
+    let changed: Vec<_> = tracks.iter().copied().filter(|t| e.session().track(*t).is_some_and(|tr| tr.height != h)).collect();
+    if changed.is_empty() {
+        e.revision = e.revision.wrapping_add(1);
+    } else {
+        let s = e.session_mut();
+        for t in &changed {
+            if let Some(tr) = s.track_mut(*t) {
+                tr.height = h;
+            }
         }
     }
     Ok(json!({"height": h}))
@@ -915,6 +921,10 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
         }
     }
     e.zoom_fit.release(&steps.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    e.revision = e.revision.wrapping_add(1);
+    let shown_changed = steps.len();
+    // Ending a fit alone is a view change: only stored heights that change make an undo step.
+    steps.retain(|(t, h)| e.session().track(*t).is_some_and(|tr| tr.height != *h));
     if !steps.is_empty() {
         let s = e.session_mut();
         for (t, h) in &steps {
@@ -923,7 +933,7 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"changed": steps.len()}))
+    Ok(json!({"changed": shown_changed}))
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {

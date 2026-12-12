@@ -99,7 +99,13 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
                 l.scroll_y = r[1] - content_top;
             }
         }
-        (None, Some(y)) => (l.scroll_y, l.zoom_back) = (y, None),
+        (None, Some(y)) => {
+            // The tracks may have changed since (another session opened), so stay within them.
+            let s = app.engine.session();
+            let content: f32 = s.tracks.iter().filter(|t| in_edit_window(s, t)).map(|t| track_height(&app.engine, t) + 1.0).sum();
+            let view_h = l.timeline[3] - l.timeline[1];
+            (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
+        }
         _ => {}
     }
 }
