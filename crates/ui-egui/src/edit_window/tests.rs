@@ -2178,7 +2178,8 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
 
     let folder_row = |h: &Harness<SoundApp>, id: TrackId| rect(h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1);
     let toggle = |h: &mut Harness<SoundApp>, id| {
-        let point = folder_row(h, id).min + vec2(7.0, 7.0);
+        let name = h.state().engine.session().track(id).unwrap().name.clone();
+        let point = folder_button(h, &name).rect().center();
         click(h, point);
         h.run_steps(2);
     };
@@ -2978,4 +2979,88 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// The Edit window's open/close button for `folder`: named for what it does, described by the
+/// folder's name, and the one of those that reports whether the folder is expanded.
+fn folder_button<'h>(h: &'h Harness<'_, SoundApp>, folder: &str) -> egui_kittest::Node<'h> {
+    use egui_kittest::kittest::NodeT;
+    ["Open folder", "Close folder"]
+        .into_iter()
+        .flat_map(|label| h.query_all_by_label(label))
+        .find(|n| n.accesskit_node().description().as_deref() == Some(folder) && n.accesskit_node().data().is_expanded().is_some())
+        .unwrap_or_else(|| panic!("no folder button for {folder}"))
+}
+
+#[test]
+fn a_folder_opens_and_closes_from_its_own_button_by_keyboard_and_its_round_button_offers_track_options() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let folder =
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0, ids[1].0], "name": "Drums"})).unwrap()["folder"]
+            .as_u64()
+            .map(TrackId)
+            .unwrap();
+    h.run_steps(2);
+    let open = |h: &Harness<SoundApp>| h.state().engine.session().track(folder).unwrap().folder_open;
+    let expanded = |h: &Harness<SoundApp>| folder_button(h, "Drums").accesskit_node().data().is_expanded();
+    assert!(open(&h));
+    assert_eq!(expanded(&h), Some(true), "the open folder's button reads as expanded");
+    assert_eq!(folder_button(&h, "Drums").accesskit_node().role(), Role::Button);
+
+    folder_button(&h, "Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!open(&h), "Enter on the focused button closed the folder");
+    assert_eq!(expanded(&h), Some(false), "and it now reads as collapsed");
+    assert_eq!(row_ids(&h), vec![folder, ids[2]], "the members left the Edit window");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(open(&h), "Space opened it again");
+
+    // The round button at the top of the folder's colour strip opens the track options, as on any
+    // track, and is a named button that takes focus.
+    let options = |h: &Harness<SoundApp>| {
+        let node = h.get_by_role_and_label(Role::Button, "Track options for Drums").accesskit_node();
+        (node.data().has_popup(), node.data().is_expanded())
+    };
+    assert_eq!(options(&h), (Some(egui::accesskit::HasPopup::Menu), Some(false)), "it says it opens a menu, shut for now");
+    h.get_by_role_and_label(Role::Button, "Track options for Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(open(&h), "the round button leaves the folder open");
+    assert!(h.query_by_label("Move to New Folder...").is_some(), "Enter on it opened the track options");
+    assert_eq!(options(&h).1, Some(true), "and it reads as expanded");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Move to New Folder...").is_none(), "Escape closed the menu");
+    assert_eq!(options(&h).1, Some(false), "and it reads as collapsed again");
+    h.get_by_role_and_label(Role::Button, "Track options for Drums").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(options(&h).1, Some(true));
+    let below = timeline(&h).max - vec2(20.0, 20.0);
+    click(&mut h, below);
+    h.run_steps(3);
+    assert!(h.query_by_label("Move to New Folder...").is_none(), "a click outside closed the menu");
+    assert_eq!(options(&h).1, Some(false), "and it reads as collapsed again");
+}
+
+#[test]
+fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_themes() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
+        let colours =
+            [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
+            for (what, ink) in [("outline", super::header::outline_on(bg, &t)), ("focus ring", super::header::focus_ring_on(bg, &t))] {
+                let ratio = super::header::contrast(ink, bg);
+                assert!(ratio >= 3.0, "{name}: the {what} {ink:?} is only {ratio:.2}:1 on {bg:?}");
+            }
+        }
+    }
 }
