@@ -19,6 +19,20 @@ fn decode(samples: &[f32], sr: SampleRate, hint: FrameRate, speed: f64) -> Vec<F
     frames
 }
 
+/// Resample a stream so it plays `speed` times faster, with linear interpolation.
+fn resample(samples: &[f32], speed: f64) -> Vec<f32> {
+    let len = (samples.len() as f64 / speed).floor() as usize;
+    (0..len)
+        .map(|i| {
+            let position = i as f64 * speed;
+            let index = (position.floor() as usize).min(samples.len() - 1);
+            let next = (index + 1).min(samples.len() - 1);
+            let fraction = (position - index as f64) as f32;
+            samples[index] * (1.0 - fraction) + samples[next] * fraction
+        })
+        .collect()
+}
+
 fn start() -> Timecode {
     Timecode::parse("01:00:00:00").unwrap()
 }
@@ -170,6 +184,44 @@ fn shuttle_speeds_decode() {
     let frames = decode(&reverse_fast, SR, FrameRate::Fps30, 2.0);
     assert!(frames.len() > 20, "reverse 2x: {}", frames.len());
     assert!(frames.iter().all(|frame| frame.direction == Direction::Reverse));
+}
+
+#[test]
+fn shuttle_reports_the_source_rate() {
+    // 24 fps at 1.25x looks like 30 fps unless the speed is taken out of the measurement.
+    let samples = encode(FrameRate::Fps24, SR, start(), 2.0);
+    let speed = 1.25;
+    let fast = resample(&samples, speed);
+    let frames = decode(&fast, SR, FrameRate::Fps24, speed);
+    assert!(frames.len() > 40, "{}", frames.len());
+    assert!(frames.iter().all(|frame| frame.rate == FrameRate::Fps24), "rates: {:?}", frames.iter().map(|frame| frame.rate).collect::<Vec<_>>());
+}
+
+#[test]
+fn silence_does_not_poison_the_rate_estimate() {
+    let mut samples = encode(FrameRate::Fps29_97, SR, start(), 2.0);
+    let resume = samples.len() + (SR.as_f64() * 5.0) as usize;
+    samples.resize(resume, 0.0);
+    samples.extend_from_slice(&encode(FrameRate::Fps29_97, SR, Timecode::parse("01:00:02:00").unwrap(), 2.0));
+    let frames = decode(&samples, SR, FrameRate::Fps30, 1.0);
+    let resumed: Vec<_> = frames.iter().filter(|frame| frame.sample as usize >= resume).collect();
+    assert!(resumed.len() > 40, "{}", resumed.len());
+    assert!(resumed.iter().all(|frame| frame.rate == FrameRate::Fps29_97), "rates: {:?}", resumed.iter().map(|frame| frame.rate).collect::<Vec<_>>());
+}
+
+#[test]
+fn lock_expires_without_valid_frames() {
+    let mut samples = encode(FrameRate::Fps30, SR, start(), 1.0);
+    let tone_start = samples.len();
+    // 1 kHz square: edges fall inside the decoder's long interval, so it never sees a frame.
+    for i in 0..(SR.as_f64() * 0.5) as usize {
+        samples.push(if (i / 24) % 2 == 0 { 0.25 } else { -0.25 });
+    }
+    let mut decoder = Decoder::new(SR, FrameRate::Fps30);
+    let mut frames = 0usize;
+    decoder.push(&samples, |_| frames += 1);
+    assert!(frames > 20, "{}", frames);
+    assert!(!decoder.status().locked, "still locked after {} samples of tone", samples.len() - tone_start);
 }
 
 #[test]

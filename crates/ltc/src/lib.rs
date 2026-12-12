@@ -28,6 +28,7 @@ const MIN_SIGNAL: f32 = 1e-5;
 const MIN_THRESHOLD: f32 = 1e-5;
 const HALF_GAIN: f64 = 0.05;
 const SILENCE_RESET_SECS: f64 = 0.05;
+const LOCK_TIMEOUT_FRAMES: f64 = 3.0;
 
 /// Whether a frame was played forward or backward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +294,7 @@ pub struct Decoder {
     len: usize,
     total: u64,
     last_frame_start: Option<u64>,
+    last_frame_at: Option<u64>,
     interval_ema: Option<f64>,
     measured_fps: f64,
     silence: u64,
@@ -326,6 +328,7 @@ impl Decoder {
             len: 0,
             total: 0,
             last_frame_start: None,
+            last_frame_at: None,
             interval_ema: None,
             measured_fps: fps_of(hint),
             silence: 0,
@@ -347,7 +350,12 @@ impl Decoder {
         self.last_edge = None;
         self.expect_mid = false;
         self.len = 0;
+        self.last_frame_start = None;
+        self.last_frame_at = None;
+        self.interval_ema = None;
+        self.measured_fps = fps_of(self.hint);
         self.status.locked = false;
+        self.status.measured_fps = None;
     }
 
     /// The playback speed the decoder expects.
@@ -379,6 +387,10 @@ impl Decoder {
                     self.last_edge = None;
                     self.expect_mid = false;
                     self.len = 0;
+                    // The gap is not a frame interval: time the next frames from the resumed stream.
+                    self.last_frame_start = None;
+                    self.last_frame_at = None;
+                    self.interval_ema = None;
                 }
             } else {
                 self.status.signal = true;
@@ -401,6 +413,14 @@ impl Decoder {
     }
 
     fn edge(&mut self, now: u64, on_frame: &mut impl FnMut(Frame)) {
+        if self.status.locked
+            && let Some(last_frame) = self.last_frame_at
+        {
+            let limit = self.sample_rate / (fps_of(self.hint) * self.speed) * LOCK_TIMEOUT_FRAMES;
+            if now.saturating_sub(last_frame) as f64 > limit {
+                self.status.locked = false;
+            }
+        }
         let Some(last) = self.last_edge else {
             self.last_edge = Some(now);
             return;
@@ -496,6 +516,7 @@ impl Decoder {
             self.status.parity_errors = self.status.parity_errors.saturating_add(1);
         }
         self.status.locked = true;
+        self.last_frame_at = Some(self.total);
         self.status.rate = Some(rate);
         self.status.direction = Some(direction);
         self.status.last = Some(timecode);
@@ -508,7 +529,8 @@ impl Decoder {
         if let Some(previous) = self.last_frame_start {
             let interval = start.abs_diff(previous) as f64;
             if interval > 0.0 {
-                let fps = self.sample_rate / interval;
+                // The file holds the source played at `speed`, so measure the source rate.
+                let fps = self.sample_rate / interval / self.speed;
                 self.interval_ema = Some(match self.interval_ema {
                     Some(value) => value + 0.2 * (fps - value),
                     None => fps,

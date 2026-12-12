@@ -289,8 +289,11 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let bytes = crate::io::read_file(&path)?;
     let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
     let (info, buffer) = craft_audio::decode(&bytes, ext).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
-    let channel_index = p.get("channel").and_then(Value::as_u64).unwrap_or(0);
-    let channel_index = usize::try_from(channel_index).map_err(|_| bad(id, "`channel` is out of range"))?;
+    let channel_index = match p.get("channel") {
+        None => 0,
+        Some(value) => usize::try_from(value.as_u64().ok_or_else(|| bad(id, "`channel` must be a non-negative integer"))?)
+            .map_err(|_| bad(id, "`channel` is out of range"))?,
+    };
     let channel = buffer
         .channels
         .get(channel_index)
