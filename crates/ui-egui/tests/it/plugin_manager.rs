@@ -1,7 +1,7 @@
 //! The Plugin Manager: what it reads, when, and where its results and warnings go.
 use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
@@ -199,4 +199,24 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
     h.run_steps(4);
     let note = h.state().plugin_manager.note.clone();
     assert!(!note.is_empty() && !note.contains("Nenhum") && !note.contains("No plugins match"), "{note}");
+}
+
+/// A plugin's Hide box keeps its identity (and so the keyboard focus) when the rows above it change, here by
+/// reversing the sort.
+#[test]
+fn a_plugins_hide_box_keeps_its_id_when_rows_move() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut reverbs: Vec<&str> =
+        soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).map(|p| p.name).collect();
+    reverbs.sort();
+    assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
+    h.state_mut().plugin_manager.search = "reverb".into();
+    h.run_steps(3);
+    let label = format!("Hide {}", reverbs[0]);
+    let id = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &label).accesskit_node().id();
+    let before = id(&h);
+    let descending = h.state().plugin_manager.descending;
+    h.state_mut().plugin_manager.descending = !descending;
+    h.run_steps(3);
+    assert_eq!(id(&h), before, "the same plugin's box is the same widget in its new row");
 }

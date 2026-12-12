@@ -31,6 +31,9 @@ struct Registry {
     files: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
     /// Files the scans couldn't load: modified time and reason.
     failures: HashMap<PathBuf, (Stamp, String)>,
+    /// Each file whose code this process loaded, as it was when loaded, and its plugins. Kept when a folder is
+    /// removed: the module stays loaded, so a copy changed meanwhile still needs a restart when the folder returns.
+    loaded: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
 }
 
 /// What tells a file changed: its own modified time and, for a bundle folder, the binary inside it and that binary's
@@ -48,7 +51,7 @@ fn stamp(path: &Path) -> Stamp {
 /// Why a file that changed since its code was loaded isn't read again: the process keeps the loaded module (the
 /// plugins made from it still run on it), so reading the file would only return the old plugins.
 fn restart_needed(r: &Registry, path: &Path, now: &Stamp, loaded: bool) -> Option<ClapError> {
-    let (was, _) = r.files.get(path)?;
+    let (was, _) = r.files.get(path).or_else(|| r.loaded.get(path))?;
     (loaded && was != now).then(|| {
         ClapError::Load(path.display().to_string(), "it changed since SoundCraft loaded it; restart SoundCraft to load the new version".into())
     })
@@ -63,6 +66,16 @@ pub fn set_user_path_check(check: fn(&Path) -> bool) {
 
 fn may_read(path: &Path) -> bool {
     USER_PATH_CHECK.get().is_none_or(|check| check(path))
+}
+
+/// A plugin file in the user's folders may be read: the file, and the binary a bundle holds (a link inside a bundle
+/// to a binary elsewhere is checked where it leads).
+fn may_load(path: &Path) -> bool {
+    may_load_with(path, may_read)
+}
+
+fn may_load_with(path: &Path, check: impl Fn(&Path) -> bool) -> bool {
+    check(path) && paths::bundle_executable(path).is_none_or(|b| check(&b))
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -142,11 +155,11 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
     // one it may not is neither walked nor loaded, and what an earlier scan found there is kept as it was.
     let (open, closed): (Vec<PathBuf>, Vec<PathBuf>) = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().partition(|d| may_read(d));
     let mut refused = Vec::new();
-    for path in paths::find_bundles(&open) {
+    for path in paths::find_bundles_within(&open, may_read) {
         if found.contains(&path) {
             continue;
         }
-        if may_read(&path) {
+        if may_load(&path) {
             found.push(path);
         } else {
             refused.push(path);
@@ -172,7 +185,8 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
         // Changed while its old code is loaded: its plugins stay listed as they were, and it says a restart is needed.
         if let Some(e) = restart_needed(r, &path, &stamp, Bundle::is_loaded(&path)) {
             log::warn!("{e}");
-            files.insert(path.clone(), r.files[&path].clone());
+            let kept = r.files.get(&path).or_else(|| r.loaded.get(&path)).cloned().unwrap_or_default();
+            files.insert(path.clone(), kept);
             failures.insert(path, (stamp, e.to_string()));
             continue;
         }
@@ -186,6 +200,7 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
         reread.insert(path.clone());
         match load_bundle(&path) {
             Ok(ds) => {
+                r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
                 files.insert(path, (stamp, ds));
             }
             Err(e) => {
@@ -244,7 +259,7 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     ensure_scanned(&mut r);
     let fixed = paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()).any(|d| path.starts_with(d));
-    if !fixed && !may_read(path) {
+    if !fixed && !may_load(path) {
         return Err(ClapError::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
     }
     read_one(&mut r, path, stamp(path), Bundle::is_loaded(path), load_bundle).map(|ds| ds.len())
@@ -278,6 +293,7 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Ve
     match result {
         Ok(ds) => {
             r.failures.remove(path);
+            r.loaded.insert(path.to_path_buf(), (stamp.clone(), ds.clone()));
             r.files.insert(path.to_path_buf(), (stamp, ds.clone()));
         }
         Err(e) => {
@@ -498,6 +514,35 @@ mod tests {
 
     fn at(secs: u64) -> Stamp {
         (Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)), None)
+    }
+
+    /// A bundle is loaded only if the binary it resolves to may be read too, not the bundle folder alone.
+    #[test]
+    fn a_bundles_binary_is_checked_where_it_is_not_only_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("sc-clap-bundle-binary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bundle = dir.join("Gain.clap");
+        let bin = bundle.join("Contents").join("MacOS").join("Gain");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"binary").unwrap();
+        assert_eq!(paths::bundle_executable(&bundle).as_deref(), Some(bin.as_path()), "the test bundle resolves to its binary");
+        assert!(may_load_with(&bundle, |_| true));
+        // As a link inside the bundle to a binary outside the roots resolves: the bundle passes, its binary doesn't.
+        assert!(!may_load_with(&bundle, |p| p != bin), "a bundle whose binary may not be read isn't loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder removed and added again in the same process: its module stayed loaded, so a copy changed meanwhile
+    /// still asks for a restart instead of recording the old plugins under the new time.
+    #[test]
+    fn a_file_whose_folder_came_back_still_asks_for_a_restart_after_a_change() {
+        let path = PathBuf::from("Back.clap");
+        let mut r = Registry::default();
+        assert!(read_one(&mut r, &path, at(1), false, |p| Ok(vec![desc("clap:back", p)])).is_ok());
+        // The folder removed: the next scan forgets the file.
+        adopt(&mut r, HashMap::new(), HashMap::new(), &HashSet::new());
+        let e = read_one(&mut r, &path, at(2), true, |_| panic!("the cached module would answer")).expect_err("not reread");
+        assert!(e.to_string().contains("restart"), "{e}");
     }
 
     /// A file replaced on disk while its old code is loaded isn't presented as read again: its plugins stay listed and

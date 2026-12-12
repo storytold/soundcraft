@@ -17,7 +17,7 @@
 //! them, Enter inserts, F marks a favorite, and Escape returns to the search. Results go to a live region.
 
 use crate::SoundApp;
-use crate::plugin_browser::{Plugin, Target, insert, mark, refresh, slot_letter, tint};
+use crate::plugin_browser::{Plugin, Target, mark, refresh, slot_letter, tint};
 use crate::plugin_manager::{category_label, chip, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
@@ -638,9 +638,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let Some(p) = plugins.get(i) else { return };
             let Some((track, slot)) = app.plugin_slot.slot else {
                 // No slot aimed at: the selected track's first free insert, as the browser does with no target.
-                let before = app.plugin_browser.target.take();
-                insert(app, p, preset.as_deref());
-                app.plugin_browser.target = before;
+                crate::plugin_browser::insert_for(app, None, p, preset.as_deref());
                 app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
                 return;
             };
@@ -652,10 +650,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 app.plugin_slot.note = note;
                 return;
             }
-            // The browser's own target, borrowed for this insert and given back whatever happens.
-            let before = app.plugin_browser.target.replace(Target::Insert(track, slot));
-            let done = insert(app, p, preset.as_deref());
-            app.plugin_browser.target = before;
+            let done = crate::plugin_browser::insert_for(app, Some(Target::Insert(track, slot)), p, preset.as_deref());
             app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
             if done {
                 // The slot is filled; the docked panel stays, aimed at none until another empty slot is clicked.
@@ -728,6 +723,29 @@ fn remember(app: &mut SoundApp, setting: &str, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// The Full browser waits on empty insert A while the Slot panel fills B: the Browser still refuses to replace
+    /// what fills A meanwhile.
+    #[test]
+    fn a_slot_panel_insert_leaves_the_browsers_empty_slot_guard() {
+        use serde_json::json;
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        crate::plugin_browser::refresh(&mut app);
+        let effects: Vec<usize> = app.plugin_browser.plugins.iter().enumerate().filter(|(_, p)| !p.instrument()).map(|(i, _)| i).take(2).collect();
+        app.plugin_browser.open_for_empty(crate::plugin_browser::Target::Insert(track, 0));
+        app.plugin_slot.slot = Some((track, 1));
+        super::act(&mut app, super::Ask::Insert(effects[0], None));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[1].is_some(), "the Slot panel filled B");
+        let first = app.plugin_browser.plugins[effects[0]].id.clone();
+        app.run("mix.insert", json!({"plugin": first, "track": t, "slot": 0})).unwrap();
+        let other = app.plugin_browser.plugins[effects[1]].clone();
+        assert!(!crate::plugin_browser::insert(&mut app, &other, None), "the Browser still waits on A only while it is empty");
+        let a = app.engine.session().track(track).unwrap().mixer.inserts[0].clone().map(|i| i.plugin);
+        assert_eq!(a, Some(first), "A keeps what filled it meanwhile");
+    }
+
     #[test]
     fn a_view_saved_after_a_failed_save_clears_the_run_only_warning() {
         let dir = std::env::temp_dir().join(format!("sc-slot-view-saved-{}", std::process::id()));
