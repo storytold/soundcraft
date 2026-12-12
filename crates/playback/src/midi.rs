@@ -1,4 +1,5 @@
-//! MIDI device input (midir: ALSA sequencer on Linux, CoreMIDI on macOS, WinMM on Windows).
+//! MIDI device input (midir: ALSA sequencer on Linux, CoreMIDI on macOS; WinMM on Windows through
+//! soundcraft-winmm-midi).
 //!
 //! [`MidiInputs`] (UI thread) keeps a connection to every enabled input port and follows devices
 //! being plugged in and removed ([`MidiInputs::rescan`]). Each connection's callback runs on a
@@ -737,7 +738,8 @@ fn tidy_port_name(raw: &str) -> String {
 /// Each connection is shut off and its port marked in one step ([`MidiFeed::close_port`]), then
 /// dropped. Nothing its device thread delivers after that step gets into the queue, so no
 /// note-on can follow the release, whether or not dropping the connection waits for that thread
-/// (ALSA joins it; CoreMIDI and WinMM do not promise to).
+/// (ALSA joins it, and on Windows closing waits for a message being passed on; CoreMIDI does not
+/// promise to).
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, String)], disabled: &[String], feed: &MidiFeed) {
     let (keep, gone): (Vec<_>, Vec<_>) =
@@ -747,6 +749,50 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
         feed.close_port(&gate, feed.ports().assign(&name));
         drop(connection);
     }
+}
+
+/// Before a scan opens a port that the scan before did not list (plugged in, or back after it
+/// went away), on a system where such a port is heard only once the process has no input
+/// connection left open (`sys::REOPEN_ALL_FOR_NEW`): close every connection, so that the ones
+/// that stay are opened again with it. On Windows (WinMM under Windows MIDI Services) a port that was removed
+/// and created again delivers nothing to a new connection while another port's connection,
+/// opened before, stays open; closing them all and opening them again makes it heard (#1890).
+/// A port that was listed before and failed to open is not new: nothing is closed for it, so a
+/// port that cannot be opened does not make the others reopen at every scan.
+///
+/// `seen` holds the identities the last scan listed and [`settled`] kept; `wanted` says whether
+/// a listed port is to be opened (switched on, and usable). The connections closed lose their input like any other
+/// ([`MidiFeed::close_port`]): what they hold is released. Returns whether any was closed.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn close_all_for_new<C>(
+    open: &mut Vec<(String, String, Gate, C)>,
+    seen: &[String],
+    listed: &[(String, String)],
+    wanted: impl Fn(usize) -> bool,
+    feed: &MidiFeed,
+) -> bool {
+    let new = listed.iter().enumerate().any(|(i, (id, _))| !seen.contains(id) && !open.iter().any(|(o, ..)| o == id) && wanted(i));
+    if !new || open.is_empty() {
+        return false;
+    }
+    for (_, name, gate, _) in open.iter() {
+        feed.close_port(gate, feed.ports().assign(name));
+    }
+    // Every connection is shut off first, then all are dropped (closed): none is open when the
+    // new port is opened.
+    open.clear();
+    true
+}
+
+/// The identities the next scan does not treat as new ([`close_all_for_new`]'s `seen`), after a
+/// scan that listed `listed` and kept the connections in `open`. A port counts as seen once no
+/// connection opened before it appeared is open any more: it was listed before (`seen`), it is
+/// open, or nothing is open. A port that appears while switched off (or unusable) and while other
+/// connections stay open is left out, so that switching it on later still closes those first; on
+/// Windows its new connection would otherwise hear nothing (#1890).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn settled<C>(seen: &[String], listed: &[(String, String)], open: &[(String, String, Gate, C)]) -> Vec<String> {
+    listed.iter().map(|(id, _)| id).filter(|id| open.is_empty() || seen.contains(id) || open.iter().any(|(o, ..)| o == *id)).cloned().collect()
 }
 
 /// Whether a connection still delivers: its callback asks under the feed's lock
@@ -804,27 +850,22 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
     use super::{Gate, MidiFeed, MidiPort, assign_names};
-    use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const CLIENT: &str = "SoundCraft";
-
     #[derive(Default)]
     pub(super) struct Backend {
         /// Lists the ports; kept, so a rescan does not make a new client each time.
-        scanner: Option<MidiInput>,
+        scanner: Option<sys::Scanner>,
         /// The name each port that is there goes by: `(identity, name)`, see `assign_names`.
         names: Vec<(String, String)>,
         /// The open connections: `(identity, name, gate, connection)`.
-        open: Vec<(String, String, Gate, MidiInputConnection<()>)>,
-    }
-
-    /// What tells a port apart from another with the same name: the system's id for it (an ALSA
-    /// address, a CoreMIDI unique id, a Windows device id), with its name.
-    fn identity(port: &MidiInputPort, raw: &str) -> String {
-        format!("{}\u{1f}{raw}", port.id())
+        open: Vec<(String, String, Gate, sys::Connection)>,
+        /// The identities of the ports already reported as unusable until a restart.
+        told: Vec<String>,
+        /// The identities the last scan listed that the next one does not treat as new (`settled`).
+        seen: Vec<String>,
     }
 
     impl Backend {
@@ -849,33 +890,43 @@ mod backend {
         fn sync_inner(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
             let scanner = match self.scanner.take() {
                 Some(s) => s,
-                None => MidiInput::new(CLIENT).map_err(|e| format!("MIDI is not available: {e}"))?,
+                None => sys::Scanner::new()?,
             };
-            let found: Vec<MidiInputPort> = scanner.ports();
-            let listed: Vec<(String, String)> = found
-                .iter()
-                .map(|p| {
-                    let raw = scanner.port_name(p).unwrap_or_default();
-                    (identity(p, &raw), raw)
-                })
-                .collect();
+            let found = scanner.ports();
+            let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
             // A connection belongs to its port, not to a name: it stays while that port is there
             // and switched on, and no other port takes it over.
             // One that goes says so, before anything is opened: a device replugged between two
             // scans comes back under the same name, and its old connection's releases never
-            // come. What the new connection sends is stamped after this and is kept.
+            // come. What the new connection sends is stamped after this and is kept. Dropping
+            // the old connection closes it before the port is opened again (on Windows that
+            // matters: a new handle to a port hears nothing while an old one is open).
             super::retire(&mut self.open, &listed, disabled, feed);
+            if sys::REOPEN_ALL_FOR_NEW {
+                let wanted = |i: usize| names.get(i).is_some_and(|n| !disabled.contains(n)) && found.get(i).is_some_and(|p| !sys::is_stuck(p));
+                if super::close_all_for_new(&mut self.open, &self.seen, &listed, wanted, feed) {
+                    log::info!("MIDI input: a port was added; every input is opened again so that it is heard");
+                }
+            }
+            self.seen = super::settled(&self.seen, &listed, &self.open);
+            self.told.retain(|t| listed.iter().any(|(id, _)| id == t));
             let mut out = Vec::with_capacity(names.len());
-            for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
+            for (name, port) in names.into_iter().zip(found.iter()) {
                 let enabled = !disabled.contains(&name);
-                let mut open = self.open.iter().any(|(i, ..)| i == id);
-                if enabled && !open {
+                let mut open = self.open.iter().any(|(i, ..)| *i == port.identity);
+                if enabled && !open && sys::is_stuck(port) {
+                    // Opening it again would look connected and deliver nothing.
+                    if !self.told.contains(&port.identity) {
+                        log::warn!("MIDI input {name}: restart SoundCraft to use it again (its previous connection could not be closed)");
+                        self.told.push(port.identity.clone());
+                    }
+                } else if enabled && !open {
                     match connect(&name, port, feed) {
                         Ok((gate, c)) => {
                             log::info!("MIDI input: {name}");
-                            self.open.push((id.clone(), name.clone(), gate, c));
+                            self.open.push((port.identity.clone(), name.clone(), gate, c));
                             open = true;
                         }
                         Err(e) => log::warn!("MIDI input {name}: {e}"),
@@ -887,17 +938,107 @@ mod backend {
         }
     }
 
-    fn connect(name: &str, port: &MidiInputPort, feed: &Arc<MidiFeed>) -> Result<(Gate, MidiInputConnection<()>), String> {
-        let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
-        // Clock, SysEx and active sensing are not used; do not wake up for them.
-        input.ignore(Ignore::All);
+    fn connect(name: &str, port: &sys::Port, feed: &Arc<MidiFeed>) -> Result<(Gate, sys::Connection), String> {
         let index = feed.ports().assign(name);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
-        let connection =
-            input.connect(port, "in", move |_, bytes, ()| feed.receive_while_open(&open, index, bytes), ()).map_err(|e| e.to_string())?;
+        let connection = sys::connect(port, move |bytes| feed.receive_while_open(&open, index, bytes))?;
         Ok((gate, connection))
+    }
+
+    /// The system's MIDI service through midir (ALSA sequencer, CoreMIDI).
+    #[cfg(not(target_os = "windows"))]
+    mod sys {
+        use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+
+        const CLIENT: &str = "SoundCraft";
+
+        pub(super) struct Scanner(MidiInput);
+        pub(super) type Connection = MidiInputConnection<()>;
+
+        /// A port that comes back is heard by a connection opened next to the old ones.
+        pub(super) const REOPEN_ALL_FOR_NEW: bool = false;
+
+        /// A port the system lists, with what tells it apart from another with the same name:
+        /// the system's id for it (an ALSA address, a CoreMIDI unique id), with its name.
+        pub(super) struct Port {
+            pub(super) identity: String,
+            pub(super) raw: String,
+            port: MidiInputPort,
+        }
+
+        impl Scanner {
+            pub(super) fn new() -> Result<Scanner, String> {
+                MidiInput::new(CLIENT).map(Scanner).map_err(|e| format!("MIDI is not available: {e}"))
+            }
+
+            pub(super) fn ports(&self) -> Vec<Port> {
+                self.0
+                    .ports()
+                    .into_iter()
+                    .map(|port| {
+                        let raw = self.0.port_name(&port).unwrap_or_default();
+                        Port { identity: format!("{}\u{1f}{raw}", port.id()), raw, port }
+                    })
+                    .collect()
+            }
+        }
+
+        pub(super) fn is_stuck(_port: &Port) -> bool {
+            false
+        }
+
+        pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+            let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
+            // Clock, SysEx and active sensing are not used; do not wake up for them.
+            input.ignore(Ignore::All);
+            input.connect(&port.port, "in", move |_, bytes, ()| on_message(bytes), ()).map_err(|e| e.to_string())
+        }
+    }
+
+    /// WinMM through soundcraft-winmm-midi, which closes a connection for real or keeps what its
+    /// callback uses (midir 0.11 does neither when the device went away; #1890).
+    #[cfg(target_os = "windows")]
+    mod sys {
+        pub(super) struct Scanner;
+        pub(super) type Connection = soundcraft_winmm_midi::Input;
+
+        /// A port that was removed and created again is heard only by a connection opened while
+        /// no other input of the process is open (#1890; see `close_all_for_new`).
+        pub(super) const REOPEN_ALL_FOR_NEW: bool = true;
+
+        /// A port the system lists, with what tells it apart from another with the same name:
+        /// its device interface path (or, for a driver that gives none, its place among the ports
+        /// of its name without one), with its name.
+        pub(super) struct Port {
+            pub(super) identity: String,
+            pub(super) raw: String,
+            port: soundcraft_winmm_midi::Port,
+        }
+
+        impl Scanner {
+            pub(super) fn new() -> Result<Scanner, String> {
+                Ok(Scanner)
+            }
+
+            pub(super) fn ports(&self) -> Vec<Port> {
+                soundcraft_winmm_midi::ports()
+                    .into_iter()
+                    .map(|port| Port { identity: format!("{}\u{1f}{}", port.id, port.name), raw: port.name.clone(), port })
+                    .collect()
+            }
+        }
+
+        pub(super) fn is_stuck(port: &Port) -> bool {
+            port.port.is_stuck()
+        }
+
+        pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+            // SysEx is not used: no SysEx buffers, so closing never waits for the driver to give
+            // them back. Clock and active sensing arrive and are dropped by the feed.
+            soundcraft_winmm_midi::Input::open(&port.port, false, Box::new(on_message))
+        }
     }
 }
 
@@ -1091,6 +1232,69 @@ mod tests {
         // The lists of open ports before and after both show an open "Keys": nothing to see there.
         let port = |name: &str| MidiPort { name: name.to_string(), enabled: true, open: true };
         assert_eq!(closed_ports(&[port("Keys"), port("Pad")], &[port("Keys"), port("Pad")]).count(), 0);
+    }
+
+    #[test]
+    fn a_port_that_comes_back_has_every_connection_closed_before_it_is_opened() {
+        let feed = MidiFeed::default();
+        let (kb, syn) = (feed.ports().assign("KB"), feed.ports().assign("SYN"));
+        let id = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let gate = || Arc::new(AtomicBool::new(true));
+        // Two ports were listed and opened; then KB was removed: the scan retired it.
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
+        let syn_gate = Arc::clone(&open[0].2);
+        let seen = ["syn-path".to_string()];
+        // KB is back. It is listed after SYN now: its place in the system's list moved.
+        let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
+        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, &feed));
+        assert!(open.is_empty(), "no connection is left open when KB is opened");
+        assert!(!syn_gate.load(Ordering::Acquire), "SYN's connection delivers nothing more");
+        assert_eq!(feed.take_lost(), midi_port_bit(syn), "and what SYN held is released; KB ({kb}) was released when it went");
+        // The next scan lists the same ports: nothing is new, nothing is closed.
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ()), ("kb-path".to_string(), "KB".to_string(), gate(), ())];
+        let seen: Vec<String> = listed.iter().map(|(i, _)| i.clone()).collect();
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, &feed));
+        assert_eq!(open.len(), 2);
+        // A port listed before that failed to open is not new: the others are not reopened for it
+        // at every scan.
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, &feed));
+        // A new port that is switched off (or cannot be used) is not opened: nothing to close for.
+        let seen = ["syn-path".to_string()];
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, &feed));
+        assert_eq!(open.len(), 1);
+        // Nothing open: nothing to close (the first scan).
+        let mut none: Vec<(String, String, Gate, ())> = Vec::new();
+        assert!(!close_all_for_new(&mut none, &[], &listed, |_| true, &feed));
+    }
+
+    #[test]
+    fn a_port_that_comes_back_switched_off_still_reopens_the_others_when_switched_on() {
+        let feed = MidiFeed::default();
+        let id = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let gate = || Arc::new(AtomicBool::new(true));
+        // SYN stays open; KB was removed and is back, switched off: nothing is opened for it.
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
+        let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
+        let seen = ["syn-path".to_string()];
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, &feed));
+        let seen = settled(&seen, &listed, &open);
+        assert_eq!(seen, ["syn-path"], "KB came back while SYN's older connection stayed open");
+        // A later scan, KB still off: it stays out.
+        let seen = settled(&seen, &listed, &open);
+        assert_eq!(seen, ["syn-path"]);
+        // KB is switched on: SYN's connection is closed before KB is opened.
+        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, &feed));
+        assert!(open.is_empty());
+        // Every connection opened from here on is newer than KB: both are seen.
+        assert_eq!(settled(&seen, &listed, &open), ["syn-path", "kb-path"]);
+        // A port that appears switched off while nothing is open is seen at once: whatever opens
+        // later is newer than it.
+        let none: Vec<(String, String, Gate, ())> = Vec::new();
+        assert_eq!(settled(&[], &listed, &none), ["syn-path", "kb-path"]);
+        // An open port is seen.
+        let open = vec![("kb-path".to_string(), "KB".to_string(), gate(), ())];
+        assert_eq!(settled(&[], &listed, &open), ["kb-path"]);
     }
 
     #[test]

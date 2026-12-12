@@ -22,9 +22,14 @@ cpal.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
 
-# MIDI devices (ALSA sequencer, CoreMIDI, WinMM). Elsewhere there is no MIDI input (midi.rs).
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+# MIDI input devices: midir on Linux (ALSA sequencer) and macOS (CoreMIDI); on Windows,
+# soundcraft-winmm-midi (WinMM calls that close a connection safely, #1890). Elsewhere there is
+# no MIDI input (midi.rs).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 midir.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+soundcraft-winmm-midi.workspace = true
 
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
