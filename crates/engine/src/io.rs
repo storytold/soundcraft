@@ -289,13 +289,23 @@ pub(crate) struct FileLock {
 
 /// Reads the file at `path`, inside the automation read root when there is one, but never more
 /// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
+/// Only a regular file is read: the open doesn't wait for a FIFO's writer, and the type is checked
+/// on the opened handle, so nothing swapped in after a check by name can make the read hang.
 pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let path = path.as_ref();
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
     let mut data = Vec::new();
-    std::fs::File::open(path).map_err(err)?.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(err)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(err)?;
     Ok(data)
 }
 
@@ -1444,6 +1454,21 @@ mod exclusive_tests {
             let err = read_file_inside(&inside.join("pipe.wav"), &root).unwrap_err().to_string();
             assert!(err.contains("not a regular file"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capped read (settings, thumbnails) refuses a FIFO with no writer instead of waiting on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capped_read_refuses_a_pipe_instead_of_waiting() {
+        let dir = scratch("capped-pipe");
+        let pipe = dir.join("plugins.json");
+        if std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
+            let err = read_file_capped(&pipe, 64).unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+        std::fs::write(dir.join("ok.json"), b"{}").unwrap();
+        assert_eq!(read_file_capped(dir.join("ok.json"), 64).unwrap(), b"{}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
