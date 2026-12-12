@@ -57,6 +57,12 @@ pub struct RangeRender {
 }
 
 impl RangeRender {
+    /// The timeline span rendered so far, the latency flush past the range's end included: every
+    /// clip read so far overlaps it.
+    pub fn rendered(&self) -> Range {
+        Range::new(self.start, self.start.saturating_add(i64::try_from(self.done).unwrap_or(i64::MAX)))
+    }
+
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);

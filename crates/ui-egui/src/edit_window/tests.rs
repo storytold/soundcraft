@@ -65,12 +65,12 @@ fn repeated_track_controls_are_named_and_valued_per_track() {
         let mode_label = format!("Automation mode for {name}");
         let mode = h.query_by_role_and_label(Role::ComboBox, &mode_label).unwrap_or_else(|| panic!("missing mix automation mode for {name}"));
         assert_eq!(mode.value().as_deref(), Some("auto read"), "mix automation value for {name}");
-        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "Send A"] {
+        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "a, Send A"] {
             assert!(h.query_by_label(&format!("{label} for {name}")).is_some(), "missing mix {label} for {name}");
         }
     }
     // A used send's level is another per-track control; it must name its track too.
-    assert!(h.query_by_label("Send A level for Snare").is_some(), "missing mix send A level for Snare");
+    assert!(h.query_by_label_contains(", Send A level for Snare").is_some(), "missing mix send A level for Snare");
 }
 
 /// Every track's comments editor carries its own name, so label queries and screen readers can
@@ -2741,6 +2741,9 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         frames: 480_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -3778,4 +3781,22 @@ fn only_point_markers_on_shown_rulers_leave_notches() {
             .count();
         assert_eq!(notches, 0, "{colour:?} leaves no notch between the tracks");
     }
+}
+
+/// Delete in a track's context menu (the name, header, Track options and Mix strip menus) asks first: it opens the
+/// Delete Track dialog for that track and deletes nothing until the answer.
+#[test]
+fn context_menu_delete_opens_the_delete_track_dialog() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let tracks = app.engine.session().tracks.len();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick), app);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run();
+    assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
+    assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }

@@ -10,6 +10,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod modifiers;
 mod output;
 mod plugin_menu;
 mod routing;
@@ -802,6 +803,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter(ui, Rect::from_min_size(pos2(mr.min.x + mw + 2.0, mr.min.y), vec2(mw, mr.height())), md.level[1], md.hold[1], md.clip);
     } else {
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
+    }
+    if crate::widgets::clip_light(ui, mr, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
     }
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);

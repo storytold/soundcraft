@@ -3,6 +3,22 @@ use super::import::add_source;
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 
+/// Render one track and reject unreadable streamed media before replacing or exporting audio.
+pub(crate) fn render_track_checked(
+    s: &Session,
+    track: TrackId,
+    range: Range,
+    label: &str,
+    render: fn(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+) -> Result<Vec<Vec<f32>>> {
+    let before = soundcraft_mix::track_read_failures(s, track, range);
+    let audio = render(s, track, range);
+    if soundcraft_mix::track_read_failures(s, track, range) > before {
+        return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
+    }
+    Ok(audio)
+}
+
 /// Consolidate `r` on a track into one new clip backed by a rendered source. The clip covers the
 /// whole range, silence included; a range too long to render is refused rather than shortened.
 pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bool> {
@@ -19,7 +35,7 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
         return Err(crate::cmd::bad(cmd, format!("selection is too long to consolidate on `{}` (at most {secs:.0} s)", tr.name)));
     }
     let r = Range::new(start, start + len);
-    let audio = soundcraft_mix::render_clips(s, t, r);
+    let audio = render_track_checked(s, t, r, &tr.name, soundcraft_mix::render_clips)?;
     if audio.iter().any(|ch| ch.len() as i64 != len) {
         return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
     }
@@ -62,7 +78,7 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
         pl.clips = vec![c2];
     }
-    let audio = soundcraft_mix::render_clips(&tmp, t, c.range());
+    let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
     let src = add_source(s, &format!("{}_gain", c.name), buf, None, FileFormat::Wav);
@@ -104,7 +120,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
-    let audio = soundcraft_mix::render_track_pre_fader(s, t, range);
+    let audio = render_track_checked(s, t, range, &tr.name, soundcraft_mix::render_track_pre_fader)?;
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
