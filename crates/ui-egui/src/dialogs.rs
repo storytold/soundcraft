@@ -602,7 +602,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::TrackBounce(request) => {
-                    action = request.form(ui, &app.engine, enter).map(|params| ("track.bounce".into(), params));
+                    action = request.form(ui, &mut app.engine, enter).map(|params| ("track.bounce".into(), params));
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
@@ -907,8 +907,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
         keep = false;
-        if cmd == "track.bounce" {
-            crate::track_bounce::start(app, ctx, params);
+        if let Dialog::TrackBounce(request) = &mut d {
+            if let Err(error) = crate::track_bounce::start(app, ctx, &params) {
+                request.reject(params, error.clone());
+                app.ui.status = error;
+                keep = true;
+            }
         } else if cmd == "file.import_audio" {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);

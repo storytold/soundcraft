@@ -15,7 +15,7 @@ pub struct Request {
     pub pan: bool,
     pub dither: bool,
     pub tail: f64,
-    revision: u64,
+    preview: Option<Preview>,
 }
 
 impl Request {
@@ -34,21 +34,21 @@ impl Request {
             pan: true,
             dither: true,
             tail: 0.0,
-            revision: engine.revision,
+            preview: None,
         }
     }
 
-    fn params(&self) -> Value {
+    fn params(&self, revision: u64) -> Value {
         let mut params = json!({
             "tracks": self.tracks, "format": self.format, "bit_depth": self.bits, "render_volume": self.volume, "render_pan": self.pan,
-            "dither": self.dither, "tail_seconds": self.tail, "expected_revision": self.revision
+            "dither": self.dither, "tail_seconds": self.tail, "expected_revision": revision
         });
         let field = if self.tracks.len() == 1 { "path" } else { "dir" };
         params[field] = json!(self.destination);
         params
     }
 
-    pub fn form(&mut self, ui: &mut egui::Ui, engine: &Engine, enter: bool) -> Option<Value> {
+    pub fn form(&mut self, ui: &mut egui::Ui, engine: &mut Engine, enter: bool) -> Option<Value> {
         ui.label(crate::localized_format!("Selected tracks: {}", self.tracks.len()));
         ui.label(text(if self.tracks.len() == 1 { "New audio file" } else { "New folder for this delivery (must not exist)" }));
         let label = ui.label(text("Destination"));
@@ -77,12 +77,56 @@ impl Request {
         ui.checkbox(&mut self.pan, text("Render Pan"));
         ui.add_enabled_ui(self.bits != "32f", |ui| ui.checkbox(&mut self.dither, text("Dither")));
         ui.add(egui::DragValue::new(&mut self.tail).range(0.0..=14_400.0).suffix(text(" s tail")));
-        let stale = engine.revision != self.revision;
-        if stale {
-            ui.label(text("The session changed. Reopen Track Bounce to update this export."));
+        let params = self.params(engine.revision);
+        let refresh = ui.button(text("Refresh Preview")).clicked();
+        let preview_changed = refresh || self.preview.as_ref().is_none_or(|preview| preview.params != params);
+        if preview_changed {
+            let result = engine.execute("track.bounce_preview", &params).map_err(|error| crate::localization::error_text(&error.to_string()));
+            self.preview = Some(Preview { params: params.clone(), result });
+            // A submit event from this frame must not accept a plan just produced by that event's edits.
+            ui.ctx().request_repaint();
         }
-        crate::dialogs::buttons_enabled(ui, "Bounce", enter, !stale && !self.tracks.is_empty() && !self.destination.trim().is_empty())
-            .then(|| self.params())
+        let ready = self.preview.as_ref().is_some_and(|preview| preview.show(ui));
+        crate::dialogs::buttons_enabled(ui, "Bounce", enter, ready && !preview_changed).then_some(params)
+    }
+
+    pub fn reject(&mut self, params: Value, error: String) {
+        self.preview = Some(Preview { params, result: Err(error) });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Preview {
+    params: Value,
+    result: Result<Value, String>,
+}
+
+impl Preview {
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        let manifest = match &self.result {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                ui.label(error);
+                return false;
+            }
+        };
+        ui.label(text("Planned output files"));
+        egui::ScrollArea::vertical().max_height(144.0).show(ui, |ui| {
+            ui.set_max_width(460.0);
+            for file in manifest["files"].as_array().into_iter().flatten() {
+                if let (Some(path), Some(start), Some(end)) = (file["path"].as_str(), file["start"].as_i64(), file["end"].as_i64()) {
+                    ui.label(path);
+                    ui.label(crate::localized_format!("Render range: {} to {} samples", start, end));
+                }
+            }
+            for issue in manifest["issues"].as_array().into_iter().flatten() {
+                if let (Some(path), Some(reason)) = (issue["path"].as_str(), issue["reason"].as_str()) {
+                    ui.label(path);
+                    ui.label(crate::localization::error_text(reason));
+                }
+            }
+        });
+        manifest["ready"].as_bool() == Some(true) && manifest["files"].as_array().is_some_and(|files| !files.is_empty())
     }
 }
 
@@ -99,23 +143,16 @@ impl Drop for Running {
     }
 }
 
-pub fn start(app: &mut SoundApp, ctx: &egui::Context, params: Value) {
+pub fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
     #[cfg(not(target_arch = "wasm32"))]
     if app.track_bounce.is_some() {
-        app.ui.status = text("A Track Bounce is already running.").into();
-        return;
+        return Err(text("A Track Bounce is already running.").into());
     }
-    let job = match soundcraft_engine::cmd::track_bounce_job(&app.engine, &params) {
-        Ok(job) => job,
-        Err(err) => {
-            app.ui.status = crate::localization::error_text(&err.to_string());
-            return;
-        }
-    };
+    let job = soundcraft_engine::cmd::track_bounce_job(&app.engine, params).map_err(|error| crate::localization::error_text(&error.to_string()))?;
     #[cfg(target_arch = "wasm32")]
-    finish(app, job.deliver(|| false).map_err(|e| e.to_string()));
+    finish(app, Ok(job.deliver(|| false).map_err(|error| crate::localization::error_text(&error.to_string()))?));
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::{
@@ -132,11 +169,13 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context, params: Value) {
             let _ = tx.send(result);
             ctx.request_repaint();
         };
-        match std::thread::Builder::new().name("soundcraft-track-bounce".into()).spawn(work) {
-            Ok(_) => app.track_bounce = Some(Running { rx, canceled }),
-            Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
-        }
+        std::thread::Builder::new()
+            .name("soundcraft-track-bounce".into())
+            .spawn(work)
+            .map_err(|error| crate::localization::error_text(&error.to_string()))?;
+        app.track_bounce = Some(Running { rx, canceled });
     }
+    Ok(())
 }
 
 fn finish(app: &mut SoundApp, result: Result<Value, String>) {

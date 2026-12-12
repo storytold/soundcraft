@@ -110,3 +110,98 @@ fn track_dialog_delivers_only_the_selected_source_through_the_native_worker() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn track_dialog_refreshes_its_manifest_and_retains_inputs_after_rejection() {
+    use egui::{Key, vec2};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use serde_json::json;
+    use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog, menus::invoke_menu};
+
+    macro_rules! request {
+        ($app:expr) => {
+            match &mut $app.dialogs.open {
+                Some(Dialog::TrackBounce(request)) => request,
+                _ => panic!("missing Track Bounce dialog"),
+            }
+        };
+    }
+
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().tracks[0].id;
+    engine.session_mut().edit.link_timeline_edit = true;
+    let select = |engine: &mut soundcraft_engine::Engine, start: i64, end: i64| {
+        engine.execute("edit.select", &json!({"tracks": [track.0], "start": start, "end": end, "exact": true})).unwrap();
+    };
+    select(&mut engine, 32, 160);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("soundcraft-track-bounce-preview-{}-{now}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let initial = dir.join("initial.wav").to_string_lossy().into_owned();
+    let invalid = dir.join("invalid.mp3").to_string_lossy().into_owned();
+    let output = dir.join("corrected.wav").to_string_lossy().into_owned();
+
+    let mut app = SoundApp::new(engine, None, Services::default());
+    invoke_menu(&mut app, "track.bounce", "Track > Bounce...");
+    request!(app).destination = initial.clone();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h.get_by_label(&initial);
+    h.get_by_label("Render range: 32 to 160 samples");
+    assert!(!h.get_by_label("Bounce").accesskit_node().is_disabled());
+    assert!(!std::path::Path::new(&initial).exists());
+
+    let form = request!(h.state_mut());
+    form.destination = invalid.clone();
+    form.pan = false;
+    form.bits = "32f";
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("file extension must match").is_some());
+    assert!(h.get_by_label("Bounce").accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert_eq!(request!(h.state_mut()).destination, invalid);
+    assert!(!std::path::Path::new(&invalid).exists());
+    assert!(h.query_by_label(&initial).is_none());
+    assert!(h.query_by_label("Render range: 32 to 160 samples").is_none());
+
+    request!(h.state_mut()).destination = output.clone();
+    h.run_steps(4);
+    h.get_by_label(&output);
+    h.get_by_label("Render range: 32 to 160 samples");
+    select(&mut h.state_mut().engine, 48, 192);
+    h.run_steps(4);
+    h.get_by_label(&output);
+    h.get_by_label("Render range: 48 to 192 samples");
+    assert!(h.query_by_label("Render range: 32 to 160 samples").is_none());
+
+    // The destination can become invalid between a successful preview and job start.
+    std::fs::write(&output, b"existing export").unwrap();
+    h.get_by_label("Bounce").click();
+    h.run_steps(4);
+    assert!(h.state().ui.status.contains("already exists"));
+    assert!(h.get_by_label("Bounce").accesskit_node().is_disabled());
+    let form = request!(h.state_mut());
+    assert_eq!(form.destination, output);
+    assert_eq!(form.bits, "32f");
+    assert!(!form.pan);
+    assert_eq!(std::fs::read(&output).unwrap(), b"existing export");
+
+    std::fs::remove_file(&output).unwrap();
+    h.get_by_label("Refresh Preview").click();
+    h.run_steps(4);
+    h.get_by_label(&output);
+    h.get_by_label("Render range: 48 to 192 samples");
+    assert!(!std::path::Path::new(&output).exists());
+    std::fs::remove_dir(dir).unwrap();
+}
