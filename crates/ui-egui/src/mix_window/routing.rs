@@ -140,7 +140,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
             n += 1;
         }
-        let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}")}));
+        let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}"), "create_bus": true}));
         ui.close();
     }
 }
