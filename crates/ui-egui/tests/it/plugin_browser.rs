@@ -79,7 +79,7 @@ fn typing_then_down_and_enter_inserts_the_match_on_the_selected_track() {
     let (id, name) = unique_effect();
     search(&mut h, &name);
     let note = h.state().plugin_browser.note.clone();
-    assert!(note.contains("1 match"), "the count is announced while the search keeps focus: {note}");
+    assert_eq!(note, "1 match", "the count is announced while the search keeps focus");
     press(&mut h, Key::ArrowDown);
     assert_eq!(focused(&h), Some(plugin_browser::line_id(&id, None)), "Down from the search moves egui's focus to the match");
     press(&mut h, Key::Enter);
@@ -240,4 +240,50 @@ fn it_opens_as_a_floating_window_and_the_window_menu_toggles_it() {
     h.run_steps(3);
     assert!(!h.state().ui.show_plugin_browser);
     assert!(!h.state().ui.docking.layout().contains(&Panel::PluginBrowser));
+}
+
+#[test]
+fn the_result_line_is_a_polite_live_region() {
+    let mut h = opened(false);
+    let (_, name) = unique_effect();
+    search(&mut h, &name);
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    let node = h.get_by_label_contains("not inserted");
+    assert_eq!(node.accesskit_node().live(), egui::accesskit::Live::Polite, "read out when it changes");
+}
+
+#[test]
+fn a_change_from_elsewhere_has_the_open_browser_read_again() {
+    let mut h = opened(true);
+    let (id, _) = unique_effect();
+    let before = h.state().plugin_browser.lists_read();
+    h.state_mut().engine.execute("plugins.set_favorite", &json!({"plugin": id, "value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().plugin_browser.lists_read() > before, "the change made elsewhere is read");
+    let after = h.state().plugin_browser.lists_read();
+    h.run_steps(10);
+    assert_eq!(h.state().plugin_browser.lists_read(), after, "and idle frames don't read again");
+}
+
+#[test]
+fn a_docking_reopen_forgets_the_slot_it_was_opened_for() {
+    let mut h = opened(true);
+    let v = h.state().engine.session().tracks.iter().find(|t| t.name == "Voice").unwrap().id;
+    h.state_mut().plugin_browser.open_for(plugin_browser::Target::Insert(v, 2));
+    h.run_steps(2);
+    h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "pluginBrowser"})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.dock", json!({"operation": "open", "panel": "pluginBrowser"})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().plugin_browser.target, None, "a pick goes to the selected track, as opening from the menu does");
+}
+
+#[test]
+fn a_search_finds_the_category_as_shown_in_the_interface_language() {
+    let mut h = opened(true);
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(2);
+    search(&mut h, "dinâmica");
+    assert!(!h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
 }

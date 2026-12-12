@@ -455,7 +455,17 @@ fn run(workspace: &mut Workspace, command: &DockCommand) -> Result<(), String> {
     apply(workspace, action)
 }
 
-fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<(), String> {
+/// Whether a reveal request is for the window drawing now (`here`; `None` for a command, which takes only a request
+/// with no window).
+fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::ViewportId>) -> bool {
+    match request {
+        Some(None) => true,
+        Some(Some(v)) => here == Some(v),
+        None => false,
+    }
+}
+
+fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Option<egui::ViewportId>) -> Result<(), String> {
     set_visible(workspace, Panel::Tracks, app.ui.show_tracks_list)?;
     set_visible(workspace, Panel::Memory, app.ui.show_memory_locations)?;
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
@@ -463,8 +473,13 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<
     set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
     set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
     // Aimed at a slot while it was a tab behind another: brought to the front.
-    if app.plugin_slot.reveal && workspace.layout().panel_state(&Panel::PluginSlot) == PanelState::Open {
-        checked(workspace, |next| next.apply(Action::activate(Panel::PluginSlot), false, permissions).map(drop))?;
+    if reveal_here(app.plugin_slot.reveal, here) && workspace.layout().panel_state(&Panel::PluginSlot) == PanelState::Open {
+        // Revealed, not only activated: a column collapsed to icons opens too.
+        checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
+    }
+    // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
+    if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::PluginBrowser), false, permissions).map(drop))?;
     }
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
@@ -473,7 +488,7 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<
     Ok(())
 }
 
-fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool) {
+fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool, here: Option<egui::ViewportId>) {
     let layout = workspace.layout();
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
@@ -484,14 +499,27 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         app.plugin_manager.reopened();
     }
     if shown(Panel::PluginBrowser) && !app.ui.show_plugin_browser {
-        app.plugin_browser.stale = true;
+        // Put back on its own, not from a slot: a pick goes to the selected track, as opening it from the menu does.
+        app.plugin_browser.target = None;
+        app.plugin_browser.empty_only = false;
+        app.plugin_browser.opened();
     }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
     app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
     // Brought to the front once; a tab picked over it afterwards stays picked.
-    if app.ui.show_plugin_slot {
-        app.plugin_slot.reveal = false;
+    // Brought forward by the window it was meant for; a window without the panel hands the request to any that has it.
+    if reveal_here(app.plugin_slot.reveal, here) {
+        app.plugin_slot.reveal = if layout.contains(&Panel::PluginSlot) {
+            None
+        } else if here.is_some() {
+            Some(None)
+        } else {
+            app.plugin_slot.reveal
+        };
+    }
+    if app.ui.show_plugin_browser {
+        app.plugin_browser.reveal = false;
     }
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
@@ -570,18 +598,18 @@ fn command_for(app: &mut crate::SoundApp, command: &DockCommand, edit: bool) -> 
     let mut workspace = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
     if *command == DockCommand::Reset {
         workspace = if edit { edit_default() } else { mix_default() };
-        sync(&mut workspace, app, edit)?;
+        sync(&mut workspace, app, edit, None)?;
     } else {
         if !edit {
             validate_mix(&workspace)?;
         }
-        sync(&mut workspace, app, edit)?;
+        sync(&mut workspace, app, edit, None)?;
         run(&mut workspace, command)?;
         if !edit {
             validate_mix(&workspace)?;
         }
     }
-    publish_visibility(app, &workspace, edit);
+    publish_visibility(app, &workspace, edit, None);
     let result = json!({"docking": workspace});
     store(app, workspace, edit);
     Ok(result)
@@ -784,13 +812,14 @@ impl DockPanels<Panel> for Panels<'_> {
 pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWindow) {
     app.docking_context = Some(ui.ctx().clone());
     let edit = window == crate::MainWindow::Edit;
+    let here = Some(ui.ctx().viewport_id());
     let mut workspace =
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
-    if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit)) {
+    if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit, here)) {
         app.ui.status = crate::localized_format!("Panel layout could not be restored: {error}", error = error);
         workspace = if edit { edit_default() } else { mix_default() };
-        let _ = sync(&mut workspace, app, edit);
+        let _ = sync(&mut workspace, app, edit, here);
     }
     cancel_replaced_workspace(app, &before_sync, &workspace);
     // The MIDI body's rect stands for a piano roll on screen (the arrow keys go to it), so only a
@@ -812,8 +841,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         })
         .inner;
     app.docks.specs = specs;
-    let _ = sync(&mut workspace, app, edit);
-    publish_visibility(app, &workspace, edit);
+    let _ = sync(&mut workspace, app, edit, here);
+    publish_visibility(app, &workspace, edit, here);
     store(app, workspace, edit);
     for action in output.actions.into_iter().chain(output.requested) {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {

@@ -678,8 +678,10 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         crate::plugin_slot::SlotPanel::open(app, None);
         return Ok(json!({"value": true, "slot": null}));
     }
-    let track = match p.get("track").and_then(Value::as_u64) {
-        Some(t) => soundcraft_model::TrackId(t),
+    // A track named or numbered is that track or an error, never the selection instead.
+    let named = soundcraft_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
+    let track = match named {
+        Some(t) => t,
         None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
     };
     let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;
@@ -1393,6 +1395,15 @@ mod tests {
         // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
         // placeholder: nothing claims a synchronization protocol we do not implement.
         assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
+    }
+
+    /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.
+    #[test]
+    fn the_plugin_manager_leaf_opens_the_manager() {
+        let tree = tree();
+        let window = tree.iter().find(|n| n.path == "Window").expect("Window menu");
+        let leaf = window.children.iter().find(|n| n.label == "Plugin Manager").expect("Plugin Manager in the Window menu");
+        assert_eq!(command_for_path(&leaf.path, &ui_aliases()).as_deref(), Some("window.plugins"));
     }
 
     #[test]

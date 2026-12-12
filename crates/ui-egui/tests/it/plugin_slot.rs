@@ -3,7 +3,7 @@
 use crate::plugin_browser::{app, harness, unique_effect};
 use egui::Event;
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::plugin_browser::Target;
 use soundcraft_ui_egui::plugin_slot::{Group, View};
@@ -205,12 +205,17 @@ fn with_no_slot_aimed_at_the_docked_panel_says_so_and_inserts_on_the_first_free_
 
 /// A user preset folder holding `name` for each of `plugins`, and an app that reads it.
 fn with_presets(tag: &str, plugins: &[&str], name: &str) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
+    with_preset_body(tag, plugins, name, b"{\"params\": {}}")
+}
+
+/// As [`with_presets`], each preset file holding `body`.
+fn with_preset_body(tag: &str, plugins: &[&str], name: &str, body: &[u8]) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("sc-slot-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for p in plugins {
         let folder = dir.join(soundcraft_ui_egui::preset_folder_name(p));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{name}.json")), b"{\"params\": {}}").unwrap();
+        std::fs::write(folder.join(format!("{name}.json")), body).unwrap();
     }
     let mut a = app(true);
     a.preset_dir = Some(dir.clone());
@@ -242,8 +247,9 @@ fn a_grid_preset_line_inserts_by_keyboard() {
     crate::plugin_browser::press(&mut h, egui::Key::Enter);
     h.run_steps(3);
     let slot = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts[0].clone();
-    assert_eq!(slot.map(|s| s.plugin), Some(p.id.to_string()), "Enter inserts the plugin");
-    assert!(h.state().plugin_slot.note.contains("Zebra Vox"), "with the preset: {}", h.state().plugin_slot.note);
+    let slot = slot.expect("Enter inserts the plugin");
+    assert_eq!(slot.plugin, p.id, "Enter inserts the plugin");
+    assert_eq!(slot.preset, "Zebra Vox", "with the preset applied: {}", h.state().plugin_slot.note);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -321,4 +327,91 @@ fn capturing_without_an_open_plugin_window_is_refused_and_keeps_nothing() {
     assert!(a.run("ui.plugin_thumbnail", json!({"slot": 1})).unwrap_err().contains("no plugin"));
     assert!(!soundcraft_engine::plugin_thumbnails::path(&dir, &plugin).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Full browser").click();
+    h.run_steps(4);
+    let (first, _) = unique_effect();
+    // Filled from elsewhere (the quick menu, an agent) while the browser waits.
+    h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
+    h.run_steps(2);
+    let other = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
+    h.event(Event::Text(other.name.into()));
+    h.run_steps(3);
+    crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
+    crate::plugin_browser::press(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    let slot = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts[0].clone().unwrap();
+    assert_eq!(slot.plugin, first, "the insert made meanwhile stays");
+    assert!(h.state().plugin_browser.note.contains("no longer empty"), "{}", h.state().plugin_browser.note);
+}
+
+#[test]
+fn a_new_session_forgets_both_pickers_slots() {
+    let mut h = harness(app(true));
+    let v = voice(&h);
+    h.state_mut().plugin_browser.open_for(Target::Insert(v, 1));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("session.new", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().plugin_browser.target, None, "the browser's slot was the old session's");
+    assert_eq!(h.state().plugin_slot.slot, None, "and so was the panel's");
+}
+
+#[test]
+fn a_preset_file_with_no_settings_is_not_reported_as_loaded() {
+    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let (a, dir) = with_preset_body("no-params", &[p.id], "Zebra Vox", b"{}");
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text("zebra".into()));
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "Grid view").click();
+    h.run_steps(3);
+    h.get_by_label_contains("Search plugins and presets").click();
+    h.run_steps(3);
+    for _ in 0..30 {
+        if h.query_by_label_contains("preset Zebra Vox").is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    crate::plugin_browser::press(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    let note = h.state().plugin_slot.note.clone();
+    assert!(note.contains("couldn't be loaded"), "the insert says the preset didn't load: {note}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_named_track_that_doesnt_exist_is_refused_not_swapped_for_the_selection() {
+    let mut h = harness(app(true));
+    let r = h.state_mut().run("ui.plugin_slot", json!({"track": "Nope", "slot": 0}));
+    assert!(r.is_err(), "no track named Nope: {r:?}");
+    assert!(!h.state().ui.show_plugin_slot, "and no panel opened on the selected track's slot");
+}
+
+#[test]
+fn insert_turns_off_when_the_search_no_longer_lists_the_selection() {
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    let (_, name) = unique_effect();
+    h.event(Event::Text(name.clone()));
+    h.run_steps(3);
+    crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
+    assert!(!h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled(), "the match is selected");
+    h.get_by_label_contains("Search plugins and presets").click();
+    h.run_steps(2);
+    h.event(Event::Text("zzzzqq".into()));
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled(), "nothing listed, nothing to insert");
 }

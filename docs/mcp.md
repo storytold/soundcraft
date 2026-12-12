@@ -162,7 +162,11 @@ and when a session naming it is opened.
 
 What the roots do not cover: commands that take no path still read and change the open session,
 and `inspect_session` returns it. Plug-in discovery scans the system's plug-in folders and loads
-plug-in binaries, which are fixed locations and native code, not agent paths. Recording is only
+plug-in binaries, which are fixed locations and native code, not agent paths. Folders added with
+`plugins.add_folder` are agent paths: an agent may add only one inside its read roots, and an
+agent's scan walks a saved folder, and loads each plug-in file in it, only where its read roots
+allow (links followed), so a link inside an allowed folder can't reach a binary outside them.
+Recording is only
 reachable in the desktop app. Anything that reads or writes a path goes through one place in the
 engine (`io::read_file`, `io::write_file` and the helpers beside them in `crates/engine/src/io.rs`);
 a test keeps the rest of the engine from touching the file system on its own.

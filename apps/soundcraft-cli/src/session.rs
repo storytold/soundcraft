@@ -39,7 +39,10 @@ fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErro
 pub(crate) fn with_user_settings(e: &mut Engine) {
     let exe = std::env::current_exe().ok();
     let name = exe.as_deref().and_then(std::path::Path::file_stem).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    if let Some(dir) = user_settings_dir(|v| std::env::var_os(v), &name, soundcraft_automation::profile::config_dir) {
+    // The channel the binary was built for: a Nightly build is told by it even under a plain name (the Linux tar's
+    // bin/soundcraft-cli), not only by a name that says so.
+    let channel = option_env!("SOUNDCRAFT_BUILD_CHANNEL");
+    if let Some(dir) = user_settings_dir(|v| std::env::var_os(v), &name, channel, soundcraft_automation::profile::config_dir) {
         e.set_settings_dir(&dir);
     }
 }
@@ -47,17 +50,19 @@ pub(crate) fn with_user_settings(e: &mut Engine) {
 /// Where this run keeps the user's plugin marks; `None` keeps them for this run only. A run without preferences
 /// (`SOUNDCRAFT_NO_PREFS` on) reads and writes none. The Nightly CLI's settings are the Launcher's private profile,
 /// which it can't find on its own, and Stable's aren't its to change: unless `SOUNDCRAFT_CONFIG_DIR` names a folder,
-/// it keeps them for the run.
+/// it keeps them for the run. A Nightly CLI is one built for that channel (`build_channel`) or named for it.
 fn user_settings_dir(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     exe_name: &str,
+    build_channel: Option<&str>,
     config_dir: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     let on = |v: std::ffi::OsString| matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
     if env("SOUNDCRAFT_NO_PREFS").is_some_and(on) {
         return None;
     }
-    if exe_name.to_ascii_lowercase().contains("nightly") && env("SOUNDCRAFT_CONFIG_DIR").is_none() {
+    let nightly = build_channel.is_some_and(|c| c.trim().eq_ignore_ascii_case("nightly-v1")) || exe_name.to_ascii_lowercase().contains("nightly");
+    if nightly && env("SOUNDCRAFT_CONFIG_DIR").is_none() {
         return None;
     }
     config_dir()
@@ -164,12 +169,15 @@ mod tests {
     fn plugin_marks_stay_in_memory_without_preferences_or_for_nightly() {
         let stable = || Some(std::path::PathBuf::from("/stable"));
         let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into());
-        assert_eq!(user_settings_dir(env(&[]), "soundcraft-cli", stable), stable());
-        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_NO_PREFS", "1")]), "soundcraft-cli", stable), None);
-        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_NO_PREFS", "0")]), "soundcraft-cli", stable), stable());
-        assert_eq!(user_settings_dir(env(&[]), "soundcraft-nightly-cli", stable), None, "never Stable's marks");
+        assert_eq!(user_settings_dir(env(&[]), "soundcraft-cli", None, stable), stable());
+        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_NO_PREFS", "1")]), "soundcraft-cli", None, stable), None);
+        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_NO_PREFS", "0")]), "soundcraft-cli", None, stable), stable());
+        assert_eq!(user_settings_dir(env(&[]), "soundcraft-nightly-cli", None, stable), None, "never Stable's marks");
+        // The Nightly Linux tar's CLI keeps the plain name; its build channel still keeps it off Stable's marks.
+        assert_eq!(user_settings_dir(env(&[]), "soundcraft-cli", Some("nightly-v1"), stable), None, "a Nightly build by any name");
+        assert_eq!(user_settings_dir(env(&[]), "soundcraft-cli", Some("stable"), stable), stable());
         let named = || Some(std::path::PathBuf::from("/named"));
-        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_CONFIG_DIR", "/named")]), "soundcraft-nightly-cli", named), named());
+        assert_eq!(user_settings_dir(env(&[("SOUNDCRAFT_CONFIG_DIR", "/named")]), "soundcraft-nightly-cli", None, named), named());
     }
 
     #[test]

@@ -121,6 +121,9 @@ mod api {
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
+    pub fn generation() -> u64 {
+        registry::generation()
+    }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
     }
@@ -135,6 +138,9 @@ mod api {
     }
     pub fn set_search_dirs(dirs: Vec<PathBuf>) {
         registry::set_search_dirs(dirs);
+    }
+    pub fn set_user_path_check(check: fn(&Path) -> bool) {
+        registry::set_user_path_check(check);
     }
     pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         registry::search_dirs()
@@ -169,6 +175,9 @@ mod api {
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
     }
+    pub fn generation() -> u64 {
+        0
+    }
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -182,6 +191,7 @@ mod api {
         Err(Vst3Error::Unsupported)
     }
     pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn set_user_path_check(_check: fn(&Path) -> bool) {}
     pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         (Vec::new(), Vec::new())
     }
@@ -229,10 +239,17 @@ pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     api::rescan_file(path)
 }
 
-/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). After a scan, new
-/// folders are scanned and plugins found only in removed ones leave the list.
+/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). Nothing is scanned
+/// here: the next scan reads new folders, and drops the plugins found only in removed ones.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
     api::set_search_dirs(dirs);
+}
+
+/// Sets the check a scan applies to the user's folders ([`set_search_dirs`]) and to each plugin file in them, on the
+/// thread that scans: one it refuses is neither walked nor loaded (what an earlier scan found there is kept as it
+/// was). The standard folders and [`add_search_dir`]'s are not checked. Set once; later calls change nothing.
+pub fn set_user_path_check(check: fn(&Path) -> bool) {
+    api::set_user_path_check(check);
 }
 
 /// The standard folders searched, and the added ones.
@@ -259,6 +276,12 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// A number that changes whenever [`cached`] would return a different list (a scan, a rescan or
+/// an added folder): a cheap way to notice a new scan without copying the list.
+pub fn generation() -> u64 {
+    api::generation()
 }
 
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live

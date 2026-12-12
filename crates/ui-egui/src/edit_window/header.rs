@@ -35,6 +35,8 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     // header widened by (`track_header_width`).
     let x = head.min.x + HEADER_W - METER_W;
     header_meter(ui, Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5)), &md, channels);
+    // Last, so a slot inside the header takes a drop on it first.
+    crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color

@@ -27,9 +27,41 @@ struct Registry {
     failed: HashSet<String>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
     /// only files that are new or changed.
-    files: HashMap<PathBuf, (Option<SystemTime>, Vec<Vst3Descriptor>)>,
+    files: HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>,
     /// Files the scans couldn't load: modified time and reason.
-    failures: HashMap<PathBuf, (Option<SystemTime>, String)>,
+    failures: HashMap<PathBuf, (Stamp, String)>,
+}
+
+/// What tells a file changed: its own modified time and, for a bundle folder, the binary inside it and that binary's
+/// modified time (installing or repairing the binary can leave the folder's own time as it was).
+type Stamp = (Option<SystemTime>, Option<(PathBuf, Option<SystemTime>)>);
+
+fn stamp(path: &Path) -> Stamp {
+    let binary = paths::bundle_binary(path).filter(|b| b != path).map(|b| {
+        let t = modified(&b);
+        (b, t)
+    });
+    (modified(path), binary)
+}
+
+/// Why a file that changed since its code was loaded isn't read again: the process keeps the loaded module (the
+/// plugins made from it still run on it), so reading the file would only return the old plugins.
+fn restart_needed(r: &Registry, path: &Path, now: &Stamp, loaded: bool) -> Option<Vst3Error> {
+    let (was, _) = r.files.get(path)?;
+    (loaded && was != now).then(|| {
+        Vst3Error::Load(path.display().to_string(), "it changed since SoundCraft loaded it; restart SoundCraft to load the new version".into())
+    })
+}
+
+/// The check the user's folders and the files in them must pass to be scanned (`set_user_path_check`).
+static USER_PATH_CHECK: OnceLock<fn(&Path) -> bool> = OnceLock::new();
+
+pub fn set_user_path_check(check: fn(&Path) -> bool) {
+    let _ = USER_PATH_CHECK.set(check);
+}
+
+fn may_read(path: &Path) -> bool {
+    USER_PATH_CHECK.get().is_none_or(|check| check(path))
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -82,6 +114,17 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     out
 }
 
+/// Bumped each time the cached list changes: a scan, a rescan or an added folder.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
     if r.scanned.is_none() {
         scan_into(r, false);
@@ -96,21 +139,55 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// Scans the standard folders and the added ones into the registry. With `keep_known` a file read before whose
 /// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed).
 fn scan_into(r: &mut Registry, keep_known: bool) {
-    let mut dirs = paths::default_search_paths();
-    dirs.extend(added(r));
-    let (mut files, mut failures) = (HashMap::new(), HashMap::new());
-    for path in paths::find_bundles(&dirs) {
-        let stamp = modified(&path);
-        if keep_known && stamp.is_some() {
-            if let Some((s, ds)) = r.files.get(&path).filter(|(s, _)| *s == stamp) {
-                files.insert(path, (*s, ds.clone()));
-                continue;
-            }
-            if let Some(f) = r.failures.get(&path).filter(|(s, _)| *s == stamp) {
-                failures.insert(path, f.clone());
-                continue;
-            }
+    let mut fixed = paths::default_search_paths();
+    fixed.extend(r.extra_dirs.iter().cloned());
+    let mut found = paths::find_bundles(&fixed);
+    // The user's folders, and each file in them, only where this thread may read (an agent's roots, links followed):
+    // one it may not is neither walked nor loaded, and what an earlier scan found there is kept as it was.
+    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>) = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().partition(|d| may_read(d));
+    let mut refused = Vec::new();
+    for path in paths::find_bundles(&open) {
+        if found.contains(&path) {
+            continue;
         }
+        if may_read(&path) {
+            found.push(path);
+        } else {
+            refused.push(path);
+        }
+    }
+    let (mut files, mut failures, mut reread) = (HashMap::new(), HashMap::new(), HashSet::new());
+    let out_of_reach = |p: &Path| refused.iter().any(|x| x == p) || closed.iter().any(|d| p.starts_with(d));
+    for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
+        files.insert(path.clone(), kept.clone());
+    }
+    for (path, kept) in r.failures.iter().filter(|(p, _)| out_of_reach(p)) {
+        failures.insert(path.clone(), kept.clone());
+    }
+    for path in found {
+        let stamp = stamp(&path);
+        if keep_known
+            && stamp.0.is_some()
+            && let Some((s, ds)) = r.files.get(&path).filter(|(s, _)| *s == stamp)
+        {
+            files.insert(path, (s.clone(), ds.clone()));
+            continue;
+        }
+        // Changed while its old code is loaded: its plugins stay listed as they were, and it says a restart is needed.
+        if let Some(e) = restart_needed(r, &path, &stamp, Bundle::is_loaded(&path)) {
+            log::warn!("{e}");
+            files.insert(path.clone(), r.files[&path].clone());
+            failures.insert(path, (stamp, e.to_string()));
+            continue;
+        }
+        if keep_known
+            && stamp.0.is_some()
+            && let Some(f) = r.failures.get(&path).filter(|(s, _)| *s == stamp)
+        {
+            failures.insert(path, f.clone());
+            continue;
+        }
+        reread.insert(path.clone());
         match load_bundle(&path) {
             Ok(ds) => {
                 files.insert(path, (stamp, ds));
@@ -121,12 +198,31 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
             }
         }
     }
+    adopt(r, files, failures, &reread);
+}
+
+/// Takes a scan's files. A plugin whose file was read again, or that now comes from another file than before, may
+/// start again: an earlier failure to start is forgotten (an unchanged copy that failed stays refused).
+fn adopt(
+    r: &mut Registry,
+    files: HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>,
+    failures: HashMap<PathBuf, (Stamp, String)>,
+    reread: &HashSet<PathBuf>,
+) {
+    let before: HashMap<String, PathBuf> = r.scanned.iter().flatten().map(|d| (d.id.clone(), d.path.clone())).collect();
     (r.files, r.failures) = (files, failures);
-    r.scanned = Some(merged(&r.files));
+    let list = merged(&r.files);
+    for d in &list {
+        if reread.contains(&d.path) || before.get(&d.id) != Some(&d.path) {
+            r.failed.remove(&d.id);
+        }
+    }
+    r.scanned = Some(list);
+    changed();
 }
 
 /// One list from the files' plugins: the first file (by path) with a given id wins, sorted by name.
-fn merged(files: &HashMap<PathBuf, (Option<SystemTime>, Vec<Vst3Descriptor>)>) -> Vec<Vst3Descriptor> {
+fn merged(files: &HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>) -> Vec<Vst3Descriptor> {
     let mut paths: Vec<&PathBuf> = files.keys().collect();
     paths.sort();
     let mut out: Vec<Vst3Descriptor> = Vec::new();
@@ -151,14 +247,34 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     ensure_scanned(&mut r);
-    let stamp = modified(path);
-    let result = load_bundle(path);
-    record_rescan(&mut r, path, stamp, &result);
-    result.map(|ds| ds.len())
+    let fixed = paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()).any(|d| path.starts_with(d));
+    if !fixed && !may_read(path) {
+        return Err(Vst3Error::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
+    }
+    read_one(&mut r, path, stamp(path), Bundle::is_loaded(path), load_bundle).map(|ds| ds.len())
+}
+
+/// Reads one file into the registry, keeping every other file's plugins. A file that changed while its old code is
+/// loaded isn't read (that would return the old plugins as if new): its plugins stay as they were and the result
+/// says a restart is needed.
+fn read_one(
+    r: &mut Registry,
+    path: &Path,
+    stamp: Stamp,
+    loaded: bool,
+    load: impl FnOnce(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
+) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
+    if let Some(e) = restart_needed(r, path, &stamp, loaded) {
+        r.failures.insert(path.to_path_buf(), (stamp, e.to_string()));
+        return Err(e);
+    }
+    let result = load(path);
+    record_rescan(r, path, stamp, &result);
+    result
 }
 
 /// Keeps what reading one file again found. Its plugins may start again: an earlier failure to start is forgotten.
-fn record_rescan(r: &mut Registry, path: &Path, stamp: Option<SystemTime>, result: &Result<Vec<Vst3Descriptor>, Vst3Error>) {
+fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Vec<Vst3Descriptor>, Vst3Error>) {
     let before: Vec<String> = r.files.get(path).map(|(_, ds)| ds.iter().map(|d| d.id.clone()).collect()).unwrap_or_default();
     for id in before.iter().chain(result.iter().flatten().map(|d| &d.id)) {
         r.failed.remove(id);
@@ -174,19 +290,12 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Option<SystemTime>, resul
         }
     }
     r.scanned = Some(merged(&r.files));
+    changed();
 }
 
-/// Sets the folders searched on top of the standard ones. When they change after a scan, the new ones are scanned
-/// and plugins only in removed ones leave the list.
+/// Sets the folders searched on top of the standard ones. Nothing is scanned or loaded here: the next scan reads them.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    if r.user_dirs == dirs {
-        return;
-    }
-    r.user_dirs = dirs;
-    if r.scanned.is_some() {
-        scan_into(&mut r, true);
-    }
+    registry().lock().unwrap_or_else(PoisonError::into_inner).user_dirs = dirs;
 }
 
 /// The standard folders, then the added ones.
@@ -235,15 +344,17 @@ pub fn add_search_dir(dir: &Path) -> usize {
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
-    let found = scan_paths(&[dir.to_path_buf()]);
-    let n = found.len();
-    let list = r.scanned.get_or_insert_with(Vec::new);
-    for d in found {
-        if !list.iter().any(|o| o.id == d.id) {
-            list.push(d);
+    // Each file goes in the per-file cache like a scan's, so reading one of them again keeps the others.
+    changed();
+    let mut ids = HashSet::new();
+    for path in paths::find_bundles(&[dir.to_path_buf()]) {
+        match read_one(&mut r, &path, stamp(&path), Bundle::is_loaded(&path), load_bundle) {
+            Ok(ds) => ids.extend(ds.into_iter().map(|d| d.id)),
+            Err(e) => log::warn!("{e}"),
         }
     }
-    n
+    r.scanned.get_or_insert_with(Vec::new);
+    ids.len()
 }
 
 fn leak(s: String) -> &'static str {
@@ -418,9 +529,96 @@ mod tests {
             path: path.clone(),
         };
         let mut r = Registry::default();
-        r.files.insert(path.clone(), (None, vec![d.clone()]));
+        r.files.insert(path.clone(), ((None, None), vec![d.clone()]));
         r.failed.insert(d.id.clone());
-        record_rescan(&mut r, &path, None, &Ok(vec![d.clone()]));
+        record_rescan(&mut r, &path, (None, None), &Ok(vec![d.clone()]));
         assert!(!r.failed.contains(&d.id), "a working copy read again is tried again, not refused as failed before");
+    }
+
+    fn desc(id: &str, path: &Path) -> Vst3Descriptor {
+        Vst3Descriptor {
+            id: id.into(),
+            class_id: id.into(),
+            sdk_version: String::new(),
+            sub_categories: Vec::new(),
+            name: id.into(),
+            vendor: String::new(),
+            version: String::new(),
+            category: soundcraft_dsp::Category::Other,
+            is_instrument: false,
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn at(secs: u64) -> Stamp {
+        (Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)), None)
+    }
+
+    /// A file replaced on disk while its old code is loaded isn't presented as read again: its plugins stay listed and
+    /// the result asks for a restart.
+    #[test]
+    fn a_file_changed_while_loaded_asks_for_a_restart_instead_of_rereading() {
+        let path = PathBuf::from("Old.vst3");
+        let mut r = Registry::default();
+        r.files.insert(path.clone(), (at(1), vec![desc("vst3:old", &path)]));
+        r.scanned = Some(merged(&r.files));
+        let e = read_one(&mut r, &path, at(2), true, |_| panic!("the cached module would answer")).expect_err("not reread");
+        assert!(e.to_string().contains("restart"), "{e}");
+        assert!(r.scanned.iter().flatten().any(|d| d.id == "vst3:old"), "its plugins stay listed");
+        assert!(r.failures.contains_key(&path), "and the file is reported");
+        // Not loaded yet (or unchanged), it is read as usual.
+        assert!(read_one(&mut r, &path, at(2), false, |p| Ok(vec![desc("vst3:new", p)])).is_ok());
+    }
+
+    /// Reading one file again keeps the plugins of every other file, whichever way they were found.
+    #[test]
+    fn reading_one_file_keeps_the_other_files_plugins() {
+        let (a, b) = (PathBuf::from("A.vst3"), PathBuf::from("B.vst3"));
+        let mut r = Registry::default();
+        let _ = read_one(&mut r, &a, at(1), false, |p| Ok(vec![desc("vst3:a", p)]));
+        let _ = read_one(&mut r, &b, at(1), false, |p| Ok(vec![desc("vst3:b", p)]));
+        let _ = read_one(&mut r, &a, at(2), false, |p| Err(Vst3Error::Load(p.display().to_string(), "broken".into())));
+        let ids: Vec<&str> = r.scanned.iter().flatten().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["vst3:b"], "B is kept after A fails");
+    }
+
+    /// A plugin that failed to start is tried again once its file is read again or another copy takes its place; an
+    /// unchanged copy stays refused.
+    #[test]
+    fn a_scan_forgets_a_start_failure_only_when_the_plugins_copy_changes() {
+        let (one, two) = (PathBuf::from("1/P.vst3"), PathBuf::from("2/P.vst3"));
+        let mut r = Registry::default();
+        r.files.insert(one.clone(), (at(1), vec![desc("vst3:p", &one)]));
+        r.scanned = Some(merged(&r.files));
+        r.failed.insert("vst3:p".into());
+        let files = r.files.clone();
+        adopt(&mut r, files, HashMap::new(), &HashSet::new());
+        assert!(r.failed.contains("vst3:p"), "unchanged: still refused");
+        adopt(&mut r, HashMap::from([(two.clone(), (at(1), vec![desc("vst3:p", &two)]))]), HashMap::new(), &HashSet::new());
+        assert!(!r.failed.contains("vst3:p"), "another copy is tried");
+        r.failed.insert("vst3:p".into());
+        let files = r.files.clone();
+        adopt(&mut r, files, HashMap::new(), &HashSet::from([two.clone()]));
+        assert!(!r.failed.contains("vst3:p"), "a copy read again is tried");
+    }
+
+    /// Installing or repairing the binary inside a bundle folder counts as a change, though the folder's own time
+    /// may stay the same.
+    #[test]
+    fn the_binary_inside_a_bundle_folder_counts_toward_its_change_time() {
+        let d = std::env::temp_dir().join(format!("sc-vst3-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let bundle = d.join("B.vst3");
+        let inner = bundle.join("Contents").join(paths::arch_dirs(paths::Os::current())[0]);
+        std::fs::create_dir_all(&inner).unwrap();
+        let before = stamp(&bundle);
+        let name = match paths::Os::current() {
+            paths::Os::MacOs => "B",
+            paths::Os::Windows => "B.vst3",
+            paths::Os::Unix => "B.so",
+        };
+        std::fs::write(inner.join(name), b"x").unwrap();
+        assert_ne!(stamp(&bundle), before, "the installed binary changes the bundle's stamp");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
