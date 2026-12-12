@@ -104,6 +104,16 @@
 	Clear Trim Automation	清除微调自动化
 	Click	节拍器
 	Click/Countoff...	节拍器/预备拍...
+	Click/Countoff Options	节拍器/预备拍选项
+	Click heard	节拍器播放时机
+	Click level	节拍器音量
+	Accented note	重音音符
+	Accented velocity	重音力度
+	Unaccented note	非重音音符
+	Unaccented velocity	非重音力度
+	During play and record	播放和录音时
+	Only during record	仅录音时
+	Count-off bars	预备拍小节数
 	Clip	片段
 	Clip Effects	片段效果
 	Clip Effects Status	片段效果状态

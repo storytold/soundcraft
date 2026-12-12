@@ -185,6 +185,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "setup.click_countoff",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
