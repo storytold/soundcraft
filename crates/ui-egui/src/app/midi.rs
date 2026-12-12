@@ -28,7 +28,7 @@ impl SoundApp {
     }
 
     /// A record pass starts: whatever was played before is not part of it.
-    pub(crate) fn begin_midi_take(&mut self) {
+    pub(crate) fn begin_midi_take(&mut self, immediately: bool) {
         if let Some(m) = &self.midi_inputs {
             m.feed().take_recorded(&mut self.midi_take);
             m.feed().take_recorded_lost();
@@ -38,7 +38,7 @@ impl SoundApp {
         self.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&self.engine);
         // From here on what is played belongs to the pass (punching in while playing: also what
         // the audio engine takes in before it hears of the pass).
-        if let Some(m) = &self.midi_inputs {
+        if immediately && let Some(m) = &self.midi_inputs {
             m.feed().begin_pass();
         }
     }

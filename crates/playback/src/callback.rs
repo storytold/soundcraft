@@ -1,8 +1,9 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, EditorEdit, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
-    PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Publication, PublicationClosed, Range, Receiver, Samples, Sender, Session,
-    Shared, Start, SyncSender, TrackId, TryRecvError, TrySendError, devices, itu_stereo_fold, main_channels, midi, record,
+    ACCEPTING_START, Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, EditorEdit, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine,
+    Ordering, OutputTrouble, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Publication, PublicationClosed, Range, Receiver,
+    Samples, Sender, Session, Shared, Start, SyncSender, TrackId, TryRecvError, TrySendError, devices, itu_stereo_fold, main_channels, midi, record,
 };
+use super::{RECORD_ACCEPTED, RECORD_IDLE, RECORD_PENDING};
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
@@ -43,6 +44,10 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    pub(crate) fn unavailable(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire)
+    }
+
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
@@ -374,12 +379,39 @@ impl AudioState {
             self.pending_start = None;
         } else if self.installed_revision >= start.revision {
             self.pending_start = None;
+            if self.shared.starting.compare_exchange(start.serial, ACCEPTING_START, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                return;
+            }
             self.start(start.from, start.end, start.looped);
+            if let Some(audio) = start.record {
+                // This is the same callback that will render the first backing frames. Input
+                // monitoring kept running while waiting, but the take did not take those frames.
+                let claimed = self.shared.record_phase.compare_exchange(RECORD_PENDING, RECORD_ACCEPTED, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+                if !claimed || (audio && !self.input.as_ref().is_some_and(|input| input.start_capture())) {
+                    if claimed {
+                        self.shared.record_phase.store(RECORD_IDLE, Ordering::Release);
+                    }
+                    self.playing = false;
+                    self.end = None;
+                    self.looped = None;
+                    self.acknowledge_start();
+                    return;
+                }
+                if let Some(feed) = &self.midi {
+                    feed.begin_pass();
+                    feed.pass_begun();
+                }
+                self.midi_started = false;
+                self.recording = true;
+            }
             self.shared.position.store(start.from, Ordering::Relaxed);
             self.shared.playing.store(true, Ordering::Relaxed);
-            // A newer Play can arrive while this callback is still running.
-            let _ = self.shared.starting.compare_exchange(start.serial, 0, Ordering::Release, Ordering::Relaxed);
+            self.acknowledge_start();
         }
+    }
+
+    fn acknowledge_start(&self) {
+        let _ = self.shared.starting.compare_exchange(ACCEPTING_START, 0, Ordering::Release, Ordering::Relaxed);
     }
 
     fn drain(&mut self) {
@@ -1206,6 +1238,13 @@ fn out_sample(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
+struct DeferredEdit {
+    id: String,
+    value: f32,
+    /// Value in the document whose handle emitted this gesture, not the waiting replacement.
+    previous: Option<u32>,
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -1225,7 +1264,8 @@ pub(crate) struct Side {
     pub(crate) revision: u64,
     pub(crate) play_serial: u64,
     /// Coalesced editor changes belonging to the retained handle for this slot.
-    deferred_edits: HashMap<(TrackId, usize), Vec<(String, f32)>>,
+    deferred_edits: HashMap<(TrackId, usize), Vec<DeferredEdit>>,
+    pub(crate) admitted: Option<Arc<Session>>,
     closed: bool,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
@@ -1245,6 +1285,7 @@ impl Side {
             revision: 0,
             play_serial: 0,
             deferred_edits: HashMap::new(),
+            admitted: None,
             closed: false,
             tracks: HashSet::new(),
         }
@@ -1257,6 +1298,11 @@ impl Side {
         let gone = self.tracks.difference(&now).copied().collect();
         self.tracks = now;
         gone
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outstanding_for_test(&mut self) {
+        self.outstanding = true;
     }
 
     /// Drop retired instances and snapshots only on the control owner.
@@ -1289,7 +1335,7 @@ impl Side {
         let prepared = self.plan(&session);
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone = self.tracks.difference(&tracks).copied().collect();
-        let mut p = Publication::new(session, prepared.instances);
+        let mut p = Publication::new(Arc::clone(&session), prepared.instances);
         p.revision = self.revision;
         p.gone = gone;
         // Until the send succeeds, don't retire the old editor/state handles or advance shadow.
@@ -1309,6 +1355,7 @@ impl Side {
             return Err(PublicationClosed);
         }
         self.install_shadow(prepared.rate, prepared.keep, prepared.handles);
+        self.admitted = Some(session);
         self.tracks = tracks;
         self.outstanding = true;
         Ok(true)
@@ -1362,9 +1409,16 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
     out.main.copy_from(&source.main);
 }
 
+fn insert_value(session: Option<&Session>, (track, slot): (TrackId, usize), id: &str) -> Option<u32> {
+    Some(session?.track(track)?.mixer.inserts.get(slot)?.as_ref()?.params.get(id)?.to_bits())
+}
+
 impl Side {
-    pub(crate) fn idle_editors(&mut self) -> Vec<EditorEdit> {
+    pub(crate) fn idle_editors(&mut self, current: Option<&Session>) -> Vec<EditorEdit> {
         let allowed = self.permitted_slots();
+        let document = current;
+        let current = current.or(self.latest.as_deref()).or(self.admitted.as_deref());
+        let admitted = self.admitted.as_deref();
         let mut out = Vec::new();
         for (&key, editor) in &mut self.editors {
             let changes = editor.idle();
@@ -1372,16 +1426,27 @@ impl Side {
                 self.deferred_edits.remove(&key);
                 continue;
             }
-            if allowed.as_ref().is_none_or(|slots| slots.contains(&key)) {
-                let deferred = self.deferred_edits.remove(&key).into_iter().flatten();
-                out.extend(deferred.chain(changes).map(|(id, v)| (key.0, key.1, id, v)));
+            let present = document.is_none_or(|doc| {
+                self.shadow.get(&key).is_some_and(|(id, ch, active)| {
+                    *active
+                        && (doc.sample_rate.as_f64() as f32 - self.rate).abs() <= 0.5
+                        && soundcraft_mix::hosted_slot_identity(doc, key.0, key.1) == Some((id.as_str(), *ch))
+                })
+            });
+            if present && allowed.as_ref().is_none_or(|slots| slots.contains(&key)) {
+                let deferred = self.deferred_edits.remove(&key).into_iter().flatten().filter_map(|edit| {
+                    (insert_value(current, key, &edit.id) == edit.previous && !changes.iter().any(|(id, _)| *id == edit.id))
+                        .then_some((edit.id, edit.value))
+                });
+                out.extend(deferred.chain(changes.iter().cloned()).map(|(id, v)| (key.0, key.1, id, v)));
             } else if !changes.is_empty() {
                 let saved = self.deferred_edits.entry(key).or_default();
                 for (id, value) in changes {
-                    if let Some(prior) = saved.iter().position(|(old, _)| *old == id) {
+                    if let Some(prior) = saved.iter().position(|old| old.id == id) {
                         saved.remove(prior);
                     }
-                    saved.push((id, value));
+                    let previous = insert_value(admitted, key, &id);
+                    saved.push(DeferredEdit { id, value, previous });
                 }
             }
         }
@@ -1521,7 +1586,7 @@ fn fold_gains(s: &Session) -> [(f32, f32); MAX_CHANNELS] {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
-    use crate::{AtomicI64, AtomicU64, Mutex, channel, sync_channel};
+    use crate::{AtomicI64, AtomicU8, AtomicU64, Mutex, channel, sync_channel};
 
     fn content(name: &str, sample: f32) -> Arc<Session> {
         use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId};
@@ -1542,6 +1607,7 @@ mod publication_tests {
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(1),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -1557,7 +1623,7 @@ mod publication_tests {
         side.revision = 2;
         side.latest = Some(content("required", 0.2));
         assert_eq!(side.publish_latest(&tx, &publications), Ok(false));
-        tx.send(Cmd::Start(Start { serial: 1, revision: 2, from: 0, end: Some(64), looped: None })).unwrap();
+        tx.send(Cmd::Start(Start { serial: 1, record: None, revision: 2, from: 0, end: Some(64), looped: None })).unwrap();
 
         let mut out = [1.0f32; 128];
         state.fill(&mut out, 2);
@@ -1580,12 +1646,74 @@ mod publication_tests {
     }
 
     #[test]
+    fn recorded_input_begins_with_current_backing_and_cancelled_starts_capture_nothing() {
+        use std::path::{Path, PathBuf};
+        fn part(path: &Path, index: usize) -> PathBuf {
+            path.with_extension(format!("{index}.wav"))
+        }
+        for (tag, cancel, connect) in [("live", false, true), ("cancelled", true, true), ("failed", false, false)] {
+            let shared = Arc::new(Shared {
+                position: AtomicI64::new(0),
+                playing: AtomicBool::new(false),
+                starting: AtomicU64::new(1),
+                start_position: AtomicI64::new(0),
+                record_phase: AtomicU8::new(RECORD_PENDING),
+                speed: AtomicU32::new(1000),
+                meters: Mutex::new(MeterSnapshot::default()),
+                output_latency: Default::default(),
+            });
+            let (tx, rx) = channel();
+            let (returns, returned) = sync_channel(1);
+            let mut state = AudioState::new(rx, Arc::clone(&shared), content("old", -0.5), 48_000.0, returns);
+            let publications = state.publication_sender();
+            let mut recorder = record::Recorder::test_input();
+            let wav = std::env::temp_dir().join(format!("soundcraft-record-publication-{tag}-{}.wav", std::process::id()));
+            let _ = std::fs::remove_file(&wav);
+            recorder.arm_waiting(vec![(TrackId(1), vec![0], wav.clone())], record::TakeFiles { samples: u64::MAX, part }).unwrap();
+            if connect {
+                tx.send(Cmd::Input(Arc::clone(&recorder.monitor))).unwrap();
+            }
+            tx.send(Cmd::Start(Start { serial: 1, record: Some(true), revision: 2, from: 0, end: None, looped: None })).unwrap();
+            let mut out = [1.0f32; 128];
+            state.fill(&mut out, 2);
+            recorder.deliver_test_samples(&[-0.75; 64]);
+            assert!(out.iter().all(|x| *x == 0.0));
+            assert!(!state.recording);
+            if cancel {
+                tx.send(Cmd::Stop).unwrap();
+            }
+            let mut update = Publication::new(content("backing", 0.7), Vec::new());
+            update.revision = 2;
+            assert!(publications.try_send(update).is_ok());
+            tx.send(Cmd::InstallPublication).unwrap();
+            state.fill(&mut out, 2);
+            assert!(returned.try_recv().is_ok());
+            recorder.deliver_test_samples(&[0.375; 64]);
+            let (takes, problem) = recorder.finish();
+            assert_eq!(problem, None);
+            if cancel || !connect {
+                assert!(takes.is_empty());
+                assert!(out.iter().all(|x| *x == 0.0));
+                assert!(!state.recording && !state.playing);
+                assert_eq!(shared.starting.load(Ordering::Acquire), 0);
+            } else {
+                assert!(state.recording && shared.record_phase.load(Ordering::Acquire) == RECORD_ACCEPTED);
+                assert!(out.iter().all(|x| *x > 0.4));
+                let take = craft_audio::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1;
+                assert_eq!(take.channels, vec![vec![0.375; out.len() / 2]]);
+            }
+            let _ = std::fs::remove_file(wav);
+        }
+    }
+
+    #[test]
     fn stop_cancels_waiting_play_and_locate_is_serviced_before_the_snapshot_arrives() {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(1),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -1594,7 +1722,7 @@ mod publication_tests {
         let (returns, returned) = sync_channel(1);
         let mut state = AudioState::new(rx, Arc::clone(&shared), content("old", -0.6), 48_000.0, returns);
         let publications = state.publication_sender();
-        tx.send(Cmd::Start(Start { serial: 1, revision: 1, from: 0, end: Some(64), looped: None })).unwrap();
+        tx.send(Cmd::Start(Start { serial: 1, record: None, revision: 1, from: 0, end: Some(64), looped: None })).unwrap();
         tx.send(Cmd::Locate(37)).unwrap();
         let mut out = [1.0f32; 128];
         state.fill(&mut out, 2);
@@ -1621,6 +1749,7 @@ mod publication_tests {
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(0),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -1657,6 +1786,7 @@ mod publication_tests {
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(0),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),

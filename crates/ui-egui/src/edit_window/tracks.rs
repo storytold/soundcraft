@@ -4,8 +4,8 @@ use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::{
-    Align2, AutoParam, Clip, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2,
-    regular, rgb, vec2,
+    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
+    pos2, regular, rgb, vec2,
 };
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
@@ -72,6 +72,41 @@ fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
         ui.painter().vline(band.max.x - 0.5, head.y_range(), Stroke::new(1.0, t.border));
     }
     ui.painter().rect_filled(strip_rect(s, track, head), 0.0, rgb(track.color));
+}
+
+/// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
+/// the name. A short header keeps the same proportion.
+const FOLDER_TAB_H: f32 = 16.0;
+
+/// How wide the slanted end of a folder header's tab is.
+const FOLDER_TAB_SLANT: f32 = 5.0;
+
+/// Where a folder header's tab ends: at the right end of the name plate, so the name sits on the tab.
+const FOLDER_TAB_END: f32 = 113.0;
+
+/// The outline of a folder track's header, clockwise from its bottom-left corner: a raised tab over
+/// the colour strip and name, then a body whose top edge sits lower. The shape, not only a colour,
+/// tells a folder from other tracks.
+pub(super) fn folder_outline(head: Rect) -> [Pos2; 6] {
+    let tab_end = (head.min.x + FOLDER_TAB_END).min(head.max.x - 2.0 * FOLDER_TAB_SLANT);
+    let (left, right, top, bottom) = (head.min.x + 0.5, head.max.x - 0.5, head.min.y + 0.5, head.max.y - 0.5);
+    let body = top + FOLDER_TAB_H.min(head.height() * 0.3);
+    [pos2(left, bottom), pos2(left, top), pos2(tab_end, top), pos2(tab_end + FOLDER_TAB_SLANT, body), pos2(right, body), pos2(right, bottom)]
+}
+
+/// Draw a folder header's tab shape: the tab, right of the colour strip, a shade lighter than the
+/// body; the corner right of the tab in the row border's colour, so the tab stands above the body;
+/// and the outline in the name's ink.
+fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Color32) {
+    let t = Tokens::current();
+    let outline = folder_outline(head);
+    let (tab_end, body) = (outline[2].x, outline[4].y);
+    let tab = vec![pos2(strip_right, head.min.y), pos2(tab_end, head.min.y), outline[3], pos2(strip_right, body)];
+    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, 0.12), Stroke::NONE));
+    let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
+    ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
 /// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
@@ -233,6 +268,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
+    if track.is_folder() {
+        paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
+    }
     track_header(app, ui, track, head, selected, head_bg);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
@@ -408,6 +446,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
+            } else if cmd == "track.delete" {
+                app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect());
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }

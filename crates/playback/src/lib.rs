@@ -39,13 +39,14 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BLOCK: usize = 512;
 
-/// A playback owner has stopped accepting session updates.
+/// Playback cannot admit another update or start. This usually means the owner's channels
+/// disconnected or the device failed. Reopen the player rather than retrying that owner.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PublicationClosed;
 
@@ -179,11 +180,17 @@ pub type EditorEdit = (TrackId, usize, String, f32);
 #[derive(Clone, Copy)]
 struct Start {
     serial: u64,
+    record: Option<bool>, // Some(audio): this Play starts a prepared recording pass.
     revision: u64,
     from: Samples,
     end: Option<Samples>,
     looped: Option<Range>,
 }
+
+const ACCEPTING_START: u64 = u64::MAX;
+const RECORD_IDLE: u8 = 0;
+const RECORD_PENDING: u8 = 1;
+const RECORD_ACCEPTED: u8 = 2;
 
 enum Cmd {
     /// Ordered marker for the one-slot publication pipe.
@@ -215,6 +222,7 @@ struct Shared {
     /// The newest Play still waiting for the audio thread (0 means no pending start).
     starting: AtomicU64,
     start_position: AtomicI64,
+    record_phase: AtomicU8,
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
@@ -363,6 +371,7 @@ impl Player {
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(0),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -571,7 +580,9 @@ impl Player {
         }
     }
 
-    /// Queue the latest snapshot for the audio thread. Call on the control thread.
+    /// Submit the latest snapshot from the control thread. If one is outstanding, only the
+    /// newest waiting snapshot is kept until `idle` or a state read can admit it. A closed
+    /// owner drops the update; call `try_update_session` if the caller needs the outcome.
     pub fn update_session(&self, s: Arc<Session>) {
         if self.try_update_session(s).is_err() {
             log::debug!("playback no longer accepts session updates");
@@ -579,13 +590,16 @@ impl Player {
     }
 
     /// Prepare one publication at a time and retain only the latest waiting raw snapshot.
-    /// Returns true when admitted, false when coalesced, or an error when there is no receiver.
+    /// Returns true when admitted, false when coalesced for later polling, or an error when a
+    /// channel has disconnected. On disconnect the waiting update is dropped; reopen playback
+    /// rather than polling the closed owner.
     pub fn try_update_session(&self, s: Arc<Session>) -> Result<bool, PublicationClosed> {
         self.submit(&mut self.side(), s)
     }
 
     fn submit(&self, side: &mut Side, s: Arc<Session>) -> Result<bool, PublicationClosed> {
-        side.revision = side.revision.checked_add(1).expect("playback revision overflow");
+        let revision = side.revision.checked_add(1).ok_or(PublicationClosed)?;
+        side.revision = revision;
         side.latest = Some(s);
         let result = side.publish_latest(&self.tx, &self.publication_tx);
         if result.is_err() {
@@ -617,28 +631,55 @@ impl Player {
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns
-    /// the parameter edits made in open editors since the last call.
+    /// the parameter edits made in open editors since the last call. Also retries a coalesced
+    /// publication when the previous one has returned.
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         let _ = side.publish_latest(&self.tx, &self.publication_tx);
-        side.idle_editors()
+        side.idle_editors(None)
+    }
+
+    /// Service editors against the current document, including control edits not submitted yet.
+    pub fn idle_for(&self, current: &Session) -> Vec<EditorEdit> {
+        let mut side = self.side();
+        let _ = side.publish_latest(&self.tx, &self.publication_tx);
+        side.idle_editors(Some(current))
+    }
+
+    /// Permanent callback/device fault; don't wait for that owner to return a publication.
+    pub fn output_unavailable(&self) -> bool {
+        self.fault.unavailable() || self.state_slot.is_none()
     }
 
     /// The current hosted insert cannot yet be checked for native editor support.
     pub fn editor_deferred(&self, track: TrackId, slot: usize) -> bool {
+        if self.output_unavailable() {
+            return false;
+        }
         let mut side = self.side();
         let _ = side.publish_latest(&self.tx, &self.publication_tx);
         side.permitted_slots().is_some_and(|slots| !slots.contains(&(track, slot)))
     }
 
-    /// True when the plugin in this slot has its own editor.
+    /// True when the plugin in this slot has its own editor and matches the waiting publication.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         let side = self.side();
         side.permitted_slots().as_ref().is_none_or(|a| a.contains(&(track, slot))) && side.editors.contains_key(&(track, slot))
     }
 
-    /// Opens the plugin's own editor window. Main thread only.
+    /// Gives a slot this editor in place of its instance's own, for tests driving a fake one (an
+    /// editor that can't open here, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_editor(&self, track: TrackId, slot: usize, editor: Box<dyn PluginEditor>) {
+        self.side().add_editor((track, slot), editor);
+    }
+
+    /// Opens the plugin's own editor window. Main thread only. Returns an error while a waiting
+    /// publication replaces the slot or when the requested editor is not available.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
+        if self.output_unavailable() {
+            return Err("audio output is unavailable".into());
+        }
         self.side().open_editor((track, slot))
     }
 
@@ -656,6 +697,8 @@ impl Player {
         }
     }
 
+    /// Reports whether the previous handle still has a window, including during publication
+    /// backpressure, so its use can be tracked until the replacement is actually admitted.
     pub fn editor_open(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.get(&(track, slot)).is_some_and(|e| e.is_open())
     }
@@ -664,7 +707,8 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
-    /// Shows a parameter change made elsewhere in the plugin's open editor.
+    /// Shows a parameter change made elsewhere in the plugin's open editor, unless a waiting
+    /// publication replaces that editor's slot.
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
         let mut side = self.side();
         if side.permitted_slots().as_ref().is_none_or(|a| a.contains(&(track, slot)))
@@ -686,26 +730,76 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.start(&mut self.side(), from, end, looped);
+        let _ = self.start(&mut self.side(), from, end, looped, None);
     }
 
     /// Submit the exact session used to choose the selection, and start on its installed
     /// publication or the newer one that supersedes it, never on a previous snapshot.
-    pub fn play_session(&self, session: Arc<Session>, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        let mut side = self.side();
-        if self.submit(&mut side, session).is_ok() {
-            self.start(&mut side, from, end, looped);
-        }
+    pub fn play_session(&self, session: Arc<Session>, from: Samples, end: Option<Samples>, looped: Option<Range>) -> Result<(), PublicationClosed> {
+        self.start_session(session, from, end, looped, None)
     }
 
-    fn start(&self, side: &mut Side, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        side.play_serial = side.play_serial.checked_add(1).expect("playback request overflow");
-        let start = Start { serial: side.play_serial, revision: side.revision, from, end, looped };
+    /// Start the prepared take and backing from the same accepted start, not from the UI poll.
+    pub fn record_session(
+        &self,
+        session: Arc<Session>,
+        from: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        audio: bool,
+    ) -> Result<(), PublicationClosed> {
+        self.shared.record_phase.store(RECORD_PENDING, Ordering::Release);
+        let start = self.start_session(session, from, end, looped, Some(audio));
+        if start.is_err() {
+            self.shared.record_phase.store(RECORD_IDLE, Ordering::Release);
+        }
+        start
+    }
+
+    fn start_session(
+        &self,
+        session: Arc<Session>,
+        from: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        record: Option<bool>,
+    ) -> Result<(), PublicationClosed> {
+        if self.output_unavailable() {
+            return Err(PublicationClosed);
+        }
+        let mut side = self.side();
+        self.submit(&mut side, session)?;
+        self.start(&mut side, from, end, looped, record)
+    }
+
+    fn start(
+        &self,
+        side: &mut Side,
+        from: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        record: Option<bool>,
+    ) -> Result<(), PublicationClosed> {
+        let serial = side.play_serial.checked_add(1).filter(|serial| *serial != ACCEPTING_START).ok_or(PublicationClosed)?;
+        side.play_serial = serial;
+        let start = Start { serial, revision: side.revision, from, end, looped, record };
         self.shared.start_position.store(from, Ordering::Relaxed);
         self.shared.starting.store(start.serial, Ordering::Release);
         if self.tx.send(Cmd::Start(start)).is_err() {
             self.shared.starting.store(0, Ordering::Release);
+            return Err(PublicationClosed);
         }
+        Ok(())
+    }
+
+    /// Whether the audio owner started the record pass requested at rest.
+    pub fn record_start_accepted(&self) -> bool {
+        self.shared.record_phase.load(Ordering::Acquire) == RECORD_ACCEPTED
+    }
+
+    /// Cancel the unaccepted record start, or return true if the callback already claimed it.
+    pub fn finish_record_start(&self) -> bool {
+        self.shared.record_phase.swap(RECORD_IDLE, Ordering::AcqRel) == RECORD_ACCEPTED
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.

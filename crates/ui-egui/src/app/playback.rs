@@ -30,13 +30,30 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+            return;
+        }
+        if !self.try_start_play(from, end, looped, None) {
+            self.ui.status = crate::localization::text("Cannot play: audio output is unavailable").into();
+        }
+    }
+
+    fn try_start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>, record: Option<bool>) -> bool {
         if let Some(p) = &self.player {
-            // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
-            p.play_session(self.engine.session_arc(), from, end, looped);
+            let session = self.engine.session_arc();
+            let start = match record {
+                Some(audio) => p.record_session(session, from, end, looped, audio),
+                None => p.play_session(session, from, end, looped),
+            };
+            if start.is_err() {
+                return false;
+            }
+        } else if record.is_some() {
+            return false;
         } else {
             self.sim = Some((from, end, looped));
         }
@@ -51,6 +68,7 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
         self.edit_layout.last_scroll = self.engine.session().edit.zoom.scroll;
         self.edit_layout.last_follow_to = None;
+        true
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -120,13 +138,18 @@ impl SoundApp {
             .into();
             return;
         }
+        if self.player.as_ref().is_some_and(|p| p.start_pending()) {
+            self.ui.status = crate::localization::text("Cannot record while playback is still starting").into();
+            return;
+        }
+        let already_playing = self.is_playing();
         if audio_tracks {
             self.ensure_input();
         }
         let takes = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
-            match self.arm_recorder() {
+            match self.arm_recorder(!already_playing) {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
@@ -142,14 +165,14 @@ impl SoundApp {
             return;
         };
         self.lost_shown = 0;
-        self.begin_midi_take();
-        if let Some(p) = &self.player {
-            p.set_recording(true);
-        }
-        let already_playing = self.is_playing();
+        self.begin_midi_take(already_playing);
+        self.record_waits_for_play = !already_playing;
         self.engine.transport.recording = true;
         self.record_heard_lag = 0;
         if already_playing {
+            if let Some(p) = &self.player {
+                p.set_recording(true);
+            }
             // Punch in on the fly at the current playhead. The player hears it one output
             // latency later: MIDI played from the press on is heard from that much before it.
             self.record_start = self.position();
@@ -166,8 +189,11 @@ impl SoundApp {
         if e.loop_record && !sel.is_empty() && soundcraft_playback::loops(sel) {
             self.record_start = sel.start;
             self.punch = None;
-            self.start_play(sel.start, None, Some(sel));
-            self.plan_recording(takes, Some(sel.len()));
+            if self.try_start_play(sel.start, None, Some(sel), Some(audio_tracks)) {
+                self.plan_recording(takes, Some(sel.len()));
+            } else {
+                self.cancel_recording_start();
+            }
         } else {
             // Record into the selection when there is one (punch), with pre/post-roll if enabled;
             // the take is trimmed back to the punch range afterwards.
@@ -176,9 +202,17 @@ impl SoundApp {
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
             let end = (!sel.is_empty()).then_some(sel.end + post);
-            self.start_play(from, end, None);
-            self.plan_recording(takes, None);
+            if self.try_start_play(from, end, None, Some(audio_tracks)) {
+                self.plan_recording(takes, None);
+            } else {
+                self.cancel_recording_start();
+            }
         }
+    }
+
+    fn cancel_recording_start(&mut self) {
+        self.finish_recording();
+        self.ui.status = crate::localization::text("Cannot record: audio output is unavailable").into();
     }
 
     /// Remember where the armed `takes` go (split into passes of `pass` when loop recording) and
@@ -193,7 +227,7 @@ impl SoundApp {
 
     /// Arm the input for the record-enabled tracks; a session never saved records into its
     /// autosave folder. Returns the takes it records.
-    fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
+    fn arm_recorder(&mut self, wait: bool) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
         // Without a settings folder the takes go under the temporary folder, in a folder of this
         // run's own that nobody else could have made first.
@@ -225,7 +259,11 @@ impl SoundApp {
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
         };
-        r.arm(plan, files)?;
+        if wait {
+            r.arm_waiting(plan, files)?;
+        } else {
+            r.arm(plan, files)?;
+        }
         Ok(takes)
     }
 
@@ -246,6 +284,17 @@ impl SoundApp {
     /// (from the recorder or the take plan when the recorder is already gone).
     fn finish_recording(&mut self) {
         self.engine.transport.recording = false;
+        let began = !std::mem::take(&mut self.record_waits_for_play) || self.player.as_ref().is_some_and(|p| p.finish_record_start());
+        if !began {
+            if let Some(r) = &mut self.recorder {
+                let _ = r.finish();
+            }
+            self.take_plan = None;
+            self.punch = None;
+            self.midi_take_inputs.clear();
+            self.autosaved_rev = 0;
+            return;
+        }
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -440,6 +489,7 @@ impl SoundApp {
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
+                    self.record_waits_for_play = false;
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
@@ -455,11 +505,18 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::PlayFrom(at) => {
+                    if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+                        // Retargeting the backing alone would orphan the prepared take.
+                        continue;
+                    }
                     if self.is_playing() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play_session(self.engine.session_arc(), at, None, None);
+                            if p.play_session(self.engine.session_arc(), at, None, None).is_err() {
+                                self.ui.status = crate::localization::text("Cannot play: audio output is unavailable").into();
+                                continue;
+                            }
                         }
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
@@ -484,7 +541,7 @@ impl SoundApp {
                         // Punching out ends the take; while playing, the transport keeps
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
-                        if self.is_playing() {
+                        if self.is_playing() && (!self.record_waits_for_play || self.player.as_ref().is_some_and(|p| p.record_start_accepted())) {
                             self.finish_recording();
                         } else {
                             self.stop_play();
@@ -494,6 +551,14 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Locate(at) => {
+                    if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+                        // The take plan belongs to the original backing position. Stop first
+                        // rather than pairing that plan with audio from a different location.
+                        self.stop_play();
+                        if let Some(p) = &self.player {
+                            p.locate(at);
+                        }
+                    }
                     if self.is_playing() {
                         if let Some(p) = &self.player {
                             // One round for both places, so the loop start keeps the destination's cue.
@@ -518,6 +583,9 @@ impl SoundApp {
                     self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
+                    if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+                        continue;
+                    }
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
                     }

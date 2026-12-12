@@ -126,6 +126,10 @@ impl Shared {
         }
     }
 
+    fn accepts_input(&self, monitor: &InputRing) -> bool {
+        self.armed.load(Ordering::Acquire) && monitor.capturing()
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -176,11 +180,12 @@ where
             sh.guarded(|| {
                 for part in data.chunks(chunk) {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
+                    let capture = sh.accepts_input(&mon);
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
                     mon.push(s);
-                    if sh.armed.load(Ordering::Acquire) {
+                    if capture {
                         sh.capture(s, &mut owed);
                     } else {
                         owed = 0;
@@ -285,6 +290,15 @@ impl Recorder {
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+        self.arm_inner(takes, files, false)
+    }
+
+    /// Prepare the files now, but only take input after the output accepts the matching Play.
+    pub fn arm_waiting(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+        self.arm_inner(takes, files, true)
+    }
+
+    fn arm_inner(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, wait: bool) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
@@ -296,16 +310,39 @@ impl Recorder {
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.monitor.capture.store(if wait { CAPTURE_READY } else { CAPTURING }, Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
+                self.monitor.capture.store(CAPTURE_IDLE, Ordering::Release);
                 self.shared.armed.store(false, Ordering::Release);
                 return Err(e.to_string());
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_input() -> Self {
+        Self {
+            shared: Arc::new(Shared::new(CaptureRing::new(512))),
+            monitor: InputRing::new(1, 48_000),
+            _stream: None,
+            device_name: "Test input".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_test_samples(&self, data: &[f32]) {
+        if self.shared.accepts_input(&self.monitor) {
+            self.shared.capture(data, &mut 0);
+        }
     }
 
     /// What the take recording onto `track` holds so far.
@@ -340,6 +377,7 @@ impl Recorder {
     }
 
     pub fn finish(&mut self) -> Takes {
+        self.monitor.capture.store(CAPTURE_IDLE, Ordering::Release);
         self.shared.armed.store(false, Ordering::Release);
         let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
@@ -761,6 +799,7 @@ struct RingState {
 /// The input device may run at a different rate than the session, so the reader converts
 /// rates with linear interpolation (cheap, allocation-free, fine for monitoring).
 pub struct InputRing {
+    capture: AtomicU8,
     state: Mutex<RingState>,
     pub channels: std::sync::atomic::AtomicUsize,
     /// Input device sample rate in Hz (0 when unknown, which reads as "same as the session").
@@ -769,11 +808,24 @@ pub struct InputRing {
     cap: usize,
 }
 
+const CAPTURE_IDLE: u8 = 0;
+const CAPTURE_READY: u8 = 1;
+const CAPTURING: u8 = 2;
+
 impl InputRing {
+    fn capturing(&self) -> bool {
+        self.capture.load(Ordering::Acquire) == CAPTURING
+    }
+
+    pub(crate) fn start_capture(&self) -> bool {
+        self.capture.compare_exchange(CAPTURE_READY, CAPTURING, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
     pub fn new(channels: usize, rate: u32) -> Arc<InputRing> {
         let ch = channels.max(1);
         let frames = if rate == 0 { 24_000 } else { rate as usize / 2 };
         Arc::new(InputRing {
+            capture: AtomicU8::new(CAPTURE_IDLE),
             state: Mutex::new(RingState { data: std::collections::VecDeque::with_capacity(rate.max(48_000) as usize * ch), phase: 0.0 }),
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,

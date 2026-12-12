@@ -146,6 +146,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -259,6 +260,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         playing: AtomicBool::new(true),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -325,6 +327,7 @@ fn audio_state_plays_and_stops_at_end() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -346,6 +349,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -373,6 +377,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -483,6 +488,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -519,6 +525,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -665,6 +672,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -696,6 +704,7 @@ fn looping_wraps() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -731,6 +740,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             playing: AtomicBool::new(false),
             starting: AtomicU64::new(0),
             start_position: AtomicI64::new(0),
+            record_phase: AtomicU8::new(RECORD_IDLE),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -765,6 +775,7 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -798,6 +809,7 @@ fn keyboard_session() -> KeyboardRig {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -950,6 +962,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -1116,6 +1129,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2682,19 +2696,74 @@ fn deferred_edits_follow_the_retained_handle_but_never_a_replacement() {
     side.shadow.insert(key, ("clap:test.fake".into(), ch, true));
     side.add_editor(key, Box::new(Edits(vec![("wet".into(), 0.2), ("wet".into(), 0.8)])));
     side.latest = Some(Arc::new(Session::default()));
-    assert!(side.idle_editors().is_empty(), "do not write to the deferred replacement");
+    assert!(side.idle_editors(None).is_empty(), "do not write to the deferred replacement");
     side.latest = Some(Arc::new(same.clone()));
-    assert_eq!(side.idle_editors(), vec![(t, 0, "wet".to_string(), 0.8)]);
-    assert!(side.idle_editors().is_empty(), "deliver saved edits exactly once");
+    assert_eq!(side.idle_editors(None), vec![(t, 0, "wet".to_string(), 0.8)]);
+    assert!(side.idle_editors(None).is_empty(), "deliver saved edits exactly once");
 
     side.add_editor(key, Box::new(Edits(vec![("wet".into(), 0.25)])));
     side.latest = Some(Arc::new(Session::default()));
-    assert!(side.idle_editors().is_empty());
+    assert!(side.idle_editors(None).is_empty());
     side.forget(key);
     side.shadow.insert(key, ("clap:test.fake".into(), ch, true));
     side.add_editor(key, Box::new(Edits(Vec::new())));
     side.latest = Some(Arc::new(same));
-    assert!(side.idle_editors().is_empty(), "even a replacement with the same plugin ID is a different instance");
+    assert!(side.idle_editors(None).is_empty(), "even a replacement with the same plugin ID is a different instance");
+}
+
+#[test]
+fn a_deferred_gesture_does_not_overwrite_a_newer_document_parameter() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (_returns, returned) = sync_channel(1);
+    let mut side = Side::new(48_000.0, returned);
+    let mut same = Session::new("same", soundcraft_time::SampleRate::new(48_000).unwrap());
+    let t = same.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let key = (t, 0);
+    let mut insert = Insert::new("clap:test.fake");
+    insert.params.insert("wet".into(), 0.4);
+    same.track_mut(t).unwrap().mixer.inserts[0] = Some(insert);
+    let ch = soundcraft_mix::hosted_slot_identity(&same, t, 0).unwrap().1;
+    side.admitted = Some(Arc::new(same.clone()));
+    side.shadow.insert(key, ("clap:test.fake".into(), ch, true));
+    side.add_editor(key, Box::new(Edits(vec![("wet".into(), 0.2), ("independent".into(), 0.3)])));
+    side.latest = Some(Arc::new(Session::default()));
+    assert!(side.idle_editors(None).is_empty());
+    // Undo the pending replacement; this control change arrived after Undo but before editor polling.
+    side.latest = Some(Arc::new(same.clone()));
+    let insert = same.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap();
+    insert.params.insert("wet".into(), 0.9);
+    assert_eq!(side.idle_editors(Some(&same)), vec![(t, 0, "independent".into(), 0.3)]);
+    assert!(side.idle_editors(Some(&same)).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_permanent_output_fault_stops_deferring_editor_requests_and_refuses_new_starts() {
+    let session = Arc::new(Session::default());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (returns, returned) = sync_channel(1);
+    let player = Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), Mutex::new(Side::new(48_000.0, returned)), returns);
+    {
+        // A receiver can be present while the permanently faulted audio owner holds its envelope.
+        let mut side = player.side();
+        side.outstanding_for_test();
+        side.latest = Some(Arc::clone(&session));
+        guarded_block(&player.fault, &player.shared, &mut [0.0; 2], |_| std::panic::panic_any("test output fault"));
+    }
+    assert!(player.output_unavailable());
+    assert!(!player.editor_deferred(TrackId(1), 0));
+    assert!(player.record_session(session, 0, None, None, true).is_err());
+    assert!(!player.start_pending() && !player.record_start_accepted());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2705,6 +2774,7 @@ fn silent_clock_installs_latest_publication_without_a_device() {
         playing: AtomicBool::new(false),
         starting: AtomicU64::new(0),
         start_position: AtomicI64::new(0),
+        record_phase: AtomicU8::new(RECORD_IDLE),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
