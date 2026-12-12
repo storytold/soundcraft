@@ -1227,6 +1227,26 @@ impl Side {
         self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)).filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?))).collect()
     }
 
+    pub(crate) fn capture_states_for_session(&mut self, session: &Session) -> PluginStates {
+        let shadow = &self.shadow;
+        self.states
+            .iter_mut()
+            .filter_map(|(&(track, slot), reader)| {
+                let key = (track, slot);
+                if self.refused.contains(&key) {
+                    return None;
+                }
+                let (live_id, _, _) = shadow.get(&key)?;
+                let tr = session.track(track)?;
+                let insert = if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts.get(slot)?.as_ref() }?;
+                if insert.plugin != *live_id {
+                    return None;
+                }
+                Some((track, slot, reader.save_state()?))
+            })
+            .collect()
+    }
+
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
     }

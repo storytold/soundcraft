@@ -12,7 +12,7 @@ impl SoundApp {
             return r;
         }
         if id == "session.save_copy" {
-            let states = self.player.as_ref().map(|player| player.capture_states()).unwrap_or_default();
+            let states = self.player.as_ref().map(|player| player.capture_states_for_session(self.engine.session())).unwrap_or_default();
             let output = copy_with_plugin_states(&self.engine, &params, states);
             if let Err(e) = &output {
                 self.ui.status = crate::localization::error_text(e);
