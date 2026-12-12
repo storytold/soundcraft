@@ -3,7 +3,7 @@
 use crate::plugin_browser::{app, harness, unique_effect};
 use egui::Event;
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::plugin_browser::Target;
 use soundcraft_ui_egui::plugin_slot::{Group, View};
@@ -247,8 +247,9 @@ fn a_grid_preset_line_inserts_by_keyboard() {
     crate::plugin_browser::press(&mut h, egui::Key::Enter);
     h.run_steps(3);
     let slot = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts[0].clone();
-    assert_eq!(slot.map(|s| s.plugin), Some(p.id.to_string()), "Enter inserts the plugin");
-    assert!(h.state().plugin_slot.note.contains("Zebra Vox"), "with the preset: {}", h.state().plugin_slot.note);
+    let slot = slot.expect("Enter inserts the plugin");
+    assert_eq!(slot.plugin, p.id, "Enter inserts the plugin");
+    assert_eq!(slot.preset, "Zebra Vox", "with the preset applied: {}", h.state().plugin_slot.note);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -312,4 +313,29 @@ fn a_preset_file_with_no_settings_is_not_reported_as_loaded() {
     let note = h.state().plugin_slot.note.clone();
     assert!(note.contains("couldn't be loaded"), "the insert says the preset didn't load: {note}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_named_track_that_doesnt_exist_is_refused_not_swapped_for_the_selection() {
+    let mut h = harness(app(true));
+    let r = h.state_mut().run("ui.plugin_slot", json!({"track": "Nope", "slot": 0}));
+    assert!(r.is_err(), "no track named Nope: {r:?}");
+    assert!(!h.state().ui.show_plugin_slot, "and no panel opened on the selected track's slot");
+}
+
+#[test]
+fn insert_turns_off_when_the_search_no_longer_lists_the_selection() {
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    let (_, name) = unique_effect();
+    h.event(Event::Text(name.clone()));
+    h.run_steps(3);
+    crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
+    assert!(!h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled(), "the match is selected");
+    h.get_by_label_contains("Search plugins and presets").click();
+    h.run_steps(2);
+    h.event(Event::Text("zzzzqq".into()));
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Insert").accesskit_node().is_disabled(), "nothing listed, nothing to insert");
 }

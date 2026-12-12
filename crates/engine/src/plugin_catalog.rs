@@ -339,6 +339,10 @@ impl PluginMarks {
             }
         };
         let Some((len, _)) = stamp else {
+            // Removed by another window or the CLI: the marks shown here go back to none, which is a change too.
+            if self.disk != SavedMarks::default() {
+                self.changes += 1;
+            }
             (self.disk, self.content, self.readable) = (SavedMarks::default(), None, true);
             return (None, true);
         };
@@ -521,10 +525,13 @@ impl PluginMarks {
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
-            if let (Some(note), _) = self.read(true, true) {
+            // Whether this call read the file under the lock, not whether an earlier call could: a call that may
+            // write the folder but not read it would otherwise save over a newer file from the marks it last held.
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(note);
             }
-            if !self.readable {
+            if !readable {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();

@@ -65,10 +65,14 @@ impl SoundApp {
     /// Opens the insert just picked from its menu: a hosted plugin's own editor, else (a built-in
     /// plugin, no audio engine, or an editor that can't open here) its plugin window.
     pub(super) fn open_inserted(&mut self) {
-        let Some((track, slot)) = self.pending_open.take() else { return };
+        let Some((track, slot, picked)) = self.pending_open.take() else { return };
         let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin) else {
             return;
         };
+        // Replaced since the pick (a command handled first): that is not the plugin the user chose to open.
+        if plugin != picked {
+            return;
+        }
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
             && p.has_editor(track, slot)
@@ -139,4 +143,25 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = t.name
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_pick_replaced_before_the_next_update_doesnt_open_the_replacement() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        let effects: Vec<&str> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
+        // Picked the first; a command replaced it with the second before the update that opens it.
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": effects[1]})).unwrap();
+        app.pending_open = Some((track, 0, effects[0].to_string()));
+        app.open_inserted();
+        assert!(!app.ui.plugin_windows.contains(&(track, 0)), "the replacement isn't opened as if it were the pick");
+        app.pending_open = Some((track, 0, effects[1].to_string()));
+        app.open_inserted();
+        assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
 }

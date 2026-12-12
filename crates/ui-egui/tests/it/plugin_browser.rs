@@ -79,7 +79,7 @@ fn typing_then_down_and_enter_inserts_the_match_on_the_selected_track() {
     let (id, name) = unique_effect();
     search(&mut h, &name);
     let note = h.state().plugin_browser.note.clone();
-    assert!(note.contains("1 match"), "the count is announced while the search keeps focus: {note}");
+    assert_eq!(note, "1 match", "the count is announced while the search keeps focus");
     press(&mut h, Key::ArrowDown);
     assert_eq!(focused(&h), Some(plugin_browser::line_id(&id, None)), "Down from the search moves egui's focus to the match");
     press(&mut h, Key::Enter);

@@ -233,7 +233,28 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
         return Err(error);
     }
     drop(file);
-    std::fs::rename(&staged, &target)
+    // A failed move leaves no staged copy behind, so the next save can stage again.
+    std::fs::rename(&staged, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
+}
+
+/// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
+/// name (which fails when it exists), then unlinked from the old. Where the file system has no links, a rename after
+/// a check is the best it allows.
+pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(from, to)
+        }
+    }
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.

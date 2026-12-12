@@ -341,7 +341,8 @@ fn drag_label(ctx: &egui::Context) {
 
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
 pub(crate) fn refresh(app: &mut SoundApp) {
-    if app.engine.plugin_changes() != app.plugin_browser.changes_read {
+    // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since.
+    if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
     if !app.plugin_browser.stale {
@@ -358,6 +359,13 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             }
             Err(e) => app.plugin_browser.note = crate::localization::error_text(&e),
         }
+    }
+    // Marked as the engine holds them for this window, as the quick menu does: a refresh run while an agent's roots
+    // keep the settings file out of its reach gets no saved marks back, and the window's must not drop for it.
+    let held = app.engine.plugin_marks();
+    for p in &mut plugins {
+        p.favorite = held.is_favorite(&p.id);
+        p.hidden = held.is_hidden(&p.id);
     }
     plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
     // The plugins mix.insert / mix.instrument put in lately, newest first.
@@ -439,7 +447,9 @@ fn destination(app: &SoundApp, instrument: bool) -> Option<String> {
     let (track, slot) = match app.plugin_browser.target {
         Some(Target::Insert(t, slot)) if !instrument => (t, Some(slot)),
         Some(Target::Instrument(t)) if instrument => (t, None),
-        _ => (*app.engine.target_tracks().first()?, None),
+        // Aimed at a slot of the other kind: Insert would refuse, so none is offered.
+        Some(_) => return None,
+        None => (*app.engine.target_tracks().first()?, None),
     };
     let name = app.engine.session().track(track)?.name.clone();
     Some(match slot {
@@ -462,6 +472,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     if preset.is_some() && instrument {
         app.plugin_browser.note =
             crate::localization::text("Presets for instruments aren't supported yet: the engine applies presets to inserts only.").to_string();
+        app.ui.status.clone_from(&app.plugin_browser.note);
         return false;
     }
     // Handed over as an empty slot: filled meanwhile, a pick would replace what is there now.
@@ -482,6 +493,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             let why = if instrument { "an instrument goes in an instrument slot" } else { "an effect goes in an insert slot" };
             app.plugin_browser.note =
                 crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why));
+            app.ui.status.clone_from(&app.plugin_browser.note);
             return false;
         }
         (None, _) => json!({"plugin": plugin.id}),
@@ -559,9 +571,14 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
 }
 
 /// The plugin's insert on the track the browser inserts into, for Save current.
+/// Aimed at a slot, that slot's insert or none: never the same plugin in another slot, whose settings aren't these.
 fn on_destination(app: &SoundApp, plugin: &str) -> Option<(soundcraft_model::TrackId, usize)> {
     let track = match app.plugin_browser.target {
-        Some(Target::Insert(t, _) | Target::Instrument(t)) => t,
+        Some(Target::Insert(t, slot)) => {
+            let here = app.engine.session().track(t)?.mixer.inserts.get(slot)?.as_ref()?;
+            return (here.plugin == plugin).then_some((t, slot));
+        }
+        Some(Target::Instrument(t)) => t,
         None => *app.engine.target_tracks().first()?,
     };
     let inserts = &app.engine.session().track(track)?.mixer.inserts;
@@ -1057,7 +1074,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::Insert(i, preset) => {
             let Some(p) = plugins.get(i) else { return };
+            // What was inserted is what is selected, preset and all: a plain line clears the preset picked before.
             app.plugin_browser.selected = Some(p.id.clone());
+            app.plugin_browser.selected_preset.clone_from(&preset);
             insert(app, p, preset.as_deref());
         }
         Ask::Mark(i, command) => {
@@ -1079,17 +1098,22 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
                     let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;
                     let target = dir.join(format!("{to}.json"));
-                    if std::fs::symlink_metadata(&target).is_ok() {
-                        return Err(crate::localized_format!("{preset} already exists", preset = to));
-                    }
-                    std::fs::rename(source, target).map_err(|e| e.to_string())
+                    crate::panels::rename_preset(&source, &target).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            crate::localized_format!("{preset} already exists", preset = to)
+                        } else {
+                            e.to_string()
+                        }
+                    })
                 });
             app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{from} renamed to {to}", from = from, to = to),
                 Err(e) => crate::localized_format!("Could not rename the preset: {e}", e = e),
             };
             // Only a rename that happened moves the selection: a refused one leaves the preset Insert applies.
-            if done.is_ok() && app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
+            // Only for this plugin's preset: another plugin's of the same name, selected meanwhile, stays as it is.
+            let ours = app.plugin_browser.selected.as_deref() == Some(p.id.as_str());
+            if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
                 app.plugin_browser.selected_preset = Some(to);
             }
             app.plugin_browser.renaming = None;
@@ -1107,7 +1131,8 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 Err(e) => crate::localized_format!("Could not delete the preset: {e}", e = e),
             };
             // Only a preset that is gone leaves the selection: one that couldn't be deleted is still what Insert applies.
-            if done.is_ok() && app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
+            let ours = app.plugin_browser.selected.as_deref() == Some(p.id.as_str());
+            if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
                 app.plugin_browser.selected_preset = None;
             }
             app.plugin_browser.renaming = None;
@@ -1153,6 +1178,140 @@ mod tests {
         assert!(app.plugin_browser.note.contains("already exists"), "{}", app.plugin_browser.note);
         assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "Insert still applies Alpha, not Beta");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_current_saves_the_aimed_slot_not_the_first_like_it() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("sc-browser-save-aimed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
+        let param = info.params[0].id;
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [t], "start": 0, "end": 48_000})).unwrap();
+        // The same effect in A and B, B's setting moved away from A's.
+        for slot in [0, 1] {
+            app.run("mix.insert", json!({"track": t, "plugin": info.id, "slot": slot})).unwrap();
+        }
+        let track = app.engine.session().tracks.iter().find(|tr| tr.name == "Voice").unwrap().id;
+        let a = app.engine.session().track(track).unwrap().mixer.inserts[0]
+            .as_ref()
+            .unwrap()
+            .params
+            .get(param)
+            .copied()
+            .unwrap_or(info.params[0].default);
+        let pi = &info.params[0];
+        let moved = if (a - pi.max).abs() > 1e-3 { pi.max } else { pi.min };
+        app.run("mix.insert_params", json!({"track": t, "slot": 1, "params": {param: moved}})).unwrap();
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let p = app.plugin_browser.plugins.iter().find(|p| p.id == info.id).unwrap().clone();
+        app.plugin_browser.open_for(super::Target::Insert(track, 1));
+        super::save_current(&mut app, &p, "From B").unwrap();
+        let text = std::fs::read_to_string(dir.join(crate::preset_folder_name(info.id)).join("From B.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let got = saved["params"][param].as_f64().unwrap() as f32;
+        assert!((got - moved).abs() < 1e-4, "B's setting was saved, not A's: {got} vs {moved}");
+        let a_slot = app.engine.session().track(track).unwrap().mixer.inserts[0].clone().unwrap();
+        assert_ne!(a_slot.preset, "From B", "and A's preset label is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_browser_never_read_reads_on_its_first_refresh() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // As when the layout restores the window open: nothing marked it stale, and the engine's count is unmoved.
+        super::refresh(&mut app);
+        assert!(!app.plugin_browser.plugins.is_empty(), "the first refresh lists the plugins");
+        let reads = app.plugin_browser.lists_read();
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_browser.lists_read(), reads, "and later idle refreshes stay cached");
+    }
+
+    /// An app with a selected track named Voice, the browser's list read.
+    fn voice_app() -> (crate::SoundApp, soundcraft_model::TrackId) {
+        use serde_json::json;
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [t], "start": 0, "end": 48_000})).unwrap();
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        (app, soundcraft_model::TrackId(t))
+    }
+
+    #[test]
+    fn an_instrument_isnt_offered_a_destination_on_an_effect_slot_and_its_refusal_reaches_the_status_line() {
+        let (mut app, t) = voice_app();
+        app.plugin_browser.open_for(super::Target::Insert(t, 0));
+        assert!(super::destination(&app, true).is_none(), "an instrument can't go in an insert slot: no Insert on…");
+        assert!(super::destination(&app, false).is_some(), "an effect can");
+        let synth = app.plugin_browser.plugins.iter().find(|p| p.instrument()).unwrap().clone();
+        app.ui.status = "older message".into();
+        assert!(!super::insert(&mut app, &synth, None));
+        assert_eq!(app.ui.status, app.plugin_browser.note, "the refusal is in both places");
+    }
+
+    #[test]
+    fn inserting_a_plain_line_clears_the_preset_picked_before() {
+        let (mut app, _) = voice_app();
+        let i = app.plugin_browser.plugins.iter().position(|p| !p.instrument()).unwrap();
+        app.plugin_browser.selected_preset = Some("Alpha".into());
+        super::act(&mut app, super::Ask::Insert(i, None));
+        assert_eq!(app.plugin_browser.selected_preset, None, "the details button no longer carries Alpha");
+    }
+
+    #[test]
+    fn a_rename_in_one_plugins_folder_leaves_another_plugins_selection() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-rename-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let effects: Vec<&str> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
+        for id in &effects {
+            let folder = dir.join(crate::preset_folder_name(id));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Alpha.json"), b"{\"params\": {}}").unwrap();
+        }
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let first = app.plugin_browser.plugins.iter().position(|p| p.id == effects[0]).unwrap();
+        // The other plugin, with a preset of the same name, is what is selected now.
+        app.plugin_browser.selected = Some(effects[1].to_string());
+        app.plugin_browser.selected_preset = Some("Alpha".into());
+        super::act(&mut app, super::Ask::RenamePreset(first, "Alpha".into(), "Beta".into()));
+        assert!(app.plugin_browser.note.contains("renamed"), "{}", app.plugin_browser.note);
+        assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "the other plugin's Alpha is still the one selected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_marks_stay_in_the_window_when_a_refresh_cant_read_the_settings() {
+        use serde_json::json;
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("sc-browser-held-marks-{}", std::process::id()));
+        let agent = std::env::temp_dir().join(format!("sc-browser-held-marks-agent-{}", std::process::id()));
+        for d in [&dir, &agent] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        std::fs::write(dir.join(soundcraft_engine::plugin_catalog::PREFS_FILE), json!({"favorites": [effect]}).to_string()).unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.set_settings_dir(&dir);
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let fav = |app: &crate::SoundApp| app.plugin_browser.plugins.iter().find(|p| p.id == effect).is_some_and(|p| p.favorite);
+        assert!(fav(&app), "read unconfined, the favorite shows");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        app.plugin_browser.stale = true;
+        confine(Some(&roots), || super::refresh(&mut app));
+        assert!(fav(&app), "a refresh during an agent's turn keeps the window's favorite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// Text on a category colour stays readable in both themes.

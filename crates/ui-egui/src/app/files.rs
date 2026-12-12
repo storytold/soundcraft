@@ -15,6 +15,7 @@ impl SoundApp {
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
+        self.pending_open = None;
         self.dialogs.session_replaced();
     }
 

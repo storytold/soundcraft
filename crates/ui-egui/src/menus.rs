@@ -677,8 +677,10 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         crate::plugin_slot::SlotPanel::open(app, None);
         return Ok(json!({"value": true, "slot": null}));
     }
-    let track = match p.get("track").and_then(Value::as_u64) {
-        Some(t) => soundcraft_model::TrackId(t),
+    // A track named or numbered is that track or an error, never the selection instead.
+    let named = soundcraft_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
+    let track = match named {
+        Some(t) => t,
         None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
     };
     let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;

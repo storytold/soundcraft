@@ -85,8 +85,9 @@ pub struct SlotPanel {
     item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
-    /// Aimed at a slot while docked behind another tab: the dock brings it to the front.
-    pub(crate) reveal: bool,
+    /// Aimed at a slot while docked behind another tab: the dock brings it to the front, in the window the click
+    /// came from (`Some(Some(window))`), or the first that has the panel (`Some(None)`, a command with no pointer).
+    pub(crate) reveal: Option<Option<egui::ViewportId>>,
 }
 
 impl SlotPanel {
@@ -96,7 +97,13 @@ impl SlotPanel {
         Self::open(app, Some((track, slot)));
     }
 
-    /// Open the panel aimed at `slot`, or at none (an insert then goes on the selected track's first free slot).
+    /// Open the panel from a click in the window drawing now: that window's panel comes forward and takes the keyboard.
+    pub fn open_for_here(app: &mut SoundApp, ctx: &egui::Context, track: TrackId, slot: usize) {
+        Self::open(app, Some((track, slot)));
+        app.plugin_slot.reveal = Some(Some(ctx.viewport_id()));
+        app.plugin_slot.focus_search.here(ctx);
+    }
+
     /// The document was replaced: the slot aimed at belongs to the old session.
     pub fn forget_target(&mut self) {
         self.slot = None;
@@ -104,10 +111,11 @@ impl SlotPanel {
         self.selected_preset = None;
     }
 
+    /// Open the panel aimed at `slot`, or at none (an insert then goes on the selected track's first free slot).
     pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
         s.slot = slot;
-        s.reveal = true;
+        s.reveal = Some(None);
         s.selected = None;
         s.selected_preset = None;
         s.note.clear();
@@ -276,8 +284,9 @@ fn segment(ui: &mut Ui, t: &Tokens, label: &str, on: bool, icon: Option<View>) -
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, regular(12.0), fg);
         }
     }
+    // On the selected segment's accent fill, the focus ring takes the on-selection colour so it still shows.
     if resp.has_focus() {
-        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }), egui::StrokeKind::Inside);
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
     resp
@@ -592,7 +601,15 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
 /// Insert and Full browser.
 fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
-    let picked = s.selected.as_ref().and_then(|id| app.plugin_browser.plugins.iter().position(|p| &p.id == id));
+    let b = &app.plugin_browser;
+    // Only a selection the results still list (the plugin, and its preset line when one is picked): a search that no
+    // longer matches it, or a preset gone, leaves nothing for Insert to put in.
+    let listed = s.selected.as_ref().is_some_and(|id| {
+        sections(s, &b.plugins, &b.recent, &b.presets)
+            .iter()
+            .any(|g| g.items.iter().any(|(i, matched)| &b.plugins[*i].id == id && s.selected_preset.as_ref().is_none_or(|n| matched.contains(n))))
+    });
+    let picked = s.selected.as_ref().filter(|_| listed).and_then(|id| b.plugins.iter().position(|p| &p.id == id));
     ui.horizontal_centered(|ui| {
         let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
@@ -644,7 +661,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 // The slot is filled; the docked panel stays, aimed at none until another empty slot is clicked.
                 app.plugin_slot.slot = None;
                 // The new insert opens, as a pick from the quick menu does.
-                app.pending_open = Some((track, slot));
+                app.pending_open = Some((track, slot, p.id.clone()));
             }
         }
         Ask::Favorite(i) => {
@@ -696,15 +713,38 @@ fn act(app: &mut SoundApp, ask: Ask) {
 
 /// Keep a view choice through the engine; say so when it holds for this run only.
 fn remember(app: &mut SoundApp, setting: &str, value: &str) {
+    let unsaved = crate::localization::text("This view is kept for this run only.");
     match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
-        Ok(v) if v["saved"] == true => {}
-        Ok(_) => app.plugin_slot.note = crate::localization::text("This view is kept for this run only.").to_string(),
+        // Saved now: an earlier "kept for this run only" no longer holds (any other note stays).
+        Ok(v) if v["saved"] == true => {
+            if app.plugin_slot.note == unsaved {
+                app.plugin_slot.note.clear();
+            }
+        }
+        Ok(_) => app.plugin_slot.note = unsaved.to_string(),
         Err(e) => app.plugin_slot.note = crate::localization::error_text(&e),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_view_saved_after_a_failed_save_clears_the_run_only_warning() {
+        let dir = std::env::temp_dir().join(format!("sc-slot-view-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.set_settings_dir(&dir);
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        app.plugin_slot.note = crate::localization::text("This view is kept for this run only.").to_string();
+        super::remember(&mut app, "slot_view", "grid");
+        assert_eq!(app.plugin_slot.note, "", "saved now, the old warning no longer holds");
+        app.plugin_slot.note = "Some other message".into();
+        super::remember(&mut app, "slot_view", "list");
+        assert_eq!(app.plugin_slot.note, "Some other message", "an unrelated note stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn grid_preset_lines_of_the_same_name_say_whose_they_are() {
         let a = super::preset_line(Some("Chorus"), "Vocal");

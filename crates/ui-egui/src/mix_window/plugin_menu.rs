@@ -147,6 +147,23 @@ impl MenuMarks {
         self.marks.is_favorite(id)
     }
 
+    /// Whether a host's format (as the menus name it) is switched on; a plugin of one switched off isn't offered.
+    fn on(&self, format: &str) -> bool {
+        use soundcraft_engine::plugin_catalog::Format;
+        let format = match format {
+            "CLAP" => Format::Clap,
+            "VST3" => Format::Vst3,
+            "AU" => Format::Au,
+            _ => return true,
+        };
+        self.marks.format_on(format)
+    }
+
+    /// The hosted plugins listed so far whose format is switched on.
+    fn hosted(&self) -> impl Iterator<Item = &Hosted> {
+        self.hosts.all().filter(|d| self.on(d.format))
+    }
+
     fn hidden(&self, id: &str) -> bool {
         self.marks.is_hidden(id)
     }
@@ -178,7 +195,7 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     let wanted = |id: &str, instrument: bool| instrument == instruments && marks.favorite(id) && !marks.hidden(id);
     let mut list: Vec<(String, String)> =
         soundcraft_dsp::plugins().iter().filter(|p| wanted(p.id, p.is_instrument)).map(|p| (p.id.to_string(), p.name.to_string())).collect();
-    list.extend(marks.hosts.all().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.name.clone())));
+    list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.name.clone())));
     if list.is_empty() {
         return None;
     }
@@ -259,7 +276,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// it (`SoundApp::open_inserted`).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
+        Ok(_) => app.pending_open = Some((id, slot, plugin.to_string())),
         Err(e) => app.ui.status = e,
     }
     ui.close();
@@ -284,7 +301,7 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
     marks.arrange(&mut built_in, |p| p.id, true);
     // Matched on the menu's own lists, borrowed: nothing is copied but the matches' references.
     let mut hosted: Vec<&Hosted> =
-        marks.hosts.all().filter(|d| d.instrument == instruments && (search.matches(&d.name) || search.matches(&d.vendor))).collect();
+        marks.hosted().filter(|d| d.instrument == instruments && (search.matches(&d.name) || search.matches(&d.vendor))).collect();
     hosted.sort_by_cached_key(|p| (p.name.to_lowercase(), p.format));
     marks.arrange(&mut hosted, |p| p.id.as_str(), true);
     // A favorite of either kind leads the whole list.
@@ -312,14 +329,16 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
         ui.weak(crate::localization::text("No matches"));
     }
     // A scan started here shows its plugins from the next frame: the menu's host lists notice it.
-    let (clap, vst3) = (&marks.hosts.clap, &marks.hosts.vst3);
-    if clap.is_none() || vst3.is_none() {
+    // Only for a format switched on: one switched off isn't scanned.
+    let clap = marks.hosts.clap.is_none() && marks.on("CLAP");
+    let vst3 = marks.hosts.vst3.is_none() && marks.on("VST3");
+    if clap || vst3 {
         ui.separator();
         ui.horizontal(|ui| {
-            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
+            if clap && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
                 soundcraft_clap_host::scan();
             }
-            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
+            if vst3 && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
                 soundcraft_vst3_host::scan();
             }
         });
@@ -461,9 +480,14 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
             }
         });
     };
-    submenu(ui, crate::localization::text("CLAP"), marks.hosts.clap.as_ref(), || soundcraft_clap_host::scan().len(), "No CLAP plugins found");
-    submenu(ui, crate::localization::text("VST3"), marks.hosts.vst3.as_ref(), || soundcraft_vst3_host::scan().len(), "No VST3 plugins found");
-    if cfg!(target_os = "macos") {
+    // A format switched off has no submenu (and isn't scanned); switched on again, its plugins and marks are back.
+    if marks.on("CLAP") {
+        submenu(ui, crate::localization::text("CLAP"), marks.hosts.clap.as_ref(), || soundcraft_clap_host::scan().len(), "No CLAP plugins found");
+    }
+    if marks.on("VST3") {
+        submenu(ui, crate::localization::text("VST3"), marks.hosts.vst3.as_ref(), || soundcraft_vst3_host::scan().len(), "No VST3 plugins found");
+    }
+    if cfg!(target_os = "macos") && marks.on("AU") {
         submenu(ui, crate::localization::text("Audio Units"), Some(&marks.hosts.au), || 0, "No Audio Units found");
     }
     picked

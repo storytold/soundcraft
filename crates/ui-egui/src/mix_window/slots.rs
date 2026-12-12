@@ -119,7 +119,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     if resp.clicked() && ins.is_none() {
-        crate::plugin_slot::SlotPanel::open_for(app, id, slot);
+        crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot);
     }
     if resp.clicked() && ins.is_some() {
         if ui.input(|i| i.modifiers.command) {
