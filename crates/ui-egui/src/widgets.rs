@@ -232,12 +232,12 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
 
 /// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
-/// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is both the accessible
-/// name and the tooltip.
-pub fn close_button(ui: &mut Ui, label: &str) -> Response {
+/// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is the accessible name;
+/// craft-ui shows it as the tooltip of a button that paints no text. The translated label stays borrowed, so a long
+/// list of these allocates nothing per frame.
+pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     use craft_ui::contract::{Props as _, Show as _};
-    let label = crate::localization::text(label);
-    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(label.to_owned()).tooltip(label.to_owned()).show(ui).response
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
 /// Square text toggle used for S / M / I / record etc.
@@ -951,7 +951,9 @@ mod tests {
         h.run();
         h.key_press(egui::Key::Tab);
         h.run();
-        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker").accesskit_node().is_focused());
+        let marker = h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker");
+        assert!(marker.accesskit_node().is_focused());
+        assert!(!marker.accesskit_node().is_disabled(), "a screen reader hears the button as enabled");
         h.key_press(egui::Key::Space);
         h.run();
         assert_eq!(*h.state(), ["Delete marker"], "Space runs the focused button only");

@@ -79,5 +79,6 @@ mod tracks_list_folders;
 mod tracks_scroll_bar;
 mod unloop_dialog;
 mod waveform;
+mod window_configurations;
 mod window_shortcuts;
 mod zoom_toggle;
