@@ -584,24 +584,25 @@ fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// With the roots on a mapped drive, what preview hands back (plan source paths, the embedded
-/// preview token) opens again at import, for external WAVs and embedded audio alike.
+/// With the roots on a mapped drive, or on the person's own control channel, what preview hands
+/// back (plan source paths, the embedded preview token) opens again at import, for external WAVs
+/// and embedded audio alike.
 #[cfg(windows)]
 #[test]
 fn a_plan_previewed_on_a_mapped_drive_imports() {
-    for embedded in [false, true] {
+    for (embedded, local) in [(false, false), (true, false), (false, true), (true, true)] {
         let f = MonoWavAaf::generate(1, embedded);
         let Some(mapped) = through_a_share(&f.dir) else { return };
-        let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+        let roots = if local { file_access::AutomationRoots::local() } else { file_access::AutomationRoots::new(&[&mapped], &[]).unwrap().unwrap() };
         let params = json!({"path": mapped.join("Separate mono.aaf"), "media_dir": mapped});
-        let result = file_access::confine(roots.as_ref(), || {
+        let result = file_access::confine(Some(&roots), || {
             let mut e = Engine::default();
             let preview = e.execute("file.preview_aaf", &params)?;
             e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]}))?;
             Ok::<_, soundcraft_engine::EngineError>(e.session().tracks.len())
         });
         let _ = std::fs::remove_dir(&mapped);
-        assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
+        assert_eq!(result.unwrap(), 2, "embedded: {embedded}, local: {local}");
     }
 }
 
