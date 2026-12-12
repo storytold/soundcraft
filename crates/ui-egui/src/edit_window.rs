@@ -47,7 +47,7 @@ pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 use input::{clip_at, fade_midpoint};
 #[cfg(test)]
 use layout::lane_rect;
-use layout::{COLUMN_TITLES_H, gutters_below};
+use layout::{COLUMN_TITLES_H, gutters};
 pub use layout::{
     COLUMN_W, EditLayout, HEADER_W, LANE_H, RULER_H, edit_columns, header_width, meter_channels, meter_width, rect, sample_at, track_header_width,
     track_height, x_of,
@@ -171,7 +171,10 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let mut content_h = 0.0;
     let s = app.engine.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|x| in_edit_window(s, x)).collect();
-    for (t, gutter) in shown.iter().zip(gutters_below(s, &shown)) {
+    let (above, below) = gutters(s, &shown);
+    y += above;
+    content_h += above;
+    for (t, gutter) in shown.iter().zip(below) {
         let h = track_height(t);
         app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
         y += h + gutter;

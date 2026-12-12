@@ -1,4 +1,4 @@
-use super::{Rect, Samples, Session, Track, pos2};
+use super::{Rect, Samples, Session, Track, TrackId, pos2};
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -126,31 +126,46 @@ pub(super) const GUTTER: f32 = 1.0;
 /// The gutter above a folder and below its last shown member, so each folder reads as a block.
 pub(super) const FOLDER_GUTTER: f32 = 7.0;
 
-/// The gutter below each of `rows` (the tracks the Edit window shows, top to bottom). It is
-/// [`FOLDER_GUTTER`] where the next row is a folder or lies outside a folder the row is in (the row
-/// itself, when it is a folder), and [`GUTTER`] elsewhere and below the last row. Each boundary gets
-/// one gutter, so a folder ending right where another starts doesn't double the gap.
-pub(super) fn gutters_below(s: &Session, rows: &[&Track]) -> Vec<f32> {
+/// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the
+/// first row, then the one below each row. A gutter is [`FOLDER_GUTTER`] where the next row is a
+/// folder or lies outside a folder the row is in (the row itself, when it is a folder), above a
+/// first row that is or sits in a folder, and below a last row that does; [`GUTTER`] between
+/// other rows, below a last row outside folders, and nothing above a first row outside folders.
+/// Each boundary gets one gutter, so a folder ending right where another starts doesn't double
+/// the gap.
+pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
     let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
-    // A track's folders, innermost first, itself included when it is one. Bounded by the track
-    // count, so a folder chain that loops can't hang the frame.
-    let folders = |t: &Track| {
-        let mut chain: Vec<_> = t.is_folder().then_some(t.id).into_iter().collect();
+    // A track's folders, innermost first, itself included when it is one, into `chain`. Bounded
+    // by the track count, so a folder chain that loops can't hang the frame.
+    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
+        chain.clear();
+        chain.extend(t.is_folder().then_some(t.id));
         let mut current = t.folder;
         while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
             chain.push(f);
             current = parents.get(&f).copied().flatten();
         }
-        chain
     };
-    rows.iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let Some(next) = rows.get(i + 1) else { return GUTTER };
-            let below = folders(next);
-            if next.is_folder() || folders(row).iter().any(|f| !below.contains(f)) { FOLDER_GUTTER } else { GUTTER }
-        })
-        .collect()
+    // Each row's chain is worked out once: the row's and the next row's, swapped as we go.
+    let (mut this, mut next) = (Vec::new(), Vec::new());
+    let Some(first) = rows.first() else { return (0.0, Vec::new()) };
+    folders(first, &mut this);
+    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut below = Vec::with_capacity(rows.len());
+    for after in rows.iter().skip(1).map(Some).chain([None]) {
+        let gutter = match after {
+            Some(after) => {
+                folders(after, &mut next);
+                let leaves = this.iter().any(|f| !next.contains(f));
+                std::mem::swap(&mut this, &mut next);
+                if after.is_folder() || leaves { FOLDER_GUTTER } else { GUTTER }
+            }
+            None if this.is_empty() => GUTTER,
+            None => FOLDER_GUTTER,
+        };
+        below.push(gutter);
+    }
+    (above, below)
 }
 
 pub fn track_height(t: &Track) -> f32 {

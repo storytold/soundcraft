@@ -1,4 +1,4 @@
-use super::layout::{gutters_below, track_height};
+use super::layout::{gutters, track_height};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
 use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
@@ -7,9 +7,10 @@ use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, po
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     let s = app.engine.session();
-    let (mut top, mut total, mut found) = (0.0, 0.0, false);
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
-    for (t, gutter) in shown.iter().zip(gutters_below(s, &shown)) {
+    let (above, below) = gutters(s, &shown);
+    let (mut top, mut total, mut found) = (above, above, false);
+    for (t, gutter) in shown.iter().zip(below) {
         found |= t.id == id;
         if !found {
             top += track_height(t) + gutter;
