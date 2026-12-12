@@ -1372,6 +1372,7 @@ automation	trim	微调
 	{} volume	{} 音量
 	In 1-{}	输入 1-{}
 	In {}	输入 {}
+	In {}-{}	输入 {}-{}
 	{name} (not connected)	{name}（未连接）
 	Send {which} level for {track}	{track} 的发送 {which} 电平
 	Send {} for {}	{} 的发送 {}
