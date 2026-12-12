@@ -411,7 +411,8 @@ pub struct SoundApp {
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
+    /// placed where it was heard.
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
@@ -424,6 +425,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// What the current pass has recorded so far, as the Edit window draws it.
+    midi_preview: app::MidiPreview,
     /// The MIDI input each record-enabled track had when the current pass started: the pass
     /// records from it even if the track is switched to another device meanwhile.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,

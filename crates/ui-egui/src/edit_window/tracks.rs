@@ -1,5 +1,5 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
@@ -279,6 +279,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
+    draw_live_midi_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     if s.edit.grid_lines {
         grid.draw(&painter, lane);

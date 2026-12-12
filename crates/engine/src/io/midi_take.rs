@@ -70,15 +70,15 @@ fn records_midi_on(t: &soundcraft_model::Track) -> bool {
 /// The MIDI kinds Setup › MIDI › Input Filter keeps out of recordings.
 fn midi_filtered(s: &Session, status: u8) -> bool {
     let kind = match status & 0xF0 {
-        0x80 | 0x90 => "notes",
-        0xA0 => "poly_aftertouch",
-        0xB0 => "cc",
-        0xC0 => "program",
-        0xD0 => "mono_aftertouch",
-        0xE0 => "pitch_bend",
+        0x80 | 0x90 => 0,
+        0xA0 => 1,
+        0xB0 => 2,
+        0xC0 => 3,
+        0xD0 => 4,
+        0xE0 => 5,
         _ => return true,
     };
-    !s.edit.flags.is_empty() && s.edit.flag(&format!("midi.filter.{kind}"))
+    MIDI_KINDS.get(kind).is_none_or(|kind| !s.edit.flags.is_empty() && s.edit.flag(&format!("midi.filter.{kind}")))
 }
 
 /// Whether a [`MidiTakeEvent::LOST`] entry for `lost` covers `device`.
@@ -94,129 +94,254 @@ fn lost_covers(lost: u8, device: u8) -> bool {
 /// that holds for a key still down when the pass stops too ([`MidiPass::Loop`]). In a pass that
 /// did not loop ([`MidiPass::Linear`]) nothing is read as the loop going round.
 fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: MidiPass, events: &[MidiTakeEvent], devices: &[String]) -> Sequence {
-    let sr = s.sample_rate;
-    let base = s.tempo.samples_to_ticks(range.start, sr);
-    let tick = |at: Samples| s.tempo.samples_to_ticks(at, sr).saturating_sub(base).max(0);
-    let end_tick = tick(range.end).max(1);
-    let looped = matches!(pass, MidiPass::Loop { .. });
-    // Whether a release earlier on the timeline than its press says that the loop went round.
-    let inferred = matches!(pass, MidiPass::Loop { marked: false, .. });
-    // The last tick a note can start at and still be played: a key pressed within the last
-    // samples of the range may round to the tick of its end, where the clip no longer plays.
-    let last_start = end_tick.saturating_sub(1).max(0);
-    let mut seq = Sequence::default();
-    // The round of the loop being played: it goes up at every `WRAP`.
-    let mut round = 0u32;
-    // Keys down: (device, channel, pitch) -> (start tick, velocity, round, the sample the key was
-    // pressed at, which is before the range only for a key held into it). Whether the loop went
-    // round between a press and its release is judged by their samples: two positions a few
-    // samples apart may share a tick, and a press in the last samples of the range starts its
-    // note a tick earlier so that it plays.
-    let mut down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)> = HashMap::new();
-    let close = |seq: &mut Sequence,
-                 (_, channel, pitch): (u8, u8, u8),
-                 (start, velocity, since, pressed): (i64, u8, u32, Samples),
-                 end: i64,
-                 release: u8,
-                 round: u32,
-                 end_at: Samples| {
-        let note = |start: i64, end: i64, release: u8| Note {
-            pitch,
-            velocity,
-            release_velocity: release,
-            channel,
-            start,
-            length: end.saturating_sub(start).max(1),
-        };
-        let rounds = round.saturating_sub(since);
-        // A pass in a line never goes round, and neither does a loop pass between two
-        // entries of one round when its rounds are marked: a release stamped before its
-        // press ends the note at the press (a note is at least a tick long).
-        if !looped || (rounds == 0 && (end_at >= pressed || !inferred)) {
-            seq.notes.push(note(start, end, release));
-            return;
-        }
-        // The pass went round between the key press and the release (loop recording goes back to
-        // the start of the loop): the capture said so, or the release is earlier on the timeline
-        // than the press. The note is held to the end of the pass and goes on from its start, as
-        // it was played. Held for a whole round or more, it covers the loop: the second note
-        // then ends where the first begins, so the two do not overlap.
-        seq.notes.push(note(start, end_tick, 64));
-        let end = if rounds > 1 || (rounds == 1 && end_at >= pressed) { start } else { end };
-        if end > 0 {
-            seq.notes.push(note(0, end, release));
-        }
-    };
-    for e in events.iter().take(MAX_MIDI_TAKE_EVENTS) {
-        // The mark sits at the end of the loop, which is the end of the range.
-        if e.status == MidiTakeEvent::WRAP {
-            round = round.saturating_add(1);
-            continue;
-        }
-        if e.at < range.start {
-            // Before the range (the pre-roll, or before the punch-in): a key pressed there and
-            // still down when the range starts is recorded from the start of the range, "the
-            // start of the note is quantized to the punch-in point" (Reference Guide p.822).
-            // An entry there that ends a note pressed in the range is a late callback, as below.
-            if round > 0 || held_into_range(s, input, devices, e, &mut down, range.start) {
-                continue;
-            }
-        }
-        if e.at >= range.end {
-            continue;
-        }
-        let at = tick(e.at);
-        if e.status == MidiTakeEvent::LOST {
-            let ended: Vec<(u8, u8, u8)> = down.keys().copied().filter(|k| lost_covers(e.device, k.0)).collect();
-            for key in ended {
-                if let Some(open) = down.remove(&key) {
-                    close(&mut seq, key, open, at, 64, round, e.at);
-                }
-            }
-            continue;
-        }
-        let (channel, d1, d2) = (e.status & 0x0F, e.data1 & 0x7F, e.data2 & 0x7F);
-        if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
-            continue;
-        }
-        let key = (e.device, channel, d1);
-        // Like a note start, a controller in the last samples of the range stays where it plays.
-        let ctrl = |kind, value| CtrlEvent { tick: at.min(last_start), channel, kind, value };
-        match e.status & 0xF0 {
-            0x90 if d2 > 0 => {
-                // The same key again without a release: the first note ends here.
-                if let Some(open) = down.insert(key, (at.min(last_start), d2, round, e.at.max(range.start))) {
-                    close(&mut seq, key, open, at, 64, round, e.at);
-                }
-            }
-            0x80 | 0x90 => {
-                if let Some(open) = down.remove(&key) {
-                    close(&mut seq, key, open, at, if e.status & 0xF0 == 0x80 { d2 } else { 64 }, round, e.at);
-                }
-            }
-            0xA0 => seq.ctrls.push(ctrl(CtrlKind::PolyPressure(d1), i32::from(d2))),
-            0xB0 => seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2))),
-            0xC0 => seq.ctrls.push(ctrl(CtrlKind::Program, i32::from(d1))),
-            0xD0 => seq.ctrls.push(ctrl(CtrlKind::ChannelPressure, i32::from(d1))),
-            0xE0 => seq.ctrls.push(ctrl(CtrlKind::PitchBend, (i32::from(d2) << 7 | i32::from(d1)) - 8192)),
-            _ => {}
-        }
-    }
-    // Still down when the pass stopped. A loop pass stops somewhere inside the loop: the keys end
-    // there, in the round the stop is in. Otherwise, or when nothing says where it stopped, they
-    // are held to the end of the range, in the round that was playing (after a round or more,
-    // that is the whole loop).
-    // A take cut at the event cap may have lost the marks of its last rounds: the stop position
-    // belongs to a round the entries that are left do not reach, and is not used.
-    let stop_at = match pass {
-        MidiPass::Loop { stopped: Some(at), .. } if events.len() <= MAX_MIDI_TAKE_EVENTS => Some(at.clamp(range.start, range.end)),
-        _ => None,
-    };
-    for (key, open) in down {
-        close(&mut seq, key, open, stop_at.map_or(end_tick, tick), 64, round, stop_at.unwrap_or(range.end));
-    }
+    let mut b = MidiTakeBuilder::new(s, range, pass);
+    b.read(s, input, events, devices);
+    let held = b.held(s, pass);
+    let mut seq = b.seq;
+    seq.notes.extend(held);
     seq.sort();
     seq
+}
+
+/// The kinds of message Setup › MIDI › Input Filter can keep out of recordings, as its flags
+/// name them.
+const MIDI_KINDS: [&str; 6] = ["notes", "poly_aftertouch", "cc", "program", "mono_aftertouch", "pitch_bend"];
+
+/// Which of [`MIDI_KINDS`] the session's MIDI Input Filter keeps out.
+fn midi_filter(s: &Session) -> [bool; MIDI_KINDS.len()] {
+    MIDI_KINDS.map(|kind| !s.edit.flags.is_empty() && s.edit.flag(&format!("midi.filter.{kind}")))
+}
+
+/// What one track records of a take, worked out entry by entry, as the take builder does at Stop
+/// (which reads the whole take at once). The record preview keeps one for each track while a pass
+/// records and reads only what arrived since the last frame ([`Self::read`]); the keys still down
+/// are worked out apart, for wherever the pass would stop ([`Self::held`]), so what a frame costs
+/// does not grow with the take. It holds for the session's tempo, sample rate and MIDI Input
+/// Filter as they were when it was made ([`Self::made_for`]): a change of one of them changes the
+/// whole take.
+#[derive(Debug, Clone)]
+pub struct MidiTakeBuilder {
+    range: Range,
+    looped: bool,
+    /// Whether a release earlier on the timeline than its press says that the loop went round.
+    inferred: bool,
+    /// What it was made for: see [`Self::made_for`].
+    sample_rate: soundcraft_time::SampleRate,
+    tempo: soundcraft_time::TempoMap,
+    filter: [bool; MIDI_KINDS.len()],
+    /// The tick of the start of the range, worked out once ([`Self::tick`]).
+    origin: i64,
+    /// The round of the loop being played: it goes up at every `WRAP`.
+    round: u32,
+    /// Keys down: (device, channel, pitch) -> (start tick, velocity, round, the sample the key
+    /// was pressed at, which is before the range only for a key held into it). Whether the loop
+    /// went round between a press and its release is judged by their samples: two positions a
+    /// few samples apart may share a tick, and a press in the last samples of the range starts
+    /// its note a tick earlier so that it plays.
+    down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>,
+    /// The notes that ended so far (in no particular order) and the controllers.
+    seq: Sequence,
+    /// Entries read so far, also those past [`MAX_MIDI_TAKE_EVENTS`], which are left out.
+    entries: usize,
+}
+
+/// How a note pressed in one round and released in a later one, or still down, is cut: see
+/// [`MidiTakeBuilder::close`].
+#[derive(Clone, Copy)]
+struct Rounds {
+    looped: bool,
+    inferred: bool,
+    /// The tick of the end of the range.
+    end_tick: i64,
+}
+
+impl MidiTakeBuilder {
+    /// Nothing read yet of a pass over `range` that runs as `pass` (where a loop pass stops does
+    /// not matter here: see [`Self::held`]).
+    pub fn new(s: &Session, range: Range, pass: MidiPass) -> MidiTakeBuilder {
+        MidiTakeBuilder {
+            range,
+            looped: matches!(pass, MidiPass::Loop { .. }),
+            inferred: matches!(pass, MidiPass::Loop { marked: false, .. }),
+            sample_rate: s.sample_rate,
+            tempo: s.tempo.clone(),
+            filter: midi_filter(s),
+            origin: s.tempo.samples_to_ticks(range.start, s.sample_rate),
+            round: 0,
+            down: HashMap::new(),
+            seq: Sequence::default(),
+            entries: 0,
+        }
+    }
+
+    /// Whether what was read still holds for a pass over `range` that runs as `pass`, with the
+    /// session `s`: the same range and kind of pass, and the same tempo, sample rate and MIDI
+    /// Input Filter. Other changes to the session (a fader, automation written while the pass
+    /// records) do not concern the take.
+    pub fn made_for(&self, s: &Session, range: Range, pass: MidiPass) -> bool {
+        self.range == range
+            && self.looped == matches!(pass, MidiPass::Loop { .. })
+            && self.inferred == matches!(pass, MidiPass::Loop { marked: false, .. })
+            && self.sample_rate == s.sample_rate
+            && self.tempo == s.tempo
+            && self.filter == midi_filter(s)
+    }
+
+    /// Entries read so far.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// Whether loop recording went round in what was read.
+    pub fn went_round(&self) -> bool {
+        self.round > 0
+    }
+
+    /// The notes that ended so far (in no particular order) and the controllers. The keys still
+    /// down are not among them: [`Self::held`].
+    pub fn sequence(&self) -> &Sequence {
+        &self.seq
+    }
+
+    /// The tick of the sample `at`, from the start of the range. `s` has the tempo and sample rate
+    /// the builder was made for ([`Self::made_for`]), so the tick of the start is worked out once.
+    fn tick(&self, s: &Session, at: Samples) -> i64 {
+        s.tempo.samples_to_ticks(at, s.sample_rate).saturating_sub(self.origin).max(0)
+    }
+
+    fn rounds(&self, s: &Session) -> Rounds {
+        Rounds { looped: self.looped, inferred: self.inferred, end_tick: self.tick(s, self.range.end).max(1) }
+    }
+
+    /// Read `events`, the entries of the take that follow those read so far, for a track with the
+    /// MIDI input `input`. `devices` names the devices by [`MidiTakeEvent::device`].
+    pub fn read(&mut self, s: &Session, input: &MidiInput<'_>, events: &[MidiTakeEvent], devices: &[String]) {
+        let room = MAX_MIDI_TAKE_EVENTS.saturating_sub(self.entries);
+        self.entries = self.entries.saturating_add(events.len());
+        let range = self.range;
+        let rounds = self.rounds(s);
+        // The last tick a note can start at and still be played: a key pressed within the last
+        // samples of the range may round to the tick of its end, where the clip no longer plays.
+        let last_start = rounds.end_tick.saturating_sub(1).max(0);
+        for e in events.iter().take(room) {
+            // The mark sits at the end of the loop, which is the end of the range.
+            if e.status == MidiTakeEvent::WRAP {
+                self.round = self.round.saturating_add(1);
+                continue;
+            }
+            if e.at < range.start {
+                // Before the range (the pre-roll, or before the punch-in): a key pressed there and
+                // still down when the range starts is recorded from the start of the range, "the
+                // start of the note is quantized to the punch-in point" (Reference Guide p.822).
+                // An entry there that ends a note pressed in the range is a late callback, as below.
+                if self.round > 0 || held_into_range(s, input, devices, e, &mut self.down, range.start) {
+                    continue;
+                }
+            }
+            if e.at >= range.end {
+                continue;
+            }
+            let at = self.tick(s, e.at);
+            let round = self.round;
+            let notes = &mut self.seq.notes;
+            if e.status == MidiTakeEvent::LOST {
+                let ended: Vec<(u8, u8, u8)> = self.down.keys().copied().filter(|k| lost_covers(e.device, k.0)).collect();
+                for key in ended {
+                    if let Some(open) = self.down.remove(&key) {
+                        close(rounds, notes, key, open, (at, 64), (round, e.at));
+                    }
+                }
+                continue;
+            }
+            let (channel, d1, d2) = (e.status & 0x0F, e.data1 & 0x7F, e.data2 & 0x7F);
+            if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
+                continue;
+            }
+            let key = (e.device, channel, d1);
+            // Like a note start, a controller in the last samples of the range stays where it plays.
+            let ctrl = |kind, value| CtrlEvent { tick: at.min(last_start), channel, kind, value };
+            match e.status & 0xF0 {
+                0x90 if d2 > 0 => {
+                    // The same key again without a release: the first note ends here.
+                    if let Some(open) = self.down.insert(key, (at.min(last_start), d2, round, e.at.max(range.start))) {
+                        close(rounds, notes, key, open, (at, 64), (round, e.at));
+                    }
+                }
+                0x80 | 0x90 => {
+                    if let Some(open) = self.down.remove(&key) {
+                        let release = if e.status & 0xF0 == 0x80 { d2 } else { 64 };
+                        close(rounds, notes, key, open, (at, release), (round, e.at));
+                    }
+                }
+                0xA0 => self.seq.ctrls.push(ctrl(CtrlKind::PolyPressure(d1), i32::from(d2))),
+                0xB0 => self.seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2))),
+                0xC0 => self.seq.ctrls.push(ctrl(CtrlKind::Program, i32::from(d1))),
+                0xD0 => self.seq.ctrls.push(ctrl(CtrlKind::ChannelPressure, i32::from(d1))),
+                0xE0 => self.seq.ctrls.push(ctrl(CtrlKind::PitchBend, (i32::from(d2) << 7 | i32::from(d1)) - 8192)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The keys still down, as notes, if the pass stopped now as `pass` says. A loop pass stops
+    /// somewhere inside the loop: the keys end there, in the round the stop is in. Otherwise, or
+    /// when nothing says where it stopped, they are held to the end of the range, in the round
+    /// that was playing (after a round or more, that is the whole loop). Costs as much as there
+    /// are keys down, however long the take is.
+    pub fn held(&self, s: &Session, pass: MidiPass) -> Vec<Note> {
+        // A take cut at the event cap may have lost the marks of its last rounds: the stop
+        // position belongs to a round the entries that are left do not reach, and is not used.
+        let stop_at = match pass {
+            MidiPass::Loop { stopped: Some(at), .. } if self.entries <= MAX_MIDI_TAKE_EVENTS => Some(at.clamp(self.range.start, self.range.end)),
+            _ => None,
+        };
+        let rounds = self.rounds(s);
+        let end = stop_at.map_or(rounds.end_tick, |at| self.tick(s, at));
+        let mut notes = Vec::new();
+        for (key, open) in &self.down {
+            close(rounds, &mut notes, *key, *open, (end, 64), (self.round, stop_at.unwrap_or(self.range.end)));
+        }
+        notes
+    }
+}
+
+/// End the note of `key`, pressed as `open` says (start tick, velocity, round, sample), at the
+/// tick `end` with the release velocity `release`, in the round `round` at the sample `end_at`.
+/// A pass in a line never goes round, and neither does a loop pass between two entries of one
+/// round when its rounds are marked: a release stamped before its press ends the note at the
+/// press (a note is at least a tick long). Otherwise a key held while the pass went round is two
+/// notes (see [`midi_take_sequence`]).
+fn close(
+    r: Rounds,
+    notes: &mut Vec<Note>,
+    (_, channel, pitch): (u8, u8, u8),
+    (start, velocity, since, pressed): (i64, u8, u32, Samples),
+    (end, release): (i64, u8),
+    (round, end_at): (u32, Samples),
+) {
+    let note = |start: i64, end: i64, release: u8| Note {
+        pitch,
+        velocity,
+        release_velocity: release,
+        channel,
+        start,
+        length: end.saturating_sub(start).max(1),
+    };
+    let rounds = round.saturating_sub(since);
+    if !r.looped || (rounds == 0 && (end_at >= pressed || !r.inferred)) {
+        notes.push(note(start, end, release));
+        return;
+    }
+    // The pass went round between the key press and the release (loop recording goes back to the
+    // start of the loop): the capture said so, or the release is earlier on the timeline than the
+    // press. The note is held to the end of the pass and goes on from its start, as it was played.
+    // Held for a whole round or more, it covers the loop: the second note then ends where the
+    // first begins, so the two do not overlap.
+    notes.push(note(start, r.end_tick, 64));
+    let end = if rounds > 1 || (rounds == 1 && end_at >= pressed) { start } else { end };
+    if end > 0 {
+        notes.push(note(0, end, release));
+    }
 }
 
 /// Follow the keys pressed and released before a record range starts, in `down` (as the take
@@ -478,6 +603,54 @@ mod tests {
         let seq =
             midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Linear, &[ev(0, 0, 0xE0, 0xFF, 0xFF), ev(0, 0, 0xB0, 0x87, 0xFF)], &[]);
         assert_eq!(seq.ctrls.iter().map(|c| (c.kind, c.value)).collect::<Vec<_>>(), [(CtrlKind::PitchBend, 8191), (CtrlKind::Cc(7), 127)]);
+    }
+
+    #[test]
+    fn a_take_read_in_pieces_is_the_take_read_at_once() {
+        // The record preview reads a take as it arrives: every way of cutting it gives what the
+        // take builder makes of it at Stop. Keys held across the loop end, a key held into the
+        // range, lost input and controllers; with the pass stopped at several places.
+        let s = Session::default();
+        let range = Range::new(24_000, 120_000);
+        let events = [
+            ev(12_000, 0, 0x90, 59, 90), // held into the range
+            ev(30_000, 0, 0x90, 60, 100),
+            ev(36_000, 0, 0xB0, 1, 64),
+            ev(40_000, 0, 0x80, 59, 0),
+            ev(60_000, 1, 0x90, 62, 100),
+            ev(70_000, 1, MidiTakeEvent::LOST, 0, 0),
+            ev(100_000, 0, 0x90, 64, 80),
+            ev(120_000, u8::MAX, MidiTakeEvent::WRAP, 0, 0),
+            ev(30_000, 0, 0x80, 60, 20), // a round later
+            ev(50_000, 0, 0xE0, 0, 70),
+        ];
+        let sorted = |mut seq: Sequence| {
+            seq.sort();
+            (notes_of(&seq), seq.ctrls.len())
+        };
+        for pass in [MidiPass::Linear, MidiPass::Loop { stopped: None, marked: true }, MidiPass::Loop { stopped: Some(60_000), marked: true }] {
+            let whole = sorted(midi_take_sequence(&s, &MidiInput::default(), range, pass, &events, &[]));
+            for cut in 0..=events.len() {
+                let mut b = MidiTakeBuilder::new(&s, range, pass);
+                b.read(&s, &MidiInput::default(), &events[..cut], &[]);
+                b.read(&s, &MidiInput::default(), &events[cut..], &[]);
+                let mut seq = b.sequence().clone();
+                seq.notes.extend(b.held(&s, pass));
+                assert_eq!(sorted(seq), whole, "{pass:?}, cut at {cut}");
+                assert_eq!(b.entries(), events.len());
+                assert!(b.made_for(&s, range, pass));
+            }
+        }
+        // What it was made for: another range or tempo is another take; a fader is not.
+        let b = MidiTakeBuilder::new(&s, range, MidiPass::Linear);
+        assert!(!b.made_for(&s, Range::new(0, 120_000), MidiPass::Linear));
+        assert!(!b.made_for(&s, range, MidiPass::Loop { stopped: None, marked: true }));
+        let mut faster = s.clone();
+        faster.tempo = soundcraft_time::TempoMap::new(140.0, 4, 4).unwrap();
+        assert!(!b.made_for(&faster, range, MidiPass::Linear));
+        let mut filtered = s.clone();
+        filtered.edit.flags.insert("midi.filter.cc".to_string());
+        assert!(!b.made_for(&filtered, range, MidiPass::Linear));
     }
 
     #[test]
