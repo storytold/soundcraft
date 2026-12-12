@@ -246,6 +246,28 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
+/// The size and last change of the regular file at `path`, inside the automation read root when
+/// there is one; `None` when nothing is there. A caller can check a file's size before reading it.
+pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::time::SystemTime)>> {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
+        Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Moves the file at `from` to `to` (replacing it), both inside the automation write root when
+/// there is one. Nothing is read, so a file of any size moves at once.
+pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    crate::file_access::check_write(from).map_err(EngineError::Io)?;
+    crate::file_access::check_write(to).map_err(EngineError::Io)?;
+    std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
+}
+
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
 pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     let path = path.as_ref();

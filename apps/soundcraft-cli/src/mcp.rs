@@ -54,6 +54,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         let mut cfg = LiveConfig::new(
             config_dir,
             Box::new(move || {
+                // Nothing is read here: each command reads the marks under the per-call roots.
                 let mut e = Engine::default();
                 e.set_settings_dir(&settings);
                 Ok(Headless::new(e))
@@ -66,10 +67,10 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     } else {
         // `--demo` is the operator's own choice, made before the roots come into force.
         let mut e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
-        // Under automation roots nothing outside them is touched, the settings folder included:
-        // plugin favorites then last for this run only.
+        // Under automation roots the settings folder is left out unless the roots hold it; the
+        // marks are read per command, under the roots, so they would be refused there anyway.
         if roots.is_none() {
-            super::session::with_user_settings(&mut e, err);
+            super::session::with_user_settings(&mut e);
         }
         let mut h = Headless::new(e);
         if let Some(roots) = roots {

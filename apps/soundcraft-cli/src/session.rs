@@ -15,19 +15,16 @@ pub(crate) fn warn_missing(err: &mut dyn Write, missing: &[String]) {
 /// The outputs go to the engine as JSON text, so a non-Unicode one is refused before any command runs.
 fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliError> {
     let mut e = load_session(args, err)?;
-    with_user_settings(&mut e, err);
+    with_user_settings(&mut e);
     Ok(e)
 }
 
-/// The per-user settings the engine keeps itself (plugin favorites and hidden plugins), from the
-/// app's settings folder, so `plugins.*` here change the same marks the open app shows.
-pub(crate) fn with_user_settings(e: &mut Engine, err: &mut dyn Write) {
+/// The per-user settings the engine keeps itself (plugin favorites and hidden plugins), in the
+/// app's settings folder, so `plugins.*` here change the same marks the open app shows. Nothing
+/// is read yet: each command reads them under the roots in force for it.
+pub(crate) fn with_user_settings(e: &mut Engine) {
     if let Some(dir) = soundcraft_automation::profile::config_dir() {
-        let before = e.messages.len();
         e.set_settings_dir(&dir);
-        for m in e.messages.drain(before..) {
-            outln!(err, "warning: {m}");
-        }
     }
 }
 

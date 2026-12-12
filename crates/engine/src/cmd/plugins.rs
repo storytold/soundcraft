@@ -6,7 +6,7 @@
 //! never changes someone's favorites.
 use super::{CommandSpec, always, bad, str_param};
 
-use crate::plugin_catalog::{self, Format, Kind, PluginEntry};
+use crate::plugin_catalog::{self, Format, Kind, Mark, PluginEntry};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
@@ -57,7 +57,11 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let favorites_only = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
     let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
     let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
-    let marks = &e.plugin_marks;
+    if let Some(note) = e.plugin_marks.refresh(false) {
+        e.messages.push(note);
+    }
+    let saved = e.plugin_marks.saved();
+    let marks = &e.plugin_marks.current();
     let mut found: Vec<(bool, PluginEntry)> = plugin_catalog::entries(scan)
         .into_iter()
         .filter(|x| marks.is_hidden(&x.id) == hidden_only)
@@ -80,13 +84,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             v
         })
         .collect();
-    Ok(json!({"plugins": plugins, "saved": marks.dir().is_some()}))
-}
-
-#[derive(Clone, Copy)]
-enum Mark {
-    Favorite,
-    Hidden,
+    Ok(json!({"plugins": plugins, "saved": saved}))
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
@@ -97,9 +95,13 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         Mark::Hidden => ("plugins.set_hidden", "hidden"),
     };
     let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
+    if let Some(note) = e.plugin_marks.refresh(false) {
+        e.messages.push(note);
+    }
+    let marks = e.plugin_marks.current();
     let now = match mark {
-        Mark::Favorite => e.plugin_marks.is_favorite(&plugin),
-        Mark::Hidden => e.plugin_marks.is_hidden(&plugin),
+        Mark::Favorite => marks.is_favorite(&plugin),
+        Mark::Hidden => marks.is_hidden(&plugin),
     };
     let value = match p.get("value") {
         None | Some(Value::Null) => !now,
@@ -108,15 +110,13 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
     if value && super::clap::plugin_info(&plugin).is_none() {
         return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
     }
-    match mark {
-        Mark::Favorite => e.plugin_marks.set_favorite(&plugin, value),
-        Mark::Hidden => e.plugin_marks.set_hidden(&plugin, value),
-    };
-    // Saved even when nothing changed, so `saved` is never left over from an earlier failure.
-    let saved = match e.plugin_marks.save() {
-        Ok(s) => s,
+    let saved = match e.plugin_marks.set(mark, &plugin, value) {
+        Ok(()) => true,
         Err(why) => {
-            e.messages.push(format!("plugin favorites not saved: {why}"));
+            // Without a settings folder there is nothing to report: the result says it.
+            if e.plugin_marks.has_dir() {
+                e.messages.push(format!("plugin favorites not saved: {why}"));
+            }
             false
         }
     };
@@ -273,11 +273,99 @@ mod tests {
         std::fs::write(&file, "{not json").unwrap();
         let mut e = Engine::default();
         e.set_settings_dir(&dir);
-        assert!(e.messages.iter().any(|m| m.contains("plugin favorites")), "the user is told");
         assert!(list(&mut e, json!({"favorites": true})).is_empty());
+        assert!(e.messages.iter().any(|m| m.contains("plugin favorites")), "the user is told");
         e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
         let aside = std::fs::read_to_string(dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE))).unwrap();
         assert_eq!(aside, "{not json", "the old file isn't overwritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_set_by_two_engines_at_once_both_survive() {
+        // The app and the CLI (or an agent) each hold an engine on the same settings folder.
+        let dir = settings_dir("two");
+        let (mut app, mut cli) = (Engine::default(), Engine::default());
+        app.set_settings_dir(&dir);
+        cli.set_settings_dir(&dir);
+        assert!(list(&mut app, json!({})).contains(&"compressor".to_string()), "the app has listed before the CLI writes");
+        assert_eq!(cli.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap()["saved"], true);
+        assert_eq!(app.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap()["saved"], true);
+        // The app sees the CLI's favorite without restarting, and a fresh run sees both marks.
+        assert_eq!(list(&mut app, json!({"favorites": true})), vec!["compressor".to_string()]);
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert_eq!(list(&mut later, json!({"favorites": true})), vec!["compressor".to_string()]);
+        assert_eq!(list(&mut later, json!({"hidden": true})), vec!["room_reverb".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_outside_the_automation_roots_are_neither_read_nor_written() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("outside");
+        let agent = settings_dir("agent-folder");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"favorites": ["compressor"]}"#).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        confine(Some(&roots), || {
+            let v = e.execute("plugins.list", &json!({"favorites": true})).unwrap();
+            assert!(ids(&v).is_empty(), "the settings folder isn't read from inside the roots");
+            assert_eq!(v["saved"], false);
+            let r = e.execute("plugins.set_favorite", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+            assert_eq!(r["saved"], false, "kept for this run only");
+            assert_eq!(list(&mut e, json!({"favorites": true})), vec!["room_reverb".to_string()]);
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"favorites": ["compressor"]}"#, "nothing written there");
+        // A broken file isn't touched from inside the roots either.
+        std::fs::write(&file, "{broken").unwrap();
+        let mut fresh = Engine::default();
+        fresh.set_settings_dir(&dir);
+        confine(Some(&roots), || fresh.execute("plugins.list", &json!({})).unwrap());
+        assert!(file.exists() && !dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn a_folder_that_refuses_writes_reports_unsaved_marks() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("read-only");
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let read_only = AutomationRoots::denying_writes_in(&roots, &dir);
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        confine(Some(&read_only), || {
+            assert_eq!(e.execute("plugins.list", &json!({})).unwrap()["saved"], true, "nothing unsaved yet");
+            let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+            assert_eq!(r["saved"], false);
+            let v = e.execute("plugins.list", &json!({"favorites": true})).unwrap();
+            assert_eq!(ids(&v), vec!["compressor".to_string()], "the mark still works this run");
+            assert_eq!(v["saved"], false, "the list doesn't claim it is on disk");
+        });
+        assert!(!dir.join(crate::plugin_catalog::PREFS_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_file_is_moved_aside_unread() {
+        let dir = settings_dir("huge");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        // Sparse where the file system allows: its size, not its contents, is what's checked.
+        let size = crate::plugin_catalog::MAX_PREFS_BYTES + 1;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        assert!(list(&mut e, json!({"favorites": true})).is_empty());
+        assert!(e.messages.iter().any(|m| m.contains("plugin favorites")), "the user is told");
+        let aside = dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE));
+        assert_eq!(std::fs::metadata(&aside).unwrap().len(), size, "kept aside whole");
+        assert!(!file.exists(), "moved, not read and copied");
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["saved"], true);
+        assert!(std::fs::metadata(&file).unwrap().len() < size);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

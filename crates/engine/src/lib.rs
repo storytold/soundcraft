@@ -287,13 +287,11 @@ impl Engine {
     }
 
     /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
-    /// plugins of `plugins.*`) at `dir`, the app's settings folder, and reads them from there.
-    /// Without a folder they last for this run only. A file that can't be read is reported in
-    /// [`Engine::messages`].
+    /// plugins of `plugins.*`) at `dir`, the app's settings folder. Nothing is read here: each
+    /// command reads them under the automation roots in force for it. Without a folder they last
+    /// for this run only.
     pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
-        let (marks, note) = plugin_catalog::PluginMarks::load(dir);
-        self.plugin_marks = marks;
-        self.messages.extend(note);
+        self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
     }
 
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`

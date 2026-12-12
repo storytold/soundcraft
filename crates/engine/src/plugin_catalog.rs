@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// The file the marks are kept in, inside the settings folder.
 pub const PREFS_FILE: &str = "plugins.json";
 /// A larger file isn't read: no real list of marks comes near it.
-const MAX_PREFS_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PREFS_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,92 +142,159 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
 /// The user's marks, as saved.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct SavedMarks {
+pub struct SavedMarks {
     favorites: BTreeSet<String>,
     hidden: BTreeSet<String>,
 }
 
-/// The user's marks on the catalog, and the folder they are saved in.
+impl SavedMarks {
+    pub fn is_favorite(&self, id: &str) -> bool {
+        self.favorites.contains(id)
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.contains(id)
+    }
+
+    fn apply(&mut self, (mark, id, value): &(Mark, String, bool)) {
+        let set = match mark {
+            Mark::Favorite => &mut self.favorites,
+            Mark::Hidden => &mut self.hidden,
+        };
+        if *value {
+            set.insert(id.clone());
+        } else {
+            set.remove(id);
+        }
+    }
+}
+
+/// One kind of mark a plugin can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Favorite,
+    Hidden,
+}
+
+/// The user's marks on the catalog: `plugins.json` in the settings folder, plus any change this
+/// run couldn't save there.
+///
+/// Nothing is read when the folder is set. The file is read by the command that needs it, so
+/// automation roots in force for that call apply to it, and it is read again for every change,
+/// so a change made meanwhile by another engine (the CLI while the app is open) is kept: each
+/// save writes the file as it is now plus this one change.
 #[derive(Debug, Clone, Default)]
 pub struct PluginMarks {
-    marks: SavedMarks,
     /// The settings folder; `None` keeps the marks for this run only.
     dir: Option<PathBuf>,
+    /// The file's marks as last read, and the size and time of change they were read at.
+    disk: SavedMarks,
+    stamp: Option<(u64, std::time::SystemTime)>,
+    /// Could the last call read the settings folder? Its marks show only when it could.
+    readable: bool,
+    /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
+    /// laid over the file's marks for the rest of the run.
+    unsaved: Vec<(Mark, String, bool)>,
 }
 
 impl PluginMarks {
-    /// Marks read from `dir`'s `plugins.json`. A missing file starts empty; an unreadable one
-    /// starts empty too, is copied aside as `plugins.json.unreadable` so the next save doesn't
-    /// lose what the user had, and the reason comes back as a message. Automation roots that
-    /// leave the folder out keep the marks for this run only.
-    pub fn load(dir: &Path) -> (Self, Option<String>) {
+    /// Marks kept in `dir`'s `plugins.json`, read when first needed.
+    pub fn new(dir: &Path) -> Self {
+        Self { dir: Some(dir.to_path_buf()), ..Self::default() }
+    }
+
+    /// Reads the file again if it changed since it was last read (always, with `force`). A
+    /// missing file has no marks. A file that can't be used (too large, not JSON) is moved aside
+    /// as `plugins.json.unreadable`, unread when too large, so the next save doesn't lose what the
+    /// user had; the reason comes back to tell them.
+    pub fn refresh(&mut self, force: bool) -> Option<String> {
+        self.readable = false;
+        let dir = self.dir.clone()?;
         let path = dir.join(PREFS_FILE);
-        if let Err(why) = crate::file_access::check_read(&path) {
-            return (Self::default(), Some(format!("plugin favorites kept for this run only: {why}")));
-        }
-        let prefs = |marks| Self { marks, dir: Some(dir.to_path_buf()) };
-        if !crate::io::file_found(&path) {
-            return (prefs(SavedMarks::default()), None);
-        }
-        let bytes = match crate::io::read_file(&path) {
-            Ok(b) => b,
-            Err(e) => return (prefs(SavedMarks::default()), Some(format!("plugin favorites not read: {e}"))),
+        let stamp = match crate::io::file_stamp(&path) {
+            Ok(s) => s,
+            // Outside the automation roots (or not a plain file): not read, nothing shown.
+            Err(_) if crate::file_access::check_read(&path).is_err() => return None,
+            Err(e) => return Some(format!("plugin favorites not read: {e}")),
         };
-        let parsed = if bytes.len() as u64 > MAX_PREFS_BYTES {
+        self.readable = true;
+        let Some((len, _)) = stamp else {
+            (self.disk, self.stamp) = (SavedMarks::default(), None);
+            return None;
+        };
+        if !force && self.stamp == stamp {
+            return None;
+        }
+        let parsed = if len > MAX_PREFS_BYTES {
             Err(format!("larger than {MAX_PREFS_BYTES} bytes"))
         } else {
-            serde_json::from_slice::<SavedMarks>(&bytes).map_err(|e| e.to_string())
+            crate::io::read_file(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string()))
         };
         match parsed {
-            Ok(marks) => (prefs(marks), None),
+            Ok(marks) => {
+                (self.disk, self.stamp) = (marks, stamp);
+                None
+            }
             Err(e) => {
+                (self.disk, self.stamp) = (SavedMarks::default(), None);
                 let aside = dir.join(format!("{PREFS_FILE}.unreadable"));
-                let tmp = dir.join(format!("{PREFS_FILE}.unreadable.tmp"));
-                let kept = match crate::io::replace_file(&tmp, &aside, &bytes) {
+                let kept = match crate::io::rename_path(&path, &aside) {
                     Ok(()) => format!("; kept as {}", aside.display()),
                     Err(_) => String::new(),
                 };
-                (prefs(SavedMarks::default()), Some(format!("plugin favorites not read: {}: {e}{kept}", path.display())))
+                Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
             }
         }
     }
 
-    /// The folder the marks are saved in, if any.
-    pub fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
+    /// The marks in force: the file's when it could be read, then this run's unsaved changes.
+    pub fn current(&self) -> SavedMarks {
+        let mut marks = if self.readable { self.disk.clone() } else { SavedMarks::default() };
+        for change in &self.unsaved {
+            marks.apply(change);
+        }
+        marks
     }
 
-    pub fn is_favorite(&self, id: &str) -> bool {
-        self.marks.favorites.contains(id)
+    /// Is there a settings folder to keep the marks in?
+    pub fn has_dir(&self) -> bool {
+        self.dir.is_some()
     }
 
-    pub fn is_hidden(&self, id: &str) -> bool {
-        self.marks.hidden.contains(id)
+    /// Are the marks in force all in the file?
+    pub fn saved(&self) -> bool {
+        self.dir.is_some() && self.readable && self.unsaved.is_empty()
     }
 
-    /// Marks or unmarks `id` as a favorite; true when that changed anything.
-    pub fn set_favorite(&mut self, id: &str, value: bool) -> bool {
-        set(&mut self.marks.favorites, id, value)
+    /// Sets one mark, then writes the file as it is now plus this change, beside its final name
+    /// and moved over it. When it can't be written the change still holds for this run, and the
+    /// reason comes back (`Ok(())` means saved).
+    pub fn set(&mut self, mark: Mark, id: &str, value: bool) -> Result<(), String> {
+        let change = (mark, id.to_string(), value);
+        self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
+        let saved = self.write_through(&change);
+        if saved.is_err() {
+            self.unsaved.push(change);
+        }
+        saved
     }
 
-    /// Hides or shows `id`; true when that changed anything.
-    pub fn set_hidden(&mut self, id: &str, value: bool) -> bool {
-        set(&mut self.marks.hidden, id, value)
+    fn write_through(&mut self, change: &(Mark, String, bool)) -> Result<(), String> {
+        let Some(dir) = self.dir.clone() else { return Err("no settings folder".into()) };
+        if let Some(note) = self.refresh(true) {
+            return Err(note);
+        }
+        if !self.readable {
+            return Err(format!("{} is outside the folders this session may use", dir.display()));
+        }
+        let mut next = self.disk.clone();
+        next.apply(change);
+        let text = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+        crate::io::make_dir(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(PREFS_FILE);
+        crate::io::replace_file(&dir.join(format!("{PREFS_FILE}.tmp")), &path, text.as_bytes()).map_err(|e| e.to_string())?;
+        self.disk = next;
+        self.stamp = crate::io::file_stamp(&path).ok().flatten();
+        Ok(())
     }
-
-    /// Writes the marks to the settings folder. `Ok(false)` without a folder: nothing is saved.
-    /// The file is written beside its final name and then moved over it, so a failed write never
-    /// leaves half a file.
-    pub fn save(&self) -> Result<bool, String> {
-        let Some(dir) = &self.dir else { return Ok(false) };
-        let text = serde_json::to_string_pretty(&self.marks).map_err(|e| e.to_string())?;
-        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{PREFS_FILE}.tmp"));
-        crate::io::replace_file(&tmp, &dir.join(PREFS_FILE), text.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(true)
-    }
-}
-
-fn set(marks: &mut BTreeSet<String>, id: &str, value: bool) -> bool {
-    if value { marks.insert(id.to_string()) } else { marks.remove(id) }
 }
