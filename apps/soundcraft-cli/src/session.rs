@@ -12,8 +12,31 @@ pub(crate) fn warn_missing(err: &mut dyn Write, missing: &[String]) {
     }
 }
 
+/// One stderr line per message the engine queued since it held `before` (a plugin favorites file
+/// moved aside, say), which the window would show in its status line.
+fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
+    for m in e.messages_since(before) {
+        outln!(err, "warning: {m}");
+    }
+}
+
 /// The outputs go to the engine as JSON text, so a non-Unicode one is refused before any command runs.
 fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliError> {
+    let mut e = load_session(args, err)?;
+    with_user_settings(&mut e);
+    Ok(e)
+}
+
+/// The per-user settings the engine keeps itself (plugin favorites and hidden plugins), in the
+/// app's settings folder, so `plugins.*` here change the same marks the open app shows. Nothing
+/// is read yet: each command reads them under the roots in force for it.
+pub(crate) fn with_user_settings(e: &mut Engine) {
+    if let Some(dir) = soundcraft_automation::profile::config_dir() {
+        e.set_settings_dir(&dir);
+    }
+}
+
+fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliError> {
     if let Some(bounce) = &args.bounce {
         unicode(bounce)?;
     }
@@ -62,7 +85,10 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
 pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let mut e = load_engine(&args.engine, err)?;
     for CmdSpec { id, params } in &args.cmd {
-        match e.execute(id, params) {
+        let before = e.messages_total();
+        let result = e.execute(id, params);
+        warn_messages(&e, before, err);
+        match result {
             Ok(v) => outln!(out, "{id}: {v}"),
             Err(source) => return Err(CliError::Command { id: id.clone(), source }),
         }
@@ -84,7 +110,10 @@ pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write
         }
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
-        match e.execute(id, &params) {
+        let before = e.messages_total();
+        let result = e.execute(id, &params);
+        warn_messages(&e, before, err);
+        match result {
             Ok(v) => outln!(out, "{id}: {v}"),
             Err(source) => {
                 let failure = CliError::ScriptLine { path: path.clone(), line: n + 1, id: id.to_owned(), source };

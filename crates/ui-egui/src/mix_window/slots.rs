@@ -25,6 +25,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| instrument_menu(app, ui, id));
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
@@ -130,4 +131,5 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
 }

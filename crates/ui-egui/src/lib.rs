@@ -34,6 +34,7 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_browser;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -112,6 +113,8 @@ pub struct UiState {
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
     pub show_undo_history: bool,
+    /// The Plugins window.
+    pub show_plugins: bool,
     pub show_session_info: bool,
     pub show_audio_health: bool,
     pub show_about: bool,
@@ -202,6 +205,7 @@ impl Default for UiState {
             show_memory_locations: false,
             show_big_counter: false,
             show_undo_history: false,
+            show_plugins: false,
             show_session_info: false,
             show_audio_health: false,
             show_about: false,
@@ -389,6 +393,8 @@ pub enum Gesture {
 
 pub struct SoundApp {
     pub engine: Engine,
+    /// The Plugins window's filters, list and keyboard place.
+    pub plugin_browser: plugin_browser::PluginBrowser,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,

@@ -28,10 +28,11 @@ pub enum Panel {
     Midi,
     Memory,
     History,
+    Plugins,
 }
 
 impl Panel {
-    pub const ALL: &[Self] = &[Self::Canvas, Self::Tracks, Self::Clips, Self::Midi, Self::Memory, Self::History];
+    pub const ALL: &[Self] = &[Self::Canvas, Self::Tracks, Self::Clips, Self::Midi, Self::Memory, Self::History, Self::Plugins];
     fn label(self) -> &'static str {
         match self {
             Self::Canvas => "Session",
@@ -40,6 +41,7 @@ impl Panel {
             Self::Midi => "MIDI Editor",
             Self::Memory => "Memory Locations",
             Self::History => "Undo History",
+            Self::Plugins => "Plugins",
         }
     }
 }
@@ -78,6 +80,7 @@ fn dock(side: DockEdge, panel: Panel, width: f32) -> Node<Panel> {
 
 const MEMORY_RECT: Rect = Rect::from_min_max(pos2(160.0, 120.0), pos2(640.0, 400.0));
 const HISTORY_RECT: Rect = Rect::from_min_max(pos2(680.0, 120.0), pos2(940.0, 420.0));
+const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(760.0, 620.0));
 
 /// The floating windows both windows start with. Fixed ids: the default is rebuilt every frame
 /// and must stay the same windows.
@@ -90,6 +93,7 @@ fn default_float(panel: Panel) -> Option<Rect> {
     match panel {
         Panel::Memory => Some(MEMORY_RECT),
         Panel::History => Some(HISTORY_RECT),
+        Panel::Plugins => Some(PLUGINS_RECT),
         _ => None,
     }
 }
@@ -447,6 +451,7 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<
     set_visible(workspace, Panel::Tracks, app.ui.show_tracks_list)?;
     set_visible(workspace, Panel::Memory, app.ui.show_memory_locations)?;
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
+    set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
         set_visible(workspace, Panel::Midi, app.ui.show_midi_editor)?;
@@ -459,6 +464,7 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
+    app.ui.show_plugins = layout.contains(&Panel::Plugins);
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
         app.ui.show_midi_editor = layout.contains(&Panel::Midi);
@@ -708,6 +714,7 @@ impl DockPanels<Panel> for Panels<'_> {
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),
+            Panel::Plugins => crate::plugin_browser::show(app, ui),
         }
     }
 
@@ -810,6 +817,7 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Midi => (vec2(420.0, 260.0), SizeLimits::BOUND),
         Panel::Memory => (vec2(260.0, 160.0), SizeLimits::BOUND),
         Panel::History => (vec2(200.0, 160.0), 720.0),
+        Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))
 }

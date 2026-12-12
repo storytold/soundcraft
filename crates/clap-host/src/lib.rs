@@ -95,6 +95,9 @@ mod api {
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
     }
+    pub fn generation() -> u64 {
+        registry::generation()
+    }
     pub fn scan() -> Vec<ClapDescriptor> {
         registry::scan()
     }
@@ -124,6 +127,9 @@ mod api {
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
+    }
+    pub fn generation() -> u64 {
+        0
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
@@ -174,6 +180,12 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<ClapDescriptor>> {
     api::cached()
+}
+
+/// A number that changes whenever [`cached`] would return a different list (a scan, a rescan or
+/// an added folder): a cheap way to notice a new scan without copying the list.
+pub fn generation() -> u64 {
+    api::generation()
 }
 
 /// The plugins in one `.clap` file or bundle.
