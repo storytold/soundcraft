@@ -1,10 +1,11 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, OLD_SESSIONS, Ordering,
-    OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
-    SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
+    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, EditorStates, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, OLD_SESSIONS, Ordering,
+    OutputTrouble, Plugin, PluginEditor, PluginInstance, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender,
+    Session, Shared, SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
+use std::sync::atomic::AtomicU64;
 
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
@@ -1133,8 +1134,8 @@ fn out_sample(v: f32) -> f32 {
 
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
-    /// What was last created for each slot: (plugin id, channels, created ok).
-    pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// What was last attempted per slot: plug-in descriptor, channels and the generation if created.
+    pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, Option<u64>)>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -1231,11 +1232,36 @@ impl Side {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
     }
 
-    pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
+    pub(crate) fn plugin_instance(&self, session: &Session, track: TrackId, slot: usize) -> Option<PluginInstance> {
+        let (id, channels, generation) = self.shadow.get(&(track, slot))?;
+        let target = session.track(track)?;
+        let ch = soundcraft_mix::strip_channels(target, main_channels(session));
+        let (insert, ch) = if slot == soundcraft_mix::INSTRUMENT_SLOT {
+            (target.instrument.as_ref()?, ch.max(2))
+        } else {
+            (target.mixer.inserts.get(slot)?.as_ref()?, ch)
+        };
+        // The app can edit the document before the next playback update retires the old slot.
+        let rate = session.sample_rate.as_f64() as f32;
+        if insert.plugin != *id || ch != *channels || (rate - self.rate).abs() > 0.5 {
+            return None;
+        }
+        Some(PluginInstance { track, slot, generation: (*generation)? })
+    }
+
+    pub(crate) fn capture_states_of(&mut self, instances: &[PluginInstance]) -> EditorStates {
         self.states
             .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
+            .filter(|(key, _)| !self.refused.contains(*key))
+            .filter_map(|(&key, reader)| {
+                let generation = self.shadow.get(&key)?.2?;
+                let (track, slot) = key;
+                let instance = PluginInstance { track, slot, generation };
+                if !instances.contains(&instance) {
+                    return None;
+                }
+                Some((instance, reader.save_state()?))
+            })
             .collect()
     }
 
@@ -1254,6 +1280,16 @@ impl Side {
 
     /// Creates the third-party instances `s` needs that the audio thread does not have yet.
     pub(crate) fn prepare(&mut self, s: &Session) -> Vec<PreparedInstance> {
+        self.prepare_with(s, soundcraft_mix::create_instance)
+    }
+
+    pub(crate) fn prepare_with(
+        &mut self,
+        s: &Session,
+        create: impl Fn(&str, Option<&[u8]>, f32, usize, usize) -> Option<soundcraft_mix::NewInstance>,
+    ) -> Vec<PreparedInstance> {
+        // A new Player must not reuse identities from a retired audio device either.
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         self.collect_garbage();
         let sr = s.sample_rate.as_f64() as f32;
         if (sr - self.rate).abs() > 0.5 {
@@ -1276,9 +1312,10 @@ impl Side {
                 continue;
             }
             self.forget(key);
-            let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            let made = create(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
-            self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
+            let generation = made.as_ref().map(|_| NEXT_GENERATION.fetch_add(1, Ordering::Relaxed));
+            self.shadow.insert(key, (spec.id.clone(), spec.ch, generation));
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
                 if let Some(e) = plugin.editor() {
                     self.add_editor(key, e);

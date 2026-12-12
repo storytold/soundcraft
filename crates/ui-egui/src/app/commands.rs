@@ -25,7 +25,7 @@ impl SoundApp {
                     self.release_autosave(false);
                 }
                 if id == "app.quit" {
-                    self.quit_requested = true;
+                    self.request_quit();
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
@@ -42,11 +42,15 @@ impl SoundApp {
                 }
                 Ok(v)
             }
-            Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                log::warn!("{id}: {e}");
-                Err(e.to_string())
-            }
+            Err(e) => Err(self.report_command_error(id, &e)),
         }
+    }
+
+    pub(crate) fn report_command_error(&mut self, id: &str, error: &soundcraft_engine::EngineError) -> String {
+        let _language = crate::localization::enter(self.ui.language);
+        let message = error.to_string();
+        self.ui.status = crate::localization::error_text(&message);
+        log::warn!("{id}: {error}");
+        message
     }
 }

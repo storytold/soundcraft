@@ -6,6 +6,8 @@ impl SoundApp {
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        // Pending plug-in edits belong to the previous document, even when the new one reuses its track IDs.
+        self.editor_states.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -16,7 +18,7 @@ impl SoundApp {
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
-    /// taken (see `editor_states_due`): both read the plugins' states before autosaving.
+    /// taken (see `editor_changes`): both read the plugins' states before autosaving.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
         self.engine.is_dirty() || !self.editor_states.is_empty()
     }

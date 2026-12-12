@@ -30,6 +30,11 @@ pub(super) mod recent;
 pub mod recovery;
 pub mod spot;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn quit_plugin_save_error() -> &'static str {
+    crate::localization::text("The session was not saved because a plug-in editor’s state could not be read.")
+}
+
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
@@ -332,6 +337,16 @@ fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) ->
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
+fn confirmed_delete_tracks(app: &mut SoundApp, tracks: &[TrackId], names: &[String]) -> Option<(String, Value)> {
+    if delete_tracks_unchanged(app.engine.session(), tracks, names) {
+        Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})))
+    } else {
+        // Something replaced the named tracks while the question was open: delete nothing.
+        app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+        None
+    }
+}
+
 /// The Delete Track question: the track's name, or how many tracks and the first few names. None when none of
 /// `tracks` is in the session.
 fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
@@ -488,7 +503,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
-    if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
+    #[cfg(target_arch = "wasm32")]
+    let ready = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = cmd != "file.export_clips" || !app.clip_export.busy();
+    if buttons_enabled(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces, ready) {
         let mut v = json!({});
         v[key] = json!(path);
         if replaces {
@@ -557,6 +576,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::clip_export::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -707,13 +728,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(message.as_str());
                     // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
                     if buttons_focused(ui, "Delete", enter, first_frame) {
-                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                        } else {
-                            // Something replaced the named tracks while the question was open: delete nothing.
-                            keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
-                        }
+                        action = confirmed_delete_tracks(app, tracks, names);
+                        keep = action.is_some();
                     }
                 }
                 Dialog::Unloop { clips } => {
@@ -894,6 +910,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if then.0 == "app.quit" && !app.editor_states.is_empty() && app.ui.status == quit_plugin_save_error() {
+                            ui.label(app.ui.status.as_str());
+                        }
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
@@ -962,7 +982,25 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         keep = false;
         action = None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if action.as_ref().is_some_and(|(cmd, _)| cmd == "file.export_clips")
+        && let Some((_, params)) = action.take()
+    {
+        keep = false;
+        crate::clip_export::start(app, ctx, &params);
+    }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
+    #[cfg(not(target_arch = "wasm32"))]
+    if saving && matches!(&app.dialogs.after_save, Some((id, _)) if id == "app.quit") {
+        app.capture_pending_editor_states();
+        if !app.editor_states.is_empty()
+            && let Some(then) = app.dialogs.after_save.take()
+        {
+            app.ui.status = quit_plugin_save_error().into();
+            app.dialogs.set(Dialog::SaveChanges { then });
+            return;
+        }
+    }
     if let Some((cmd, params)) = action {
         keep = false;
         if cmd == "file.import_audio" {

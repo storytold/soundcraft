@@ -19,7 +19,7 @@ mod plugins;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
-pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
+pub(crate) use plugins::{editor_changes, failed_plugin_status};
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
@@ -131,6 +131,10 @@ impl SoundApp {
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            editor_instance_fixture: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            pending_editor_capture_fixture: None,
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
@@ -138,6 +142,8 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -228,11 +234,13 @@ impl SoundApp {
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
-        // A multi-pass frame runs this logic once per pass; bounce slices and background-import
-        // polling are per host frame.
+        // A multi-pass frame runs this logic once per pass; bounce slices and background job
+        // polling run once per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
@@ -403,6 +411,8 @@ impl SoundApp {
         score_editor::show(self, &ctx);
         palette::show(self, ui);
         dialogs::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_accessible_status(ui);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
@@ -459,5 +469,18 @@ impl SoundApp {
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+    }
+
+    /// Publish status from the root UI so Edit and Mix share one live announcement.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publish_accessible_status(&self, ui: &egui::Ui) {
+        let id = ui.scope_id().with("status_message");
+        let ctx = ui.ctx();
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Label);
+            node.set_label(self.ui.status.as_str());
+            node.set_live(egui::accesskit::Live::Polite);
+        });
     }
 }

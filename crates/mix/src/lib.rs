@@ -95,9 +95,8 @@ pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, read_failures, read_failures_by_source,
     read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures, whole,
 };
-use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
-};
+pub use strip::strip_channels;
+use strip::{Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_format};
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;

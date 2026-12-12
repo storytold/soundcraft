@@ -11,7 +11,12 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         app.stop_play();
     }
-    if !app.engine.is_dirty() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.quit" && app.clip_export.needs_quit_snapshot() {
+        app.capture_pending_editor_states();
+    }
+    let unsaved = if cfg!(not(target_arch = "wasm32")) && id == "app.quit" { app.has_unsaved_changes() } else { app.engine.is_dirty() };
+    if !unsaved {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });

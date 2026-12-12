@@ -96,6 +96,20 @@ fn command_overrides() -> Arc<Overrides> {
 }
 
 impl SoundApp {
+    pub(crate) fn request_quit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.clip_export.needs_quit_snapshot() {
+                self.capture_pending_editor_states();
+            }
+            self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine, self.doc_epoch);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.quit_requested = true;
+        }
+    }
+
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale).
     pub fn before_input(&mut self, ctx: &egui::Context) {
@@ -122,6 +136,21 @@ impl SoundApp {
     /// its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if self.clip_export.defer_close() {
+                    // The export will send a single close when it finishes. Keep any approval
+                    // bound to the document Quit saw, even if another close callback arrives.
+                    self.quit_requested = false;
+                    return CloseDecision::Hold;
+                }
+                if self.clip_export.needs_quit_snapshot() {
+                    self.capture_pending_editor_states();
+                }
+                if let Some(approved) = self.clip_export.take_deferred_approval(&self.engine, self.doc_epoch) {
+                    self.quit_requested = approved && self.editor_states.is_empty();
+                }
+            }
             if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
                 CloseDecision::Close
             } else {

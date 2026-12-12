@@ -19,6 +19,8 @@ pub mod agents;
 pub mod appearance;
 pub mod bounce;
 pub mod channel_titles;
+#[cfg(not(target_arch = "wasm32"))]
+mod clip_export;
 pub mod control;
 pub mod credits;
 pub mod dialogs;
@@ -75,7 +77,7 @@ mod state;
 mod exit_hook_tests;
 
 #[cfg(test)]
-use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
+use app::{automation_step_due, editor_changes, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
@@ -581,14 +583,18 @@ pub struct SoundApp {
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
-    /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
-    editor_states: Vec<(TrackId, usize)>,
+    /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_changes`).
+    editor_states: Vec<soundcraft_playback::PluginInstance>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    #[cfg(test)]
+    editor_instance_fixture: Option<EditorInstanceFixture>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pending_editor_capture_fixture: Option<PendingEditorCaptureFixture>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,
@@ -600,6 +606,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(not(target_arch = "wasm32"))]
+    clip_export: clip_export::ClipExportState,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
@@ -610,7 +618,12 @@ pub struct SoundApp {
 }
 
 #[cfg(test)]
-type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates)>;
+type EditorPollFixture =
+    Box<dyn FnMut(&mut Vec<soundcraft_playback::PluginInstance>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::EditorStates)>;
+#[cfg(test)]
+type EditorInstanceFixture = Box<dyn Fn(TrackId, usize) -> Option<soundcraft_playback::PluginInstance>>;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type PendingEditorCaptureFixture = Box<dyn Fn(&[soundcraft_playback::PluginInstance]) -> soundcraft_playback::EditorStates>;
 
 #[cfg(test)]
 mod tests;

@@ -123,6 +123,17 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// One lifetime of a hosted plug-in at a track and slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginInstance {
+    pub track: TrackId,
+    pub slot: usize,
+    pub generation: u64,
+}
+
+/// Captured editor state and the lifetime from which it was read.
+pub type EditorStates = Vec<(PluginInstance, Vec<u8>)>;
+
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
@@ -490,9 +501,14 @@ impl Player {
         self.side().changed_states()
     }
 
-    /// Reads the state of the plugins in `slots`.
-    pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.side().capture_states_of(slots)
+    /// Identifies the live instance only if it still matches the current session slot.
+    pub fn plugin_instance(&self, session: &Session, track: TrackId, slot: usize) -> Option<PluginInstance> {
+        self.side().plugin_instance(session, track, slot)
+    }
+
+    /// Reads editor state from the requested instances, ignoring slots that have since been reused.
+    pub fn capture_states_of(&self, instances: &[PluginInstance]) -> EditorStates {
+        self.side().capture_states_of(instances)
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns

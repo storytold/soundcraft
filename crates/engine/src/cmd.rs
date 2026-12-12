@@ -71,6 +71,13 @@ pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
+
+/// Clip Export has a registered preparation step that either caller can dispatch.
+pub enum CommandRun {
+    Immediate(Run),
+    ClipExport(fn(&Engine, &Value) -> Result<crate::io::ClipExport>),
+}
+
 /// `Err(reason)` = disabled.
 pub type Enabled = fn(&Engine) -> std::result::Result<(), String>;
 
@@ -84,7 +91,7 @@ pub struct CommandSpec {
     /// Human/agent parameter documentation.
     pub params: &'static str,
     pub enabled: Enabled,
-    pub run: Run,
+    pub run: CommandRun,
     pub journal: bool,
     pub undoable: bool,
     /// Only touches `edit.zoom`, through `Engine::zoom_mut`.
@@ -121,13 +128,14 @@ impl CommandSpec {
 /// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view` variants.
 #[macro_export]
 macro_rules! cmd {
-    (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
-    (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
-    (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
-    (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
-        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
+    (query $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, false; $($t)*) };
+    (noundo $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, false, false; $($t)*) };
+    (view $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, true; $($t)*) };
+    (clip_export $($t:tt)*) => { $crate::cmd!(@spec ClipExport, true, false, false; $($t)*) };
+    (@spec $kind:ident, $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $crate::cmd::CommandRun::$kind($run), journal: $journal, undoable: $undoable, view: $view }
     };
-    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec true, true, false; $id, $($t)*) };
+    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, true, false; $id, $($t)*) };
 }
 
 pub fn command_specs() -> &'static [CommandSpec] {

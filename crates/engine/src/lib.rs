@@ -205,6 +205,13 @@ struct HistoryEntry {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+/// A deferred command owns the token until its write succeeds or the job is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DeferredJournalEntry {
+    token: Arc<()>,
+    params: Value,
+}
+
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
     doc: Arc<Session>,
@@ -217,6 +224,10 @@ pub struct Engine {
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
+    /// Invocation-ordered positions between completed entries. Weak tokens let abandoned jobs
+    /// release their reservation without a callback or a placeholder in the public journal.
+    #[cfg(not(target_arch = "wasm32"))]
+    deferred_journal: Vec<(std::sync::Weak<()>, usize)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
@@ -269,6 +280,8 @@ impl Engine {
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             journal: std::collections::VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred_journal: Vec::new(),
             path: None,
             revision: 1,
             dirty: false,
@@ -310,6 +323,12 @@ impl Engine {
 
     pub fn session_arc(&self) -> Arc<Session> {
         Arc::clone(&self.doc)
+    }
+
+    /// Whether the current document matches a captured snapshot, using the saved-state policy
+    /// for navigation and live input flags.
+    pub fn matches_document(&self, snapshot: &Session) -> bool {
+        std::ptr::eq(self.session(), snapshot) || same_document(snapshot, self.session())
     }
 
     /// Mutable access (copy-on-write). Callers outside commands should prefer `execute`.
@@ -473,6 +492,38 @@ impl Engine {
     /// document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        self.execute_registered(spec, params, spec.journal, |engine, params| match spec.run {
+            cmd::CommandRun::Immediate(run) => run(engine, params),
+            cmd::CommandRun::ClipExport(prepare) => {
+                let export = prepare(engine, params)?;
+                let written = export.run()?;
+                Ok(json!({"written": written, "dir": export.dir()}))
+            }
+        })
+    }
+
+    /// Dispatch the registered native dialog export, leaving render and write for the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_clip_export(&mut self, params: &Value) -> Result<io::PendingClipExport> {
+        let id = io::ClipExport::COMMAND;
+        let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+        let cmd::CommandRun::ClipExport(prepare) = spec.run else {
+            return Err(EngineError::Internal(id.into(), "expected a clip export command".into()));
+        };
+        self.execute_registered(spec, params, false, |engine, params| {
+            let export = prepare(engine, params)?;
+            Ok(io::PendingClipExport { export, roots: file_access::current(), journal: spec.journal.then(|| engine.journal_reserve(params)) })
+        })
+    }
+
+    fn execute_registered<T>(
+        &mut self,
+        spec: &CommandSpec,
+        params: &Value,
+        journal_on_success: bool,
+        run: impl FnOnce(&mut Self, &Value) -> Result<T>,
+    ) -> Result<T> {
+        let id = spec.id;
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
         }
@@ -485,13 +536,13 @@ impl Engine {
             }
         }
         if spec.view {
-            return self.execute_view(spec, params);
+            return self.execute_view(spec, params, run);
         }
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)));
         let result = match result {
             Ok(r) => r,
             Err(p) => {
@@ -512,8 +563,8 @@ impl Engine {
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
                 }
-                if spec.journal {
-                    self.journal_append(id, params);
+                if journal_on_success {
+                    self.journal_append(id, journal_params(params));
                 }
                 Ok(v)
             }
@@ -529,9 +580,9 @@ impl Engine {
         }
     }
 
-    fn execute_view(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+    fn execute_view<T>(&mut self, spec: &CommandSpec, params: &Value, run: impl FnOnce(&mut Self, &Value) -> Result<T>) -> Result<T> {
         let zoom = self.doc.edit.zoom;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)))
             .unwrap_or_else(|p| Err(EngineError::Internal(spec.id.to_string(), panic_message(&*p))));
         if result.is_err() && self.doc.edit.zoom != zoom {
             Arc::make_mut(&mut self.doc).edit.zoom = zoom;
@@ -580,14 +631,50 @@ impl Engine {
         self.merge_key = None;
     }
 
-    /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
-    /// buffer to [`MAX_JOURNAL_ENTRIES`] entries (oldest are dropped).
-    fn journal_append(&mut self, id: &str, params: &Value) {
-        let clamped = (id.to_string(), journal_params(params));
-        self.journal.push_back(clamped);
-        if self.journal.len() > MAX_JOURNAL_ENTRIES {
-            self.journal.pop_front();
+    /// Reserve a position in the engine's command stream. A session replacement keeps that stream,
+    /// so a successful export from the outgoing document belongs before its replacement command.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn journal_reserve(&mut self, params: &Value) -> DeferredJournalEntry {
+        self.deferred_journal.retain(|(token, _)| token.strong_count() > 0);
+        let token = Arc::new(());
+        self.deferred_journal.push((Arc::downgrade(&token), self.journal.len()));
+        DeferredJournalEntry { token, params: journal_params(params) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn journal_finish(&mut self, id: &str, entry: DeferredJournalEntry) {
+        let token = Arc::downgrade(&entry.token);
+        let Some(reservation) = self.deferred_journal.iter().position(|(held, _)| held.ptr_eq(&token)) else { return };
+        let (_, position) = self.deferred_journal.remove(reservation);
+        if position > self.journal.len() || (position == 0 && self.journal.len() >= MAX_JOURNAL_ENTRIES) {
+            return;
         }
+        self.journal.insert(position, (id.into(), entry.params));
+        // Later reservations follow this entry even if they originally shared its position.
+        for (_, position) in &mut self.deferred_journal[reservation..] {
+            *position += 1;
+        }
+        self.journal_trim();
+    }
+
+    /// Append a journaled command with already bounded params, dropping the oldest if full.
+    fn journal_append(&mut self, id: &str, params: Value) {
+        self.journal.push_back((id.to_string(), params));
+        self.journal_trim();
+    }
+
+    fn journal_trim(&mut self) {
+        let excess = self.journal.len().saturating_sub(MAX_JOURNAL_ENTRIES);
+        drop(self.journal.drain(..excess));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.deferred_journal.retain_mut(|(token, position)| {
+            if let Some(remaining) = position.checked_sub(excess) {
+                *position = remaining;
+                token.strong_count() > 0
+            } else {
+                false
+            }
+        });
     }
 
     /// Convenience: execute with `{}` params.
@@ -678,7 +765,7 @@ mod journal_tests {
         // of cloning the whole document on 10,000+ `track.new` calls.
         for i in 0..MAX_JOURNAL_ENTRIES + 500 {
             let n = format!("t{i}");
-            e.journal_append("track.new", &json!({"name": n}));
+            e.journal_append("track.new", json!({"name": n}));
         }
         assert_eq!(e.journal.len(), MAX_JOURNAL_ENTRIES);
         // The oldest entries were dropped, the newest kept: the first remaining is the 501st pushed,
@@ -689,6 +776,54 @@ mod journal_tests {
         let last_name = format!("t{}", MAX_JOURNAL_ENTRIES + 499);
         assert_eq!(last, Some(last_name.as_str()));
         assert_eq!(e.journal.back().map(|(id, _)| id.as_str()), Some("track.new"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_journal_entries_follow_invocation_order_across_session_replacement() {
+        for completions in [[2, 1, 0], [0, 2, 1]] {
+            let mut e = Engine::default();
+            let first = e.journal_reserve(&json!({"dir": "first"}));
+            let second = e.journal_reserve(&json!({"dir": "second"}));
+            let canceled = e.journal_reserve(&json!({"dir": "canceled"}));
+            assert!(e.journal.is_empty());
+            e.execute("session.new", &json!({"name": "Replacement"})).unwrap();
+            let third = e.journal_reserve(&json!({"dir": "third"}));
+            drop(canceled);
+
+            let mut jobs = [Some(first), Some(second), Some(third)];
+            for at in completions {
+                e.journal_finish(io::ClipExport::COMMAND, jobs[at].take().unwrap());
+            }
+            let order: Vec<_> = e.journal.iter().map(|(id, args)| args["dir"].as_str().unwrap_or(id.as_str())).collect();
+            assert_eq!(order, ["first", "second", "session.new", "third"]);
+            assert_eq!(e.session().name, "Replacement");
+            assert!(e.deferred_journal.is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_journal_entries_cannot_displace_newer_entries_or_join_another_engine() {
+        let mut e = Engine::default();
+        let expired = e.journal_reserve(&json!({"dir": "expired"}));
+        for _ in 0..MAX_JOURNAL_ENTRIES {
+            e.journal_append("track.new", json!({}));
+        }
+        let kept = e.journal_reserve(&json!({"dir": "kept"}));
+        e.journal_append("track.rename", json!({}));
+        e.journal_finish(io::ClipExport::COMMAND, expired);
+        e.journal_finish(io::ClipExport::COMMAND, kept);
+        assert_eq!(e.journal.len(), MAX_JOURNAL_ENTRIES);
+        let exports: Vec<_> = e.journal.iter().filter(|(id, _)| id == io::ClipExport::COMMAND).collect();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].1["dir"], "kept");
+        assert_eq!(e.journal.back().map(|(id, _)| id.as_str()), Some("track.rename"));
+
+        let foreign = e.journal_reserve(&json!({"dir": "foreign"}));
+        let mut other = Engine::default();
+        other.journal_finish(io::ClipExport::COMMAND, foreign);
+        assert!(other.journal.is_empty());
     }
 
     #[test]

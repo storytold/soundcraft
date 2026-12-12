@@ -230,6 +230,65 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
 }
 
+#[test]
+fn the_midi_recording_refusal_stays_readable_without_taking_edit_focus() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
+    h.state_mut().midi_inputs.as_mut().unwrap().rescan();
+    h.state_mut().ui.show_transport = false;
+    let edit = soundcraft_ui_egui::framework::session_view_id(true);
+    h.ctx.memory_mut(|memory| memory.request_focus(edit));
+    h.step();
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    let refusal = "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)";
+    let polite_refusal = |h: &Harness<'_, SoundApp>| {
+        // Kittest's label query reads only value() for Label nodes. The app's
+        // custom live node sets the raw AccessKit label instead.
+        let mut pending = vec![h.root().accesskit_node()];
+        let mut status = None;
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children());
+            let data = node.data();
+            if data.live() == Some(egui::accesskit::Live::Polite) && (data.label() == Some(refusal) || data.value() == Some(refusal)) {
+                assert_eq!(node.role(), Role::Label);
+                assert!(!node.is_hidden());
+                assert!(status.replace(node.locate().0).is_none(), "the refusal has at most one polite node");
+            }
+        }
+        status
+    };
+    assert_eq!(polite_refusal(&h), None, "the refusal must appear only after Record");
+
+    h.key_down(Key::F12);
+    h.step();
+    let status_on_press = polite_refusal(&h);
+    if status_on_press.is_none() {
+        assert_eq!(h.state().engine.transport_requests.as_slice(), &[soundcraft_engine::TransportRequest::Record]);
+    }
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    // The shortcut queues Record in ui, after logic has drained requests for that pass.
+    // The release frame services it if a discarded pass did not already do so.
+    h.key_up(Key::F12);
+    h.step();
+    assert!(h.state().engine.transport_requests.is_empty());
+    assert!(!h.state().engine.transport.recording);
+    assert_eq!(h.state().ui.status, refusal);
+    let status = polite_refusal(&h).expect("Record publishes the refusal as readable polite text");
+    assert!(status_on_press.is_none_or(|earlier| earlier == status));
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+
+    // The consumer tree may receive the same node again. Its ID and polite text must stay
+    // unchanged while idle, so there is no second text transition.
+    for _ in 0..4 {
+        h.step();
+        assert_eq!(polite_refusal(&h), Some(status));
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(edit));
+    }
+}
+
 /// `setup.midi_input_devices` (Setup › MIDI › MIDI Input Devices…, and what agents call) switches
 /// the devices themselves, as the Playback Engine's switches do, and says what it did (#1753).
 #[test]

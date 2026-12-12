@@ -685,6 +685,9 @@ pub fn shown(s: &Session, t: &Track) -> bool {
     s.track_shown(t)
 }
 
+/// The reason displayed when a clip move has no compatible destination mapping.
+pub const INVALID_CLIP_DESTINATION: &str = "the clips can't land there: past the last track, or on a track that can't hold them";
+
 /// Where the tracks of clips `ids` go when track `from` goes to `to`: each keeps its distance
 /// from it among the tracks the Edit window shows, or among all tracks when a hidden one is
 /// involved. None when one would land past either end, or on a track that can't hold its clips.

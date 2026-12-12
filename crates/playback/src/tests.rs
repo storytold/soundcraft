@@ -612,8 +612,11 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     changed.sort();
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
     assert!(side.changed_states().is_empty(), "each change is reported once");
-    let want = vec![(a, 0, b"a0".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
-    assert_eq!(side.capture_states_of(&[(a, 0), synth, (b, 0)]), want);
+    let [a, synth, b] = [(a, 0), synth, (b, 0)].map(|(track, slot)| {
+        side.shadow.insert((track, slot), ("clap:fixture".into(), 2, Some(1)));
+        PluginInstance { track, slot, generation: 1 }
+    });
+    assert_eq!(side.capture_states_of(&[a, synth, b]), [(a, b"a0".to_vec()), (synth, b"synth".to_vec())]);
 }
 
 #[test]
@@ -634,12 +637,45 @@ fn side_creates_each_missing_instance_once() {
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
     assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
-    assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, false)));
+    assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, None)));
     assert!(side.prepare(&s).is_empty());
     assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
     s.track_mut(t).unwrap().mixer.inserts[0] = None;
     side.prepare(&s);
     assert!(side.shadow.is_empty());
+}
+
+#[test]
+fn a_recreated_plugin_never_reads_state_for_its_previous_instance() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    fn create(_: &str, _: Option<&[u8]>, _: f32, _: usize, _: usize) -> Option<soundcraft_mix::NewInstance> {
+        Some(soundcraft_mix::NewInstance { plugin: soundcraft_dsp::create("gain")?, refused_state: false })
+    }
+
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let key = (track, 0);
+    let plugin = Insert::new("clap:fixture");
+    session.track_mut(track).unwrap().mixer.inserts[0] = Some(plugin.clone());
+    assert_eq!(side.prepare_with(&session, create).len(), 1);
+    let old = side.plugin_instance(&session, track, 0).unwrap();
+    side.states.insert(key, Box::new(|| Some(b"old".to_vec())));
+    assert!(side.prepare_with(&session, create).is_empty(), "ordinary session updates reuse the instance");
+    assert_eq!(side.capture_states_of(&[old]), [(old, b"old".to_vec())]);
+
+    session.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:replacement"));
+    assert!(side.plugin_instance(&session, track, 0).is_none(), "the document can change before playback catches up");
+    session.track_mut(track).unwrap().mixer.inserts[0] = None;
+    assert!(side.prepare_with(&session, create).is_empty());
+    session.track_mut(track).unwrap().mixer.inserts[0] = Some(plugin);
+    assert_eq!(side.prepare_with(&session, create).len(), 1);
+
+    let replacement = side.plugin_instance(&session, track, 0).unwrap();
+    side.states.insert(key, Box::new(|| Some(b"new".to_vec())));
+    assert_ne!(replacement, old);
+    assert_eq!(side.capture_states_of(&[old, replacement]), [(replacement, b"new".to_vec())]);
 }
 
 #[test]

@@ -499,6 +499,39 @@ mod save_tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn registered_clip_exports_fail_without_writing_or_journaling_unreadable_audio() {
+        use crate::io::ClipExport;
+
+        for deferred in [false, true] {
+            let dir = Scratch::new("stream-clip-export");
+            let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+            let _threshold = StreamThreshold::set(1 << 10);
+            let mut e = reopen(&path);
+            let clip = e.session().tracks[0].clips()[0].id;
+            let file = dir.0.join("Long").join(&e.session().sources[0].path);
+            let output = dir.0.join("exports");
+            let params = json!({"clips": [clip.0], "dir": output});
+            let before = e.session_arc();
+            let journal = e.journal.clone();
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+
+            let result = if deferred {
+                e.prepare_clip_export(&params).unwrap().run().map(|finished| {
+                    finished.finish(&mut e);
+                })
+            } else {
+                e.execute(ClipExport::COMMAND, &params).map(|_| ())
+            };
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("a streamed source could not be read"), "deferred={deferred}: {err}");
+            assert!(output.read_dir().unwrap().next().is_none(), "deferred={deferred}: wrote an export");
+            assert_eq!(e.journal, journal);
+            assert_eq!(e.session(), before.as_ref());
+        }
+    }
+
+    #[test]
     fn save_as_moves_a_streamed_take_to_the_saved_copy() {
         let dir = Scratch::new("stream-save-as");
         let frames = 96 * soundcraft_mix::STREAM_BLOCK;

@@ -137,7 +137,7 @@ fn app_with_editor_gesture(name: &str, gesture: bool) -> (SoundApp, std::path::P
     app.autosave_dir = Some(dir.clone());
     if gesture {
         let keys = app.engine.session().track_by_name("Keys").unwrap().id;
-        app.editor_states.push((keys, soundcraft_mix::INSTRUMENT_SLOT));
+        app.editor_states.push(test_instance(keys, soundcraft_mix::INSTRUMENT_SLOT));
     }
     assert!(!app.engine.is_dirty());
     (app, dir)
@@ -438,16 +438,30 @@ fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes(), Some(vec![59, 1]));
 }
 
+fn test_instance(track: TrackId, slot: usize) -> soundcraft_playback::PluginInstance {
+    soundcraft_playback::PluginInstance { track, slot, generation: 0 }
+}
+
 /// One UI frame of plugin editors: the instruments edited in theirs, the plugins that said
 /// their state changed, the editors closed, and the state every plugin has now. Returns the
 /// plugins whose state was read.
 fn editor_frame(app: &mut SoundApp, edited: &[TrackId], changed: &[(TrackId, usize)], closed: &[TrackId], now: u8) -> Vec<(TrackId, usize)> {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let edits: Vec<_> = edited.iter().map(|&t| (t, slot, "cutoff".to_string(), f32::from(now))).collect();
-    let due = super::editor_states_due(&mut app.editor_states, &edits, changed.to_vec(), |(t, _)| closed.contains(&t));
-    let states = due.iter().map(|&(t, slot)| (t, slot, vec![now, 1])).collect();
+    let mut reads = Vec::new();
+    let (edits, states) = super::editor_changes(
+        &mut app.editor_states,
+        edits,
+        changed.to_vec(),
+        |track, slot| Some(test_instance(track, slot)),
+        |(track, _)| closed.contains(&track),
+        |due| {
+            reads.extend(due.iter().map(|instance| (instance.track, instance.slot)));
+            due.iter().map(|&instance| (instance, vec![now, 1])).collect()
+        },
+    );
     app.store_editor_changes(edits, states);
-    due
+    reads
 }
 
 fn instrument_state(app: &SoundApp, t: TrackId) -> Option<Vec<u8>> {
@@ -521,7 +535,47 @@ fn a_plugin_that_keeps_changing_does_not_hold_back_another_ones_state() {
     let reads = editor_frame(&mut app, &[], &[(kick, 0)], &[], 10);
     assert_eq!(reads, [(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
     assert_eq!(instrument_state(&app, keys), Some(vec![10, 1]));
-    assert_eq!(app.editor_states, [(kick, 0)]);
+    assert_eq!(app.editor_states, [test_instance(kick, 0)]);
+}
+
+#[test]
+fn a_failed_editor_read_keeps_only_the_unstored_slot_pending() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    assert!(editor_frame(&mut app, &[keys, lead], &[], &[], 0).is_empty());
+    let (edits, states) = super::editor_changes(
+        &mut app.editor_states,
+        Vec::new(),
+        Vec::new(),
+        |track, slot| Some(test_instance(track, slot)),
+        |_| false,
+        |due| {
+            assert_eq!(due, &[test_instance(keys, slot), test_instance(lead, slot)]);
+            vec![(test_instance(lead, slot), vec![7])]
+        },
+    );
+    app.store_editor_changes(edits, states);
+    assert_eq!(instrument_state(&app, lead), Some(vec![7]));
+    assert_eq!(app.editor_states, [test_instance(keys, slot)]);
+    assert_eq!(editor_frame(&mut app, &[], &[], &[], 9), [(keys, slot)]);
+    assert_eq!(instrument_state(&app, keys), Some(vec![9, 1]));
+    assert!(app.editor_states.is_empty());
+
+    assert!(editor_frame(&mut app, &[keys, lead], &[], &[], 10).is_empty());
+    app.engine.session_mut().track_mut(keys).unwrap().instrument = None;
+    let revision = app.engine.revision;
+    // A stale host result for an emptied slot must neither store nor keep that slot pending.
+    app.store_editor_changes(Vec::new(), vec![(test_instance(keys, slot), vec![11])]);
+    assert_eq!(app.engine.revision, revision);
+    assert_eq!(app.editor_states, [test_instance(lead, slot)]);
+
+    let same_tracks = app.engine.session().clone();
+    app.engine.replace_session(same_tracks);
+    app.document_replaced();
+    assert!(app.engine.session().track(lead).is_some());
+    assert!(app.editor_states.is_empty(), "a replacement document cannot inherit a pending slot despite reusing the track id");
 }
 
 #[test]
@@ -1714,10 +1768,11 @@ fn poll_fixture(
             pending,
             edits,
             Vec::new(),
+            |track, slot| Some(test_instance(track, slot)),
             |_| false,
             |due| {
-                poll_captures.borrow_mut().extend_from_slice(due);
-                due.iter().map(|&(track, slot)| (track, slot, vec![poll_latest.get(), 1])).collect()
+                poll_captures.borrow_mut().extend(due.iter().map(|instance| (instance.track, instance.slot)));
+                due.iter().map(|&instance| (instance, vec![poll_latest.get(), 1])).collect()
             },
         )
     })
@@ -1760,7 +1815,7 @@ fn editor_gesture_polling_survives_discarded_and_hidden_host_iterations() {
     assert!(passes >= 2, "the regression must actually force a discarded pass");
     assert_eq!(polls.get(), 1, "the rerun cannot drain an empty editor queue");
     assert!(captures.borrow().is_empty(), "the ongoing gesture has not ended");
-    assert_eq!(app.editor_states, [(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
+    assert_eq!(app.editor_states, [test_instance(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
     assert_eq!(instrument_state(&app, keys), original);
     assert_eq!(app.engine.revision, revision);
     assert_eq!(app.engine.undo_history().len(), undo);
@@ -1777,7 +1832,7 @@ fn editor_gesture_polling_survives_discarded_and_hidden_host_iterations() {
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
     assert_eq!(polls.get(), 2, "hidden hook rearms exactly one poll, not one per logic callback");
     assert!(captures.borrow().is_empty());
-    assert_eq!(app.editor_states, [(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
+    assert_eq!(app.editor_states, [test_instance(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
     assert_eq!(instrument_state(&app, keys), original);
     assert_eq!(app.engine.revision, revision);
 
