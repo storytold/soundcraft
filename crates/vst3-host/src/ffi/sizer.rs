@@ -41,6 +41,8 @@ pub(crate) struct ViewSizer {
     applying: AtomicU32,
     /// A plugin `resizeView` is in progress.
     plugin_resizing: AtomicBool,
+    /// A user resize is being negotiated with the view (`constrain`, `user_resized`).
+    negotiating: AtomicBool,
     /// The size last given to the view (`width << 32 | height`), to skip repeated `onSize`.
     last: AtomicU64,
 }
@@ -55,10 +57,10 @@ impl Drop for Applying<'_> {
     }
 }
 
-/// Ends a plugin `resizeView` of a [`ViewSizer`] when dropped.
-pub(crate) struct PluginResize<'a>(&'a AtomicBool);
+/// Ends a plugin `resizeView` or a user resize negotiation of a [`ViewSizer`] when dropped.
+pub(crate) struct Flag<'a>(&'a AtomicBool);
 
-impl Drop for PluginResize<'_> {
+impl Drop for Flag<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
@@ -74,6 +76,7 @@ impl ViewSizer {
             resizable: AtomicBool::new(false),
             applying: AtomicU32::new(0),
             plugin_resizing: AtomicBool::new(false),
+            negotiating: AtomicBool::new(false),
             last: AtomicU64::new(0),
         };
         s.set_last(w, h);
@@ -157,10 +160,29 @@ impl ViewSizer {
         drop(self.replace_view(view));
     }
 
+    /// Hands over the view named by [`ViewSizer::expect_view`] once it attached, unless the
+    /// editor was closed meanwhile (the user closing the window while `attached` ran): then the
+    /// view stays away from resizes and `false` says so.
+    pub fn attach_view(&self, view: ComPtr<sb::IPlugView>, resizable: bool) -> bool {
+        if self.attached() != view.as_ptr() {
+            return false;
+        }
+        self.set_view(Some(view), resizable);
+        true
+    }
+
+    /// Stops resizes reaching the view without waiting for a call into it to return: no more
+    /// user resizes are negotiated and no `resizeView` is accepted. The view's reference stays
+    /// until [`ViewSizer::take_view`].
+    pub fn revoke(&self) {
+        self.resizable.store(false, Ordering::Relaxed);
+        self.attached.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+
     /// Takes the view away (stops negotiating) and hands its reference to the caller (`None`
     /// when the removal had to be deferred, see `with_view`).
     pub fn take_view(&self) -> ViewSlot {
-        self.resizable.store(false, Ordering::Relaxed);
+        self.revoke();
         self.replace_view(None)
     }
 
@@ -187,8 +209,22 @@ impl ViewSizer {
     /// Starts a plugin `resizeView`; `None` while one is already in progress. The guard is made
     /// only when this call took the flag: a refused request must not clear the flag the running
     /// one holds (dropping a guard clears it).
-    pub(super) fn plugin_resize(&self) -> Option<PluginResize<'_>> {
-        if self.plugin_resizing.swap(true, Ordering::Relaxed) { None } else { Some(PluginResize(&self.plugin_resizing)) }
+    pub(super) fn plugin_resize(&self) -> Option<Flag<'_>> {
+        if self.plugin_resizing.swap(true, Ordering::Relaxed) { None } else { Some(Flag(&self.plugin_resizing)) }
+    }
+
+    /// Marks a user resize being negotiated with the view until the guard drops (never nested:
+    /// `constrain` and `user_resized` return early while the host applies a resize).
+    fn negotiate(&self) -> Flag<'_> {
+        self.negotiating.store(true, Ordering::Relaxed);
+        Flag(&self.negotiating)
+    }
+
+    /// Whether a user resize is being negotiated with the view: a `resizeView` from inside it
+    /// (a plugin pumping a nested event loop in `checkSizeConstraint`) is refused, since the
+    /// window is about to take the negotiated size instead.
+    pub(super) fn user_negotiating(&self) -> bool {
+        self.negotiating.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_last(&self, w: f64, h: f64) {
@@ -210,6 +246,7 @@ impl ViewSizer {
             return None;
         }
         let _guard = self.applying();
+        let _negotiating = self.negotiate();
         self.with_view(|view| constrain_view(view, w, h))
     }
 
@@ -223,6 +260,7 @@ impl ViewSizer {
             return;
         }
         let _guard = self.applying();
+        let _negotiating = self.negotiate();
         self.with_view(|view| {
             let (cw, ch) = constrain_view(view, w, h);
             // `checkSizeConstraint` may pump a nested event loop that closes the editor: the
@@ -241,12 +279,12 @@ impl ViewSizer {
                     return;
                 }
             }
-            if self.last() != (cw, ch) {
+            // The size is remembered only once the view took it: a refused size is offered again.
+            // SAFETY: valid, attached view (the editor link takes it away before `removed`,
+            // deferred to here when that happens inside this call); main thread; `r` is a
+            // writable local rect.
+            if self.last() != (cw, ch) && unsafe { view.onSize(&mut r) } == sb::kResultOk {
                 self.set_last(cw, ch);
-                // SAFETY: valid, attached view (the editor link takes it away before `removed`,
-                // deferred to here when that happens inside this call); main thread; `r` is a
-                // writable local rect.
-                unsafe { view.onSize(&mut r) };
             }
         });
     }
@@ -305,6 +343,13 @@ mod tests {
         /// The same from inside `onSize`.
         close_link_in_size: Mutex<Option<Arc<EditorLink>>>,
         removed_in_size: std::sync::atomic::AtomicUsize,
+        /// What `onSize` answers.
+        size_answer: std::sync::atomic::AtomicI32,
+        /// Requests 333×222 through this frame from inside `checkSizeConstraint` (as `view`),
+        /// once, recording the answer in `answers`.
+        resize_in_check: Mutex<Option<(ComPtr<sb::IPlugFrame>, usize)>>,
+        /// Runs from inside `checkSizeConstraint`, once (a nested event loop's work).
+        in_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl SizedView {
@@ -323,6 +368,9 @@ mod tests {
                 removed_in_check: std::sync::atomic::AtomicUsize::new(0),
                 close_link_in_size: Mutex::new(None),
                 removed_in_size: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                size_answer: std::sync::atomic::AtomicI32::new(sb::kResultOk),
+                resize_in_check: Mutex::new(None),
+                in_check: Mutex::new(None),
             }
         }
     }
@@ -380,7 +428,7 @@ mod tests {
                 }
             }
             self.depth.fetch_sub(1, Ordering::Relaxed);
-            sb::kResultOk
+            self.size_answer.load(Ordering::Relaxed)
         }
         unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
             sb::kResultOk
@@ -404,6 +452,17 @@ mod tests {
                 link.close();
             }
             self.removed_in_check.store(self.removed.load(Ordering::Relaxed), Ordering::Relaxed);
+            let resize = self.resize_in_check.lock().unwrap().take();
+            if let Some((f, me)) = resize {
+                let mut r = sb::ViewRect { left: 0, top: 0, right: 333, bottom: 222 };
+                // SAFETY: our own frame, called with this view and a valid rect.
+                let answer = unsafe { f.resizeView(me as *mut sb::IPlugView, &mut r) };
+                self.answers.lock().unwrap().push(answer);
+            }
+            let work = self.in_check.lock().unwrap().take();
+            if let Some(work) = work {
+                work();
+            }
             // SAFETY: the host passes a valid, writable rect.
             let r = unsafe { &mut *r };
             r.right = r.left + (r.right - r.left).clamp(200, 800);
@@ -644,6 +703,8 @@ mod tests {
                 let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
+                win.raise();
+                assert!(win.is_visible(), "the window shows before it is closed");
                 // SAFETY: a live window of this thread.
                 unsafe { SendMessageW(win.raw().cast(), WM_CLOSE, 0, 0) };
                 assert!(!win.is_visible(), "the close hid the window");
@@ -681,6 +742,113 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
         assert_eq!(fake.sizes.lock().unwrap().len(), 2);
+    }
+
+    /// A plugin `resizeView` from inside `checkSizeConstraint` (a nested event loop) is refused:
+    /// the window takes the negotiated size next, and the view is told only that one.
+    #[test]
+    fn a_plugin_resize_during_a_user_resize_is_refused() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        // No window (null): only the negotiation runs.
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+        let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        sizer.set_view(Some(view.clone()), true);
+        *fake.resize_in_check.lock().unwrap() = Some((f.clone(), view.as_ptr() as usize));
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+        assert_eq!(*fake.answers.lock().unwrap(), vec![sb::kResultFalse], "the nested resizeView was accepted");
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(500, 400)], "the view was told a size the window does not have");
+        assert_eq!(sizer.last(), (500.0, 400.0));
+        // Outside a user resize, the same request goes through.
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 333, bottom: 222 };
+        // SAFETY: our own frame, called with the attached view and a valid rect.
+        assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+    }
+
+    /// A size the view refuses in `onSize` is not remembered as given: the next notification of
+    /// it is offered again.
+    #[test]
+    fn a_size_refused_in_on_size_is_offered_again() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        sizer.set_view(Some(view), true);
+        fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
+        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizer.last(), (320.0, 240.0), "a refused size was remembered");
+        fake.size_answer.store(sb::kResultOk, Ordering::Relaxed);
+        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(640, 480), (640, 480)], "the refused size was not offered again");
+        assert_eq!(sizer.last(), (640.0, 480.0));
+    }
+
+    /// A view whose editor was closed while it attached (the window taken away from resizes) is
+    /// not handed over; one that attached undisturbed is.
+    #[test]
+    fn a_view_closed_while_attaching_is_not_handed_over() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = ViewSizer::new(320.0, 240.0);
+        sizer.expect_view(&view);
+        // The user closes the window during `attached`.
+        drop(sizer.take_view());
+        assert!(!sizer.attach_view(view.clone(), true));
+        assert!(sizer.attached().is_null() && !sizer.resizable(), "the closed editor was handed over");
+        assert!(sizer.view.lock().unwrap().is_none());
+        sizer.expect_view(&view);
+        assert!(sizer.attach_view(view.clone(), true));
+        assert_eq!(sizer.attached(), view.as_ptr());
+        assert!(sizer.resizable());
+    }
+
+    /// An instance dropped off the main thread while a user resize runs in the view, whose
+    /// nested event loop calls into the editor link, finishes without either thread waiting on
+    /// the other for ever.
+    #[test]
+    fn an_off_thread_drop_during_a_user_resize_does_not_deadlock() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (done_tx, done) = channel::<&str>();
+        let (link_tx, link_rx) = channel::<Arc<EditorLink>>();
+        let (killing_tx, killing) = channel::<()>();
+        let resize_done = done_tx.clone();
+        // Editor calls are main-thread only, and the link checks: the resize runs on "main".
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(move || {
+                let fake = ComWrapper::new(SizedView::new());
+                let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+                let link = Arc::new(EditorLink::default());
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                sizer.set_view(Some(view.clone()), true);
+                {
+                    let mut g = link.inner.lock().unwrap();
+                    g.view = Some(view);
+                    // No window (null): only the negotiation and the link run.
+                    g.frame = Some(ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone())));
+                }
+                let nested = link.clone();
+                *fake.in_check.lock().unwrap() = Some(Box::new(move || {
+                    link_tx.send(nested.clone()).unwrap();
+                    killing.recv().unwrap();
+                    // Gives the drop time to take the link's lock and reach the view's.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = nested.is_open();
+                }));
+                sizer.user_resized(500.0, 400.0, |_, _| {});
+                resize_done.send("resize").unwrap();
+            })
+            .expect("spawn");
+        std::thread::spawn(move || {
+            let link = link_rx.recv().unwrap();
+            killing_tx.send(()).unwrap();
+            link.kill();
+            done_tx.send("drop").unwrap();
+        });
+        let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
+        finished.sort_unstable();
+        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked");
     }
 
     #[test]

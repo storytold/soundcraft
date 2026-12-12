@@ -219,6 +219,10 @@ impl GuiSizer {
                     Some(f) => unsafe { f(t.plugin, aw, ah) },
                     None => false,
                 };
+            // So may `set_size`: the window is then left to the close, and the size forgotten.
+            if self.target_replaced() {
+                return;
+            }
             if accepted {
                 self.set_last(aw, ah);
                 if (aw, ah) != (w, h) {
@@ -401,6 +405,36 @@ mod tests {
         sizer.set_target(Some(target), true);
         sizer.user_resized(500.0, 400.0, |_, _| {});
         assert_eq!(*LATE_SET_SIZES.lock().unwrap(), vec![(499, 399)]);
+    }
+
+    /// The sizer the fake `set_size` below closes the editor of, from inside the call.
+    static CLOSE_IN_SET_SIZE: Mutex<Option<Arc<GuiSizer>>> = Mutex::new(None);
+    /// Whether that `set_size` accepts the size.
+    static ACCEPT_IN_SET_SIZE: AtomicBool = AtomicBool::new(true);
+
+    unsafe extern "C" fn closing_set_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        if let Some(s) = CLOSE_IN_SET_SIZE.lock().unwrap().take() {
+            s.set_target(None, false);
+        }
+        ACCEPT_IN_SET_SIZE.load(Ordering::Relaxed)
+    }
+
+    /// A GUI closed from inside `set_size` (a nested event loop) leaves its window alone, whether
+    /// it accepted the size (the window would follow the adjusted size) or refused it (the window
+    /// would go back to the last one).
+    #[test]
+    fn a_close_during_set_size_stops_the_resize() {
+        let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(closing_set_size) };
+        for accept in [true, false] {
+            ACCEPT_IN_SET_SIZE.store(accept, Ordering::Relaxed);
+            let sizer = Arc::new(GuiSizer::new(320, 240));
+            sizer.set_target(Some(target), true);
+            *CLOSE_IN_SET_SIZE.lock().unwrap() = Some(sizer.clone());
+            // Outside the plugin's range, so an accepted size moves the window too.
+            sizer.user_resized(1000.0, 50.0, |_, _| panic!("the window of a closed editor is resized"));
+            assert_eq!(sizer.last(), (320, 240), "the size of a closed editor is remembered");
+            assert!(sizer.target.lock().unwrap().is_none(), "the close took effect");
+        }
     }
 
     #[test]

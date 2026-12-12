@@ -85,6 +85,12 @@ impl IPlugFrameTrait for PlugFrame {
         }
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
+        // A user resize is being negotiated (the plugin pumps a nested event loop in
+        // `checkSizeConstraint`): the window takes the negotiated size next, so this one would
+        // leave it out of step with the view.
+        if self.sizer.user_negotiating() {
+            return sb::kResultFalse;
+        }
         let Some(_resizing) = self.sizer.plugin_resize() else { return sb::kResultFalse };
         let (w, h) = rect_size(r);
         // The window notifications this resize causes are not user resizes: don't negotiate them.
@@ -228,6 +234,9 @@ impl EditorLink {
         sizer.expect_view(&view);
         // SAFETY: valid view; the parent is the live content view of `win`, of the type named.
         if !ok(unsafe { view.attached(win.parent(), platform) }) {
+            // No resize reaches a view that never attached, not even one it asks for while its
+            // frame is taken away.
+            sizer.revoke();
             // SAFETY: valid view; detach our frame again.
             unsafe { view.setFrame(std::ptr::null_mut()) };
             // Release anything it registered while attaching, as `teardown` does.
@@ -242,8 +251,12 @@ impl EditorLink {
         // The resize border first: the frame change it causes is not a user resize (the sizer
         // negotiates only once it has the view).
         win.set_resizable(resizable);
-        sizer.set_view(Some(view.clone()), resizable);
-        win.raise();
+        // The user may have closed the window while `attached` ran (a plugin pumping a nested
+        // event loop): the view then stays away from resizes, the window stays hidden, and the
+        // next `idle` tears the editor down like any user-closed one.
+        if sizer.attach_view(view.clone(), resizable) {
+            win.raise();
+        }
         g.view = Some(view);
         g.frame = Some(frame);
         g.window = Some(win);
@@ -414,6 +427,7 @@ impl EditorLink {
     pub(super) fn kill(&self) -> bool {
         let mut g = self.lock();
         let mut leaked = false;
+        let mut cut_off = None;
         if g.view.is_some() || g.window.is_some() {
             if window::on_main_thread() {
                 EditorLink::teardown(&mut g);
@@ -428,13 +442,21 @@ impl EditorLink {
                 // leaked window keeps its resize handling, so cut it off from the view first.
                 g.window = None;
                 if let Some(f) = g.frame.take() {
-                    std::mem::forget(f.sizer.take_view());
-                    std::mem::forget(f);
+                    f.sizer.revoke();
+                    cut_off = Some(f);
                 }
             }
         }
         g.component = None;
         g.controller = None;
+        drop(g);
+        // Not under the link's lock: a user resize on the main thread holds the view's lock while
+        // it calls the plugin, and a nested call into the link from there (`is_open`, `close`)
+        // would wait for ours. This waits for that call to return; the plugin terminates after.
+        if let Some(f) = cut_off {
+            std::mem::forget(f.sizer.take_view());
+            std::mem::forget(f);
+        }
         leaked
     }
 }
