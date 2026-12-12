@@ -470,6 +470,8 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// The first PRE value per changed send, to speak only its final state on the next focused draw.
+    pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,

@@ -1,4 +1,6 @@
-use super::{SoundApp, Value, bounce, menus};
+use super::{HashMap, SoundApp, TrackId, Value, bounce, menus};
+use soundcraft_engine::cmd::{send_level_target, send_slot_target};
+use soundcraft_model::Session;
 
 impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
@@ -15,8 +17,23 @@ impl SoundApp {
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let pre_fader_before = self.changed_send_pre_fader(id, &params);
+        let history_result = match id {
+            "edit.undo" => Some("undone"),
+            "edit.redo" => Some("redone"),
+            _ => None,
+        };
+        let before_history = history_result.map(|result| (result, self.engine.session_arc()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                if let Some((target, before)) = pre_fader_before {
+                    self.pending_send_pre_fader.entry(target).or_insert(before);
+                }
+                if let Some((result, before)) = before_history
+                    && v[result] == true
+                {
+                    self.queue_restored_send_pre_fader(&before);
+                }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
@@ -46,6 +63,34 @@ impl SoundApp {
                 self.ui.status = crate::localization::error_text(&e.to_string());
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
+            }
+        }
+    }
+
+    fn changed_send_pre_fader(&self, id: &str, params: &Value) -> Option<((TrackId, usize), bool)> {
+        let requested = params.get("pre_fader")?.as_bool()?;
+        let (track, slot) = match id {
+            "mix.send_level" => send_level_target(&self.engine, params).ok()?,
+            "mix.send" => {
+                let (track, explicit) = send_slot_target(&self.engine, params).ok()?;
+                (track, explicit?)
+            }
+            _ => return None,
+        };
+        let before = self.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?.pre_fader;
+        (before != requested).then_some(((track, slot), before))
+    }
+
+    fn queue_restored_send_pre_fader(&mut self, before: &Session) {
+        let before_tracks: HashMap<_, _> = before.tracks.iter().map(|track| (track.id, &track.mixer.sends)).collect();
+        for track in &self.engine.session().tracks {
+            let Some(before_sends) = before_tracks.get(&track.id) else { continue };
+            for (slot, (before, after)) in before_sends.iter().zip(&track.mixer.sends).enumerate() {
+                if let (Some(before), Some(after)) = (before, after)
+                    && before.pre_fader != after.pre_fader
+                {
+                    self.pending_send_pre_fader.entry((track.id, slot)).or_insert(before.pre_fader);
+                }
             }
         }
     }
