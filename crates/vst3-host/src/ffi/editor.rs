@@ -98,7 +98,9 @@ impl IPlugFrameTrait for PlugFrame {
         // An editor closed meanwhile (a plugin pumping a nested event loop in `onSize`) is torn
         // down once this returns: its window and this frame stay while the plugin runs in them.
         self.sizer.holding(|| {
-            window::resize(self.window.load(Ordering::Relaxed), w, h);
+            let window = self.window.load(Ordering::Relaxed);
+            let (pw, ph) = self.sizer.last();
+            window::resize(window, w, h);
             // Resizing the window runs its procedure synchronously, which may close the editor: a
             // view taken away meanwhile is not told the size.
             if self.sizer.attached() != view {
@@ -111,6 +113,8 @@ impl IPlugFrameTrait for PlugFrame {
             // Remembered only once the view took it (as for user resizes): a size it refused is
             // offered again by the next user resize to it.
             if answer != sb::kResultOk {
+                // The window goes back to the size the view last took.
+                window::resize(window, pw, ph);
                 return sb::kResultFalse;
             }
             self.sizer.set_last(w, h);

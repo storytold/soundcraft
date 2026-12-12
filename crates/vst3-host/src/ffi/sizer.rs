@@ -236,9 +236,8 @@ impl ViewSizer {
         self.last.store((u64::from(r.right as u32) << 32) | u64::from(r.bottom as u32), Ordering::Relaxed);
     }
 
-    // Read by `user_resized` only.
-    #[cfg(any(target_os = "macos", windows, test))]
-    fn last(&self) -> (f64, f64) {
+    /// The size last given to the view.
+    pub(super) fn last(&self) -> (f64, f64) {
         let v = self.last.load(Ordering::Relaxed);
         (f64::from((v >> 32) as u32), f64::from(v as u32))
     }
@@ -724,6 +723,50 @@ mod tests {
                 // SAFETY: our own frame, called with the view and a valid rect.
                 assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
                 assert!(fake.sizes.lock().unwrap().is_empty(), "onSize reached the closed editor");
+                win.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
+    }
+
+    /// A plugin `resizeView` whose `onSize` refuses the size puts the window back to the size the
+    /// view last took, rather than leaving it at the refused one.
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_resize_the_view_refuses_puts_the_window_back() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        // Windows are created on the app's UI thread, named "main" here.
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let client = |h: *mut c_void| {
+                    let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    // SAFETY: a live window of this thread; `c` is writable.
+                    unsafe { GetClientRect(h.cast(), &mut c) };
+                    (c.right, c.bottom)
+                };
+                let fake = ComWrapper::new(SizedView::new());
+                let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+                let mut win = super::super::window::HostWindow::new("refuse test", 320.0, 240.0).expect("host window");
+                let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+                win.set_sizer(&sizer);
+                let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
+                let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+                sizer.set_view(Some(view.clone()), true);
+                assert_eq!(client(win.raw()), (320, 240));
+                fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
+                let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
+                // SAFETY: our own frame, called with the attached view and a valid rect.
+                assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+                assert_eq!(*fake.sizes.lock().unwrap(), vec![(640, 480)], "the view was asked");
+                assert_eq!(client(win.raw()), (320, 240), "the window kept a size the view refused");
+                // An accepted size moves the window.
+                fake.size_answer.store(sb::kResultOk, Ordering::Relaxed);
+                // SAFETY: as above.
+                assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+                assert_eq!(client(win.raw()), (640, 480));
                 win.close();
             })
             .expect("spawn")
