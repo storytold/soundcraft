@@ -109,12 +109,14 @@ struct Shared {
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
     failed: Mutex<Option<String>>,
+    /// What the input stream's callbacks report (see [`Recorder::input_latency`]).
+    input_latency: crate::latency::ReportedLatency,
 }
 
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed }
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed, input_latency: Default::default() }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -169,10 +171,12 @@ where
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
     let mut owed = 0;
+    let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
     device.build_input_stream(
         config,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
+            sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.guarded(|| {
                 for part in data.chunks(chunk) {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
@@ -196,6 +200,7 @@ where
             // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
             if crate::devices::stream_lost(&e) {
                 let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
+                errors.input_latency.lose();
             }
             log::warn!("input stream error: {e}");
         },
@@ -280,6 +285,19 @@ impl Recorder {
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
         Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+    }
+
+    /// The input latency the audio backend reports: from when an input callback's first frame was
+    /// captured to the callback. `None` before the stream reported one, or after it was lost.
+    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
+    pub fn input_latency(&self) -> Option<std::time::Duration> {
+        self.shared.input_latency.get()
+    }
+
+    /// The typical full-period input latency reported over the last half to one second of audio,
+    /// for display: WASAPI's report varies from one callback to the next (see [`crate::latency`]).
+    pub fn recent_input_latency(&self) -> Option<std::time::Duration> {
+        self.shared.input_latency.recent()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
