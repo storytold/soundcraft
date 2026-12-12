@@ -2979,3 +2979,88 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+#[test]
+fn folders_get_wider_gutters_above_and_below_that_do_not_double_up() {
+    let mut h = harness(5);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let a = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0, ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    let b = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[3].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    let order = row_ids(&h);
+    assert_eq!(order, vec![ids[0], a, ids[1], ids[2], b, ids[3], ids[4]], "the folders sit where their members were");
+    // The gutter below the row holding `id`.
+    let below = |id: TrackId| {
+        let i = order.iter().position(|o| *o == id).unwrap();
+        row(&h, i + 1).min.y - row(&h, i).max.y
+    };
+    let plain = below(ids[1]);
+    assert!(below(ids[0]) > plain, "above a folder: {} vs {plain}", below(ids[0]));
+    assert!(below(ids[3]) > plain, "below a folder's last member: {} vs {plain}", below(ids[3]));
+    assert_eq!(below(ids[2]), below(ids[0]), "one folder ending where the next starts keeps a single wide gutter");
+    assert_eq!(below(a), plain, "inside a folder the gutters stay plain");
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "a first track outside folders starts flush at the top");
+}
+
+#[test]
+fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let top = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap()["folder"].as_u64().unwrap());
+    let bottom = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), vec![top, ids[0], ids[1], bottom, ids[2]]);
+    let plain = row(&h, 1).min.y - row(&h, 0).max.y;
+    let wide = row(&h, 2).min.y - row(&h, 1).max.y;
+    assert!(wide > plain, "below the first folder's member: {wide} vs {plain}");
+    let above = row(&h, 0).min.y - timeline(&h).min.y;
+    assert_eq!(above, wide, "a folder in the first row gets the wide gutter above it");
+    let end = timeline(&h).min.y + h.state().edit_layout.content_h;
+    assert_eq!(end - row(&h, 4).max.y, wide, "a folder's member in the last row gets the wide gutter below it");
+    // Zoom Toggle on the first-row folder brings that folder to the top of the track area, past its gutter.
+    h.state_mut().engine.session_mut().edit.selected_tracks = [top].into_iter().collect();
+    let tl = timeline(&h);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[0], top);
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "the fitted folder starts at the top of the track area");
+}
+
+#[test]
+fn zoom_toggle_fits_selected_folders_with_their_wide_gutters_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 8, "four folders, each with its member");
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    super::zoom_toggle(h.state_mut());
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted row starts at the top of the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_lands_its_track_at_the_top_when_a_ruler_arrives_in_the_same_frame() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[1]];
+    let tl = timeline(&h);
+    // Both before the next layout: a new ruler moves the track area down, then Zoom Toggle.
+    h.state_mut().run("view.ruler", json!({"ruler": "timecode", "visible": true})).unwrap();
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert!(timeline(&h).min.y > tl.min.y, "the ruler moved the track area down");
+    let i = row_ids(&h).iter().position(|id| *id == ids[1]).unwrap();
+    assert_eq!(row(&h, i).min.y, timeline(&h).min.y, "the fitted track starts at the top of the track area");
+}

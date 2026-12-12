@@ -1,21 +1,32 @@
-use super::layout::track_height;
+use super::layout::{GUTTER, gutters, track_height};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
-use super::{Rect, Samples, Sense, SoundApp, Tokens, TrackId, Ui, json, pos2, vec2};
+use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
+
+/// The tracks the Edit window shows, each with its top in the content and the gutter below it,
+/// and the content's height: the layout the next frame will draw, worked out from the session
+/// rather than from the rows the last frame drew.
+fn content_rows(s: &soundcraft_model::Session) -> (Vec<(&Track, f32, f32)>, f32) {
+    let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
+    let (above, below) = gutters(s, &shown);
+    let mut y = above;
+    let rows = shown
+        .into_iter()
+        .zip(below)
+        .map(|(t, gutter)| {
+            let top = y;
+            y += track_height(t) + gutter;
+            (t, top, gutter)
+        })
+        .collect();
+    (rows, y)
+}
 
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
-    let s = app.engine.session();
-    let (mut top, mut total, mut found) = (0.0, 0.0, false);
-    for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
-        found |= t.id == id;
-        if !found {
-            top += track_height(t) + 1.0;
-        }
-        total += track_height(t) + 1.0;
-    }
-    if found {
+    let (rows, total) = content_rows(app.engine.session());
+    if let Some(top) = rows.iter().find(|(t, ..)| t.id == id).map(|(_, top, _)| *top) {
         let l = &mut app.edit_layout;
         l.content_h = total;
         l.scroll_by(top - l.scroll_y, view_h);
@@ -83,7 +94,14 @@ pub fn zoom_toggle(app: &mut SoundApp) {
         return;
     }
     let [x0, y0, x1, y1] = app.edit_layout.timeline;
-    let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0}));
+    // The engine fits the selected tracks with a one-point gap between them; the gutters wider
+    // than that, below each selected row but the last, come out of the height first.
+    let s = app.engine.session();
+    let (rows, _) = content_rows(s);
+    let mut picked: Vec<f32> = rows.iter().filter(|(t, ..)| s.edit.selected_tracks.contains(&t.id)).map(|(_, _, gutter)| gutter - GUTTER).collect();
+    picked.pop();
+    let wider: f32 = picked.iter().sum();
+    let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0 - wider}));
 }
 
 /// Zoom Toggle scrolls the first track it fitted to the top, and back when it turns off.
@@ -92,9 +110,11 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
     match (&app.engine.session().edit.zoom_toggle, l.zoom_back) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
-            let content_top = l.rows.first().map_or(0.0, |(_, r)| r[1]);
-            if let Some((_, r)) = l.rows.iter().find(|(id, _)| z.heights.iter().any(|(t, _)| t.0 == *id)) {
-                l.scroll_y = r[1] - content_top;
+            // Measured from the session, as the next frame lays it out, not from the rows the
+            // last frame drew under rulers a queued command may since have changed.
+            let (rows, _) = content_rows(app.engine.session());
+            if let Some((_, top, _)) = rows.iter().find(|(t, ..)| z.heights.iter().any(|(id, _)| *id == t.id)) {
+                l.scroll_y = *top;
             }
         }
         (None, Some(y)) => (l.scroll_y, l.zoom_back) = (y, None),

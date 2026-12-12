@@ -45,9 +45,9 @@ use header::{header_column, header_selector};
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};
-use layout::COLUMN_TITLES_H;
 #[cfg(test)]
 use layout::lane_rect;
+use layout::{COLUMN_TITLES_H, gutters};
 pub use layout::{
     COLUMN_W, EditLayout, HEADER_W, LANE_H, RULER_H, edit_columns, header_width, meter_channels, meter_width, rect, sample_at, track_header_width,
     track_height, x_of,
@@ -169,11 +169,16 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let mut y = tl.min.y - app.edit_layout.scroll_y;
     app.edit_layout.rows.clear();
     let mut content_h = 0.0;
-    for t in app.engine.session().tracks.iter().filter(|x| in_edit_window(app.engine.session(), x)) {
+    let s = app.engine.session();
+    let shown: Vec<&Track> = s.tracks.iter().filter(|x| in_edit_window(s, x)).collect();
+    let (above, below) = gutters(s, &shown);
+    y += above;
+    content_h += above;
+    for (t, gutter) in shown.iter().zip(below) {
         let h = track_height(t);
         app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
-        y += h + 1.0;
-        content_h += h + 1.0;
+        y += h + gutter;
+        content_h += h + gutter;
     }
     app.edit_layout.content_h = content_h;
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
