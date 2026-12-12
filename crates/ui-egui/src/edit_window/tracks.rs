@@ -408,6 +408,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
+            } else if cmd == "track.delete" {
+                app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect());
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }

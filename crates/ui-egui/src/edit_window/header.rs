@@ -34,7 +34,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
     // header widened by (`track_header_width`).
     let x = head.min.x + HEADER_W - METER_W;
-    header_meter(ui, Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5)), &md, channels);
+    let meter = Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5));
+    header_meter(ui, meter, &md, channels);
+    if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
