@@ -52,7 +52,7 @@ impl SoundApp {
             if start.is_err() {
                 return false;
             }
-        } else if record.is_some() {
+        } else if record == Some(true) {
             return false;
         } else {
             self.sim = Some((from, end, looped));
@@ -165,8 +165,9 @@ impl SoundApp {
             return;
         };
         self.lost_shown = 0;
-        self.begin_midi_take(already_playing);
-        self.record_waits_for_play = !already_playing;
+        self.record_waits_for_play = !already_playing && self.player.is_some();
+        // Headless/MIDI-only transport can use the UI clock; there is no audio owner to start it.
+        self.begin_midi_take(!self.record_waits_for_play);
         self.engine.transport.recording = true;
         self.record_heard_lag = 0;
         if already_playing {
