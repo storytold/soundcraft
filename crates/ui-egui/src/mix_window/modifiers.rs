@@ -38,3 +38,7 @@ pub(crate) const ALL_TRACKS: Mods = Mods::new(false, true, false);
 // This file holds the part of #2233's table (storytold/soundcraft, branch insert-bypass-gestures)
 // that inserting on several tracks (#2235) needs, with the same names and text. Whichever PR lands
 // second keeps the full table.
+
+/// Reserved: Shift-click on a used insert slot opens its plugin in a kept extra window (#2242),
+/// where a plain click opens or replaces the reusable one. No bypass gesture may take it.
+pub(crate) const OPEN_EXTRA_WINDOW: Mods = Mods::new(false, false, true);
