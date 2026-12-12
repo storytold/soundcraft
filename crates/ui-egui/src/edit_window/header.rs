@@ -169,37 +169,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
     nresp.context_menu(|ui| track_context_menu(app, ui, id));
-    // Drag the name plate to reorder tracks.
-    if nresp.dragged()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let line_y = app
-            .edit_layout
-            .rows
-            .iter()
-            .map(|(_, r)| r[1])
-            .chain(app.edit_layout.rows.last().map(|(_, r)| r[3]))
-            .min_by_key(|y| ((y - p.y).abs() * 10.0) as i64)
-            .unwrap_or(p.y);
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("reorder")))
-            .line_segment([pos2(head.min.x, line_y), pos2(head.max.x + 600.0, line_y)], Stroke::new(3.0, Tokens::current().accent));
-    }
-    if nresp.drag_stopped()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        let rows = app.edit_layout.rows.clone();
-        let target_row = rows.iter().position(|(_, r)| p.y < (r[1] + r[3]) * 0.5).unwrap_or(rows.len());
-        // Convert the visible-row index to a session index.
-        let s = app.engine.session();
-        let to = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
-        let from = s.track_index(id).unwrap_or(0);
-        let to = if to > from { to - 1 } else { to };
-        if to != from {
-            let _ = app.run("track.move", json!({"track": id.0, "to": to}));
-        }
-    }
+    crate::track_reorder::begin(app, &nresp, id, crate::track_reorder::View::Edit);
 }
 
 /// The playlist menu button beside the name.

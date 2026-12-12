@@ -179,13 +179,20 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
-    for (id, r) in app.edit_layout.rows.clone() {
+    let rows = app.edit_layout.rows.clone();
+    for &(id, r) in &rows {
         let row = rect(r);
         if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
             child.set_clip_rect(clip_rect);
             track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
         }
+    }
+    let scroll = (app.edit_layout.scroll_y, app.edit_layout.max_scroll_y(tl.height()));
+    let bounds = Rect::from_min_max(clip_rect.min, tl.max);
+    let gaps = rows.iter().map(|(id, r)| (TrackId(*id), r[1], r[3]));
+    if let Some(offset) = crate::track_reorder::update(app, ui.ctx(), crate::track_reorder::View::Edit, bounds, gaps, scroll) {
+        app.edit_layout.scroll_y = offset;
     }
     // Keep one consistent grid snapshot during this pass, then refresh after a row edits it.
     if app.engine.revision != grid_revision {

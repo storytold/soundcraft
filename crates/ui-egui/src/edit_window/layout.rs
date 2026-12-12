@@ -92,8 +92,12 @@ pub struct EditLayout {
 }
 
 impl EditLayout {
+    pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
+        (self.content_h - view_h + 40.0).max(0.0)
+    }
+
     pub fn scroll_by(&mut self, dy: f32, view_h: f32) {
-        self.scroll_y = (self.scroll_y + dy).clamp(0.0, (self.content_h - view_h + 40.0).max(0.0));
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y(view_h));
     }
 
     /// Clears the vertical scroll position Zoom Toggle would restore, so Cancel Zoom Toggle keeps the current scroll.

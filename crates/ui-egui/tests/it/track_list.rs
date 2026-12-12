@@ -1,9 +1,9 @@
 //! Dragging rows in the Tracks list reorders the tracks (#170); a click still selects.
 
-use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
+use egui::{DragAndDrop, Event, PointerButton, Pos2, RawInput, Rect, Shape, ViewportId, ViewportInfo, epaint::ClippedShape, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -14,8 +14,12 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Self::with_tracks(6)
+    }
+
+    fn with_tracks(count: usize) -> Self {
         let mut engine = soundcraft_engine::Engine::default();
-        engine.execute("track.new", &json!({"count": 6})).unwrap();
+        engine.execute("track.new", &json!({"count": count})).unwrap();
         let mut r = Rig {
             ctx: egui::Context::default(),
             app: SoundApp::new(engine, None, Services::default()),
@@ -34,6 +38,45 @@ impl Rig {
         let mut out = self.ctx.run_ui(raw, |ui| {
             self.app.logic(ui.ctx());
             self.app.ui(ui);
+        });
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+
+    fn tracks_frame(&mut self, viewport_id: ViewportId, focused: bool, events: Vec<Event>) {
+        let mix = ViewportId::from_hash_of("soundcraft.mix");
+        let viewports = [(ViewportId::ROOT, ViewportInfo::default()), (mix, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() })]
+            .into_iter()
+            .collect();
+        let raw = RawInput {
+            viewport_id,
+            viewports,
+            focused,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 450.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = self.ctx.run_ui(raw, |ui| soundcraft_ui_egui::panels::tracks_and_groups(&mut self.app, ui, MainWindow::Edit));
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+
+    fn embedded_tracks_frame(&mut self, events: Vec<Event>) {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+        let raw = RawInput { screen_rect, events, ..Default::default() };
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            let edit_rect = Rect::from_min_size(ui.min_rect().min, vec2(620.0, 400.0));
+            let mut edit_ui = ui.new_child(egui::UiBuilder::new().id_salt("edit").max_rect(edit_rect));
+            soundcraft_ui_egui::docking::show(&mut self.app, &mut edit_ui, MainWindow::Edit);
+            let mix = egui::ViewportBuilder::default().with_title("Mix");
+            // Use egui's embedded viewport window, with fixed geometry to separate the two sets of rows.
+            egui::Window::from_viewport(ViewportId::from_hash_of("soundcraft.mix"), mix)
+                .fixed_pos(pos2(720.0, 80.0))
+                .fixed_size(vec2(620.0, 420.0))
+                .show(ui.ctx(), |ui| {
+                    assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
+                    soundcraft_ui_egui::docking::show(&mut self.app, ui, MainWindow::Mix);
+                });
         });
         out.textures_delta.clear();
         self.shapes = out.shapes;
@@ -117,6 +160,251 @@ fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
     let (from, own_lower_half) = (r.row(2), r.row(2) + vec2(0.0, 8.0));
     r.drag(from, own_lower_half);
     assert_eq!(r.order(), vec![ids[1], ids[5], ids[2], ids[3], ids[4], ids[0]]);
+}
+
+#[test]
+fn the_other_tracks_viewport_leaves_the_source_drag_alone() {
+    let edit = ViewportId::ROOT;
+    let mix = ViewportId::from_hash_of("soundcraft.mix");
+    for (origin_loses_focus, releases_in_mix) in [(false, false), (true, false), (false, true)] {
+        let mut r = Rig::new();
+        r.tracks_frame(mix, false, vec![]);
+        for _ in 0..3 {
+            r.tracks_frame(edit, true, vec![]);
+        }
+        let order = r.order();
+        let undo_before = r.app.engine.undo_history().len();
+        let grab = r.row(0);
+        let drop = r.row(4) + vec2(0.0, 5.0);
+        let button = |pos, pressed| {
+            vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]
+        };
+        r.tracks_frame(edit, true, button(grab, true));
+        r.tracks_frame(edit, true, vec![Event::PointerMoved(drop)]);
+        assert!(DragAndDrop::has_any_payload(&r.ctx), "the source Tracks panel started a drag");
+
+        r.tracks_frame(mix, false, vec![Event::PointerMoved(drop)]);
+        assert!(DragAndDrop::has_any_payload(&r.ctx), "drawing the unfocused Mix Tracks panel must leave the drag active");
+        assert_eq!(r.order(), order);
+        assert_eq!(r.app.engine.undo_history().len(), undo_before);
+
+        if origin_loses_focus {
+            r.tracks_frame(edit, false, vec![]);
+            assert!(!DragAndDrop::has_any_payload(&r.ctx), "focus loss in the source cancels the drag");
+        } else if releases_in_mix {
+            r.tracks_frame(mix, true, button(drop, false));
+            assert_eq!(r.order(), order, "the other window cannot commit the source drag");
+        }
+        r.tracks_frame(edit, true, button(drop, false));
+        assert!(!DragAndDrop::has_any_payload(&r.ctx));
+        if origin_loses_focus || releases_in_mix {
+            assert_eq!(r.order(), order);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before);
+        } else {
+            assert_eq!(r.order(), vec![order[1], order[2], order[3], order[4], order[0], order[5]]);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+            assert!(r.app.engine.undo());
+            assert_eq!(r.order(), order);
+        }
+    }
+}
+
+#[test]
+fn embedded_mix_track_reordering_keeps_the_edit_list_still() {
+    let mut r = Rig::with_tracks(54);
+    for _ in 0..4 {
+        r.embedded_tracks_frame(vec![]);
+    }
+    let (edit_view, edit_before) = r.list_rows(0.0);
+    let (mix_view, mix_before) = r.list_rows(720.0);
+    assert!(edit_before.len() >= 5 && mix_before.len() >= 5);
+    assert!(edit_view.max.x < mix_view.min.x, "the panes share a viewport but have disjoint horizontal bounds");
+    let order = r.order();
+    let (_, grab) = mix_before[0];
+    let held = pos2(grab.x, mix_view.max.y + 8.0);
+    assert!(held.y > edit_view.max.y && edit_before.len() < order.len(), "both lists can scroll down at this pointer position");
+    let undo_before = r.app.engine.undo_history().len();
+    let button = |pos, pressed| {
+        vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]
+    };
+
+    r.embedded_tracks_frame(button(grab, true));
+    r.embedded_tracks_frame(vec![Event::PointerMoved(held)]);
+    assert!(DragAndDrop::has_any_payload(&r.ctx), "the Mix Tracks pane started a drag");
+    for _ in 0..36 {
+        r.embedded_tracks_frame(vec![]);
+    }
+    assert_eq!(r.list_rows(0.0).1, edit_before, "the Edit Tracks pane must not scroll");
+    let (mix_view, mix_after) = r.list_rows(720.0);
+    assert_ne!(mix_after[0].0, mix_before[0].0, "the Mix Tracks pane must scroll");
+    assert_eq!(r.order(), order);
+    assert_eq!(r.app.engine.undo_history().len(), undo_before);
+    r.assert_drop_marker_inside(mix_view);
+
+    r.embedded_tracks_frame(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(!DragAndDrop::has_any_payload(&r.ctx));
+    assert_eq!(r.order(), order);
+    assert_eq!(r.app.engine.undo_history().len(), undo_before);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    List,
+    Nameplate,
+}
+
+impl Rig {
+    fn visible_rows(&self, surface: Surface) -> (Rect, Vec<(TrackId, Pos2)>) {
+        match surface {
+            Surface::List => self.list_rows(0.0),
+            Surface::Nameplate => {
+                let [_, top, right, bottom] = self.app.edit_layout.timeline;
+                let rows = &self.app.edit_layout.rows;
+                let view = Rect::from_min_max(pos2(rows[0].1[0], top), pos2(right, bottom));
+                let visible =
+                    rows.iter().map(|(id, r)| (TrackId(*id), pos2(r[0] + 40.0, r[1] + 8.0))).filter(|(_, point)| view.contains(*point)).collect();
+                (view, visible)
+            }
+        }
+    }
+
+    fn list_rows(&self, left: f32) -> (Rect, Vec<(TrackId, Pos2)>) {
+        let mut view = Rect::NOTHING;
+        let mut rows = Vec::new();
+        let tracks = &self.app.engine.session().tracks;
+        for c in &self.shapes {
+            let Shape::Text(t) = &c.shape else { continue };
+            if !(left..left + 150.0).contains(&t.pos.x) || !c.clip_rect.is_positive() {
+                continue;
+            }
+            let Some(track) = tracks.iter().find(|track| t.galley.text() == track.name) else { continue };
+            let p = pos2(t.pos.x + 20.0, t.galley.rect.translate(t.pos.to_vec2()).center().y);
+            view = view.union(c.clip_rect);
+            if c.clip_rect.contains(p) {
+                rows.push((track.id, p));
+            }
+        }
+        rows.sort_unstable_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        (view, rows)
+    }
+
+    fn assert_drop_marker_inside(&self, view: Rect) {
+        let accent = soundcraft_ui_egui::theme::Tokens::current().accent;
+        assert!(
+            self.shapes.iter().any(|c| match &c.shape {
+                Shape::LineSegment { points: [a, b], stroke } => {
+                    stroke.color == accent
+                        && stroke.width == 2.0
+                        && b.x - a.x > 100.0
+                        && (a.x - view.min.x).abs() < 2.0
+                        && view.y_range().contains(a.y)
+                        && c.clip_rect.y_range().contains(a.y)
+                }
+                _ => false,
+            }),
+            "no reorder marker inside {view:?}"
+        );
+    }
+}
+
+#[test]
+fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
+    for surface in [Surface::List, Surface::Nameplate] {
+        let mut r = Rig::with_tracks(54);
+        let order = r.order();
+        for down in [true, false] {
+            let (view, before) = r.visible_rows(surface);
+            assert!(before.len() >= 5, "{surface:?}: {before:?}");
+            let (track, grab) = before[if down { 0 } else { before.len() - 1 }];
+            let selection = [track, before[before.len() / 2].0];
+            r.app.run("edit.select", json!({"tracks": selection})).unwrap();
+            r.frame(vec![]);
+            let selected = r.app.engine.session().edit.selected_tracks.clone();
+            assert_eq!(selected.len(), selection.len());
+            assert!(selection.iter().all(|id| selected.contains(id)));
+            let undo_before = r.app.engine.undo_history().len();
+            let y = if down { view.max.y + 8.0 } else { view.min.y - 8.0 };
+            let drop = pos2(grab.x, y);
+            r.press(grab, true);
+            r.frame(vec![Event::PointerMoved(drop)]);
+            for _ in 0..70 {
+                r.frame(vec![]);
+            }
+
+            let (view, after_scroll) = r.visible_rows(surface);
+            assert_ne!(after_scroll.first().map(|row| row.0), before.first().map(|row| row.0), "{surface:?}, down={down}");
+            assert!(!after_scroll.iter().any(|row| row.0 == track), "{surface:?}, down={down}: source still in view");
+            assert_eq!(r.order(), order, "holding does not reorder tracks");
+            assert_eq!(r.app.engine.session().edit.selected_tracks, selected);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before);
+            r.assert_drop_marker_inside(view);
+
+            r.press(drop, false);
+            r.frame(vec![]);
+            let reordered = r.order();
+            let moved = reordered.iter().position(|id| *id == track).unwrap();
+            let old_edge = if down { before.last().unwrap().0 } else { before[0].0 };
+            let edge = reordered.iter().position(|id| *id == old_edge).unwrap();
+            assert!(if down { moved > edge } else { moved < edge }, "{surface:?}, down={down}: drop did not reach newly exposed tracks");
+            assert_eq!(r.app.engine.session().edit.selected_tracks, selected);
+            assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+            assert!(r.app.engine.undo());
+            assert_eq!(r.order(), order);
+            r.frame(vec![]);
+        }
+    }
+}
+
+#[test]
+fn dragging_down_at_the_edit_wheel_limit_does_not_scroll_back_up() {
+    let mut r = Rig::with_tracks(54);
+    let order = r.order();
+    let (view, _) = r.visible_rows(Surface::Nameplate);
+    let wheel_down = || {
+        vec![
+            Event::PointerMoved(view.center()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]
+    };
+    for _ in 0..8 {
+        r.frame(wheel_down());
+    }
+    let bottom = r.app.edit_layout.scroll_y;
+    r.frame(wheel_down());
+    assert_eq!(r.app.edit_layout.scroll_y, bottom, "the wheel has reached the bottom");
+    assert!(bottom > 0.0 && r.app.edit_layout.rows.last().unwrap().1[3] < view.max.y, "the wheel reached the padding below the last track");
+
+    let (view, rows) = r.visible_rows(Surface::Nameplate);
+    let (track, grab) = rows[rows.len() - 2];
+    let undo_before = r.app.engine.undo_history().len();
+    let drop = pos2(grab.x, view.max.y + 8.0);
+    r.press(grab, true);
+    r.frame(vec![Event::PointerMoved(drop)]);
+    for _ in 0..4 {
+        assert_eq!(r.app.edit_layout.scroll_y, bottom, "downward edge dragging must stay at the wheel's bottom");
+        r.frame(vec![]);
+    }
+    r.assert_drop_marker_inside(view);
+    assert_eq!(r.order(), order);
+
+    r.press(drop, false);
+    r.frame(vec![]);
+    assert_eq!(r.order().last(), Some(&track));
+    assert_eq!(r.app.engine.undo_history().len(), undo_before + 1);
+    assert!(r.app.engine.undo());
+    assert_eq!(r.order(), order);
 }
 
 #[test]
@@ -240,9 +528,11 @@ fn dropping_a_closed_folder_just_below_itself_moves_nothing() {
     r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
     r.frame(vec![]);
     let before = r.order();
+    let undo_before = r.app.engine.undo_history().len();
     let outer = r.row(r.names().iter().position(|n| n == "Outer").unwrap());
     r.drag(outer, outer + vec2(0.0, 8.0));
     assert_eq!(r.order(), before, "the drop moved a track");
+    assert_eq!(r.app.engine.undo_history().len(), undo_before);
 }
 
 /// A Shift-click range in the list covers only the rows it lists: the hidden members of a closed
