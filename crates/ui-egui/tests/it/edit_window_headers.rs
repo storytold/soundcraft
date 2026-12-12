@@ -2,7 +2,7 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
-use soundcraft_model::{AutoParam, Track, TrackId};
+use soundcraft_model::{AutoParam, Insert, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
 use soundcraft_ui_egui::{Gesture, MainWindow, Services, SoundApp};
 
@@ -192,6 +192,29 @@ fn a_long_param_submenu_scrolls_to_its_last_item() {
     let at = h.get_by_label(last).rect().center();
     click(&mut h, at);
     assert_eq!(kick(&h).view, format!("plugin:a:{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().id));
+}
+
+#[test]
+fn hosted_param_menu_lists_only_automatable_params() {
+    crate::common::fixture_dir();
+    let (mut h, kick_id, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().engine.session_mut().track_mut(kick_id).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("Fixture Gain").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Gain").is_some());
+    assert!(h.query_by_label("Mode").is_none());
+
+    let gain = h.get_by_label("Gain").rect().center();
+    click(&mut h, gain);
+    assert_eq!(kick(&h).view, "plugin:a:7");
 }
 
 #[test]

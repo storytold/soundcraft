@@ -1,6 +1,7 @@
 //! Track menu commands.
 use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
+    validate_automation_target,
 };
 
 use crate::{Engine, Result, cmd};
@@ -899,10 +900,13 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
-    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
-        || soundcraft_model::AutoParam::parse(&v).is_some();
+    let automation = soundcraft_model::AutoParam::parse(&v);
+    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists") || automation.is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
+    }
+    if let Some(param) = automation {
+        validate_automation_target(e, "track.view", &tracks, &param)?;
     }
     let s = e.session_mut();
     for t in &tracks {
