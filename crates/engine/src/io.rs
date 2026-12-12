@@ -28,7 +28,7 @@ pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
-pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
@@ -1024,6 +1024,19 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
+/// Delete the file at `path`, which must be inside the automation write root when there is one.
+/// Errors name the file.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
+/// as spelled when it can't be, so that two spellings of one file compare equal.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
@@ -1141,30 +1154,60 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+/// A name whose first file or any later part is already there is skipped; an error names the track
+/// when none of the 1,000 names after the session's sources is free.
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
-    s.tracks
-        .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
-        .map(|t| {
-            let first = match &t.mixer.input {
-                soundcraft_model::Route::Hardware(h) => {
-                    h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
-                }
-                _ => 0,
-            };
-            let inputs = if t.mixer.input == soundcraft_model::Route::None {
-                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-            } else {
-                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
-            };
-            let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
-            (t.id, inputs, path)
-        })
-        .collect()
+    let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
+        .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
+    let mut chosen: Vec<String> = Vec::new();
+    let mut plan = Vec::new();
+    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+        let first = match &t.mixer.input {
+            soundcraft_model::Route::Hardware(h) => {
+                h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
+            }
+            _ => 0,
+        };
+        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else {
+            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        };
+        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
+        // A name is free only when neither its first file nor any later part of a take by that
+        // name is there: an unused first file is deleted while a part kept as a clip's source
+        // stays, and the recorder can't go on into a part that exists.
+        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)));
+        let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
+            EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
+        })?;
+        chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
+        plan.push((t.id, inputs, path));
+    }
+    Ok(plan)
+}
+
+/// A file name as take names are compared: lowercased on every system, as the folder may be on a
+/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
+fn fold_case(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
+/// `Vox_02-3.wav`, …) of a take whose first file is `first`.
+fn has_take_parts(names: &[String], first: &Path) -> bool {
+    let Some(stem) = first.file_stem().and_then(OsStr::to_str) else { return false };
+    names.iter().any(|name| {
+        fold_case(name)
+            .strip_suffix(&fold_case(".wav"))
+            .and_then(|n| n.strip_prefix(&format!("{}-", fold_case(stem))))
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Checks that `path` is a file directly inside the media folder `media_dir` once both are
