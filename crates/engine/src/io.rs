@@ -1031,13 +1031,10 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
-/// Whether `a` and `b` name the same file: compared resolved (`..`, links and, where the file
-/// system ignores case, case), or as spelled when either can't be resolved.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+/// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
+/// as spelled when it can't be, so that two spellings of one file compare equal.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
@@ -1166,31 +1163,39 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
         .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
-    s.tracks
-        .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
-        .map(|t| {
-            let first = match &t.mixer.input {
-                soundcraft_model::Route::Hardware(h) => {
-                    h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
-                }
-                _ => 0,
-            };
-            let inputs = if t.mixer.input == soundcraft_model::Route::None {
-                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-            } else {
-                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
-            };
-            let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
-            // A name is free only when neither its first file nor any later part of a take by that
-            // name is there: an unused first file is deleted while a part kept as a clip's source
-            // stays, and the recorder can't go on into a part that exists.
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p)).ok_or_else(|| {
-                EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
-            })?;
-            Ok((t.id, inputs, path))
-        })
-        .collect()
+    // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
+    let mut chosen: Vec<String> = Vec::new();
+    let mut plan = Vec::new();
+    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+        let first = match &t.mixer.input {
+            soundcraft_model::Route::Hardware(h) => {
+                h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
+            }
+            _ => 0,
+        };
+        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else {
+            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        };
+        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
+        // A name is free only when neither its first file nor any later part of a take by that
+        // name is there: an unused first file is deleted while a part kept as a clip's source
+        // stays, and the recorder can't go on into a part that exists.
+        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)));
+        let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
+            EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
+        })?;
+        chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
+        plan.push((t.id, inputs, path));
+    }
+    Ok(plan)
+}
+
+/// A file name as the file system compares it: lowercased where names ignore case (Windows,
+/// macOS), as it is elsewhere.
+fn fold_case(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) { name.to_lowercase() } else { name.to_string() }
 }
 
 /// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
@@ -1198,10 +1203,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 fn has_take_parts(names: &[String], first: &Path) -> bool {
     let Some(stem) = first.file_stem().and_then(OsStr::to_str) else { return false };
     names.iter().any(|name| {
-        let lower = name.to_lowercase();
-        lower
-            .strip_suffix(".wav")
-            .and_then(|n| n.strip_prefix(&format!("{}-", stem.to_lowercase())))
+        fold_case(name)
+            .strip_suffix(&fold_case(".wav"))
+            .and_then(|n| n.strip_prefix(&format!("{}-", fold_case(stem))))
             .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     })
 }

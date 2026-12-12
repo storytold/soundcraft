@@ -62,17 +62,27 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// the session already uses as a source.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
     let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
+    if unused.is_empty() {
+        return clips;
+    }
+    // Each source's file resolved once, so a Stop with many takes and sources stays cheap.
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
-    for path in unused {
-        let in_use = e.session().sources.iter().any(|src| {
+    let used: std::collections::HashSet<PathBuf> = e
+        .session()
+        .sources
+        .iter()
+        .map(|src| {
             let named = Path::new(&src.path);
-            let named = match &dir {
+            super::resolved(&match &dir {
                 Some(d) if named.is_relative() => d.join(named),
                 _ => named.to_path_buf(),
-            };
-            super::same_file(&named, &path)
-        });
-        if !in_use && let Err(err) = super::remove_file(&path) {
+            })
+        })
+        .collect();
+    for path in unused {
+        if !used.contains(&super::resolved(&path))
+            && let Err(err) = super::remove_file(&path)
+        {
             log::warn!("recording: couldn't remove the unused take: {err}");
         }
     }
@@ -485,6 +495,20 @@ mod record_tests {
         }
         let err = plan_takes(&e, &dir, 2).unwrap_err().to_string();
         assert!(err.contains("Vox"), "the error names the track: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two armed tracks whose names sanitize alike get different take files in one plan.
+    #[test]
+    fn tracks_whose_names_sanitize_alike_get_their_own_take_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-alike-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        armed(&mut e, "Vox?", "mono", "In 1");
+        armed(&mut e, "Vox!", "mono", "In 2");
+        let plan = plan_takes(&e, &dir, 2).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_ne!(plan[0].2, plan[1].2, "{plan:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
