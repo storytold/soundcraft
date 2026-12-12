@@ -196,19 +196,20 @@ fn new_session_starts_from_the_demo_when_its_box_is_ticked_by_keyboard() {
 }
 
 #[test]
-fn tab_leaves_an_open_setup_form() {
+fn tab_stays_in_an_open_setup_form_and_escape_leaves_it() {
     let mut h = harness(|app| menus::invoke_menu(app, "setup.session", "Setup > Session"));
     let inside = |h: &AppHarness| h.get_by_role_and_label(Role::Dialog, "Session Setup").query_by(|n| n.is_focused()).is_some();
     assert!(inside(&h), "the form has the focus when it opens");
-    // The form is modeless, as SoundCraft's own window was, so it holds no keyboard trap: Tab walks out of it into the
-    // rest of the window.
+    // The form is modal (see `setup_forms::hosted`): Tab goes round its controls, and Escape is the way out.
     let mut seen = Vec::new();
     for _ in 0..8 {
         press(&mut h, Key::Tab);
         seen.push((focused_name(&h).unwrap_or_default(), inside(&h)));
     }
-    assert!(seen.iter().any(|(name, inside)| !inside && !name.is_empty()), "Tab leaves the form: {seen:?}");
-    assert_eq!(h.state().dialogs.open_name(), Some("session"), "leaving the form keeps it open");
+    assert!(seen.iter().all(|(_, inside)| *inside), "Tab stays in the modal form: {seen:?}");
+    press(&mut h, Key::Escape);
+    assert_eq!(h.state().dialogs.open_name(), None, "Escape leaves it");
+    assert!(h.query_by_role_and_label(Role::Dialog, "Session Setup").is_none(), "and the form is gone");
 }
 
 #[test]

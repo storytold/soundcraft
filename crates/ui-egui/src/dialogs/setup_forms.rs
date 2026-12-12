@@ -142,6 +142,9 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
     // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
+    // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
+    // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
+    // until OK, so one Escape cancels it even from a text field.
     HostedParamDialog::command(ctx, key, fields(d), move |values| {
         ParamDialog::command(key.to_owned(), title.clone(), params.clone())
             .values(Bind::bound(values))
@@ -149,18 +152,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
             .cancel_label(cancel.clone().into())
             // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
             .alt_resets(false)
-            // Tab and the pane keys may leave the form, as they left SoundCraft's own window: no focus trap.
-            .shaped(|dialog| {
-                dialog.overlay(|overlay| {
-                    let focus = overlay.focus.trap(false);
-                    overlay.focus(focus)
-                })
-            })
     })
-    // No modal layer: as before, the session behind stays live while a setup form is open, so a click on the timeline
-    // still acts (and may open another dialog in this one's place). The host holds the form's values until OK, so one
-    // Escape cancels it even from a text field.
-    .modeless()
 }
 
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
