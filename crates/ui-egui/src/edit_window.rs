@@ -179,6 +179,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
+    overlay::marker_lines(&ui.painter().with_clip_rect(tl), app.engine.session(), tl, tl);
     for (id, r) in app.edit_layout.rows.clone() {
         let row = rect(r);
         if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
