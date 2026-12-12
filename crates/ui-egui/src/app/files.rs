@@ -13,6 +13,7 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        self.ops.clear_beat_analysis_range();
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't

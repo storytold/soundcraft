@@ -6,6 +6,7 @@
 mod appearance;
 mod audio_device;
 mod auto_rename;
+mod beat_analysis;
 mod bounce;
 mod bounce_dialog;
 mod clip_gain_fader;

@@ -64,6 +64,7 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;
