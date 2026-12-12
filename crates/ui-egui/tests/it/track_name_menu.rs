@@ -1,5 +1,6 @@
 //! Right-clicking a track's name opens the track menu, in the Edit and in the Mix window.
 
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -102,7 +103,13 @@ fn check_activation(h: &mut Harness<SoundApp>, selected: &[TrackId], context_tra
     assert_eq!(activation_flags(h.state()), [false, true]);
     open_activation_menu(h, context_track);
     assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
-    h.get_by_label(label).click();
+    if context_track.is_none() {
+        // Track menu buttons include the shortcut text atom in their accessible name, even when empty.
+        let menu_label = format!("{label} ");
+        h.get_by_role_and_label(Role::Button, &menu_label).click();
+    } else {
+        h.get_by_label(label).click();
+    }
     h.run_steps(4);
     assert_eq!(activation_flags(h.state()), after, "{label}");
     assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
