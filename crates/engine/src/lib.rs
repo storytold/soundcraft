@@ -274,7 +274,8 @@ impl ZoomFit {
     /// Drops the fit of every track `now` doesn't have, and of every track `now` made, which may
     /// reuse the ID of one that left (Undo rewinds the ID counter).
     fn forget_gone(&mut self, then: &Session, now: &Session) {
-        if self.is_empty() {
+        let same = |a: &Track, b: &Track| a.id == b.id;
+        if self.is_empty() || (then.tracks.len() == now.tracks.len() && then.tracks.iter().zip(&now.tracks).all(|(a, b)| same(a, b))) {
             return;
         }
         let ids = |s: &Session| s.tracks.iter().map(|t| t.id).collect::<std::collections::HashSet<_>>();
@@ -284,13 +285,14 @@ impl ZoomFit {
 }
 
 /// A session opens with Zoom Toggle off, at the zoom and track heights it would go back to: the
-/// fitted heights aren't saved, and sessions from earlier versions saved them in the tracks.
+/// fitted heights aren't saved, and sessions from earlier versions saved them in the tracks. Only a
+/// fitted height goes back; one the user set by hand while the toggle was on stays.
 fn open_with_zoom_toggle_off(s: &mut Session) {
     let Some(back) = s.edit.zoom_toggle.take() else { return };
     s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
     s.edit.zoom.scroll = back.scroll.clamp(0, soundcraft_time::MAX_POSITION);
     for (id, h) in back.heights {
-        if let Some(t) = s.track_mut(id) {
+        if let Some(t) = s.track_mut(id).filter(|t| matches!(t.height, TrackHeight::Fit(_))) {
             t.height = h;
         }
     }

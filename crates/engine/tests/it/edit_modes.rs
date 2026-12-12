@@ -674,6 +674,33 @@ fn a_session_saved_with_fitted_heights_opens_with_the_heights_to_go_back_to() {
 }
 
 #[test]
+fn an_older_session_keeps_a_height_set_by_hand_while_the_toggle_was_on() {
+    // Earlier versions: Medium, toggle on, set Large by hand, save. The track holds Large and the
+    // toggle the Medium it would have gone back to.
+    let (e, t, _) = engine("slip");
+    let mut s = e.session().clone();
+    let back = s.edit.zoom;
+    s.track_mut(t).unwrap().height = TrackHeight::Large;
+    s.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: back.samples_per_px, scroll: back.scroll, heights: vec![(t, TrackHeight::Medium)] });
+    let e = Engine::new(s);
+    assert_eq!(e.session().track(t).map(|t| t.height), Some(TrackHeight::Large), "the hand-set height stays");
+    assert_eq!(e.session().edit.zoom_toggle, None);
+}
+
+#[test]
+fn undoing_the_only_edit_with_zoom_toggle_on_leaves_the_session_unmodified() {
+    let (mut e, t, _) = engine("slip");
+    e.mark_clean();
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({}));
+    assert!(e.is_dirty());
+    assert!(e.undo());
+    assert!(e.session().edit.zoom_toggle.is_some(), "undo kept Zoom Toggle on");
+    assert!(!e.is_dirty(), "the rename was the only edit");
+}
+
+#[test]
 fn a_session_saved_with_zoom_toggle_on_reopens_with_it_off() {
     let (mut e, t, _) = engine("slip");
     let (zoom, own) = (e.session().edit.zoom, shown(&e, t));
