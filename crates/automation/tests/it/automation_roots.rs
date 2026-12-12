@@ -245,6 +245,67 @@ fn the_typed_bounce_and_save_tools_are_confined() {
     assert_eq!(r["result"]["isError"], false);
 }
 
+fn named_bounce(srv: &mut Server<Headless>, path: &Path, mut args: Value) -> Value {
+    args["path"] = json!(s(path));
+    let r = srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bounce_mix", "arguments": args}})).unwrap();
+    r["result"].clone()
+}
+
+#[test]
+fn named_bounce_mix_renders_a_bus_or_stereo_fold_with_optional_dither() {
+    let f = fixture("named-bounce");
+    let wave = craft_audio::AudioBuffer { sample_rate: 48_000, channels: (1..=6).map(|ch| vec![ch as f32 * 0.05; 480]).collect() };
+    let input = f.read.join("bed.wav");
+    std::fs::write(&input, craft_audio::encode(&wave, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+    let mut srv = server(Some(&f.read), Some(&f.write));
+    let imported = ok(&mut srv, "file.import_audio", json!({"path": s(input)}));
+    let track = serde_json::from_str::<Value>(&imported).unwrap()["imported"][0]["track"].as_u64().unwrap();
+    ok(&mut srv, "mix.new_bus", json!({"name": "Print", "format": "5.1"}));
+    ok(&mut srv, "edit.select", json!({"tracks": [track]}));
+    ok(&mut srv, "track.output", json!({"tracks": [track], "output": "Print"}));
+    ok(&mut srv, "mix.new_bus", json!({"name": "Silent", "format": "stereo"}));
+
+    let mut bounce = |name: &str, args| {
+        let path = f.write.join(name);
+        let result = named_bounce(&mut srv, &path, args);
+        assert_eq!(result["isError"], false, "{result}");
+        craft_audio::decode(&std::fs::read(path).unwrap(), Some("wav")).unwrap().1
+    };
+    let bus = bounce("bus.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false}));
+    let stereo = bounce("fold.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false, "fold_down": "stereo"}));
+    assert_eq!((bus.channels.len(), stereo.channels.len()), (6, 2));
+    for output in [&bus, &stereo] {
+        assert_eq!(output.frames(), 480);
+        assert!(output.channels.iter().flatten().any(|sample| sample.abs() > 0.01));
+    }
+
+    let silent = bounce("silent.wav", json!({"source": "Silent", "start": 0, "end": 480, "bit_depth": "16", "dither": false}));
+    let dithered = bounce("default.wav", json!({"source": "Silent", "start": 0, "end": 480, "bit_depth": "16"}));
+    assert!(silent.channels.iter().flatten().all(|sample| *sample == 0.0));
+    assert!(dithered.channels.iter().flatten().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn named_bounce_mix_checks_options_and_write_root_before_creating_output() {
+    let f = fixture("named-bounce-refused");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    let before = listing(&f.base);
+    for (dest, args, needle) in [
+        (f.write.join("bad-bus.wav"), json!({"source": "NoSuchBus", "start": 0, "end": 480}), "unknown bus"),
+        (f.write.join("bad-fold.wav"), json!({"fold_down": "quad", "start": 0, "end": 480}), "unknown fold_down"),
+        (
+            f.outside.join("denied.wav"),
+            json!({"source": "main", "fold_down": "stereo", "dither": false, "start": 0, "end": 480}),
+            "outside the write root",
+        ),
+    ] {
+        let result = named_bounce(&mut srv, &dest, args);
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(needle), "{result}");
+        assert_eq!(listing(&f.base), before);
+    }
+}
+
 #[test]
 fn one_root_grants_only_its_own_access() {
     let f = fixture("one-root");
