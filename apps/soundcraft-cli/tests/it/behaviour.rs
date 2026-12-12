@@ -599,3 +599,22 @@ fn non_unicode_session_outputs_are_rejected() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_prints_the_engine_s_warnings_to_stderr() {
+    let dir = sandbox("engine-warnings");
+    std::fs::write(dir.join("plugins.json"), "{broken").unwrap();
+    let out = Command::new(crate::common::soundcraft_cli_binary())
+        .env("SOUNDCRAFT_NO_PREFS", "1")
+        .env("SOUNDCRAFT_CONFIG_DIR", &dir)
+        .env_remove("SOUNDCRAFT_CONTROL_PORT")
+        .current_dir(&dir)
+        .args(["run", "--cmd", "plugins.list"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: plugin favorites not read"), "moving the broken file aside isn't silent: {stderr}");
+    assert!(dir.join("plugins.json.unreadable").exists());
+}

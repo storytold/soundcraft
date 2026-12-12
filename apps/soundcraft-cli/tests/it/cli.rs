@@ -392,3 +392,21 @@ fn commands_json_lists_what_describe_prints() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("--json"), "{}", String::from_utf8_lossy(&bad.stderr));
 }
+
+#[test]
+fn mcp_roots_that_hold_the_settings_folder_keep_plugin_marks() {
+    let settings = tmpdir("plugin-marks");
+    std::fs::write(settings.join("plugins.json"), r#"{"favorites": ["compressor"]}"#).unwrap();
+    let s = settings.to_str().unwrap();
+    let calls = [
+        ("execute", serde_json::json!({"command": "plugins.list", "params": {"favorites": true}})),
+        ("execute", serde_json::json!({"command": "plugins.set_hidden", "params": {"plugin": "room_reverb", "value": true}})),
+    ];
+    let (success, stderr, replies) =
+        mcp_session_with(None, &[("SOUNDCRAFT_CONFIG_DIR", s)], &["--automation-read-root", s, "--automation-write-root", s], &calls);
+    assert!(success, "{stderr}");
+    assert!(text(&replies[0]).contains("compressor"), "{}", text(&replies[0]));
+    let set: Value = serde_json::from_str(text(&replies[1])).unwrap();
+    assert_eq!(set["saved"], true, "{set}");
+    assert!(std::fs::read_to_string(settings.join("plugins.json")).unwrap().contains("room_reverb"));
+}

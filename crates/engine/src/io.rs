@@ -259,6 +259,26 @@ pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::tim
     }
 }
 
+/// Creates the empty file `path` as a lock, inside the automation write root when there is one:
+/// `Ok(false)` when it exists already (someone else holds the lock). An existing entry is never
+/// opened or replaced.
+pub(crate) fn create_lock(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Removes the file at `path`, inside the automation write root when there is one.
+pub(crate) fn remove_path(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
 /// Moves the file at `from` to `to` (replacing it), both inside the automation write root when
 /// there is one. Nothing is read, so a file of any size moves at once.
 pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {

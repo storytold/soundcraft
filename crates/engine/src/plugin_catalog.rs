@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 pub const PREFS_FILE: &str = "plugins.json";
 /// A larger file isn't read: no real list of marks comes near it.
 pub(crate) const MAX_PREFS_BYTES: u64 = 4 * 1024 * 1024;
+/// Held while one engine reads, changes and writes the file, so two (the app and the CLI) never
+/// save over each other.
+const LOCK_FILE: &str = "plugins.json.lock";
+/// How long a save waits for another to finish before keeping its change for this run only.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// A lock older than this was left by a run that stopped mid-save; saves take it over.
+const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -217,12 +224,12 @@ impl PluginMarks {
             Err(_) if crate::file_access::check_read(&path).is_err() => return None,
             Err(e) => return Some(format!("plugin favorites not read: {e}")),
         };
-        self.readable = true;
         let Some((len, _)) = stamp else {
-            (self.disk, self.stamp) = (SavedMarks::default(), None);
+            (self.disk, self.stamp, self.readable) = (SavedMarks::default(), None, true);
             return None;
         };
         if !force && self.stamp == stamp {
+            self.readable = true;
             return None;
         }
         let parsed = if len > MAX_PREFS_BYTES {
@@ -232,7 +239,7 @@ impl PluginMarks {
         };
         match parsed {
             Ok(marks) => {
-                (self.disk, self.stamp) = (marks, stamp);
+                (self.disk, self.stamp, self.readable) = (marks, stamp, true);
                 None
             }
             Err(e) => {
@@ -266,8 +273,8 @@ impl PluginMarks {
         self.dir.is_some() && self.readable && self.unsaved.is_empty()
     }
 
-    /// Sets one mark, then writes the file as it is now plus this change, beside its final name
-    /// and moved over it. When it can't be written the change still holds for this run, and the
+    /// Sets one mark, then, holding the lock file, writes the file as it is now plus this change,
+    /// beside its final name and moved over it. When it can't be written the change still holds for this run, and the
     /// reason comes back (`Ok(())` means saved).
     pub fn set(&mut self, mark: Mark, id: &str, value: bool) -> Result<(), String> {
         let change = (mark, id.to_string(), value);
@@ -281,6 +288,7 @@ impl PluginMarks {
 
     fn write_through(&mut self, change: &(Mark, String, bool)) -> Result<(), String> {
         let Some(dir) = self.dir.clone() else { return Err("no settings folder".into()) };
+        let _lock = SaveLock::take(&dir)?;
         if let Some(note) = self.refresh(true) {
             return Err(note);
         }
@@ -292,9 +300,86 @@ impl PluginMarks {
         let text = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
         crate::io::make_dir(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(PREFS_FILE);
-        crate::io::replace_file(&dir.join(format!("{PREFS_FILE}.tmp")), &path, text.as_bytes()).map_err(|e| e.to_string())?;
+        // A name of this save's own: two saves never write the same part file.
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
+        crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| e.to_string())?;
         self.disk = next;
         self.stamp = crate::io::file_stamp(&path).ok().flatten();
         Ok(())
+    }
+}
+
+/// The lock file, held from the read to the write of one change; removed when dropped.
+struct SaveLock(PathBuf);
+
+impl SaveLock {
+    /// Waits up to [`LOCK_WAIT`] for another save to finish; a lock left by a run that stopped
+    /// mid-save ([`STALE_LOCK`]) is taken over.
+    fn take(dir: &Path) -> Result<Self, String> {
+        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(LOCK_FILE);
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            if crate::io::create_lock(&path).map_err(|e| e.to_string())? {
+                return Ok(Self(path));
+            }
+            let stale = crate::io::file_stamp(&path).ok().flatten().is_some_and(|(_, at)| at.elapsed().is_ok_and(|age| age > STALE_LOCK));
+            if stale {
+                let _ = crate::io::remove_path(&path);
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("another save holds {}", path.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let _ = crate::io::remove_path(&self.0);
+    }
+}
+
+/// How sure the catalog is of a plugin id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    /// A built-in plugin, or one the hosts' last scan listed (even if it failed to start since).
+    Listed,
+    /// A hosted plugin with no scan to check it against yet (or an Audio Unit, which has no
+    /// cached list): taken by its id.
+    Unchecked,
+    /// Not built in, and not in a scan that would list it.
+    Unknown,
+}
+
+/// What the catalog knows of `id`, from the built-in plugins and the hosts' last scans only:
+/// nothing is scanned or loaded to answer.
+pub fn known(id: &str) -> Known {
+    let clap = soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
+    let vst3 = soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
+    known_in(id, clap.as_deref(), vst3.as_deref())
+}
+
+/// [`known`], with the CLAP and VST3 scans given (`None`: not scanned yet).
+pub fn known_in(id: &str, clap: Option<&[String]>, vst3: Option<&[String]>) -> Known {
+    let in_scan = |scan: Option<&[String]>| match scan {
+        None => Known::Unchecked,
+        Some(ids) if ids.iter().any(|i| i == id) => Known::Listed,
+        Some(_) => Known::Unknown,
+    };
+    if soundcraft_dsp::plugin_info(id).is_some() {
+        Known::Listed
+    } else if id.starts_with("clap:") {
+        in_scan(clap)
+    } else if id.starts_with("vst3:") {
+        in_scan(vst3)
+    } else if id.starts_with("au:") {
+        Known::Unchecked
+    } else {
+        Known::Unknown
     }
 }

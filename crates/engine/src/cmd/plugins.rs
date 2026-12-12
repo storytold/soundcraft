@@ -6,7 +6,7 @@
 //! never changes someone's favorites.
 use super::{CommandSpec, always, bad, str_param};
 
-use crate::plugin_catalog::{self, Format, Kind, Mark, PluginEntry};
+use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Favorite Plugin",
             [],
             None,
-            "{plugin, value?: bool} — toggles without value; kept per user, not in the session → {plugin, favorite, saved}",
+            "{plugin, value?: bool} — toggles without value; kept per user, not in the session; never scans or loads a plugin → {plugin, favorite, saved, checked: false when no scan has listed it yet}",
             always,
             |e, p| set_mark(e, p, Mark::Favorite)
         ),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Hidden Plugin",
             [],
             None,
-            "{plugin, value?: bool} — toggles without value; kept per user, not in the session → {plugin, hidden, saved}",
+            "{plugin, value?: bool} — toggles without value; kept per user, not in the session; never scans or loads a plugin → {plugin, hidden, saved, checked: false when no scan has listed it yet}",
             always,
             |e, p| set_mark(e, p, Mark::Hidden)
         ),
@@ -58,7 +58,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
     let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
     if let Some(note) = e.plugin_marks.refresh(false) {
-        e.messages.push(note);
+        e.message(note);
     }
     let saved = e.plugin_marks.saved();
     let marks = &e.plugin_marks.current();
@@ -96,7 +96,7 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
     };
     let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
     if let Some(note) = e.plugin_marks.refresh(false) {
-        e.messages.push(note);
+        e.message(note);
     }
     let marks = e.plugin_marks.current();
     let now = match mark {
@@ -107,7 +107,10 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         None | Some(Value::Null) => !now,
         Some(v) => v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?,
     };
-    if value && super::clap::plugin_info(&plugin).is_none() {
+    // Checked against the built-in plugins and the hosts' last scans only: marking never scans
+    // or loads a plugin. A hosted plugin no scan has seen yet is taken by its id, and says so.
+    let known = plugin_catalog::known(&plugin);
+    if value && known == Known::Unknown {
         return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
     }
     let saved = match e.plugin_marks.set(mark, &plugin, value) {
@@ -115,12 +118,12 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         Err(why) => {
             // Without a settings folder there is nothing to report: the result says it.
             if e.plugin_marks.has_dir() {
-                e.messages.push(format!("plugin favorites not saved: {why}"));
+                e.message(format!("plugin favorites not saved: {why}"));
             }
             false
         }
     };
-    Ok(json!({"plugin": plugin, key: value, "saved": saved}))
+    Ok(json!({"plugin": plugin, key: value, "saved": saved, "checked": known == Known::Listed}))
 }
 
 #[cfg(test)]
@@ -211,8 +214,8 @@ mod tests {
     #[test]
     fn marking_an_unknown_plugin_is_an_error() {
         let mut e = Engine::default();
-        assert!(e.execute("plugins.set_favorite", &json!({"plugin": "clap:no.such.plugin", "value": true})).is_err());
-        assert!(e.execute("plugins.set_hidden", &json!({"plugin": "clap:no.such.plugin", "value": true})).is_err());
+        assert!(e.execute("plugins.set_favorite", &json!({"plugin": "no_such_plugin", "value": true})).is_err());
+        assert!(e.execute("plugins.set_hidden", &json!({"plugin": "no_such_plugin", "value": true})).is_err());
         assert!(e.execute("plugins.set_favorite", &json!({})).is_err());
     }
 
@@ -367,5 +370,102 @@ mod tests {
         assert_eq!(r["saved"], true);
         assert!(std::fs::metadata(&file).unwrap().len() < size);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_threads_saving_at_once_keep_every_mark() {
+        let dir = settings_dir("threads");
+        let ids = list(&mut Engine::default(), json!({"kind": "effect"}));
+        let (favorites, hidden): (Vec<String>, Vec<String>) = (ids[..6].to_vec(), ids[6..12].to_vec());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let spawn = |command: &'static str, plugins: Vec<String>| {
+            let (dir, start) = (dir.clone(), start.clone());
+            std::thread::spawn(move || {
+                let mut e = Engine::default();
+                e.set_settings_dir(&dir);
+                start.wait();
+                for p in plugins {
+                    let r = e.execute(command, &json!({"plugin": p, "value": true})).unwrap();
+                    assert_eq!(r["saved"], true, "{r}");
+                }
+            })
+        };
+        let a = spawn("plugins.set_favorite", favorites.clone());
+        let b = spawn("plugins.set_hidden", hidden.clone());
+        a.join().unwrap();
+        b.join().unwrap();
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        let mut got = list(&mut later, json!({"favorites": true}));
+        got.sort();
+        let mut want = favorites;
+        want.sort();
+        assert_eq!(got, want, "no favorite lost to the other thread's saves");
+        let mut got = list(&mut later, json!({"hidden": true}));
+        got.sort();
+        let mut want = hidden;
+        want.sort();
+        assert_eq!(got, want, "no hidden plugin lost to the other thread's saves");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(crate::plugin_catalog::PREFS_FILE)], "no lock or part files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_inside_the_automation_roots_are_read_and_saved() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("inside");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"favorites": ["compressor"]}"#).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        confine(Some(&roots), || {
+            assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+            let r = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+            assert_eq!(r["saved"], true);
+        });
+        assert!(std::fs::read_to_string(&file).unwrap().contains("room_reverb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_is_false_after_a_failed_read() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("bad-read");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), "{broken").unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        // Readable but not writable, so the broken file can't even be moved aside.
+        let read_only = AutomationRoots::denying_writes_in(&roots, &dir);
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let v = confine(Some(&read_only), || e.execute("plugins.list", &json!({})).unwrap());
+        assert_eq!(v["saved"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_audio_unit_is_marked_without_loading_it_and_says_unchecked() {
+        // Audio Units have no cached list to check against, and marking never loads a plugin.
+        let mut e = Engine::default();
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "au:aufx:zzzz:zzzz", "value": true})).unwrap();
+        assert_eq!(r["checked"], false);
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["checked"], true);
+    }
+
+    #[test]
+    fn hosted_ids_are_checked_against_the_last_scan_only() {
+        use crate::plugin_catalog::{Known, known_in};
+        let listed = ["clap:com.example.listed".to_string()];
+        assert_eq!(known_in("compressor", None, None), Known::Listed);
+        assert_eq!(known_in("no_such_built_in", None, None), Known::Unknown);
+        // No scan yet: accepted unchecked, by id.
+        assert_eq!(known_in("clap:com.example.any", None, None), Known::Unchecked);
+        assert_eq!(known_in("vst3:00112233445566778899AABBCCDDEEFF", None, None), Known::Unchecked);
+        // A scan lists it (even one that failed to start since): checked.
+        assert_eq!(known_in("clap:com.example.listed", Some(&listed), None), Known::Listed);
+        // A scan that doesn't list it: unknown.
+        assert_eq!(known_in("clap:com.example.gone", Some(&listed), None), Known::Unknown);
     }
 }
