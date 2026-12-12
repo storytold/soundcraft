@@ -1,0 +1,122 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use serde_json::json;
+use soundcraft_engine::{Engine, io};
+use soundcraft_model::{ChannelFormat, Clip, FileFormat, TrackKind};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("soundcraft-session-copy-{label}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture() -> Engine {
+    let mut e = Engine::default();
+    let session = e.session_mut();
+    let sample_rate = session.sample_rate.hz();
+    let source =
+        io::add_source(session, "Impulse", craft_audio::AudioBuffer { sample_rate, channels: vec![vec![1.25, -0.0, -2.0]] }, None, FileFormat::Wav);
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Track"));
+    let id = session.new_clip_id();
+    soundcraft_engine::edit::place_clip(session, track, Clip::audio(id, "Impulse", source, 0, 0, 3));
+    e
+}
+
+#[test]
+fn missing_audio_blocks_explicit_copy_but_not_ordinary_save() {
+    let dir = Scratch::new("missing");
+    let mut e = fixture();
+    let source = e.session().sources[0].id;
+    e.session_mut().pool.remove(source);
+    let snapshot = e.session_arc();
+    let preview = e.execute("session.save_copy_preview", &json!({})).unwrap();
+    assert_eq!(preview["ready"], false);
+    assert_eq!(preview["missing_audio"], 1);
+    let copy = dir.0.join("blocked/Copy.scraft");
+    assert!(e.execute("session.save_copy", &json!({"path": copy})).is_err());
+    assert!(!copy.parent().unwrap().exists());
+    assert!(Arc::ptr_eq(&snapshot, &e.session_arc()));
+    let save = dir.0.join("ordinary/Saved.scraft");
+    e.execute("session.save_as", &json!({"path": save})).unwrap();
+    assert!(save.is_file());
+}
+
+#[test]
+fn strict_copy_reopens_with_identical_audio_without_replacing_the_live_document() {
+    let dir = Scratch::new("complete");
+    let mut e = fixture();
+    let snapshot = e.session_arc();
+    let expected: Vec<_> = snapshot.pool.get(snapshot.sources[0].id).unwrap().buffer.channels[0].iter().map(|n| n.to_bits()).collect();
+    let copy = dir.0.join("target/Copy.scraft");
+    let preview = e.execute("session.save_copy_preview", &json!({})).unwrap();
+    assert_eq!(preview["ready"], true);
+    let result = e.execute("session.save_copy", &json!({"path": copy})).unwrap();
+    assert_eq!(result["audio_complete"], true);
+    assert_eq!(result["full_session_portability"], "not_assessed");
+    assert!(Arc::ptr_eq(&snapshot, &e.session_arc()));
+    assert!(e.path.is_none());
+    let mut reopened = Engine::default();
+    assert!(io::open_session(&mut reopened, copy).unwrap().is_empty());
+    let session = reopened.session();
+    let actual: Vec<_> = session.pool.get(session.sources[0].id).unwrap().buffer.channels[0].iter().map(|n| n.to_bits()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn an_open_disk_stream_is_packaged_and_reopens_with_its_source_samples() {
+    let dir = Scratch::new("stream");
+    let mut e = fixture();
+    let session = e.session_mut();
+    let id = session.sources[0].id;
+    let audio = session.pool.get(id).unwrap().buffer.clone();
+    let samples: Vec<_> = audio.channels[0].iter().map(|n| n.to_bits()).collect();
+    let data =
+        craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32))
+            .unwrap();
+    let input = dir.0.join("Backing.wav");
+    std::fs::write(&input, data).unwrap();
+    let stream = soundcraft_mix::open_streamed(&input, audio.sample_rate, 0).unwrap().unwrap();
+    assert_eq!(stream.buffer.frames(), 0);
+    session.pool.insert(id, stream);
+    assert_eq!(e.execute("session.save_copy_preview", &json!({})).unwrap()["ready"], true);
+
+    let copy = dir.0.join("copy/Copy.scraft");
+    e.execute("session.save_copy", &json!({"path": copy})).unwrap();
+    let mut reopened = Engine::default();
+    assert!(io::open_session(&mut reopened, copy).unwrap().is_empty());
+    let out = &reopened.session().pool.get(id).unwrap().buffer.channels[0];
+    assert_eq!(out.iter().map(|n| n.to_bits()).collect::<Vec<_>>(), samples);
+}
+
+#[test]
+fn mismatched_metadata_and_dangling_clip_references_do_not_publish_a_copy() {
+    let dir = Scratch::new("invalid");
+    let mut e = fixture();
+    e.session_mut().sources[0].frames += 1;
+    let preview = e.execute("session.save_copy_preview", &json!({})).unwrap();
+    assert_eq!(preview["missing_audio"], 0);
+    assert_eq!(preview["invalid_audio"], 1);
+    let invalid = dir.0.join("invalid/Copy.scraft");
+    assert!(e.execute("session.save_copy", &json!({"path": invalid})).is_err());
+    assert!(!invalid.parent().unwrap().exists());
+
+    let mut e = fixture();
+    e.session_mut().sources.clear();
+    let preview = e.execute("session.save_copy_preview", &json!({})).unwrap();
+    assert_eq!(preview["invalid_audio"], 1);
+    let dangling = dir.0.join("dangling/Copy.scraft");
+    assert!(e.execute("session.save_copy", &json!({"path": dangling})).is_err());
+    assert!(!dangling.parent().unwrap().exists());
+}
