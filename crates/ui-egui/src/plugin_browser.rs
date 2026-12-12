@@ -177,6 +177,66 @@ impl PluginBrowser {
     }
 }
 
+/// A plugin being dragged out of the window, onto an insert slot, an instrument slot or a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDrag {
+    pub plugin: String,
+    pub name: String,
+    pub instrument: bool,
+}
+
+/// Where a dragged plugin was dropped.
+#[derive(Debug, Clone, Copy)]
+pub enum DropTarget {
+    /// An insert slot of a track.
+    Insert(soundcraft_model::TrackId, usize),
+    /// An instrument track's instrument slot.
+    Instrument(soundcraft_model::TrackId),
+    /// A track as a whole: an effect goes to its first free insert, an instrument becomes its instrument.
+    Track(soundcraft_model::TrackId),
+}
+
+/// Takes a plugin dropped on `resp` (released over it this frame) and puts it at `target`, outlining `resp` while
+/// one is dragged over it. The result, or why not, is announced in the Plugins window's live region and the status
+/// line. Returns whether something was dropped here.
+pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, target: DropTarget) -> bool {
+    if resp.dnd_hover_payload::<PluginDrag>().is_some() {
+        let t = Tokens::current();
+        ui.painter().rect_stroke(resp.rect, 2.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+    }
+    let Some(drag) = resp.dnd_release_payload::<PluginDrag>() else { return false };
+    drop_plugin(app, &drag, target);
+    true
+}
+
+fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
+    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+    let refused = match (target, drag.instrument) {
+        (DropTarget::Insert(..), true) => {
+            Some(crate::localized_format!("{plugin} is an instrument: drop it on an instrument track's instrument slot", plugin = drag.name))
+        }
+        (DropTarget::Instrument(_), false) => Some(crate::localized_format!("{plugin} is an effect: drop it on an insert slot", plugin = drag.name)),
+        _ => None,
+    };
+    if let Some(note) = refused {
+        app.ui.status.clone_from(&note);
+        app.plugin_browser.note = note;
+        return;
+    }
+    let (command, params, track) = match target {
+        DropTarget::Insert(t, slot) => ("mix.insert", json!({"track": t.0, "slot": slot, "plugin": drag.plugin}), t),
+        DropTarget::Instrument(t) => ("mix.instrument", json!({"track": t.0, "plugin": drag.plugin}), t),
+        DropTarget::Track(t) if drag.instrument => ("mix.instrument", json!({"track": t.0, "plugin": drag.plugin}), t),
+        DropTarget::Track(t) => ("mix.insert", json!({"track": t.0, "plugin": drag.plugin}), t),
+    };
+    let note = match run_noted(app, command, params).0 {
+        Ok(_) => crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)),
+        Err(e) => crate::localized_format!("{plugin} not inserted: {e}", plugin = drag.name, e = crate::localization::error_text(&e)),
+    };
+    app.ui.status.clone_from(&note);
+    app.plugin_browser.note = note;
+}
+
 /// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
 const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
 const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
@@ -313,6 +373,23 @@ fn mark(app: &mut SoundApp, row: &Row, command: &str) {
 /// The search field, the filters, the live region and the list.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     egui::Frame::NONE.inner_margin(6.0).show(ui, |ui| body(app, ui));
+    drag_label(ui.ctx());
+}
+
+/// The dragged plugin's name beside the pointer, so it is clear what a drop will insert.
+fn drag_label(ctx: &egui::Context) {
+    let Some(drag) = egui::DragAndDrop::payload::<PluginDrag>(ctx) else { return };
+    let Some(at) = ctx.pointer_latest_pos() else { return };
+    let t = Tokens::current();
+    egui::Area::new(egui::Id::unique("soundcraft-plugin-drag-label"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(at + vec2(14.0, 10.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new(drag.name.as_str()).color(t.text));
+            });
+        });
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui) {
@@ -529,8 +606,10 @@ fn row_ui(ui: &mut Ui, c: &RowColors, row: &Row, is_stop: bool, highlighted: boo
 
         let width = ui.available_width().max(120.0);
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let sense = if is_stop { Sense::click() } else { Sense::CLICK };
+        // Rows also drag out onto a slot or a track; only the Tab stop takes keyboard focus.
+        let sense = if is_stop { Sense::click_and_drag() } else { Sense::CLICK | Sense::DRAG };
         let resp = ui.interact(rect, row_id(&row.id), sense);
+        resp.dnd_set_drag_payload(PluginDrag { plugin: row.id.clone(), name: row.name.clone(), instrument: row.kind == "instrument" });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &row.spoken));
         // A list option is selected or not; egui's `WidgetInfo::selected` would say toggled instead.
         ui.ctx().accesskit_node_builder(resp.id, |node| {

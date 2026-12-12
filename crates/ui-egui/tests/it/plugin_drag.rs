@@ -1,0 +1,196 @@
+//! Dragging a plugin from the Plugins window onto an insert slot, an instrument slot or a track, and the insert and
+//! instrument menus honouring favorite and hidden marks.
+use egui::accesskit::Role;
+use egui::{Event, PointerButton, Pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+
+fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.window = window;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1400.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn engine_with(tracks: &[(&str, &str)]) -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    for (name, kind) in tracks {
+        e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    e
+}
+
+/// The centre of the widget whose accessible name holds `label`.
+fn centre(h: &Harness<'_, SoundApp>, label: &str) -> Pos2 {
+    let b = h.get_by_label_contains(label).accesskit_node().bounding_box().unwrap_or_else(|| panic!("{label} has no bounds"));
+    egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// Press on `from`, move in steps to `to`, release there.
+fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, to: Pos2) {
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
+    for k in 1..=8 {
+        let t = k as f32 / 8.0;
+        h.event(Event::PointerMoved(from + (to - from) * t));
+        h.run_steps(1);
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// Opens the Plugins window and narrows it to the plugin named `name`, so its row is in view.
+fn browse(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().plugin_browser.filters.search = name.to_string();
+    h.run_steps(3);
+}
+
+fn built_in(instrument: bool) -> &'static soundcraft_dsp::PluginInfo {
+    soundcraft_dsp::plugins().iter().copied().find(|p| p.is_instrument == instrument).unwrap()
+}
+
+#[test]
+fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    let p = built_in(false);
+    browse(&mut h, p.name);
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Insert C for Voice"));
+    drag(&mut h, from, to);
+    let inserts = h.state().engine.session().tracks[0].mixer.inserts.clone();
+    assert_eq!(inserts.get(2).cloned().flatten().map(|i| i.plugin), Some(p.id.to_string()), "slot C has it: {inserts:?}");
+    assert!(inserts.iter().enumerate().all(|(k, i)| k == 2 || i.is_none()), "and no other slot");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.contains(p.name) && note.contains("Voice"), "the result is announced: {note}");
+}
+
+#[test]
+fn an_instrument_dropped_on_an_insert_says_where_it_goes_instead_of_failing_quietly() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    let p = built_in(true);
+    browse(&mut h, p.name);
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Insert A for Voice"));
+    drag(&mut h, from, to);
+    assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none), "nothing inserted");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.contains(p.name) && note.contains("instrument"), "{note}");
+}
+
+#[test]
+fn an_instrument_dropped_on_an_instrument_slot_becomes_the_instrument() {
+    let mut h = harness(engine_with(&[("Keys", "instrument")]), MainWindow::Mix);
+    h.state_mut().run("view.mix_section", json!({"section": "instruments"})).unwrap();
+    h.run_steps(2);
+    let p = soundcraft_dsp::plugins().iter().copied().rfind(|p| p.is_instrument).unwrap();
+    browse(&mut h, p.name);
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Instrument for Keys"));
+    drag(&mut h, from, to);
+    let instrument = h.state().engine.session().tracks[0].instrument.clone().map(|i| i.plugin);
+    assert_eq!(instrument, Some(p.id.to_string()));
+}
+
+#[test]
+fn a_plugin_dropped_on_a_track_goes_into_its_first_free_insert() {
+    // Drums comes last, so its header is below the floating Plugins window.
+    let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
+    tracks.push(("Drums", "audio"));
+    let mut h = harness(engine_with(&tracks), MainWindow::Edit);
+    let p = built_in(false);
+    h.state_mut().engine.execute("mix.insert", &json!({"track": 7, "slot": 0, "plugin": p.id})).unwrap();
+    browse(&mut h, p.name);
+    let row = centre(&h, &format!("{}, ", p.name));
+    // Anywhere on the track's header, even over one of its buttons: here, its mute button.
+    let to = centre(&h, "Mute for Drums");
+    let panel = h.get_by_role_and_label(Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
+    assert!(f64::from(to.y) > panel.y1 + 40.0, "the target is clear of the Plugins window: {to:?} {panel:?}");
+    assert!(to.y < 1300.0, "and on screen, not scrolled under the window's bottom edge: {to:?}");
+    drag(&mut h, row, to);
+    let drums = h.state().engine.session().tracks.iter().find(|t| t.name == "Drums").unwrap().mixer.inserts.clone();
+    let note = h.state().plugin_browser.note.clone();
+    assert_eq!(drums.get(1).cloned().flatten().map(|i| i.plugin), Some(p.id.to_string()), "the first free insert: {drums:?} ({note})");
+}
+
+#[test]
+fn a_click_on_a_row_still_highlights_it_rather_than_starting_a_drag() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    let p = built_in(false);
+    browse(&mut h, p.name);
+    h.get_by_label_contains(&format!("{}, ", p.name)).click();
+    h.run_steps(3);
+    assert_eq!(h.state().plugin_browser.highlighted.as_deref(), Some(p.id));
+    assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none));
+}
+
+/// The labels of the insert menu's top level, for the first track.
+fn insert_menu(h: &mut Harness<'_, SoundApp>) -> Vec<String> {
+    h.get_by_label("Insert A for Voice").click();
+    h.run_steps(3);
+    h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect()
+}
+
+#[test]
+fn the_insert_menu_lists_favorites_first_and_leaves_hidden_plugins_out() {
+    let mut e = engine_with(&[("Voice", "audio")]);
+    let effects: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    let (fav, hid) = (effects[effects.len() - 1], effects[0]);
+    e.execute("plugins.set_favorite", &json!({"plugin": fav.id, "value": true})).unwrap();
+    e.execute("plugins.set_hidden", &json!({"plugin": hid.id, "value": true})).unwrap();
+    let mut h = harness(e, MainWindow::Mix);
+    let top = insert_menu(&mut h);
+    assert!(top.iter().any(|l| l == fav.name), "the favorite is on the menu's first level: {top:?}");
+    // Its category's submenu holds every other effect of that category, not the hidden one.
+    let category = format!("{:?}", hid.category);
+    h.get_by_label(&category).click();
+    h.run_steps(3);
+    let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(!names.iter().any(|l| l == hid.name), "{} is hidden from {category}: {names:?}", hid.name);
+}
+
+#[test]
+fn the_menu_search_still_finds_a_hidden_plugin_and_says_it_is_hidden() {
+    let mut e = engine_with(&[("Voice", "audio")]);
+    let hid = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+    e.execute("plugins.set_hidden", &json!({"plugin": hid.id, "value": true})).unwrap();
+    let mut h = harness(e, MainWindow::Mix);
+    insert_menu(&mut h);
+    h.event(Event::Text(hid.name.to_lowercase()));
+    h.run_steps(3);
+    let found = h.get_by_label_contains(hid.name).accesskit_node().label().unwrap_or_default();
+    assert!(found.contains("hidden"), "listed and marked: {found}");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let first = h.state().engine.session().tracks[0].mixer.inserts[0].clone().map(|i| i.plugin);
+    assert_eq!(first, Some(hid.id.to_string()), "and can still be inserted");
+}
+
+#[test]
+fn a_favorite_leads_the_menu_search_results() {
+    let mut e = engine_with(&[("Voice", "audio")]);
+    let mut reverbs: Vec<_> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
+    reverbs.sort_by_key(|p| p.name.to_lowercase());
+    assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
+    let last = reverbs[reverbs.len() - 1];
+    e.execute("plugins.set_favorite", &json!({"plugin": last.id, "value": true})).unwrap();
+    let mut h = harness(e, MainWindow::Mix);
+    insert_menu(&mut h);
+    h.event(Event::Text("reverb".into()));
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let first = h.state().engine.session().tracks[0].mixer.inserts[0].clone().map(|i| i.plugin);
+    assert_eq!(first, Some(last.id.to_string()), "Enter picks the first match, which is the favorite");
+}
