@@ -493,7 +493,9 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
     // The outline is whichever text token stands out more on this header, so the icon reads on any
     // track colour and tint; hover and focus lift the fill.
     let fill = if resp.hovered() || resp.has_focus() { shade(rgb(track.color), 0.25) } else { rgb(track.color) };
-    folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t));
+    // Edges inside an open folder sit between its own fills, so they take the ink that stands
+    // out on the folder colour rather than on the header.
+    folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t), outline_on(fill, &t));
     if resp.has_focus() {
         ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(head_bg, &t)), StrokeKind::Inside);
     }
@@ -515,31 +517,44 @@ pub(super) fn focus_ring_on(bg: Color32, t: &Tokens) -> Color32 {
     if contrast(t.accent, bg) >= 3.0 { t.accent } else { outline_on(bg, t) }
 }
 
+/// WCAG relative luminance of an opaque colour (0 = black, 1 = white).
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
 /// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white).
 pub(super) fn contrast(a: Color32, b: Color32) -> f32 {
-    let lum = |c: Color32| {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    };
-    let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+    let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// The back of an open folder: its colour shaded away from the `inner` ink, darker under a light
+/// ink and lighter under a dark one, so the ink stands out on the back as well as on the front.
+pub(super) fn open_folder_back(fill: Color32, inner: Color32) -> Color32 {
+    shade(fill, if luminance(inner) > luminance(fill) { -0.45 } else { 0.45 })
+}
+
 /// A folder icon centred on `c`, filled with `fill` and outlined with `ink`: a shut folder, or an
-/// open one with its front leaf dropped forward.
-fn folder_icon(p: &egui::Painter, c: Pos2, open: bool, fill: Color32, ink: Color32) {
+/// open one with its front leaf dropped forward, the edges between its parts drawn with `inner`.
+fn folder_icon(p: &egui::Painter, c: Pos2, open: bool, fill: Color32, ink: Color32, inner: Color32) {
     let edge = Stroke::new(1.0, ink);
     let (x0, x1, y0, y1) = (c.x - 6.5, c.x + 6.5, c.y - 5.0, c.y + 5.0);
     let tab = vec![pos2(x0, y0 + 2.0), pos2(x0 + 1.0, y0), pos2(x0 + 5.0, y0), pos2(x0 + 6.0, y0 + 2.0)];
     p.add(Shape::convex_polygon(tab, fill, edge));
     let back = Rect::from_min_max(pos2(x0, y0 + 2.0), pos2(x1, y1));
     if open {
-        p.rect(back, 0.5, shade(fill, -0.45), edge, StrokeKind::Middle);
+        p.rect(back, 0.5, open_folder_back(fill, inner), edge, StrokeKind::Middle);
         let leaf = vec![pos2(x0 + 2.5, y0 + 4.5), pos2(x1 + 1.5, y0 + 4.5), pos2(x1 - 1.0, y1), pos2(x0, y1)];
         p.add(Shape::convex_polygon(leaf, fill, edge));
+        // Where the tab meets the back, and where the leaf lies over it.
+        let inside = Stroke::new(1.0, inner);
+        p.line_segment([pos2(x0 + 0.5, y0 + 2.0), pos2(x0 + 6.0, y0 + 2.0)], inside);
+        p.add(Shape::line(vec![pos2(x0, y1), pos2(x0 + 2.5, y0 + 4.5), pos2(x1, y0 + 4.5)], inside));
+        p.line_segment([pos2(x1, y0 + 7.8), pos2(x1 - 1.0, y1)], inside);
     } else {
         p.rect(back, 0.5, fill, edge, StrokeKind::Middle);
     }
