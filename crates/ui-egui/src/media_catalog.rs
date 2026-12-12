@@ -5,6 +5,7 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::Tokens;
 use serde_json::json;
+use soundcraft_engine::file_access;
 use soundcraft_engine::managed::{MediaFile, Refresh, Refreshed, Settings};
 use std::path::Path;
 use std::sync::Arc;
@@ -19,11 +20,15 @@ pub struct MediaCatalog {
     page: usize,
     scan: Option<Scan>,
     /// A session was opened: search when it is missing recordings the folders may hold.
-    look_for_missing: bool,
+    look_for_missing: Option<PendingSearch>,
     /// The audio files found, by path.
     files: Vec<MediaFile>,
     /// What the last search couldn't read: folders not connected, and broken files.
     problems: Vec<String>,
+}
+
+struct PendingSearch {
+    roots: Option<Arc<file_access::AutomationRoots>>,
 }
 
 struct Scan {
@@ -52,7 +57,8 @@ impl MediaCatalog {
     }
 
     pub(crate) fn session_opened(&mut self) {
-        self.look_for_missing = true;
+        self.scan = None;
+        self.look_for_missing = Some(PendingSearch { roots: file_access::current() });
     }
 }
 
@@ -88,11 +94,11 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.engine.catalog_busy = app.media.scanning();
     // A search that began before the session was opened didn't look for what it is missing.
     if !app.media.scanning()
-        && std::mem::take(&mut app.media.look_for_missing)
+        && let Some(search) = app.media.look_for_missing.take()
         && app.engine.media_catalog.enabled
         && app.engine.session().sources.iter().any(offline_recording)
     {
-        start(app, ctx);
+        file_access::confine(search.roots.as_ref(), || start(app, ctx));
     }
     // A drag holds the session as it was when it began, for Undo: let it end first.
     if app.gesture.is_some() {

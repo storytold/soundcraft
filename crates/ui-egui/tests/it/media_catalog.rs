@@ -242,3 +242,20 @@ fn keyboard_reaches_recordings_on_another_page() {
     settle(&mut h, "link", |app| !app.imports.busy() && !app.engine.session().sources.is_empty());
     assert!(h.state().engine.session().sources[0].path.ends_with("take8.wav"));
 }
+
+#[test]
+fn queued_links_keep_their_scope_and_document() {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = Scratch::new("queued");
+    let path = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    let params = json!({"path":path,"link":true});
+    confine(Some(&AutomationRoots::none()), || soundcraft_ui_egui::import::start(h.state_mut(), params.clone()));
+    settle(&mut h, "denied link", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+    soundcraft_ui_egui::import::start(h.state_mut(), params);
+    h.run_steps(1);
+    h.state_mut().run("session.new", json!({})).unwrap();
+    settle(&mut h, "new session", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+}
