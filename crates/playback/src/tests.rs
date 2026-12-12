@@ -147,6 +147,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -258,6 +259,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -322,6 +324,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -341,6 +344,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -366,6 +370,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -474,6 +479,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -508,6 +514,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -650,6 +657,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -680,6 +688,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -713,6 +722,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            path_pdc: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -745,6 +755,7 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -774,6 +785,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -921,6 +933,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -1085,6 +1098,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        path_pdc: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2577,4 +2591,78 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+#[test]
+fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
+    use craft_audio::AudioBuffer;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, SourceAudio, SourceId, TrackKind};
+    let mut session = Session::default();
+    let vox = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Synthetic left"));
+    let reference = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Synthetic right"));
+    let frames = 8192;
+    session.pool.insert(
+        SourceId(801),
+        Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames], vec![0.125; frames]] })),
+    );
+    let clip = session.new_clip_id();
+    session.track_mut(reference).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(
+        clip,
+        "Synthetic right",
+        SourceId(801),
+        0,
+        0,
+        frames as i64,
+    ));
+    let b0 = session.add_bus("First", ChannelFormat::Stereo);
+    let b1 = session.add_bus("Second", ChannelFormat::Stereo);
+    session.track_mut(vox).unwrap().mixer.output = Route::Bus(b0);
+    let first = session.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("First"));
+    let first = &mut session.track_mut(first).unwrap().mixer;
+    first.input = Route::Bus(b0);
+    first.output = Route::Bus(b1);
+    let second = session.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Second"));
+    let second = &mut session.track_mut(second).unwrap().mixer;
+    second.input = Route::Bus(b1);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    second.inserts[0] = Some(comp);
+
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        path_pdc: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (gtx, _grx) = channel();
+    let start = Arc::new(session.clone());
+    let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&start), 48_000.0, gtx);
+    let prepare = |s: &Session| {
+        let plan = PreparedPathPdc::prepare(s, BLOCK).expect("test graph supports paths");
+        shared.path_pdc.lock().unwrap().pending = Some((PreparedPathPdc::session_key(s), Some(plan)));
+    };
+    prepare(&start);
+    tx.send(Cmd::Session(start, Vec::new())).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * BLOCK];
+    for _ in 0..3 {
+        state.fill(&mut out, 2);
+    }
+    assert!(state.mix.latency > 0, "the sustained observation is really delayed");
+    assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4));
+
+    let unused = session.add_bus("Unused", ChannelFormat::Stereo);
+    let mut muted = SendSlot::new(Route::Bus(unused));
+    muted.mute = true;
+    session.track_mut(reference).unwrap().mixer.sends[0] = Some(muted);
+    prepare(&session);
+    tx.send(Cmd::Session(Arc::new(session), Vec::new())).unwrap();
+    state.fill(&mut out, 2);
+    assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4), "the callback did not erase delayed audio");
+    let returned = shared.path_pdc.lock().unwrap().returned.take();
+    assert!(returned.is_some(), "old buffers remain owned by the control-side mailbox");
 }
