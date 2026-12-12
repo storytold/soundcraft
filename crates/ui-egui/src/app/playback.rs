@@ -619,7 +619,7 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
         app.run("transport.audition", json!({"part": "start_with_pre_roll"})).unwrap();
         app.run("edit.select", json!({"start": 10 * unit, "end": 12 * unit})).unwrap();
-        app.run("options.post_roll", json!({"length": 0})).unwrap();
+        app.engine.session_mut().edit.post_roll = 0;
         let later_selection = app.engine.session().edit.selection;
 
         app.handle_transport(0.0);

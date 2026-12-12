@@ -707,7 +707,7 @@ mod tests {
         app.docking_context = Some(ctx.clone());
         let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
-        app.run("options.post_roll", serde_json::json!({"length": 20})).unwrap();
+        app.engine.session_mut().edit.post_roll = 20;
         app.ui.window = crate::MainWindow::Mix;
         let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(body.center())], ..Default::default() }, |_| {
             assert!(super::piano_roll_has_pointer(&app), "the last Edit bounds still contain the pointer");
