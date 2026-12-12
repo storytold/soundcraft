@@ -16,6 +16,7 @@ mod dirty;
 pub mod edit;
 pub mod feature_names;
 pub mod file_access;
+pub mod folders;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
@@ -258,6 +259,7 @@ impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
+        folders::normalize_folder_order(&mut session);
         let doc = Arc::new(session);
         Engine {
             saved: Arc::clone(&doc),
@@ -333,9 +335,12 @@ impl Engine {
     }
 
     /// Replace the whole document (open / new); clears history. A session saved before "no
-    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
+    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
+    /// members don't directly follow their folder is put back in order
+    /// ([`folders::normalize_folder_order`]).
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
+        folders::normalize_folder_order(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
@@ -508,6 +513,12 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                // A command that adds or reorders tracks may leave a folder apart from its members
+                // (a new track inserted after a member, say): put the folder order back, in the same
+                // step.
+                if !Arc::ptr_eq(&before, &self.doc) && folders::tracks_changed(&before, &self.doc) && !folders::in_folder_order(&self.doc) {
+                    folders::normalize_folder_order(Arc::make_mut(&mut self.doc));
+                }
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
