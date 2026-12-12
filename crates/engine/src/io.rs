@@ -1179,9 +1179,10 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
 }
 
 /// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
-/// (made absolute) and the file's name. The plan may give the folder as given or as its real path
-/// (which preview hands back, and which on a mapped drive names the share the roots refuse as
-/// text); it is compared as text, so the caller's path is never looked up.
+/// (made absolute) and the file's name. The plan may name the folder another way: as its real path
+/// (which preview handed back before, and which on a mapped drive names the share the roots refuse
+/// as text), in another case, or through a link. A folder that names another computer or a device
+/// is refused from its text; any other is looked up and must be the media folder itself.
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
 pub(crate) fn media_file_path(path: &str, media_dir: &str) -> Result<String> {
     crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
@@ -1190,7 +1191,10 @@ pub(crate) fn media_file_path(path: &str, media_dir: &str) -> Result<String> {
     let real = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
     let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
     if folder != given && folder != real {
-        return Err(outside());
+        crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
+        if std::fs::canonicalize(folder).ok().as_ref() != Some(&real) {
+            return Err(outside());
+        }
     }
     Ok(given.join(name).to_string_lossy().into_owned())
 }
@@ -1310,7 +1314,8 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             Some((given, real)) => {
                 let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = given.join(name);
-                if lenient_canonical(&chosen).parent() != Some(real.as_path()) {
+                // Compared through the real folder: the folder as given may hold a link and `..`.
+                if lenient_canonical(&real.join(name)).parent() != Some(real.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
                 let from = (chosen != locator).then(|| locator.display().to_string());
