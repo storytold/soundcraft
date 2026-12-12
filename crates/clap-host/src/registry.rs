@@ -74,8 +74,29 @@ fn may_load(path: &Path) -> bool {
     may_load_with(path, may_read)
 }
 
+/// The user's folders sorted for a scan by `check`: the plugin files that may load, and the places out of reach, where
+/// what an earlier scan found is kept as it was rather than dropped. Out of reach are a folder `check` refuses, a
+/// linked folder in one that the walk didn't follow, and a file whose binary `check` refuses.
+fn user_bundles(dirs: &[PathBuf], check: &dyn Fn(&Path) -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>) = dirs.iter().cloned().partition(|d| check(d));
+    let closed = std::cell::RefCell::new(closed);
+    let keep = |d: &Path| {
+        check(d) || {
+            closed.borrow_mut().push(d.to_path_buf());
+            false
+        }
+    };
+    let (loadable, refused): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths::find_bundles_within(&open, keep).into_iter().partition(|p| may_load_with(p, check));
+    let mut closed = closed.into_inner();
+    closed.extend(refused);
+    (loadable, closed)
+}
+
 fn may_load_with(path: &Path, check: impl Fn(&Path) -> bool) -> bool {
-    check(path) && paths::bundle_executable(path).is_none_or(|b| check(&b))
+    // The bundle's binary folder first, so finding the binary never lists a linked folder out of reach.
+    let bin = path.join("Contents").join("MacOS");
+    check(path) && (!bin.exists() || check(&bin)) && paths::bundle_executable(path).is_none_or(|b| check(&b))
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -142,20 +163,15 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
     let mut found = paths::find_bundles(&fixed);
     // The user's folders, and each file in them, only where this thread may read (an agent's roots, links followed):
     // one it may not is neither walked nor loaded, and what an earlier scan found there is kept as it was.
-    let (open, closed): (Vec<PathBuf>, Vec<PathBuf>) = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().partition(|d| may_read(d));
-    let mut refused = Vec::new();
-    for path in paths::find_bundles_within(&open, may_read) {
-        if found.contains(&path) {
-            continue;
-        }
-        if may_load(&path) {
+    let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
+    let (loadable, closed) = user_bundles(&dirs, &may_read);
+    for path in loadable {
+        if !found.contains(&path) {
             found.push(path);
-        } else {
-            refused.push(path);
         }
     }
     let (mut files, mut failures, mut reread) = (HashMap::new(), HashMap::new(), HashSet::new());
-    let out_of_reach = |p: &Path| refused.iter().any(|x| x == p) || closed.iter().any(|d| p.starts_with(d));
+    let out_of_reach = |p: &Path| closed.iter().any(|d| p.starts_with(d));
     for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
         files.insert(path.clone(), kept.clone());
     }
@@ -516,6 +532,32 @@ mod tests {
         // As a link inside the bundle to a binary outside the roots resolves: the bundle passes, its binary doesn't.
         assert!(!may_load_with(&bundle, |p| p != bin), "a bundle whose binary may not be read isn't loaded");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read earlier, a plugin under a linked folder the roots now leave out is kept (out of reach), not dropped: the
+    /// walk doesn't follow the link, so the scan must still count what is under it as out of reach.
+    #[test]
+    fn a_plugin_under_a_link_the_walk_skips_is_out_of_reach_not_gone() {
+        let base = std::env::temp_dir().join(format!("sc-clap-skipped-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (inside, far) = (base.join("inside"), base.join("far"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("Linked.clap"), b"x").unwrap();
+        let link = inside.join("link");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&far).output().is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&far, &link).is_ok();
+        if made {
+            let far_c = std::fs::canonicalize(&far).unwrap();
+            let check = |p: &Path| std::fs::canonicalize(p).map_or(true, |c| !c.starts_with(&far_c));
+            let (loadable, closed) = user_bundles(std::slice::from_ref(&inside), &check);
+            assert!(loadable.is_empty(), "{loadable:?}");
+            let cached = link.join("Linked.clap");
+            assert!(closed.iter().any(|d| cached.starts_with(d)), "the skipped link is out of reach: {closed:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A folder removed and added again in the same process: its module stayed loaded, so a copy changed meanwhile
