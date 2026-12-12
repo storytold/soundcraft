@@ -97,7 +97,7 @@ fn command_overrides() -> Arc<Overrides> {
 
 impl SoundApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
-    /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale).
+    /// gathered since the last frame and gives the coming passes the root values (theme and its mode, interface scale).
     pub fn before_input(&mut self, ctx: &egui::Context) {
         let mac = ctx.os().is_mac();
         embed::before_input(ctx, |output| self.frame_input(output, mac));
@@ -108,8 +108,13 @@ impl SoundApp {
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
     fn frame_input(&mut self, _output: FrameOutput, mac: bool) -> FrameInput {
         let mode = if crate::theme::is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
-        // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event.
-        let root = RootEnv::new().mode(mode).scale(Scale::new(self.extra.applied_scale())).ctrl_wheel_pinch(false);
+        // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
+        // take SoundCraft's own theme, so they draw with its colours in both modes.
+        let root = RootEnv::new()
+            .library_theme(crate::theme::shared_theme())
+            .mode(mode)
+            .scale(Scale::new(self.extra.applied_scale()))
+            .ctrl_wheel_pinch(false);
         let mut commands = CommandInput::new().overrides(command_overrides());
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);

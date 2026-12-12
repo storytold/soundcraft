@@ -6,8 +6,8 @@ use craft_theme::{
 };
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
@@ -452,11 +452,18 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
+/// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
+/// ([`shared_theme`]), which its token cache finds by pointer.
+static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
+
 /// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
-static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
-    let theme = builtin_theme();
-    [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)]
-});
+static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| [resolve_tokens(&THEME, Mode::Dark), resolve_tokens(&THEME, Mode::Light)]);
+
+/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
+/// the colours [`Tokens::current`] gives SoundCraft's, in both modes.
+pub(crate) fn shared_theme() -> Arc<ThemeDef> {
+    Arc::clone(&THEME)
+}
 
 fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
@@ -674,6 +681,57 @@ mod tests {
             for (i, (token, field)) in expected.iter().enumerate() {
                 let [r, g, b, _] = marker(i, mode).0;
                 assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
+            }
+        }
+    }
+
+    #[test]
+    fn craft_ui_widgets_draw_with_soundcrafts_colours() {
+        // The hand-off under test: the root SoundCraft gives the craft-ui runtime carries SoundCraft's theme, so a
+        // craft-ui check box paints its label, its checked fill and its empty well with SoundCraft's text, accent and
+        // well colours in each mode. craft-theme's own palette has none of these values.
+        use craft_ui::contract::{Bind, Props as _, Show as _};
+        fn collect(shape: &egui::Shape, out: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                egui::Shape::Rect(rect) => out.extend([rect.fill, rect.stroke.color]),
+                egui::Shape::Path(path) => {
+                    out.push(path.fill);
+                    if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                        out.push(color);
+                    }
+                }
+                egui::Shape::Circle(circle) => out.extend([circle.fill, circle.stroke.color]),
+                egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                egui::Shape::Text(text) => {
+                    out.push(text.fallback_color);
+                    out.extend(text.galley.job.sections.iter().map(|section| section.format.color));
+                }
+                _ => {}
+            }
+        }
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for light in [false, true] {
+            apply(&ctx, light);
+            let mut painted = Vec::new();
+            // The first passes measure; the last one's shapes are what the window shows.
+            for _ in 0..3 {
+                app.before_input(&ctx);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let (mut on, mut off) = (true, false);
+                    craft_ui::choice::Checkbox::new(Bind::bound(&mut on)).label("Loop".to_owned()).show(ui);
+                    craft_ui::choice::Checkbox::new(Bind::bound(&mut off)).label("Pre-roll".to_owned()).show(ui);
+                });
+                output.textures_delta.clear();
+                painted.clear();
+                output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut painted));
+            }
+            let t = Tokens::current();
+            for (what, color) in [("label", t.text), ("checked fill", t.accent), ("empty well", t.slot_bg)] {
+                assert!(painted.contains(&color), "the {what} must be SoundCraft's {color:?} (light: {light}); painted {painted:?}");
             }
         }
     }
