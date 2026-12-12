@@ -39,6 +39,17 @@ fn handshake_and_tool_list() {
 }
 
 #[test]
+fn new_session_accepts_bit_depth_and_defaults_to_24_bit() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    for (argument, expected) in [(json!(16), "Int16"), (json!("16"), "Int16"), (json!(32), "Float32"), (json!("32f"), "Float32")] {
+        tool(&mut s, "new_session", json!({"bit_depth": argument}));
+        assert_eq!(session(&mut s)["bit_depth"], expected, "{argument}");
+    }
+    tool(&mut s, "new_session", json!({}));
+    assert_eq!(session(&mut s)["bit_depth"], "Int24");
+}
+
+#[test]
 fn agent_builds_and_mixes_a_session() {
     let mut s = Server::new(Headless::new(Engine::default()));
     // 1. New demo session.
