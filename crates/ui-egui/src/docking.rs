@@ -465,13 +465,21 @@ fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::Vie
     }
 }
 
+/// The Slot panel was opened by a click in another window and isn't in this layout: this window leaves it to that
+/// one, neither opening a second copy nor reporting it closed.
+fn slot_panel_elsewhere(app: &crate::SoundApp, workspace: &Workspace, here: Option<egui::ViewportId>) -> bool {
+    matches!((app.plugin_slot.window, here), (Some(owner), Some(here)) if owner != here) && !workspace.layout().contains(&Panel::PluginSlot)
+}
+
 fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Option<egui::ViewportId>) -> Result<(), String> {
     set_visible(workspace, Panel::Tracks, app.ui.show_tracks_list)?;
     set_visible(workspace, Panel::Memory, app.ui.show_memory_locations)?;
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
     set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
     set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
-    set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
+    if !slot_panel_elsewhere(app, workspace, here) {
+        set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
+    }
     // Aimed at a slot while it was a tab behind another: brought to the front.
     if reveal_here(app.plugin_slot.reveal, here) && workspace.layout().panel_state(&Panel::PluginSlot) == PanelState::Open {
         // Revealed, not only activated: a column collapsed to icons opens too.
@@ -506,7 +514,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
-    app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
+    if !slot_panel_elsewhere(app, workspace, here) {
+        app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
+    }
     // Brought to the front once; a tab picked over it afterwards stays picked.
     // Brought forward by the window it was meant for; a window without the panel hands the request to any that has it.
     if reveal_here(app.plugin_slot.reveal, here) {
@@ -881,4 +891,30 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::PluginSlot => (vec2(340.0, 360.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))
+}
+
+#[cfg(test)]
+mod tests {
+    /// With Edit and Mix in their own windows, a click on an empty insert in Mix opens the Slot panel there only; a
+    /// panel opened from the menu still opens wherever the panels are shown.
+    #[test]
+    fn a_slot_panel_opened_by_a_click_opens_only_in_that_window() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let (edit_id, mix_id) = (egui::ViewportId::from_hash_of("edit"), egui::ViewportId::from_hash_of("mix"));
+        let (mut edit, mut mix) = (super::edit_default(), super::mix_default());
+        app.ui.show_plugin_slot = true;
+        app.plugin_slot.window = Some(mix_id);
+        for _ in 0..2 {
+            super::sync(&mut edit, &app, true, Some(edit_id)).unwrap();
+            super::publish_visibility(&mut app, &edit, true, Some(edit_id));
+            super::sync(&mut mix, &app, false, Some(mix_id)).unwrap();
+            super::publish_visibility(&mut app, &mix, false, Some(mix_id));
+        }
+        assert!(mix.layout().contains(&super::Panel::PluginSlot), "the clicked window shows it");
+        assert!(!edit.layout().contains(&super::Panel::PluginSlot), "the other window opens no second copy");
+        assert!(app.ui.show_plugin_slot, "and doesn't report it closed");
+        app.plugin_slot.window = None;
+        super::sync(&mut edit, &app, true, Some(edit_id)).unwrap();
+        assert!(edit.layout().contains(&super::Panel::PluginSlot), "opened from the menu, it shows in every window");
+    }
 }

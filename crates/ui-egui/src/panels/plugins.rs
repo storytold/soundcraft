@@ -208,6 +208,22 @@ pub(crate) fn preset_folder_ok(dir: &std::path::Path, write: bool) -> std::io::R
 }
 
 /// An existing preset's file, checked as [`preset_folder_ok`] does and to be a regular file, not a link.
+/// The presets in a plugin's folder: its regular `.json` files (not a folder or link of that name, which no pick
+/// could load), by name, unsorted. None from a folder [`preset_folder_ok`] refuses.
+pub(crate) fn preset_names(dir: &std::path::Path) -> Vec<String> {
+    if preset_folder_ok(dir, false).is_err() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
 pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std::io::Result<std::path::PathBuf> {
     preset_folder_ok(dir, write)?;
     let file = dir.join(format!("{name}.json"));
@@ -282,10 +298,7 @@ fn preset_menu(
         return;
     };
     // Listed only from a real folder the automation roots in force allow.
-    let listed = if preset_folder_ok(&dir, false).is_ok() { std::fs::read_dir(&dir).ok() } else { None };
-    let mut names: Vec<String> = listed
-        .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string)).collect())
-        .unwrap_or_default();
+    let mut names = preset_names(&dir);
     names.sort();
     for n in &names {
         if ui.button(n).clicked() {

@@ -400,20 +400,8 @@ pub(crate) fn refresh(app: &mut SoundApp) {
 /// The names of the user's presets for a plugin, sorted; none where the app keeps no presets folder (the web build).
 fn user_presets(app: &SoundApp, plugin: &str) -> Vec<String> {
     let Some(dir) = crate::panels::preset_dir(app, plugin) else { return Vec::new() };
-    // Not a linked folder, nor one the automation roots in force leave out.
-    if crate::panels::preset_folder_ok(&dir, false).is_err() {
-        return Vec::new();
-    }
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Not a linked folder, nor one the automation roots in force leave out; regular files only.
+    let mut names = crate::panels::preset_names(&dir);
     names.sort_by_cached_key(|n| n.to_lowercase());
     names
 }
@@ -542,6 +530,17 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     // Recent changed.
     app.plugin_browser.stale = true;
     true
+}
+
+/// [`insert`] for another picker (the Slot panel), aimed at `target` (or the selected track with none): the Browser's
+/// own target, and whether it waits on an empty slot, are borrowed for this insert and given back whatever happens,
+/// so a pick made here never changes what the open Browser will do next.
+pub(crate) fn insert_for(app: &mut SoundApp, target: Option<Target>, plugin: &Plugin, preset: Option<&str>) -> bool {
+    let b = &mut app.plugin_browser;
+    let before = (std::mem::replace(&mut b.target, target), std::mem::take(&mut b.empty_only));
+    let done = insert(app, plugin, preset);
+    (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
+    done
 }
 
 /// The stored name of the factory default, as the insert's preset menu stores it.
@@ -1170,6 +1169,20 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use crate::theme::Tokens;
+
+    #[test]
+    fn a_folder_named_like_a_preset_isnt_listed_as_one() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-preset-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = dir.join(crate::preset_folder_name(effect));
+        std::fs::create_dir_all(folder.join("Room.json")).unwrap();
+        std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        assert_eq!(super::user_presets(&app, effect), vec!["Hall".to_string()], "the Room.json folder is no preset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_rename_onto_an_existing_preset_keeps_the_one_selected() {

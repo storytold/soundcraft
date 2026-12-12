@@ -672,7 +672,9 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     let mut hidden = r.hidden;
                     let name = crate::localized_format!("Hide {plugin}", plugin = r.name);
                     // Keyed by the plugin, not the row: a reread that moves rows never gives focus to another plugin's box.
-                    let resp = ui.push_id(("hide", &r.id), |ui| ui.checkbox(&mut hidden, "")).inner;
+                    // The id is set whole (not salted with the cell's, which carries the row number).
+                    let id = egui::Id::unique(("soundcraft-plugin-manager-hide", &r.id));
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.checkbox(&mut hidden, "")).inner;
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
                     into_view(&resp);
                     if resp.changed() {
@@ -691,7 +693,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         ("Rescan", json!({"plugin": r.id}))
                     };
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
-                    let resp = ui.push_id(("scan", &r.id), |ui| ui.small_button(crate::localization::text(label))).inner;
+                    let id = egui::Id::unique(("soundcraft-plugin-manager-scan", &r.id));
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.small_button(crate::localization::text(label))).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                     into_view(&resp);
                     if resp.clicked() {
