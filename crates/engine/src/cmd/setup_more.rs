@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -202,7 +202,8 @@ fn device_param<'a>(id: &str, p: &'a Value) -> Result<Option<Option<&'a str>>> {
 
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
-/// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
+/// request. The result says `applied: false` and leaves `buffer_size` null until one was stored;
+/// `buffer_default` is true while none is, so the result has the desktop app's keys.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
@@ -233,6 +234,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
+        "buffer_default": buffer_size.is_none(),
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
@@ -724,6 +726,21 @@ mod tests {
         assert_eq!(r["applied"], false);
         assert!(r["buffer_size"].is_null());
         assert!(r["device"].is_null());
+    }
+
+    #[test]
+    fn headless_says_whether_the_buffer_is_the_device_default_as_the_app_does() {
+        let mut e = Engine::default();
+        for id in ["setup.playback_engine", "setup.hardware"] {
+            let r = e.execute(id, &json!({})).unwrap();
+            assert_eq!(r["buffer_default"], true, "no size stored: {r}");
+        }
+        let r = e.execute("setup.hardware", &json!({"buffer_size": 300})).unwrap();
+        assert_eq!(r["buffer_default"], false, "{r}");
+        let r = e.execute("setup.playback_engine", &json!({"delay_compensation": false})).unwrap();
+        assert_eq!(r["buffer_default"], false, "the stored size stays: {r}");
+        let r = e.execute("setup.playback_engine", &json!({"buffer_size": null})).unwrap();
+        assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&Value::Null, &json!(true)), "{r}");
     }
 
     #[test]
