@@ -1,7 +1,7 @@
-//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, as craft-ui's shared parameter
-//! dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients see and set their fields
-//! (`json_fields`, `set_json_field`). The dialog's values stay in [`Dialog`]: each pass copies the host's fields back
-//! into it, so automation, the tests and the rest of `dialogs` read them as before.
+//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, and the memory-location dialog, as
+//! craft-ui's shared parameter dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients
+//! see and set their fields (`json_fields`, `set_json_field`). The dialog's values stay in [`Dialog`]: each pass copies
+//! the host's fields back into it, so automation, the tests and the rest of `dialogs` read them as before.
 
 use super::Dialog;
 use super::value_forms::Outcome;
@@ -11,13 +11,23 @@ use craft_ui::dialog::{DialogId, DialogResult};
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use serde_json::{Value, json};
 
-/// The setup form open on the dialog host: its host id and its command, the key it was opened with.
+/// The form open on the dialog host: its host id, its command (the key it was opened with) and which of that command's
+/// dialogs it is ([`instance`]).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Hosted(DialogId, &'static str);
+pub(crate) struct Hosted(DialogId, &'static str, u64);
+
+/// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one),
+/// while a setup form is the one of its command.
+fn instance(d: &Dialog) -> u64 {
+    match d {
+        Dialog::MemoryLocation(l) => l.serial(),
+        _ => 0,
+    }
+}
 
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Session { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. })
+    matches!(d, Dialog::Session { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_))
 }
 
 /// The command a form answers for: the key of its shared dialog.
@@ -25,6 +35,7 @@ fn command(d: &Dialog) -> &'static str {
     match d {
         Dialog::Session { .. } => "setup.session",
         Dialog::ScoreSetup { .. } => "file.score_setup",
+        Dialog::MemoryLocation(l) => l.key(),
         _ => "session.new",
     }
 }
@@ -60,6 +71,7 @@ fn params(d: &Dialog) -> Vec<Param> {
                 Param::new("demo", text("Start from the demo session"), ParamKind::bool(*demo)),
             ]
         }
+        Dialog::MemoryLocation(l) => l.params(),
         _ => Vec::new(),
     }
 }
@@ -81,6 +93,7 @@ fn fields(d: &Dialog) -> DialogFields {
             ("sample_rate", FieldValue::Text(sample_rate.to_string())),
             ("demo", FieldValue::Bool(*demo)),
         ]),
+        Dialog::MemoryLocation(l) => l.fields(),
         _ => DialogFields::new(),
     }
 }
@@ -92,7 +105,8 @@ fn store_text(into: &mut String, fields: &DialogFields, key: &str) {
     }
 }
 
-/// Writes the form's edited `fields` back into `d`.
+/// Writes the form's edited `fields` back into `d`. The memory-location dialog takes them in [`show`], where it also
+/// follows a change of Type, which needs the session.
 fn store(d: &mut Dialog, fields: &DialogFields) {
     match d {
         Dialog::Session { frame_rate, bit_depth } => {
@@ -119,7 +133,8 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
     }
 }
 
-/// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form.
+/// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form. The memory-location
+/// dialog's OK is held and answered in [`finish`], since the values it filed may be refused.
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Session { frame_rate, bit_depth } => Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))),
@@ -142,17 +157,22 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
     // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
+    let (held, n) = (matches!(d, Dialog::MemoryLocation(_)), instance(d));
     // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
     // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
     // until OK, so one Escape cancels it even from a text field.
-    HostedParamDialog::command(ctx, key, fields(d), move |values| {
+    let form = HostedParamDialog::command(ctx, key, fields(d), move |values| {
         ParamDialog::command(key.to_owned(), title.clone(), params.clone())
             .values(Bind::bound(values))
             .ok_label(ok.clone().into())
             .cancel_label(cancel.clone().into())
             // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
             .alt_resets(false)
-    })
+    });
+    // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
+    // open with the reason, whichever pass or client pressed OK.
+    // Each memory-location dialog is its own instance on the host, so one set in the place of another opens anew.
+    if held { form.held_ok().instance(n) } else { form }
 }
 
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
@@ -163,18 +183,25 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
     match open {
         // Already open, opened again from a menu or set in its own place: it stays as it is, with its edits. Opening it
         // anew would replace it under the same host id, which a close of the old one would then cancel.
-        Some(Hosted(id, open_key)) if open_key == key => {
-            if let Some(form) = app.framework_dialogs.get_by_id::<HostedParamDialog>(id) {
+        Some(Hosted(id, open_key, n)) if open_key == key && n == instance(d) => {
+            if let Some(form) = app.framework_dialogs.get_by_id::<HostedParamDialog>(id)
+                && !matches!(d, Dialog::MemoryLocation(_))
+            {
                 store(d, form.fields());
             }
         }
         // Another setup form took its place: close that one (its own host id), and open this one.
         _ => {
-            if let Some(Hosted(old, _)) = app.dialogs.hosted.take() {
+            if let Some(Hosted(old, ..)) = app.dialogs.hosted.take() {
                 app.framework_dialogs.close_by_id(old);
             }
-            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(hosted(ctx, d, title)), key));
+            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(hosted(ctx, d, title)), key, instance(d)));
         }
+    }
+    if let (Dialog::MemoryLocation(l), Some(Hosted(id, ..))) = (d, app.dialogs.hosted)
+        && let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id)
+    {
+        l.sync(app.engine.session(), form);
     }
     Outcome::Open
 }
@@ -184,7 +211,16 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
-    let Some(Hosted(id, key)) = app.dialogs.hosted else { return };
+    let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
+    // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
+    // again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
+    let answered = |d: &Dialog| handles(d) && command(d) == key && instance(d) == n;
+    if let Some(ok) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok) {
+        if app.dialogs.open.as_ref().is_some_and(answered) {
+            answer_held(app, id, &ok.fields);
+        }
+        return;
+    }
     let answer = match app.framework_dialogs.take_by_id::<HostedParamDialog>(id) {
         Some(answer) => Some(answer),
         // A host client closed it without an answer.
@@ -192,9 +228,6 @@ pub(crate) fn finish(app: &mut SoundApp) {
         None => return,
     };
     app.dialogs.hosted = None;
-    // The answer is for the form that was shown: a setup form set in its place since (another one, or the same one
-    // opened again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
-    let answered = |d: &Dialog| handles(d) && command(d) == key;
     if !app.dialogs.shown {
         return;
     }
@@ -210,12 +243,36 @@ pub(crate) fn finish(app: &mut SoundApp) {
     }
 }
 
+/// Answers the OK the memory-location dialog's form filed with `fields`: a refusal keeps it open with the reason under
+/// its rows; otherwise it closes and its command runs, as one undo step.
+fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
+    let Some(Dialog::MemoryLocation(l)) = app.dialogs.open.as_mut() else { return };
+    let answer = l.answer(app.engine.session(), fields);
+    let command = match answer {
+        Err(reason) => {
+            if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
+                form.answer_ok(Err(crate::localization::text(reason).to_owned().into()));
+            }
+            return;
+        }
+        Ok(command) => command,
+    };
+    app.dialogs.open = None;
+    app.dialogs.hosted = None;
+    app.framework_dialogs.close_by_id(id);
+    if let Some((cmd, params)) = command
+        && let Err(e) = super::run_then(app, &cmd, params)
+    {
+        app.ui.status = e;
+    }
+}
+
 /// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.
 pub(super) fn close_stale(app: &mut SoundApp) {
     if app.dialogs.open.as_ref().is_some_and(handles) {
         return;
     }
-    if let Some(Hosted(id, _)) = app.dialogs.hosted.take() {
+    if let Some(Hosted(id, ..)) = app.dialogs.hosted.take() {
         app.framework_dialogs.close_by_id(id);
     }
 }

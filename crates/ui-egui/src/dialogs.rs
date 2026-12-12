@@ -91,7 +91,7 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
-    /// The setup form open on the app's dialog host, while `open` is one.
+    /// The setup or memory-location form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
 }
 
@@ -569,8 +569,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
-    // setup forms run on the app's dialog host.
+    // The one-value and setup forms and the memory-location dialog are craft-ui's shared parameter dialog, which takes
+    // its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
         let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
@@ -643,9 +643,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
-                Dialog::MemoryLocation(l) => {
-                    action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
-                }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
@@ -679,7 +676,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
                 | Dialog::ScoreSetup { .. }
-                | Dialog::NewSession { .. } => {}
+                | Dialog::NewSession { .. }
+                | Dialog::MemoryLocation(_) => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {

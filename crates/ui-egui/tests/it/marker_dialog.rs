@@ -347,7 +347,7 @@ fn an_edited_location_survives_save_and_reopen() {
     click(&mut h, Role::RadioButton, "Selection");
     h.get_by_role_and_label(Role::ComboBox, "Ruler").click();
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, "Markers 2").click();
+    h.get_by_role_and_label(Role::ListBoxOption, "Markers 2").click();
     h.run_steps(2);
     h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
     h.run_steps(1);
@@ -363,7 +363,7 @@ fn an_edited_location_survives_save_and_reopen() {
     let app = h.state_mut();
     assert!(app.dialogs.open_edit_marker(&app.engine, plain));
     h.run_steps(2);
-    click(&mut h, Role::Button, "No color");
+    click(&mut h, Role::RadioButton, "No color");
     click(&mut h, Role::Button, "OK");
 
     let before = markers(&h);
@@ -450,13 +450,13 @@ fn typed_start_and_end_are_checked_and_used_exactly() {
     click(&mut h, Role::RadioButton, "Selection");
 
     retype(&mut h, "Start", "soon");
-    assert!(h.query_by_label("The start is not a position.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The start is not a position.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing while Start is not a position");
 
     retype(&mut h, "Start", "50000");
     retype(&mut h, "End", "20000");
-    assert!(h.query_by_label("The end is before the start.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The end is before the start.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing while End is before Start");
 
@@ -493,7 +493,7 @@ fn a_start_past_the_latest_position_keeps_ok_from_adding() {
     soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     retype(&mut h, "Start", &(soundcraft_time::MAX_POSITION + 1).to_string());
-    assert!(h.query_by_label("The start is later than a session can reach.").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "The start is later than a session can reach.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing the engine would move to another position");
 }
@@ -614,4 +614,67 @@ fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_po
     click(&mut h, Role::Button, "OK");
     let m = named(&h, "Long");
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 1000, 1000), "the point marker the dialog showed");
+}
+
+fn enter(repeat: bool) -> Event {
+    Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn an_enter_held_on_the_timeline_opens_the_dialog_and_adds_nothing() {
+    let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+    click_timeline(&mut h);
+    // The add-marker key, held: its repeats reach the dialog it opened.
+    h.event(enter(false));
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.event(enter(true));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "the held Enter's repeats press no OK");
+    assert_eq!(markers(&h).len(), 1, "nothing was added");
+}
+
+#[test]
+fn a_host_clients_ok_with_a_taken_number_keeps_the_dialog_open_with_the_reason() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    // The client sets the number and presses OK between two passes, before the dialog has shown the number.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "the dialog stays open to fix it");
+    assert_eq!(markers(&h).len(), 1, "the taken number is not added");
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "it says why");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK with a free number closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == taken + 1), "and adds the location");
+}
+
+#[test]
+fn an_edit_set_in_the_place_of_another_shows_its_own_location() {
+    let mut engine = engine();
+    engine.execute("markers.add", &json!({"name": "Chorus", "at": 200_000})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let (verse, chorus) = (app.engine.session().markers[0].id, app.engine.session().markers[1].id);
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let app = h.state_mut();
+    assert!(app.dialogs.open_edit_marker(&app.engine, chorus));
+    h.run_steps(3);
+    let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
+    assert_eq!(d.name, "Chorus", "the dialog holds Chorus's values, not the form Verse left");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let names: Vec<_> = markers(&h).iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, ["Verse", "Chorus"], "OK on the unchanged edit renames nothing");
 }
