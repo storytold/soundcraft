@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-09 · **Change:** minor (G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-11 · **Change:** minor (G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -88,11 +88,14 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   preferences. User guide: [midi-input.md](midi-input.md). On Linux, live play was checked with
   a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
   **not yet on macOS or Windows** (type-checked only).
+- **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
+  the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
+  still only stores the names in the session and replies `applied: false`.
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
-  input on FreeBSD and the web. `setup.midi_input_devices` and `setup.midi_studio` still only
-  store names in the session; the real device switches are app preferences.
+  input on FreeBSD and the web. `setup.midi_studio` still only stores names
+  in the session.
 - **Impact:** you can play and record a keyboard, not drive hardware synths or sync other gear.
 - **Estimate:** ≈ 12–22 h (output tracks and thru, clock out, merge/loop takes, controller path).
 
@@ -102,11 +105,14 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
-- **Missing:** gain, fades, transitions, embedded essence, split channels and mixed sample rates in
-  AAF; AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+  copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
+  (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
+  more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
+  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. Only the strict AAF subset can come in; other AAFs
-  and handing a session back remain blocked for post-production interchange.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.
@@ -290,6 +296,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |

@@ -34,6 +34,7 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_windows;
 pub mod preferences;
 mod scan_overlay;
 pub mod shortcuts;
@@ -125,8 +126,15 @@ pub struct UiState {
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
     pub track_tint: f32,
-    /// Open plugin windows (track, slot).
+    /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
+    /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
+    /// plugin in it instead of opening another window. The rest are kept (#2242).
+    #[serde(default)]
+    pub reusable_plugin_window: Option<(TrackId, usize)>,
+    /// Where focus and the front of the stack go next frame for plugin windows (#2242).
+    #[serde(skip)]
+    pub plugin_window_focus: plugin_windows::FocusRequests,
     /// The send in the Send window (track, slot).
     #[serde(skip)]
     pub send_window: Option<(TrackId, usize)>,
@@ -213,6 +221,8 @@ impl Default for UiState {
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             plugin_windows: Vec::new(),
+            reusable_plugin_window: None,
+            plugin_window_focus: plugin_windows::FocusRequests::default(),
             send_window: None,
             output_window: None,
             audiosuite: None,
@@ -310,13 +320,7 @@ pub enum Gesture {
         anchor: Samples,
         tracks: Vec<TrackId>,
     },
-    MoveClips {
-        clips: Vec<soundcraft_model::ClipId>,
-        grab_at: Samples,
-        delta: Samples,
-        from_track: TrackId,
-        to_track: TrackId,
-    },
+    MoveClips(edit_window::ClipDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,

@@ -1239,11 +1239,18 @@ mod tests {
         value.chars().next().is_none_or(|c| c.is_ascii_digit() || matches!(c, '−' | '-' | '—' | '.' | ' ' | '|'))
     }
 
+    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
+    /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
+    /// pt-BR catalog lacks is reported here, not a failure.
     #[test]
-    fn every_preference_text_has_a_portuguese_translation() {
-        let mut missing = Vec::new();
+    fn preference_texts_without_a_portuguese_translation_are_reported() {
+        let (mut total, mut missing) = (0usize, Vec::new());
         let mut check = |text: &str| {
-            if !is_numeric(text) && !crate::localization::has_pt_br_entry(text) {
+            if is_numeric(text) {
+                return;
+            }
+            total += 1;
+            if !crate::localization::has_pt_br_entry(text) {
                 missing.push(text.to_owned());
             }
         };
@@ -1265,8 +1272,10 @@ mod tests {
                 }
             }
         }
-        // Names that are the same in both languages are listed by the catalog as identity entries.
-        assert!(missing.is_empty(), "preference texts without a pt-BR entry: {missing:?}");
+        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
+        if !missing.is_empty() {
+            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
+        }
     }
 
     #[test]
