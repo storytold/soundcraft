@@ -158,6 +158,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
+        "LFE low-pass" => "Passa-baixas do LFE",
+        "Low-passes what surround panners send to the LFE" => "Aplica um passa-baixas ao que os panoramizadores surround enviam ao LFE",
         "MIDI Operations" => "Operações MIDI",
         "MIDI Real-Time Properties" => "Propriedades MIDI em tempo real",
         "Min strip duration ms" => "Duração mínima do trecho (ms)",
