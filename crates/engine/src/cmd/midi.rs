@@ -100,13 +100,28 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
 }
 
-fn indices(p: &Value) -> Vec<usize> {
-    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
+/// The notes a command acts on, from `indices`: a list of note indices (whole numbers from 0).
+/// Anything else is refused, so a typo can't pass for an edit of nothing. Out-of-range and
+/// repeated indices are left for the command to ignore.
+fn indices(p: &Value, cmd: &str) -> Result<Vec<usize>> {
+    let list = match p.get("indices") {
+        Some(Value::Array(a)) => a,
+        Some(v) => return Err(bad(cmd, format!("`indices` must be a list of note indices, not {v}"))),
+        None => return Err(bad(cmd, "`indices` required")),
+    };
+    list.iter()
+        .map(|v| {
+            // An index too large for usize stays out of range, and so is ignored like any other.
+            v.as_u64()
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .ok_or_else(|| bad(cmd, format!("`indices` holds {v}, which is not a note index (a whole number from 0)")))
+        })
+        .collect()
 }
 
 fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "midi.note_delete")?;
-    let idx = indices(p);
+    let idx = indices(p, "midi.note_delete")?;
     let seq = seq_mut(e, id, "midi.note_delete")?;
     let before = seq.notes.len();
     let mut i = 0;
@@ -120,7 +135,7 @@ fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "midi.notes_move")?;
-    let idx = indices(p);
+    let idx = indices(p, "midi.notes_move")?;
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
     let seq = seq_mut(e, id, "midi.notes_move")?;
@@ -231,6 +246,29 @@ mod tests {
         assert_eq!(r["indices"], json!([1]));
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(notes["notes"][1]["start"], 720);
+    }
+
+    #[test]
+    fn malformed_indices_are_refused_and_change_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for start in [0, 480] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start})).unwrap();
+        }
+        let before = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        for cmd in ["midi.note_delete", "midi.notes_move"] {
+            for bad in [json!(["0"]), json!([1.0]), json!([-1]), json!([null]), json!([0, "1"]), json!(0), json!(null)] {
+                let r = e.execute(cmd, &json!({"clip": clip, "indices": bad, "semitones": 2}));
+                assert!(r.is_err(), "{cmd} accepted indices {bad}");
+            }
+            assert!(e.execute(cmd, &json!({"clip": clip, "semitones": 2})).is_err(), "{cmd} accepted no indices");
+            let err = e.execute(cmd, &json!({"clip": clip, "indices": [0, "1"], "semitones": 2})).unwrap_err();
+            assert!(err.to_string().contains("\"1\""), "{cmd} did not name the bad entry: {err}");
+        }
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap(), before);
+        // Out-of-range indices are still ignored, as documented.
+        assert!(e.execute("midi.note_delete", &json!({"clip": clip, "indices": [99]})).is_ok());
     }
 
     #[test]
