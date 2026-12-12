@@ -1045,6 +1045,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Sign In" => "登录",
         "Signal Generator" => "信号发生器",
         "Simplified Chinese" => "简体中文",
+        "German" => "德语",
         "Sketch to Front" => "速写到前面",
         "Sketch..." => "速写...",
         "Slip" => "滑动",
