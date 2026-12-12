@@ -220,6 +220,20 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
 }
 
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
+    for t in tracks {
+        let Some(tr) = e.session().track(*t) else { continue };
+        let Some(ins) = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { continue };
+        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
+        let Some(pi) = info.param(param) else { continue };
+        if !pi.automatable {
+            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        }
+    }
+    Ok(())
+}
+
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
 }

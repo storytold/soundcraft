@@ -1,8 +1,5 @@
 //! Track presets capture the hosted plugin's current state before writing the model.
 
-#[path = "../../../clap-host/tests/common/mod.rs"]
-mod common;
-
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::{ChannelFormat, Insert, TrackKind, b64};
@@ -11,7 +8,7 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
 fn track_preset_captures_live_plugin_state_before_serializing() {
-    common::fixture_dir();
+    crate::common::fixture_dir();
     let mut engine = Engine::default();
     let track = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
     engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
