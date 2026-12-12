@@ -1084,12 +1084,34 @@ fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
-    match v.to_ascii_lowercase().as_str() {
-        "" | "none" | "no input" | "no output" => Route::None,
-        "main" | "out 1-2" | "master" => Route::Main,
-        _ => s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)),
+/// Words a route name reads as "no route", compared ignoring ASCII case.
+const NO_ROUTE_WORDS: [&str; 3] = ["none", "no input", "no output"];
+/// Words a route name reads as the main output, compared ignoring ASCII case.
+const MAIN_ROUTE_WORDS: [&str; 3] = ["main", "out 1-2", "master"];
+
+/// The built-in route `parse_route` reads the non-empty name `v` as, if any. It reads these
+/// before it looks up a bus or output by name, so a bus or output with such a name could
+/// never be picked by it.
+pub(crate) fn built_in_route(v: &str) -> Option<Route> {
+    if NO_ROUTE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(v)) {
+        Some(Route::None)
+    } else if MAIN_ROUTE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(v)) {
+        Some(Route::Main)
+    } else {
+        None
     }
+}
+
+/// The error for a bus or output name `parse_route` reads as a built-in route.
+pub(crate) fn built_in_route_name_error(cmd: &str, name: &str) -> crate::EngineError {
+    bad(cmd, format!("`{name}` is reserved for a built-in route; choose another name"))
+}
+
+pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
+    if v.is_empty() {
+        return Route::None;
+    }
+    built_in_route(v).unwrap_or_else(|| s.bus_by_name(v).map_or_else(|| Route::Hardware(v.to_string()), |b| Route::Bus(b.id)))
 }
 
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {

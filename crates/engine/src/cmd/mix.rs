@@ -128,12 +128,25 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({}))
         }),
         cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
-        cmd!("mix.new_bus", "New Bus", [], None, "{name, format?: stereo}", always, |e, p| {
-            let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
-            let fmt = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);
-            let id = e.session_mut().add_bus(&name, fmt);
-            Ok(json!({"bus": id}))
-        }),
+        cmd!(
+            "mix.new_bus",
+            "New Bus",
+            [],
+            None,
+            "{name, format?: stereo} — name may not be one routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case)",
+            always,
+            |e, p| {
+                let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
+                // Routing reads these as built-in routes, so a bus named so could never be picked.
+                if super::track::built_in_route(name.trim()).is_some() {
+                    return Err(super::track::built_in_route_name_error("mix.new_bus", name.trim()));
+                }
+                let fmt =
+                    str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);
+                let id = e.session_mut().add_bus(&name, fmt);
+                Ok(json!({"bus": id}))
+            }
+        ),
         cmd!(
             "automation.set_point",
             "Add Automation Breakpoint",
