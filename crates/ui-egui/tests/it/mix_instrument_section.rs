@@ -1,0 +1,47 @@
+//! #2336: the Mix window's Instrument section is labelled, with its slot, only on strips that can
+//! host an instrument: instrument and MIDI tracks, and any strip already holding an instrument insert.
+
+use egui::{Shape, vec2};
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+#[test]
+fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Vox", "audio"), ("Synth", "audio"), ("Verb", "aux")] {
+        engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    let synth = engine.session().tracks.iter().find(|t| t.name == "Synth").unwrap().id;
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    engine.execute("mix.insert", &json!({"track": synth.0, "slot": 0, "plugin": instrument.id})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
+    // Hide Inserts A-E, so the only insert slots left are the Instrument section's own.
+    app.run("view.mix_section", json!({"section": "inserts_ae"})).unwrap();
+    assert!(!app.ui.mix_views.iter().any(|v| v == "inserts_ae"));
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    for _ in 0..4 {
+        h.step();
+    }
+    let labels = h.output().shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "INSTRUMENT")).count();
+    assert_eq!(labels, 3, "labelled on the instrument, MIDI and instrument-insert strips; not on the plain audio or aux strips");
+    for track in ["Keys", "Seq"] {
+        assert!(h.query_by_label(&format!("Instrument for {track}")).is_some(), "{track}'s strip has an instrument slot");
+    }
+    assert!(h.query_by_label("Insert A for Synth").is_some(), "the instrument-insert strip's Instrument section shows that insert");
+    assert!(h.query_by_label("Insert A for Vox").is_none(), "a plain audio strip's Instrument section has no slot");
+    for track in ["Vox", "Verb"] {
+        assert!(h.query_by_label(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
+    }
+}

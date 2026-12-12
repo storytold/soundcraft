@@ -1,6 +1,7 @@
-//! An instrument track's instrument (`mix.instrument`): the plugin that turns the track's MIDI
-//! into audio, built in or hosted (CLAP, VST3, Audio Units). The mixer plays `Track::instrument`;
-//! the instrument is otherwise only set when the track is created (`track.new`).
+//! An instrument or MIDI track's instrument (`mix.instrument`): the plugin that turns the track's
+//! MIDI into audio, built in or hosted (CLAP, VST3, Audio Units). The mixer plays `Track::instrument`
+//! on both kinds; an instrument track is also given one when it is created (`track.new`), a MIDI
+//! track starts without one.
 use super::{CommandSpec, bad, has_selection, str_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
@@ -14,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument",
             [],
             None,
-            "{track?, plugin: id, params?: {id: value}} — an instrument track's instrument: built-in, `clap:`, `vst3:` or `au:` id; `params` sets built-in parameters (clamped into range; unknown ids and other fields are errors)",
+            "{track?, plugin: id, params?: {id: value}} — an instrument or MIDI track's instrument: built-in, `clap:`, `vst3:` or `au:` id; `params` sets built-in parameters (clamped into range; unknown ids and other fields are errors)",
             has_selection,
             set_instrument
         ),
@@ -23,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Instrument Parameter",
             [],
             None,
-            "{track?, param, value}: one parameter of an instrument track's built-in instrument (clamped into range)",
+            "{track?, param, value}: one parameter of an instrument or MIDI track's built-in instrument (clamped into range)",
             has_selection,
             set_instrument_param
         ),
@@ -47,8 +48,8 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.instrument", format!("`{plugin}` is not an instrument")));
     }
     let t = tracks_required(e, "mix.instrument", p)?.first().copied().ok_or_else(|| bad("mix.instrument", "no track"))?;
-    if e.session().track(t).map(|tr| tr.kind) != Some(TrackKind::Instrument) {
-        return Err(bad("mix.instrument", "only instrument tracks have an instrument"));
+    if !e.session().track(t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi)) {
+        return Err(bad("mix.instrument", "only instrument and MIDI tracks have an instrument"));
     }
     // Validate the parameters before touching the session.
     let mut values = Vec::new();
@@ -204,5 +205,21 @@ mod tests {
         assert!(e.execute("mix.instrument", &json!({"track": audio.0, "plugin": "drum_synth"})).is_err(), "an audio track");
         assert_eq!(instrument_of(&e, inst).as_deref(), Some("subtractive_synth"));
         assert_eq!(instrument_of(&e, audio), None);
+    }
+
+    /// A MIDI track takes an instrument as an instrument track does, undoably, and the mixer plays it.
+    #[test]
+    fn a_midi_tracks_instrument_plays_and_undoes() {
+        let mut e = Engine::default();
+        let t = track(&mut e, "midi");
+        assert_eq!(instrument_of(&e, t), None, "a MIDI track starts without an instrument");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        assert_eq!(instrument_of(&e, t).as_deref(), Some("subtractive_synth"));
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().track(t).is_some() && instrument_of(&e, t).is_none(), "undo takes the instrument away again");
+        let silent = rms_of_a_note(&mut e, t, 1);
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        let played = rms_of_a_note(&mut e, t, 1);
+        assert!(played > silent + 1e-3, "the MIDI track's instrument sounds: {silent} -> {played}");
     }
 }

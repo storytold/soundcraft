@@ -37,6 +37,7 @@ mod midi_panel;
 mod midi_quantize;
 mod mix_comments;
 mod mix_folders;
+mod mix_instrument_section;
 mod mix_narrow_headers;
 mod mix_separate;
 mod new_midi_clip;
