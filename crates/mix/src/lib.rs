@@ -69,6 +69,8 @@ mod meter;
 mod midi;
 mod offline;
 mod pan;
+mod path_pdc;
+pub use path_pdc::PreparedPathPdc;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -147,6 +149,9 @@ pub struct MixEngine {
     /// such a bus waits for it, so a bounce of the bus drops it as well.
     aux_fed: Vec<BusId>,
     aux_latency: usize,
+    path_pdc: Option<PreparedPathPdc>,
+    path_pdc_controlled: bool,
+    path_pdc_active: bool,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
@@ -196,6 +201,9 @@ impl MixEngine {
             track_latency: 0,
             aux_fed: Vec::new(),
             aux_latency: 0,
+            path_pdc: None,
+            path_pdc_controlled: false,
+            path_pdc_active: false,
             input: Vec::new(),
             midi: Vec::new(),
             midi_ports: None,
@@ -269,7 +277,37 @@ impl MixEngine {
     }
 
     /// Reset all plugin state (on stop / seek).
+    /// Select host-provided plans: never allocate a path graph in realtime render.
+    pub fn set_path_pdc_controlled(&mut self) {
+        self.path_pdc_controlled = true;
+    }
+
+    /// Adopt a control-prepared graph, returning retired memory for the caller to
+    /// destroy away from the callback. Compatible rings move with their history.
+    pub fn replace_path_pdc(&mut self, mut next: Option<PreparedPathPdc>) -> Option<PreparedPathPdc> {
+        if let (Some(next), Some(old)) = (&mut next, &mut self.path_pdc) {
+            next.inherit(old);
+        }
+        std::mem::replace(&mut self.path_pdc, next)
+    }
+
+    /// A prepared graph may be delivered ahead of its document snapshot.
+    pub fn accepts_path_pdc(&self, key: (usize, u32), rate: u32) -> bool {
+        key == (self.synced.0, rate)
+    }
+
+    /// A transport which already has audio should not emit a zero-filled block
+    /// when it adopts its first graph part way through playback.
+    pub fn warm_path_pdc_on_edit(&mut self) {
+        if let Some(p) = &mut self.path_pdc {
+            p.warm_on_edit();
+        }
+    }
+
     pub fn reset(&mut self) {
+        if let Some(path) = &mut self.path_pdc {
+            path.reset();
+        }
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
@@ -421,6 +459,10 @@ impl MixEngine {
             self.sync(s);
             self.order = processing_order(s);
             self.synced = key;
+            if !self.path_pdc_controlled {
+                let next = PreparedPathPdc::prepare(s, self.max_block);
+                self.replace_path_pdc(next);
+            }
         }
     }
 
@@ -456,9 +498,33 @@ impl MixEngine {
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
         // or the first block (and a one-block bounce probe) still sees zero.
-        self.compensate_delay(s, &mut work, blk);
+        let mut plan = self.path_pdc.take();
+        let was_path_active = self.path_pdc_active;
+        self.path_pdc_active = plan.as_mut().is_some_and(|p| self.path_latencies(s, &work, blk, p));
+        if was_path_active
+            && !self.path_pdc_active
+            && let Some(p) = &mut plan
+        {
+            p.reset();
+            if self.path_pdc_controlled {
+                p.warm_on_edit();
+            }
+        }
+        if self.path_pdc_active {
+            let mut path = plan.as_mut();
+            for (i, mut strip) in work.drain(..) {
+                if let Some(t) = s.tracks.get(i) {
+                    self.route_strip(t, &mut strip, pos, frames, path.as_deref_mut());
+                    self.strips.insert(t.id, strip);
+                }
+            }
+            self.render_auxes(s, &order, blk, path);
+        } else {
+            self.compensate_delay(s, &mut work, blk);
+            self.render_auxes(s, &order, blk, None);
+        }
+        self.path_pdc = plan;
         self.work = work;
-        self.render_auxes(s, &order, blk);
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
@@ -509,6 +575,39 @@ impl MixEngine {
     }
 
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
+    fn path_latencies(&mut self, s: &Session, work: &[(usize, Strip)], blk: Block, plan: &mut PreparedPathPdc) -> bool {
+        if !s.edit.delay_compensation
+            || self.monitor_only
+            || self.recording
+            || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block)
+            || s.tracks.iter().any(|t| t.mixer.input_monitor)
+            || s.edit.values.keys().any(|k| k.starts_with("clip_fx."))
+        {
+            return false;
+        }
+        for (i, st) in work {
+            if let Some(t) = s.tracks.get(*i) {
+                plan.set_latency(t.id, st.latency);
+            }
+        }
+        let mut master = 0usize;
+        for t in s.tracks.iter().filter(|t| !t.inactive && (is_aux(t) || t.kind == TrackKind::Master)) {
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                note_insert_latency(t, st, blk.pos);
+                if t.kind == TrackKind::Master {
+                    master = master.saturating_add(st.latency);
+                } else {
+                    plan.set_latency(t.id, st.latency);
+                }
+            }
+        }
+        if !plan.solve(master) {
+            return false;
+        }
+        self.latency = plan.main;
+        true
+    }
+
     fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
@@ -568,7 +667,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(t, st, pos, frames);
+                self.route_strip(t, st, pos, frames, None);
             }
         }
         for (i, st) in work.drain(..) {
@@ -579,7 +678,7 @@ impl MixEngine {
     }
 
     /// Phase 2: auxes in dependency order (they read busses).
-    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
+    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
@@ -591,11 +690,13 @@ impl MixEngine {
             let live_in = self.live_input();
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
-            st.align.process(&mut st.buf, frames);
-            st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(0, ch);
-            self.route_strip(t, &mut st, pos, frames);
+            if plan.is_none() {
+                st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+                st.align.process(&mut st.buf, frames);
+                st.send_post_age = st.send_post_age.delayed(st.align.len);
+                st.out_extra.set(0, ch);
+            }
+            self.route_strip(t, &mut st, pos, frames, plan.as_deref_mut());
             self.strips.insert(t.id, st);
         }
     }
@@ -661,6 +762,11 @@ impl MixEngine {
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
     /// slowest aux return when an aux returns onto this bus.
     fn bus_latency(&self, bus: BusId) -> usize {
+        if self.path_pdc_active
+            && let Some(latency) = self.path_pdc.as_ref().and_then(|p| p.bus(bus))
+        {
+            return latency;
+        }
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
     }
 
@@ -683,52 +789,32 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses / main mix.
-    fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
+    fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, mut plan: Option<&mut PreparedPathPdc>) {
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
         m.plugin_failures = strip.failures;
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
+        let send = SendRender { track: t, strip, source_format: src_fmt, law, pos, frames };
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if strip.muted {
-                continue;
-            }
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
-            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
-            let clock = age.clock(pos);
             let Route::Bus(b) = &snd.target else { continue };
             let Some(dst) = self.busses.get_mut(b) else { continue };
-            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
-            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
-            if mute.is_none() && snd.mute {
-                continue;
-            }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
-            if gain <= 0.0 {
-                continue;
-            }
-            dst.age.include(age);
-            let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
-                .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
-                .flatten();
-            if let Some(pan) = pan {
-                send_automation::apply_mono_stereo(src, frames, &mut dst.buf, gain, law, clock, pan, mute);
-                continue;
-            }
-            // Mono sends use the send's own pan; stereo sends go straight to L/R.
-            let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
-            let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
-            let m = build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &PanSpec { stereo, surround }, law);
-            if let Some(mute) = mute {
-                send_automation::apply_gated(src, frames, &mut dst.buf, &m, gain, clock, mute);
-            } else {
-                apply_matrix(src, frames, &mut dst.buf, &m, gain);
+            if let Some(p) = plan.as_deref_mut()
+                && let Some(edge) = p.edge(t.id, i + 1)
+            {
+                let scratch = p.scratch(edge, frames);
+                let _ = route_send(&send, snd, i, dst.fmt, scratch);
+                // Muting the send feeds zero into the ring; previously routed audio
+                // still emerges at its scheduled age, rather than disappearing early.
+                let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+                dst.age.include(p.add(edge, &mut dst.buf, frames, age));
+            } else if let Some(age) = route_send(&send, snd, i, dst.fmt, &mut dst.buf) {
+                dst.age.include(age);
             }
         }
         let src: &[Vec<f32>] = match &t.mixer.output {
-            Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
+            Route::Main | Route::Bus(_) if plan.is_none() && strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
                     strip.outbuf = vec![Vec::new(); strip.buf.len()];
                 }
@@ -741,25 +827,96 @@ impl MixEngine {
             }
             _ => &strip.buf,
         };
-        let (dst, dst_fmt) = match &t.mixer.output {
-            Route::Main => (&mut self.main, self.main_fmt),
+        let edge = plan.as_ref().and_then(|p| p.edge(t.id, 0));
+        let (dst, dst_fmt, dst_age) = match &t.mixer.output {
+            Route::Main => (&mut self.main, self.main_fmt, None),
             Route::Bus(b) => match self.busses.get_mut(b) {
-                Some(d) => {
-                    d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
-                    (&mut d.buf, d.fmt)
-                }
+                Some(d) => (&mut d.buf, d.fmt, Some(&mut d.age)),
                 None => return,
             },
             _ => return,
         };
-        let mut start = 0;
-        while start < frames {
-            let (at, end) = pan_segment(t, pos, start, frames);
-            let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
-            let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
-            apply_matrix_span(src, start..end, dst, &m, 1.0);
-            start = end;
+        let age = if let (Some(p), Some(edge)) = (plan, edge) {
+            route_output(t, src, (src_fmt, dst_fmt), p.scratch(edge, frames), law, pos, frames);
+            p.add(edge, dst, frames, strip.send_post_age)
+        } else {
+            route_output(t, src, (src_fmt, dst_fmt), dst, law, pos, frames);
+            strip.send_post_age.delayed(strip.out_extra.len)
+        };
+        if let Some(dst_age) = dst_age {
+            dst_age.include(age);
         }
+    }
+}
+
+struct SendRender<'a> {
+    track: &'a Track,
+    strip: &'a Strip,
+    source_format: ChannelFormat,
+    law: PanLaw,
+    pos: Samples,
+    frames: usize,
+}
+
+fn route_send(
+    run: &SendRender<'_>,
+    snd: &soundcraft_model::SendSlot,
+    i: usize,
+    dst_fmt: ChannelFormat,
+    dst: &mut [Vec<f32>],
+) -> Option<send_automation::SignalAge> {
+    let SendRender { track: t, strip, source_format: src_fmt, law, pos, frames } = *run;
+    if strip.muted {
+        return None;
+    }
+    let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+    let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+    let clock = age.clock(pos);
+    let ordinary = !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
+    let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
+    if mute.is_none() && snd.mute {
+        return None;
+    }
+    let lvl = send_level(t, i, snd.level_db, pos);
+    let gain = db_to_gain(lvl);
+    if gain <= 0.0 {
+        return None;
+    }
+    let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
+        .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
+        .flatten();
+    if let Some(pan) = pan {
+        send_automation::apply_mono_stereo(src, frames, dst, gain, law, clock, pan, mute);
+    } else {
+        let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
+        let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
+        let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &PanSpec { stereo, surround }, law);
+        if let Some(mute) = mute {
+            send_automation::apply_gated(src, frames, dst, &m, gain, clock, mute);
+        } else {
+            apply_matrix(src, frames, dst, &m, gain);
+        }
+    }
+    Some(age)
+}
+
+fn route_output(
+    t: &Track,
+    src: &[Vec<f32>],
+    formats: (ChannelFormat, ChannelFormat),
+    dst: &mut [Vec<f32>],
+    law: PanLaw,
+    pos: Samples,
+    frames: usize,
+) {
+    let (src_fmt, dst_fmt) = formats;
+    let mut start = 0;
+    while start < frames {
+        let (at, end) = pan_segment(t, pos, start, frames);
+        let spec = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
+        let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+        apply_matrix_span(src, start..end, dst, &m, 1.0);
+        start = end;
     }
 }
 

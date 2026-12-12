@@ -55,7 +55,7 @@ pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
 
 /// Exact aux-hop depths when the whole Aux/Folder graph is acyclic. Bus joins retain only
 /// producer counts and consumers, avoiding a producer-by-consumer adjacency matrix.
-fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
     #[derive(Default)]
     struct BusDependencies {
         remaining: usize,
