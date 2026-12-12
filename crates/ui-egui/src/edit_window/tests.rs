@@ -916,6 +916,9 @@ fn grabber_reports_an_incompatible_or_out_of_range_drop_without_editing() {
             frames: 144_000,
             sample_rate: 48_000,
             format: FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });
