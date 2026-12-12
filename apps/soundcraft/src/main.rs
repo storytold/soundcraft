@@ -26,6 +26,7 @@ mod logging;
 mod native_menu;
 mod nightly_session;
 mod process_identity;
+mod start_failure;
 mod switch;
 
 use env::Env;
@@ -364,6 +365,8 @@ fn main() -> eframe::Result {
 
     let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
+    // The start-up failure dialog speaks the user's language, even when the window never opens.
+    let language = prefs.language;
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))
@@ -485,6 +488,12 @@ fn main() -> eframe::Result {
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+    // Say why instead of exiting silently (`start_failure`). The session has finished first: the
+    // dialog can stay up until the process is ended from outside (an installer's check does that),
+    // and the next start should not then report this one as interrupted.
+    if let Err(e) = &result {
+        start_failure::report(e, language);
+    }
     result
 }
 
