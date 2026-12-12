@@ -1,7 +1,12 @@
 //! Design tokens. Colours were chosen by eye to give a dark, studio-style look; they are ours.
 
+use craft_theme::{
+    Appearance, ColorToken, ColorTokens, Contrast, ContrastIntent, Mode, ModePins, ModeSeeds, Pins, Rgba, SeedOverrides, Seeds, Size, Status,
+    TextSize, ThemeDef, ThemeId, Variants,
+};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
@@ -102,7 +107,7 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub window_bg: Color32,
     pub panel_bg: Color32,
@@ -406,8 +411,9 @@ impl Tokens {
         slot_mark: Color32::from_rgb(92, 95, 102),
     };
 
+    /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
     pub fn current() -> Tokens {
-        if is_light() { Self::LIGHT } else { Self::DARK }
+        RESOLVED[usize::from(is_light())]
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -422,6 +428,86 @@ impl Tokens {
             EditMode::GridRelative => self.mode_grid_relative,
         }
     }
+}
+
+/// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
+/// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
+/// other fields are SoundCraft's own colours, which a theme cannot carry yet, so they keep the tables' values.
+const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
+    (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
+    (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
+    (ColorToken::SurfaceRaised, |t| &mut t.panel_bg2),
+    (ColorToken::SurfaceChrome, |t| &mut t.toolbar_bg),
+    (ColorToken::SurfaceLane, |t| &mut t.playlist_bg),
+    (ColorToken::SurfaceSunken, |t| &mut t.slot_bg),
+    (ColorToken::SurfaceControl, |t| &mut t.button),
+    (ColorToken::StateHover, |t| &mut t.button_hi),
+    (ColorToken::StateSelected, |t| &mut t.row_selected),
+    (ColorToken::LineBorder, |t| &mut t.border),
+    (ColorToken::LineControlEdge, |t| &mut t.button_border),
+    (ColorToken::TextNormal, |t| &mut t.text),
+    (ColorToken::TextMuted, |t| &mut t.text_dim),
+    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::OverlayGrid, |t| &mut t.grid_line),
+    (ColorToken::OverlayCaret, |t| &mut t.insertion),
+];
+
+/// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
+static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
+    let theme = builtin_theme();
+    [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)]
+});
+
+fn to_rgba(c: Color32) -> Rgba {
+    Rgba(c.to_srgba_unmultiplied())
+}
+
+/// SoundCraft's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
+/// SoundCraft reads pinned to its table value, seeded from SoundCraft's own panel, accent and meter colours.
+pub(crate) fn builtin_theme() -> ThemeDef {
+    let pins = |palette: Tokens| -> Pins {
+        SEMANTIC
+            .iter()
+            .map(|(token, field)| {
+                let mut t = palette;
+                (*token, to_rgba(*field(&mut t)))
+            })
+            .collect()
+    };
+    let (d, l) = (Tokens::DARK, Tokens::LIGHT);
+    let status =
+        |t: &Tokens| Status { good: to_rgba(t.meter_green), warn: to_rgba(t.meter_yellow), bad: to_rgba(t.meter_red), info: to_rgba(t.accent) };
+    let light_status = status(&l);
+    ThemeDef {
+        id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
+        name: "SoundCraft".to_owned(),
+        version: 1,
+        seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
+        mode_seeds: ModeSeeds {
+            light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
+            dark: SeedOverrides::default(),
+        },
+        shape: None,
+        variants: Variants::Both,
+        pins: ModePins { light: pins(l), dark: pins(d) },
+        high_contrast: ModePins::default(),
+        contrast_intent: ContrastIntent::Standard,
+        icon_pack: None,
+        apps: Default::default(),
+    }
+}
+
+/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
+fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+    // Only colours are read, so size and text size do not matter.
+    let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+    let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;
+    let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    for (token, field) in SEMANTIC {
+        let [r, g, b, a] = colors.get(token).0;
+        *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
+    }
+    t
 }
 
 /// Whether the Light palette is the active one.
@@ -541,6 +627,55 @@ mod tests {
         drop(app);
         // Other tests compete for the lock too, and some hold it for seconds: allow for a queue.
         assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the palette lock must be released when every holder drops it");
+    }
+
+    #[test]
+    fn builtin_theme_resolves_to_todays_tokens() {
+        // The one place exact values are right (AGENTS.md rule 28): the claim under test is that moving the source to
+        // craft-theme left the look unchanged. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
+        // must come back from resolution exactly as pinned, in both modes.
+        let theme = builtin_theme();
+        assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
+        assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+    }
+
+    #[test]
+    fn mapped_fields_are_read_from_the_resolved_theme() {
+        // Resolution starts from the tables, so the parity test above would still pass if a field stopped being
+        // read from craft-theme. This list is kept apart from `SEMANTIC` on purpose: pin each token to a colour no
+        // table uses and check the field follows it, in both modes.
+        let expected: [(ColorToken, fn(&Tokens) -> Color32); 16] = [
+            (ColorToken::SurfaceBackground, |t| t.window_bg),
+            (ColorToken::SurfacePanel, |t| t.panel_bg),
+            (ColorToken::SurfaceRaised, |t| t.panel_bg2),
+            (ColorToken::SurfaceChrome, |t| t.toolbar_bg),
+            (ColorToken::SurfaceLane, |t| t.playlist_bg),
+            (ColorToken::SurfaceSunken, |t| t.slot_bg),
+            (ColorToken::SurfaceControl, |t| t.button),
+            (ColorToken::StateHover, |t| t.button_hi),
+            (ColorToken::StateSelected, |t| t.row_selected),
+            (ColorToken::LineBorder, |t| t.border),
+            (ColorToken::LineControlEdge, |t| t.button_border),
+            (ColorToken::TextNormal, |t| t.text),
+            (ColorToken::TextMuted, |t| t.text_dim),
+            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::OverlayGrid, |t| t.grid_line),
+            (ColorToken::OverlayCaret, |t| t.insertion),
+        ];
+        let marker = |i: usize, mode: Mode| {
+            let i = u8::try_from(i).unwrap_or(u8::MAX);
+            Rgba([1 + i * 13, if mode == Mode::Light { 3 } else { 251 }, 255 - i * 7, 255])
+        };
+        let pins = |mode| -> Pins { expected.iter().enumerate().map(|(i, (token, _))| (*token, marker(i, mode))).collect() };
+        let mut theme = builtin_theme();
+        theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
+        for mode in [Mode::Dark, Mode::Light] {
+            let resolved = resolve_tokens(&theme, mode);
+            for (i, (token, field)) in expected.iter().enumerate() {
+                let [r, g, b, _] = marker(i, mode).0;
+                assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
+            }
+        }
     }
 
     #[test]
