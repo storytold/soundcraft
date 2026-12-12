@@ -250,7 +250,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
         describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
     }
-    let auto_view = AutoParam::parse(&track.view);
+    let auto_view = soundcraft_model::parse_auto_param(&track.view);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -351,8 +351,8 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
 }
 
 pub(super) fn view_label(v: &str) -> String {
-    match AutoParam::parse(v) {
-        Some(p) => p.label(),
+    match soundcraft_model::parse_auto_param(v) {
+        Some(p) => soundcraft_model::auto_param_label(&p),
         None => v.to_string(),
     }
 }
