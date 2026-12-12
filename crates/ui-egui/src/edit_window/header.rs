@@ -20,7 +20,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
-    name_plate(app, ui, track, head, selected);
+    name_plate(app, ui, track, head, selected, head_bg);
     playlist_menu(app, ui, track, head, head_bg);
     toggle_keys(app, ui, track, head);
     // The controls that start just right of the strip move with it, keeping their right edges, so
@@ -103,7 +103,13 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     // Every track's round button, a folder's too, opens the track options; a folder opens and
     // closes with the folder button beside its name.
     arrow(ui.painter(), round.center(), true, ink);
-    egui::Popup::menu(&rresp.on_hover_text(crate::localization::text("Track options"))).show(|ui| track_context_menu(app, ui, id));
+    let options = crate::localization::text("Track options");
+    let name = crate::localized_format!("{} for {}", options, track.name);
+    rresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+    if rresp.has_focus() {
+        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, Tokens::current().accent));
+    }
+    egui::Popup::menu(&rresp.on_hover_text(options)).show(|ui| track_context_menu(app, ui, id));
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
@@ -127,7 +133,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
 }
 
 /// The track name, highlighted when selected, with click, rename and drag-to-reorder.
-fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool) {
+fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
     let t = Tokens::current();
     let id = track.id;
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
@@ -135,7 +141,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     // A folder's name starts after its folder button.
     let button = if track.is_folder() { FOLDER_BUTTON_W } else { 0.0 };
     if track.is_folder() {
-        folder_button(app, ui, track, at(16.0 + indent, 1.5, FOLDER_BUTTON_W - 1.0, 15.0));
+        folder_button(app, ui, track, at(16.0 + indent, 1.5, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
     }
     let name_r = at(16.0 + indent + button, 1.5, 97.0 - indent - button, 15.0);
     if selected {
@@ -467,7 +473,7 @@ const FOLDER_BUTTON_W: f32 = 17.0;
 /// folder shows its members and shut while it hides them. Like the Tracks list's folder arrow it
 /// is named for what it does, with the folder's name as its description, and reports whether
 /// the folder is expanded.
-fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_bg: Color32) {
     let t = Tokens::current();
     let open = track.folder_open;
     let resp = ui.interact(r, ui.scope_id().with(("folder_button", track.id.0)), Sense::click());
@@ -477,14 +483,36 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         node.set_description(track.name.clone());
         node.set_expanded(open);
     });
-    let lit = resp.hovered() || resp.has_focus();
-    folder_icon(ui.painter(), r.center(), open, rgb(track.color), if lit { t.text } else { t.text.lerp_to_gamma(t.text_dim, 0.4) });
+    // The outline is whichever text token stands out more on this header, so the icon reads on any
+    // track colour and tint; hover and focus lift the fill.
+    let fill = if resp.hovered() || resp.has_focus() { shade(rgb(track.color), 0.25) } else { rgb(track.color) };
+    folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t));
     if resp.has_focus() {
         ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     }
     if resp.on_hover_text(what).clicked() {
         let _ = app.run("track.folder_toggle", json!({"track": track.id.0, "open": !open}));
     }
+}
+
+/// Of the text tokens and the light panel token, the one with the most contrast against `bg`.
+/// Each theme has a near-black and a near-white among them (the light theme's text tokens are
+/// both dark, its panels light), and one of those always reaches 3:1 on an opaque background.
+pub(super) fn outline_on(bg: Color32, t: &Tokens) -> Color32 {
+    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| contrast(*a, bg).total_cmp(&contrast(*b, bg))).unwrap_or(t.text)
+}
+
+/// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white).
+pub(super) fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// A folder icon centred on `c`, filled with `fill` and outlined with `ink`: a shut folder, or an

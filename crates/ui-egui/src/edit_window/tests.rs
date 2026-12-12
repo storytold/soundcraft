@@ -3020,11 +3020,26 @@ fn a_folder_opens_and_closes_from_its_own_button_by_keyboard_and_its_round_butto
     h.run_steps(3);
     assert!(open(&h), "Space opened it again");
 
-    // The round button at the top of the folder's colour strip opens the track options, as on any track.
-    let i = row_ids(&h).iter().position(|id| *id == folder).unwrap();
-    let round = row(&h, i).min + vec2(7.0, 7.0);
-    click(&mut h, round);
+    // The round button at the top of the folder's colour strip opens the track options, as on any
+    // track, and is a named button that takes focus.
+    let round = h.get_by_role_and_label(Role::Button, "Track options for Drums");
+    round.focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
     h.run_steps(3);
     assert!(open(&h), "the round button leaves the folder open");
-    assert!(h.query_by_label("Move to New Folder...").is_some(), "it opened the track options");
+    assert!(h.query_by_label("Move to New Folder...").is_some(), "Enter on it opened the track options");
+}
+
+#[test]
+fn the_folder_icon_outline_reads_on_any_header_in_both_themes() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
+        let colours = [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected]) {
+            let ink = super::header::outline_on(bg, &t);
+            let ratio = super::header::contrast(ink, bg);
+            assert!(ratio >= 3.0, "{name}: the outline {ink:?} is only {ratio:.2}:1 on {bg:?}");
+        }
+    }
 }
