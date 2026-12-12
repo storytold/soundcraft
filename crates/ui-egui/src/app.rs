@@ -6,6 +6,16 @@ use super::{
     ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track, video_window,
     windows,
 };
+use craft_ui::runtime::windows::WindowHost;
+
+/// Drop this pass's OS clipboard and PRIMARY selection commands: what scripted input copies stays in the app.
+fn keep_clipboard_local(ctx: &egui::Context) {
+    ctx.output_mut(|o| {
+        o.commands.retain(|c| {
+            !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
+        });
+    });
+}
 
 mod audio;
 mod commands;
@@ -380,6 +390,7 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        shortcuts::clipboard_keys(&ctx);
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
         if !self.native_menu_bar {
@@ -408,6 +419,11 @@ impl SoundApp {
         self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Keys the framework injects (`ui.key`) are scripted input too: a Cmd/Ctrl+C or X it sends to a
+        // text field becomes a clipboard event (`shortcuts::clipboard_keys`), and the copy stays in the app.
+        if WindowHost::of(&ctx).injected_pass() {
+            keep_clipboard_local(&ctx);
+        }
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget
@@ -428,11 +444,7 @@ impl SoundApp {
             self.injected_events.clear();
             // A scripted gesture is not a user clipboard action. Do not let a synthetic copy or
             // PRIMARY selection reach the OS clipboard through the host's platform output.
-            ctx.output_mut(|o| {
-                o.commands.retain(|c| {
-                    !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
-                });
-            });
+            keep_clipboard_local(&ctx);
             crate::control::synthetic_delivered(self, delivered);
             // The next control request queued behind this gesture (inspect, engine command or
             // screenshot) needs a logic tick to be drained now that the barrier is gone.

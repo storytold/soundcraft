@@ -957,3 +957,45 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+/// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
+/// (#1473): the copy from a host key press does.
+#[test]
+fn a_scripted_clipboard_chord_in_a_text_field_does_not_publish_a_copy() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    // The Rename Track field opens focused with the old name selected.
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let copies = |out: &egui::FullOutput| {
+        out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))).count()
+    };
+    let modifiers = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers });
+    }
+    assert_eq!(copies(&frame(&mut a, &ctx, raw)), 1, "a host Ctrl+C in the field copies its text");
+    for key in ["c", "x"] {
+        let (req, reply) = ControlRequest::new("ui.key", json!({"key": key, "cmd": true}));
+        assert!(handle(&mut a, &ctx, &req).is_none());
+        let mut published = 0;
+        for _ in 0..64 {
+            if !gesture_pending(&a) {
+                break;
+            }
+            published += copies(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(published, 0, "scripted {key} published a copy");
+    }
+    // The scripted cut still acted on the field.
+    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name.is_empty()));
+}

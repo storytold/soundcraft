@@ -54,6 +54,97 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
     mac && m.command && m.ctrl
 }
 
+/// What a clipboard chord asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clip {
+    Cut,
+    Copy,
+    Paste,
+}
+
+/// The clipboard request `key` with `m` makes, if any: Cmd/Ctrl+X/C/V, the dedicated Cut/Copy/Paste
+/// keys, and on Windows also Shift+Delete, Ctrl+Insert and Shift+Insert.
+fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
+    match key {
+        Key::Cut => Some(Clip::Cut),
+        Key::Copy => Some(Clip::Copy),
+        Key::Paste => Some(Clip::Paste),
+        Key::X if m.command_only() => Some(Clip::Cut),
+        Key::C if m.command_only() => Some(Clip::Copy),
+        Key::V if m.command_only() => Some(Clip::Paste),
+        Key::Delete if windows && m.shift => Some(Clip::Cut),
+        Key::Insert if windows && m.ctrl => Some(Clip::Copy),
+        Key::Insert if windows && m.shift => Some(Clip::Paste),
+        _ => None,
+    }
+}
+
+/// Seconds [`clipboard_keys`] waits for the text a paste asked for: the window's clipboard read
+/// gives up within this.
+const PASTE_WAIT: f64 = 3.0;
+
+/// Give this pass's clipboard chords to the widget that wants the keyboard. Call it once per
+/// viewport pass, before any widget.
+///
+/// The native shell turns `clipboard_shortcuts` off, so Cmd/Ctrl+X/C/V arrive as ordinary key
+/// presses and [`handle`] runs Edit › Cut, Copy and Paste on clips (#1473): left on, the window
+/// layer swallowed them into clipboard events no shortcut reads, and dropped a paste whenever the
+/// system clipboard held no text. Text fields listen for those clipboard events, so while a widget
+/// other than the session view has the keyboard a chord becomes the event again (a paste asks the
+/// window for the clipboard's text, which arrives in the next pass). With nothing focused, or the
+/// session view focused, the chord stays a key for [`handle`], and a copy is also offered to
+/// selected label text. The browser sends its own clipboard events, so the web build does nothing.
+///
+/// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
+/// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
+/// on Wayland any time before the read completes), the paste is dropped rather than typed into the
+/// other field. The wait ends with the first paste that arrives, or after [`PASTE_WAIT`].
+pub fn clipboard_keys(ctx: &egui::Context) {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let pending = egui::Id::unique(("clipboard_keys.paste_for", ctx.viewport_id()));
+    let focused = ctx.memory(|m| m.focused());
+    let now = ctx.input(|i| i.time);
+    if let Some((target, asked)) = ctx.data(|d| d.get_temp::<(Option<egui::Id>, f64)>(pending)) {
+        let arrived = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        if arrived || now - asked > PASTE_WAIT {
+            ctx.data_mut(|d| d.remove_temp::<(Option<egui::Id>, f64)>(pending));
+        }
+        if arrived && target != focused {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+        }
+    }
+    // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
+    let editing = crate::framework::widget_has_keyboard(ctx);
+    let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let paste = ctx.input_mut(|i| {
+        let mut paste = false;
+        let mut copy = false;
+        for e in &mut i.events {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
+            match clipboard_chord(*key, *modifiers, windows) {
+                // Replaced in place: the field must not also see the key (Shift+Delete would
+                // delete a character as well), and the other events keep their positions.
+                Some(Clip::Cut) if editing => *e = egui::Event::Cut,
+                Some(Clip::Copy) if editing => *e = egui::Event::Copy,
+                Some(Clip::Paste) if editing => paste = true,
+                Some(Clip::Copy) => copy = true,
+                _ => {}
+            }
+        }
+        if copy {
+            i.events.push(egui::Event::Copy);
+        }
+        paste
+    });
+    if paste {
+        ctx.data_mut(|d| d.insert_temp(pending, (focused, now)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+    }
+}
+
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. Decided by the command a chord
 /// resolves to, not by its keys.
@@ -97,10 +188,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let windows = ctx.os() == egui::os::OperatingSystem::Windows;
     for (key, physical, mods, repeat) in events {
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
+            }
+            continue;
+        }
+        if let Some(id) = legacy_clipboard_command(key, mods, windows) {
+            if !crate::menus::invoke_shortcut_dialog(app, id) {
+                let _ = app.run(id, json!({}));
             }
             continue;
         }
@@ -113,6 +211,20 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             registered(app, base, mods, mac);
         }
     }
+}
+
+/// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
+/// do what Ctrl+X, Ctrl+C and Ctrl+V do. The window layer no longer turns them into clipboard events,
+/// so without this Shift+Delete would reach the Delete handlers as a plain delete.
+fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
+    if !matches!(key, Key::Delete | Key::Insert) {
+        return None;
+    }
+    clipboard_chord(key, mods, windows).map(|clip| match clip {
+        Clip::Cut => "edit.cut",
+        Clip::Copy => "edit.copy",
+        Clip::Paste => "edit.paste",
+    })
 }
 
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
@@ -605,7 +717,7 @@ mod label_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_for, mods_match, parse, search_chord};
+    use super::{Clip, clipboard_chord, clipboard_keys, command_for, mods_match, parse, search_chord};
     use egui::{Key, Modifiers};
 
     /// Ctrl held on Windows or Linux, as egui reports it.
@@ -615,6 +727,154 @@ mod tests {
 
     fn want(s: &str) -> Modifiers {
         parse(s).map(|(m, _)| m).unwrap()
+    }
+
+    #[test]
+    fn clipboard_chords_are_the_platform_ones() {
+        for (key, clip) in [(Key::X, Clip::Cut), (Key::C, Clip::Copy), (Key::V, Clip::Paste)] {
+            assert_eq!(clipboard_chord(key, PC_CTRL, true), Some(clip));
+            assert_eq!(clipboard_chord(key, MAC_CMD, false), Some(clip));
+            assert_eq!(clipboard_chord(key, Modifiers::NONE, true), None, "a bare letter is a single-key command");
+            assert_eq!(clipboard_chord(key, Modifiers { shift: true, ..PC_CTRL }, true), None, "Cmd+Shift+V is Paste Special");
+        }
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        assert_eq!(clipboard_chord(Key::Delete, shift, true), Some(Clip::Cut));
+        assert_eq!(clipboard_chord(Key::Insert, PC_CTRL, true), Some(Clip::Copy));
+        assert_eq!(clipboard_chord(Key::Insert, shift, true), Some(Clip::Paste));
+        assert_eq!(clipboard_chord(Key::Delete, shift, false), None, "Shift+Delete is a Windows chord");
+        assert_eq!(clipboard_chord(Key::Insert, shift, false), None);
+        assert_eq!(clipboard_chord(Key::Copy, Modifiers::NONE, false), Some(Clip::Copy));
+    }
+
+    /// One pass over a focused single-line field holding `text`, with `events` as host input.
+    fn field_pass(ctx: &egui::Context, text: &mut String, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut seen = Vec::new();
+        let input = egui::RawInput { events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            clipboard_keys(ui.ctx());
+            seen = ui.ctx().input(|i| i.events.clone());
+            ui.add(egui::TextEdit::singleline(text)).request_focus();
+        });
+        out.textures_delta.clear();
+        seen
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn a_focused_text_field_gets_clipboard_chords_as_clipboard_events() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("tempo");
+        field_pass(&ctx, &mut text, Vec::new());
+        field_pass(&ctx, &mut text, Vec::new());
+        assert!(ctx.egui_wants_keyboard_input(), "the field is editing");
+        field_pass(&ctx, &mut text, vec![press(Key::A, PC_CTRL)]);
+        // Copy leaves the text; cut removes the selection. Both keys reach the field as events.
+        let seen = field_pass(&ctx, &mut text, vec![press(Key::C, PC_CTRL)]);
+        assert!(matches!(seen.as_slice(), [egui::Event::Copy]), "{seen:?}");
+        assert_eq!(text, "tempo");
+        let seen = field_pass(&ctx, &mut text, vec![press(Key::X, PC_CTRL)]);
+        assert!(matches!(seen.as_slice(), [egui::Event::Cut]), "{seen:?}");
+        assert_eq!(text, "", "Ctrl+X cut the selected text");
+        // A paste keeps its key (the text comes from the window in the next pass).
+        let seen = field_pass(&ctx, &mut text, vec![press(Key::V, PC_CTRL)]);
+        assert!(matches!(seen.as_slice(), [egui::Event::Key { key: Key::V, .. }]), "{seen:?}");
+    }
+
+    #[test]
+    fn without_a_text_field_clipboard_chords_stay_keys_for_the_clip_commands() {
+        let ctx = egui::Context::default();
+        let pass = |events: Vec<egui::Event>| {
+            let mut seen = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx());
+                seen = ui.ctx().input(|i| i.events.clone());
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        for key in [Key::X, Key::V] {
+            let seen = pass(vec![press(key, PC_CTRL)]);
+            assert!(matches!(seen.as_slice(), [egui::Event::Key { key: k, .. }] if *k == key), "{seen:?}");
+            assert_eq!(command_for(key, PC_CTRL, false), Some(if key == Key::X { "edit.cut" } else { "edit.paste" }));
+        }
+        // Copy keeps its key for Edit › Copy and is also offered to selected label text.
+        let seen = pass(vec![press(Key::C, PC_CTRL)]);
+        assert!(matches!(seen.as_slice(), [egui::Event::Key { key: Key::C, .. }, egui::Event::Copy]), "{seen:?}");
+        assert_eq!(command_for(Key::C, PC_CTRL, false), Some("edit.copy"));
+    }
+
+    #[test]
+    fn a_focused_session_view_leaves_clipboard_chords_to_the_clip_commands() {
+        let ctx = egui::Context::default();
+        let view = crate::framework::session_view_id(true);
+        let pass = |events: Vec<egui::Event>| {
+            let mut seen = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx());
+                seen = ui.ctx().input(|i| i.events.clone());
+                let rect = ui.available_rect_before_wrap();
+                ui.interact(rect, view, egui::Sense::click()).request_focus();
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        pass(Vec::new());
+        pass(Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(view), "the session view has the keyboard");
+        for key in [Key::X, Key::C, Key::V] {
+            let seen = pass(vec![press(key, PC_CTRL)]);
+            assert!(
+                matches!(seen.first(), Some(egui::Event::Key { key: k, .. }) if *k == key),
+                "the chord still reaches the shortcut handler as a key: {seen:?}"
+            );
+            assert!(!seen.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_))), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_for_a_field_the_keyboard_left_is_dropped() {
+        let ctx = egui::Context::default();
+        let (mut a, mut b) = (String::new(), String::new());
+        // One pass over two fields; `click` moves the keyboard to field 'a' or 'b' after the input.
+        let mut pass = |events: Vec<egui::Event>, click: Option<char>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx());
+                let ra = ui.add(egui::TextEdit::singleline(&mut a));
+                let rb = ui.add(egui::TextEdit::singleline(&mut b));
+                match click {
+                    Some('a') => ra.request_focus(),
+                    Some('b') => rb.request_focus(),
+                    _ => {}
+                }
+            });
+            out.textures_delta.clear();
+        };
+        let paste = |text: &str| vec![egui::Event::Paste(text.into())];
+        pass(Vec::new(), Some('a'));
+        pass(Vec::new(), Some('a'));
+        // Ctrl+V in `a`, and the window's text arrives in the next pass: `a` gets it.
+        pass(vec![press(Key::V, PC_CTRL)], None);
+        pass(paste("one"), None);
+        // Ctrl+V in `a`, then a click on `b` in the same pass: the text is for neither field now.
+        pass(vec![press(Key::V, PC_CTRL)], Some('b'));
+        pass(paste("two"), None);
+        // Wayland reads the clipboard asynchronously, so the text can arrive passes later: it
+        // still goes to `a` if `a` kept the keyboard, and nowhere if the keyboard moved.
+        pass(Vec::new(), Some('a'));
+        pass(vec![press(Key::V, PC_CTRL)], None);
+        pass(Vec::new(), None);
+        pass(Vec::new(), None);
+        pass(paste("three"), None);
+        pass(vec![press(Key::V, PC_CTRL)], Some('b'));
+        pass(Vec::new(), None);
+        pass(Vec::new(), None);
+        pass(paste("four"), None);
+        drop(pass);
+        assert_eq!(a, "onethree");
+        assert_eq!(b, "", "the pastes asked for in the other field");
     }
 
     #[test]

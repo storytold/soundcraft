@@ -589,7 +589,12 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     }
     if !app.midi.selected.is_empty()
         && !crate::framework::widget_has_keyboard(ui.ctx())
-        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+        && ui.input(|i| {
+            // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+            })
+        })
     {
         let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
