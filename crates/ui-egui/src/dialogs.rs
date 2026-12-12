@@ -28,6 +28,7 @@ pub mod new_tracks;
 pub mod ops_windows;
 pub(super) mod recent;
 pub mod recovery;
+mod setup_forms;
 pub mod spot;
 mod value_forms;
 use value_forms::HiddenWhen as _;
@@ -90,6 +91,8 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The setup form open on the app's dialog host, while `open` is one.
+    hosted: Option<setup_forms::Hosted>,
 }
 
 impl Dialogs {
@@ -514,6 +517,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
     }
+    setup_forms::close_stale(app);
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
         return;
@@ -564,10 +568,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape.
-    let shared = value_forms::handles(&d);
+    // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
+    // setup forms run on the app's dialog host.
+    let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
-        match value_forms::show(ui, &mut d, &title) {
+        let outcome =
+            if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title, first_frame) } else { value_forms::show(ui, &mut d, &title) };
+        match outcome {
             value_forms::Outcome::Open => {}
             value_forms::Outcome::Cancelled => keep = false,
             value_forms::Outcome::Accepted(cmd, params) => action = Some((cmd, params)),
@@ -590,24 +597,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
-                    }
-                }
-                Dialog::NewSession { name, sample_rate, demo } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for r in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                        }
-                    });
-                    crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
-                    if buttons(ui, "Create", enter) {
-                        action = Some((
-                            "session.new".into(),
-                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }}),
-                        ));
                     }
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
@@ -685,7 +674,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(c);
                     }
                 }
-                Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::Fades { .. } => {}
+                Dialog::Number { .. }
+                | Dialog::TempoChange { .. }
+                | Dialog::Fades { .. }
+                | Dialog::Session { .. }
+                | Dialog::ScoreSetup { .. }
+                | Dialog::NewSession { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
@@ -747,21 +741,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some((cmd.into(), params));
                     }
                 }
-                Dialog::Session { frame_rate, bit_depth } => {
-                    egui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
-                        for r in soundcraft_time::FrameRate::ALL {
-                            ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
-                        }
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
-                        for b in ["16", "24", "32f"] {
-                            ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
-                        }
-                    });
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth})));
-                    }
-                }
                 Dialog::Loop { by, count, length, format, start, filled } => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
@@ -777,27 +756,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     let params = loop_params(s, *by, *count, length, *format, *start, filled);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));
-                    }
-                }
-                Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
-                    egui::Grid::new("score_setup").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                        ui.label(crate::localization::text("Title"));
-                        // The painted label is not an accesskit name; name the field itself.
-                        crate::widgets::named_text_field(ui.text_edit_singleline(title), crate::localization::text("Score title"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Composer"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(composer), crate::localization::text("Score composer"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Bars per system"));
-                        ui.add(egui::DragValue::new(bars_per_system).range(1..=16)).accessible_name(crate::localization::text("Bars per system"));
-                        ui.end_row();
-                    });
-                    crate::widgets::checkbox(ui, show_track_names, crate::localization::text("Show track names"));
-                    if buttons(ui, "OK", enter) {
-                        action = Some((
-                            "file.score_setup".into(),
-                            json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
-                        ));
                     }
                 }
                 Dialog::SaveChanges { then } => {
@@ -909,6 +867,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if keep {
         app.dialogs.open = Some(d);
     }
+    setup_forms::close_stale(app);
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
