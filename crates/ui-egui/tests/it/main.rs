@@ -39,6 +39,7 @@ mod mix_comments;
 mod mix_folders;
 mod mix_narrow_headers;
 mod mix_separate;
+mod name_plates;
 mod new_midi_clip;
 mod new_tracks;
 mod open_on_insert;

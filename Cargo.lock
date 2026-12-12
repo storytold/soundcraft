@@ -6699,6 +6699,7 @@ dependencies = [
  "soundcraft-video",
  "soundcraft-vst3-host",
  "toml",
+ "unicode-segmentation",
  "web-time",
  "zbus",
 ]
