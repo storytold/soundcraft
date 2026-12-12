@@ -1,4 +1,5 @@
 use super::{Rect, Samples, Session, Track, pos2};
+use soundcraft_engine::Engine;
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -106,8 +107,9 @@ pub fn rect([x0, y0, x1, y1]: [f32; 4]) -> Rect {
     Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
 }
 
+/// The main lane of a track's row: the row without the playlist lanes under it.
 pub(super) fn lane_rect(track: &Track, row: Rect, tl: Rect) -> Rect {
-    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.min.y + track.height.points()))
+    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.max.y - playlist_lanes_h(track)))
 }
 
 pub fn x_of(s: &Session, tl: Rect, at: Samples) -> f32 {
@@ -120,7 +122,11 @@ pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
 
 pub const LANE_H: f32 = 46.0;
 
-pub fn track_height(t: &Track) -> f32 {
-    let alt = if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 };
-    t.height.points() + alt
+fn playlist_lanes_h(t: &Track) -> f32 {
+    if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 }
+}
+
+/// A track's row height: the height it is shown at (Zoom Toggle may have fitted it) and its playlist lanes.
+pub fn track_height(e: &Engine, t: &Track) -> f32 {
+    e.shown_height(t).points() + playlist_lanes_h(t)
 }

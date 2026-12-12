@@ -227,7 +227,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
         x += w;
     }
-    let main_h = track.height.points();
+    let main_h = app.engine.shown_height(track).points();
     let lane = lane_rect(track, row, tl);
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);

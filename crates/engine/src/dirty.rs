@@ -118,7 +118,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         main_counter,
         sub_counter,
         zoom: _,
-        zoom_toggle,
+        // View state: Undo keeps it, and a session opens with it off.
+        zoom_toggle: _,
         rulers,
         link_timeline_edit,
         link_track_edit,
@@ -167,7 +168,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         ),
         (
             &navigation.zoom,
-            zoom_toggle,
+            &navigation.zoom_toggle,
             rulers,
             link_timeline_edit,
             link_track_edit,
@@ -224,6 +225,7 @@ mod tests {
         to.selected_clips.clone_from(&from.selected_clips);
         to.playhead = from.playhead;
         to.zoom = from.zoom;
+        to.zoom_toggle.clone_from(&from.zoom_toggle);
         for (saved, doc) in saved.tracks.iter().zip(&mut doc.tracks) {
             doc.mixer.record_arm = saved.mixer.record_arm;
             doc.mixer.input_monitor = saved.mixer.input_monitor;
@@ -251,6 +253,7 @@ mod tests {
         doc.edit.zoom.scroll = 600;
         doc.edit.zoom.waveform_zoom = 2.0;
         doc.edit.zoom.presets = [1.0; 5];
+        doc.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() });
         check(&saved, &doc, true, "navigation");
     }
 
@@ -269,7 +272,6 @@ mod tests {
             ("grid_clips_markers", |e| e.grid_clips_markers = !e.grid_clips_markers),
             ("main_counter", |e| e.main_counter = TimeFormat::Samples),
             ("sub_counter", |e| e.sub_counter = None),
-            ("zoom_toggle", |e| e.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() })),
             ("rulers", |e| e.rulers.clear()),
             ("link_timeline_edit", |e| e.link_timeline_edit = !e.link_timeline_edit),
             ("link_track_edit", |e| e.link_track_edit = !e.link_track_edit),
