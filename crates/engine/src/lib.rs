@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dirty::same_document;
@@ -243,13 +244,13 @@ pub struct Engine {
 
 /// Track heights Zoom Toggle shows in place of each track's own height. They are view state, like
 /// the zoom and scroll: kept outside the document, so Undo and Redo never put them back, and never
-/// saved. A height the user sets on a track ends its fit.
+/// saved. A height the user sets on a track ends its fit, and so does the track leaving the session.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ZoomFit {
     /// The fitted heights shown now.
-    pub(crate) shown: Vec<(TrackId, TrackHeight)>,
+    pub(crate) shown: HashMap<TrackId, TrackHeight>,
     /// The fitted heights before the round that is on, which turning it off shows again.
-    pub(crate) before: Vec<(TrackId, TrackHeight)>,
+    pub(crate) before: HashMap<TrackId, TrackHeight>,
     /// The tracks the round that is on fitted.
     pub(crate) round: Vec<TrackId>,
 }
@@ -257,9 +258,41 @@ pub(crate) struct ZoomFit {
 impl ZoomFit {
     /// A height set by hand replaces the fit, now and after the round that is on.
     pub(crate) fn release(&mut self, tracks: &[TrackId]) {
-        self.shown.retain(|(id, _)| !tracks.contains(id));
-        self.before.retain(|(id, _)| !tracks.contains(id));
-        self.round.retain(|id| !tracks.contains(id));
+        self.keep(|id| !tracks.contains(&id));
+    }
+
+    fn keep(&mut self, keep: impl Fn(TrackId) -> bool) {
+        self.shown.retain(|id, _| keep(*id));
+        self.before.retain(|id, _| keep(*id));
+        self.round.retain(|id| keep(*id));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shown.is_empty() && self.before.is_empty() && self.round.is_empty()
+    }
+
+    /// Drops the fit of every track `now` doesn't have, and of every track `now` made, which may
+    /// reuse the ID of one that left (Undo rewinds the ID counter).
+    fn forget_gone(&mut self, then: &Session, now: &Session) {
+        if self.is_empty() {
+            return;
+        }
+        let ids = |s: &Session| s.tracks.iter().map(|t| t.id).collect::<std::collections::HashSet<_>>();
+        let (then, now) = (ids(then), ids(now));
+        self.keep(|id| now.contains(&id) && then.contains(&id));
+    }
+}
+
+/// A session opens with Zoom Toggle off, at the zoom and track heights it would go back to: the
+/// fitted heights aren't saved, and sessions from earlier versions saved them in the tracks.
+fn open_with_zoom_toggle_off(s: &mut Session) {
+    let Some(back) = s.edit.zoom_toggle.take() else { return };
+    s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
+    s.edit.zoom.scroll = back.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    for (id, h) in back.heights {
+        if let Some(t) = s.track_mut(id) {
+            t.height = h;
+        }
     }
 }
 
@@ -282,6 +315,7 @@ impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
+        open_with_zoom_toggle_off(&mut session);
         let doc = Arc::new(session);
         Engine {
             saved: Arc::clone(&doc),
@@ -335,7 +369,7 @@ impl Engine {
 
     /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
     pub fn shown_height(&self, t: &Track) -> TrackHeight {
-        self.zoom_fit.shown.iter().find(|(id, _)| *id == t.id).map_or(t.height, |(_, h)| *h)
+        self.zoom_fit.shown.get(&t.id).copied().unwrap_or(t.height)
     }
 
     /// The tracks the Zoom Toggle round that is on fitted.
@@ -371,6 +405,7 @@ impl Engine {
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
+        open_with_zoom_toggle_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
@@ -433,6 +468,7 @@ impl Engine {
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -446,6 +482,7 @@ impl Engine {
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -561,6 +598,9 @@ impl Engine {
         match result {
             Ok(v) => {
                 cmd::remember_selection(self, &before);
+                if !Arc::ptr_eq(&before, &self.doc) {
+                    self.zoom_fit.forget_gone(&before, &self.doc);
+                }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
                 }

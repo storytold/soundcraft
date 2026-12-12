@@ -31,7 +31,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
         let s = e.session_mut();
         s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
         s.edit.zoom.scroll = back.scroll.clamp(0, MAX_POSITION);
-        // Sessions saved by earlier versions kept the fitted heights in the tracks and these to go back to.
+        // A toggle set on the document directly (sessions open with it off) may list heights to go back to.
         for t in &mut s.tracks {
             t.height = back.heights.iter().find(|(id, _)| *id == t.id).map_or(t.height, |(_, h)| *h);
         }
@@ -44,7 +44,6 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
     let fit = TrackHeight::Fit(each.clamp(16.0, f64::from(u16::MAX)) as u16);
     let zf = &mut e.zoom_fit;
     zf.before.clone_from(&zf.shown);
-    zf.shown.retain(|(id, _)| !fitted.contains(id));
     zf.shown.extend(fitted.iter().map(|id| (*id, fit)));
     zf.round = fitted;
     let s = e.session_mut();

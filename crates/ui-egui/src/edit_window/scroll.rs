@@ -93,7 +93,7 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
             let content_top = l.rows.first().map_or(0.0, |(_, r)| r[1]);
-            // Sessions saved by earlier versions list the fitted tracks in `heights`.
+            // A toggle set on the document directly may list the fitted tracks in `heights`.
             let fitted = |id: u64| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| t.0 == id);
             if let Some((_, r)) = l.rows.iter().find(|(id, _)| fitted(*id)) {
                 l.scroll_y = r[1] - content_top;
