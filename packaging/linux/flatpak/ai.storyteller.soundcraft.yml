@@ -44,7 +44,7 @@ finish-args:
   # Open/Save dialogs use the file-chooser portal (rfd) and drag-and-drop the document portal,
   # so broad filesystem access isn't needed. Music is granted for sessions and their
   # "Audio Files" folders opened by path from the command line.
-  - --filesystem=xdg-music
+  - --filesystem=xdg-music:create
   # VST3 and CLAP plugin hosts. The per-user plugin folders the hosts scan, read-only.
   # System folders (/usr/lib/vst3, /usr/lib/clap) aren't reachable from the sandbox, and plugins
   # there are linked against the host's libraries rather than the runtime's; sandboxed plugins
