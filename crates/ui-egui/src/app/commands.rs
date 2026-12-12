@@ -8,6 +8,9 @@ impl SoundApp {
             return Err(self.ui.status.clone());
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
+                self.document_command_status = None;
+            }
             return r;
         }
         if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
@@ -44,6 +47,10 @@ impl SoundApp {
             }
             Err(e) => {
                 self.ui.status = crate::localization::error_text(&e.to_string());
+                // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
+                let document_error = matches!(e, soundcraft_engine::EngineError::BadParams(..))
+                    && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+                self.document_command_status = document_error.then(|| self.ui.status.clone());
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
