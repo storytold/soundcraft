@@ -99,6 +99,15 @@ pub struct Vst3Descriptor {
     pub path: PathBuf,
 }
 
+/// A `.vst3` a scan found but could not load, with the reason.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ScanFailure {
+    /// The `.vst3` bundle or file that failed.
+    pub path: PathBuf,
+    /// Why it could not be loaded (the [`Vst3Error`] text).
+    pub error: String,
+}
+
 /// Why a VST3 operation failed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Vst3Error {
@@ -116,7 +125,7 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanFailure, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
@@ -132,6 +141,9 @@ mod api {
     }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
+    }
+    pub fn scan_failures() -> Vec<ScanFailure> {
+        registry::scan_failures()
     }
     pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
         registry::load_bundle(path)
@@ -149,7 +161,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanFailure, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
@@ -164,6 +176,9 @@ mod api {
         0
     }
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
+        Vec::new()
+    }
+    pub fn scan_failures() -> Vec<ScanFailure> {
         Vec::new()
     }
     pub fn load_bundle(_path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
@@ -199,6 +214,13 @@ pub fn add_search_dir(dir: &Path) -> usize {
 /// Scans the given folders without touching the cache.
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     api::scan_paths(dirs)
+}
+
+/// The `.vst3` files the last scan found but could not load, with the reason each failed —
+/// so "not in the plugin list" can be told apart from "found but broken". Empty before the
+/// first scan and after a scan that loaded everything.
+pub fn scan_failures() -> Vec<ScanFailure> {
+    api::scan_failures()
 }
 
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
@@ -306,6 +328,20 @@ mod tests {
         assert!(create(missing).is_none());
         assert!(plugin_info(missing).is_none());
         assert!(instantiate(missing).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `.vst3` that cannot be loaded is remembered with its reason, so "missing from the
+    /// plugin list" can be told apart from "found but broken" (#1155).
+    #[test]
+    fn unloadable_bundles_are_remembered_as_scan_failures() {
+        let d = std::env::temp_dir().join(format!("soundcraft-vst3-failures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("broken.vst3"), b"not a plugin").unwrap();
+        assert_eq!(add_search_dir(&d), 0);
+        let f = scan_failures().into_iter().find(|f| f.path == d.join("broken.vst3")).expect("the broken bundle is reported as a scan failure");
+        assert!(!f.error.is_empty(), "the failure carries the load error");
         let _ = std::fs::remove_dir_all(&d);
     }
 

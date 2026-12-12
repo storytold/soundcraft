@@ -3,7 +3,7 @@
 use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
-use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
+use crate::{AUDIO_MODULE_CLASS, ScanFailure, Vst3Descriptor, Vst3Error, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ const MAX_CHOICES: i32 = 128;
 #[derive(Default)]
 struct Registry {
     scanned: Option<Vec<Vst3Descriptor>>,
+    /// `.vst3` files the last scan found but could not load, with the reason.
+    failures: Vec<ScanFailure>,
     extra_dirs: Vec<PathBuf>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
@@ -53,10 +55,11 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
         .collect())
 }
 
-/// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
-/// given id wins.
-pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
+/// Scans `dirs` (uncached), also reporting one [`ScanFailure`] per file that could not be
+/// loaded. Unloadable files are logged and skipped; the first plugin with a given id wins.
+pub fn scan_paths_report(dirs: &[PathBuf]) -> (Vec<Vst3Descriptor>, Vec<ScanFailure>) {
     let mut out: Vec<Vst3Descriptor> = Vec::new();
+    let mut failed: Vec<ScanFailure> = Vec::new();
     for path in paths::find_bundles(dirs) {
         match load_bundle(&path) {
             Ok(ds) => {
@@ -66,18 +69,29 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
                     }
                 }
             }
-            Err(e) => log::warn!("{e}"),
+            Err(e) => {
+                log::warn!("{e}");
+                failed.push(ScanFailure { path: path.clone(), error: e.to_string() });
+            }
         }
     }
     out.sort_by_key(|d| d.name.to_lowercase());
-    out
+    (out, failed)
+}
+
+/// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
+/// given id wins.
+pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
+    scan_paths_report(dirs).0
 }
 
 fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
     if r.scanned.is_none() {
         let mut dirs = paths::default_search_paths();
         dirs.extend(r.extra_dirs.iter().cloned());
-        r.scanned = Some(scan_paths(&dirs));
+        let (found, failed) = scan_paths_report(&dirs);
+        r.scanned = Some(found);
+        r.failures = failed;
     }
     r.scanned.get_or_insert_with(Vec::new)
 }
@@ -89,6 +103,12 @@ pub fn scan() -> Vec<Vst3Descriptor> {
 
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     registry().lock().unwrap_or_else(PoisonError::into_inner).scanned.clone()
+}
+
+/// The `.vst3` files the last scan found but could not load. Does not scan: empty until a scan
+/// has run.
+pub fn scan_failures() -> Vec<ScanFailure> {
+    registry().lock().unwrap_or_else(PoisonError::into_inner).failures.clone()
 }
 
 pub fn rescan() -> Vec<Vst3Descriptor> {
@@ -103,8 +123,13 @@ pub fn add_search_dir(dir: &Path) -> usize {
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
-    let found = scan_paths(&[dir.to_path_buf()]);
+    let (found, failed) = scan_paths_report(&[dir.to_path_buf()]);
     let n = found.len();
+    for f in failed {
+        if !r.failures.iter().any(|x| x.path == f.path) {
+            r.failures.push(f);
+        }
+    }
     let list = r.scanned.get_or_insert_with(Vec::new);
     for d in found {
         if !list.iter().any(|o| o.id == d.id) {
