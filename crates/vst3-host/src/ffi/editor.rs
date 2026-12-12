@@ -1,9 +1,10 @@
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
+use super::sizer::{ViewSizer, rect_size};
 use super::{
-    Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError, STATE_MAGIC,
-    c_void, ok, read_c16, sb, sv, window,
+    Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
+    STATE_MAGIC, c_void, ok, read_c16, sb, sv, window,
 };
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
@@ -14,14 +15,17 @@ pub(crate) struct PlugFrame {
     /// The host window (an `NSWindow*` on macOS, the X11 window id on Linux), not owned; null
     /// when there is none.
     window: std::sync::atomic::AtomicPtr<c_void>,
+    /// Shared with the host window's resize handling (delegate / window procedure).
+    pub(super) sizer: Arc<ViewSizer>,
     #[cfg(all(unix, not(target_os = "macos")))]
     run_loop: run_loop::RunLoop,
 }
 
 impl PlugFrame {
-    fn new(window: *mut c_void) -> PlugFrame {
+    pub(super) fn new(window: *mut c_void, sizer: Arc<ViewSizer>) -> PlugFrame {
         PlugFrame {
             window: std::sync::atomic::AtomicPtr::new(window),
+            sizer,
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: run_loop::RunLoop::default(),
         }
@@ -73,24 +77,36 @@ impl sb::Linux::IRunLoopTrait for PlugFrame {
 
 impl IPlugFrameTrait for PlugFrame {
     unsafe fn resizeView(&self, view: *mut sb::IPlugView, new_size: *mut sb::ViewRect) -> sb::tresult {
+        // As the VST3 SDK's example host does: only the attached view may resize the window, and
+        // not again from inside its own resize (a view that re-requests a size from `onSize`
+        // would otherwise recurse until the stack overflows).
+        if view.is_null() || view != self.sizer.attached() {
+            return sb::kInvalidArgument;
+        }
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
+        let Some(_resizing) = self.sizer.plugin_resize() else { return sb::kResultFalse };
         let (w, h) = rect_size(r);
-        window::resize(self.window.load(Ordering::Relaxed), w, h);
-        // SAFETY: the plugin passes its own live view (or null, handled).
-        if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
-            // SAFETY: valid view; `r` is the plugin's own writable rect.
-            unsafe { v.onSize(r) };
-        }
-        sb::kResultOk
+        // The window notifications this resize causes are not user resizes: don't negotiate them.
+        let _guard = self.sizer.applying();
+        // An editor closed meanwhile (a plugin pumping a nested event loop in `onSize`) is torn
+        // down once this returns: its window and this frame stay while the plugin runs in them.
+        self.sizer.holding(|| {
+            window::resize(self.window.load(Ordering::Relaxed), w, h);
+            // Resizing the window runs its procedure synchronously, which may close the editor: a
+            // view taken away meanwhile is not told the size.
+            if self.sizer.attached() != view {
+                return sb::kResultFalse;
+            }
+            self.sizer.set_last(w, h);
+            // SAFETY: the plugin passes its own live view (checked against the attached one above).
+            if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
+                // SAFETY: valid view; `r` is the plugin's own writable rect.
+                unsafe { v.onSize(r) };
+            }
+            sb::kResultOk
+        })
     }
-}
-
-/// Width and height of a view rect, clamped to a sane window size.
-fn rect_size(r: &sb::ViewRect) -> (f64, f64) {
-    let w = r.right.saturating_sub(r.left).clamp(1, 16_384);
-    let h = r.bottom.saturating_sub(r.top).clamp(1, 16_384);
-    (f64::from(w), f64::from(h))
 }
 
 #[derive(Default)]
@@ -102,6 +118,9 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// The editor was closed while the view was inside a call negotiating a user resize: it is
+    /// torn down once that call returns (by the next `idle`).
+    pub(super) closing: bool,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -151,6 +170,23 @@ impl EditorLink {
         Ok((w as u32, h as u32))
     }
 
+    /// Creates the view and asks it how it would take a user resize to `w`×`h`, without
+    /// attaching it: `None` when it can't resize (`canResize`), else the size `checkSizeConstraint`
+    /// settles on. The same negotiation the host window runs, except that `canResize` and
+    /// `checkSizeConstraint` are asked before `attached` (the window asks once attached), which
+    /// some plugins answer differently. For diagnostics and tests.
+    pub fn probe_resize(&self, w: u32, h: u32) -> Result<Option<(u32, u32)>, String> {
+        let g = self.lock();
+        let view = EditorLink::create_view(&g)?;
+        // SAFETY: valid view.
+        let resizable = unsafe { view.canResize() } == sb::kResultTrue;
+        let sizer = ViewSizer::new(f64::from(w), f64::from(h));
+        sizer.set_view(Some(view), resizable);
+        let out = sizer.constrain(f64::from(w), f64::from(h)).map(|(a, b)| (a as u32, b as u32));
+        sizer.set_view(None, false);
+        Ok(out)
+    }
+
     /// Opens (or raises) the editor in a host window. Main thread only.
     pub fn open(&self, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
@@ -158,13 +194,18 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if let Some(w) = &g.window {
-            if w.is_visible() {
+        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+            if let Some(w) = &g.window {
                 w.raise();
-                return Ok(());
             }
-            // The user closed the window: start over.
-            EditorLink::teardown(&mut g);
+            return Ok(());
+        }
+        // A close still pending, or the user closed the window: start over.
+        if g.closing || g.window.is_some() {
+            EditorLink::close_view(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
         }
         let view = EditorLink::create_view(&g)?;
         // SAFETY: valid view; `platform` is a static NUL-terminated string.
@@ -175,13 +216,16 @@ impl EditorLink {
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
-        let win = window::HostWindow::new(title, w, h)?;
-        let frame = ComWrapper::new(PlugFrame::new(win.raw()));
+        let mut win = window::HostWindow::new(title, w, h)?;
+        let sizer = Arc::new(ViewSizer::new(w, h));
+        win.set_sizer(&sizer);
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
             unsafe { view.setFrame(f.as_ptr()) };
         }
+        sizer.expect_view(&view);
         // SAFETY: valid view; the parent is the live content view of `win`, of the type named.
         if !ok(unsafe { view.attached(win.parent(), platform) }) {
             // SAFETY: valid view; detach our frame again.
@@ -192,6 +236,13 @@ impl EditorLink {
             win.close();
             return Err("the editor could not attach to its window".into());
         }
+        // Asked once attached: some plugins only know whether their editor resizes by then.
+        // SAFETY: valid, attached view.
+        let resizable = unsafe { view.canResize() } == sb::kResultTrue;
+        // The resize border first: the frame change it causes is not a user resize (the sizer
+        // negotiates only once it has the view).
+        win.set_resizable(resizable);
+        sizer.set_view(Some(view.clone()), resizable);
         win.raise();
         g.view = Some(view);
         g.frame = Some(frame);
@@ -199,7 +250,25 @@ impl EditorLink {
         Ok(())
     }
 
+    /// Closes the editor: tears the view down, or, when this thread is inside a call into the
+    /// view negotiating a user resize (a plugin pumping a nested event loop in
+    /// `checkSizeConstraint`), takes the view away from resizes now and leaves `removed` to
+    /// `idle`, once that call returned.
+    fn close_view(g: &mut EditorInner) {
+        if let Some(f) = g.frame.as_ref().filter(|f| f.sizer.negotiating_here()) {
+            f.sizer.set_view(None, false);
+            g.closing = true;
+            return;
+        }
+        EditorLink::teardown(g);
+    }
+
     fn teardown(g: &mut EditorInner) {
+        g.closing = false;
+        // No more user resizes reach the view once it is being removed.
+        if let Some(f) = &g.frame {
+            f.sizer.set_view(None, false);
+        }
         if let Some(view) = g.view.take() {
             // SAFETY: valid, attached view; main thread (callers check). `removed` before the
             // window goes, and the frame is detached before it is released.
@@ -257,12 +326,15 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::teardown(&mut self.lock());
+            EditorLink::close_view(&mut self.lock());
         }
     }
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
+        if g.closing {
+            return false;
+        }
         match &g.window {
             Some(w) if window::on_main_thread() => w.is_visible(),
             Some(_) => true,
@@ -276,8 +348,8 @@ impl EditorLink {
             return;
         }
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
-            EditorLink::teardown(&mut g);
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
             // the transport keeps the queue busy (#1447)
@@ -352,9 +424,11 @@ impl EditorLink {
                     std::mem::forget(v);
                     leaked = true;
                 }
-                // `HostWindow` has no destructor: dropping it leaks its retain on purpose.
+                // `HostWindow` has no destructor: dropping it leaks its retain on purpose. The
+                // leaked window keeps its resize handling, so cut it off from the view first.
                 g.window = None;
                 if let Some(f) = g.frame.take() {
+                    std::mem::forget(f.sizer.take_view());
                     std::mem::forget(f);
                 }
             }
@@ -397,7 +471,7 @@ mod tests {
     fn the_run_loop_fires_due_timers_and_ready_descriptors() {
         use sb::Linux::IRunLoopTrait;
         use std::time::{Duration, Instant};
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Arc::new(ViewSizer::new(1.0, 1.0))));
         let rl = frame.as_com_ref::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         let ticks = ComWrapper::new(Ticks::default());
         let timer = ticks.as_com_ref::<sb::Linux::ITimerHandler>().unwrap().as_ptr();
@@ -473,7 +547,7 @@ mod tests {
     #[test]
     fn releasing_a_handler_may_call_back_into_the_run_loop() {
         use sb::Linux::IRunLoopTrait;
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Arc::new(ViewSizer::new(1.0, 1.0))));
         let rl = frame.to_com_ptr::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         for case in 0..3 {
             let handler = ComWrapper::new(Reentrant { run_loop: rl.clone() });

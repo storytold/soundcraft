@@ -46,7 +46,7 @@ use soundcraft_dsp::Transport;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod bundle;
@@ -61,6 +61,8 @@ mod instance;
 /// at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates embedded editors' host-window resizes with the plugin.
+mod sizer;
 
 pub(crate) use bundle::Bundle;
 pub(crate) use events::Event;
