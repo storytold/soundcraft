@@ -1440,3 +1440,7 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+duplicate_tracks	Duplicate Tracks	复制轨道
+duplicate_tracks	Group Membership	组成员关系
+duplicate_tracks	Inserts	插入效果
+duplicate_tracks	Sends	发送

@@ -405,6 +405,10 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     };
     for (label, cmd) in items {
         if ui.button(label).clicked() {
+            if cmd == "track.duplicate" {
+                app.dialogs.open_duplicate_tracks(&app.engine, selection.iter().copied().map(TrackId).collect());
+                continue;
+            }
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -460,4 +464,33 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod duplicate_tracks_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn track_context_duplicate_preserves_the_clicked_track_or_multiselection() {
+        for (clicked, expected) in [("Kick", vec!["Kick", "Snare"]), ("Bass", vec!["Bass"])] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+            let id = app.engine.session().track_by_name(clicked).unwrap().id;
+            let before = app.engine.session_arc();
+            let expected: Vec<_> = expected.into_iter().map(|name| before.track_by_name(name).unwrap().id).collect();
+            let mut h = Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(move |ui, app| track_context_menu(app, ui, id), app);
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Duplicate...").click();
+            h.run_steps(2);
+            let Some(crate::dialogs::Dialog::DuplicateTracks { tracks, .. }) = h.state().dialogs.open.as_ref() else {
+                panic!("expected the Duplicate Tracks dialog");
+            };
+            assert_eq!(tracks, &expected);
+            assert_eq!(h.state().engine.session(), before.as_ref());
+        }
+    }
 }

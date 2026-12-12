@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate...",
             ["Track"],
             Some("Alt+Shift+D"),
-            "{tracks?, playlists?: true, automation?: true, inserts?: true, sends?: true}",
+            "{tracks?, playlists?: true, automation?: true, inserts?: true, sends?: true, groups?: false (join the source tracks' Edit/Mix groups)}",
             has_selection,
             duplicate
         ),
@@ -439,6 +439,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.duplicate", p)?;
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
+    let groups = bool_or(p, "groups", false);
     let s = e.session_mut();
     let mut out = Vec::new();
     for t in tracks {
@@ -465,6 +466,13 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         if !snd {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
+        }
+        if groups {
+            for group in &mut s.groups {
+                if group.members.contains(&t) {
+                    group.members.push(nt.id);
+                }
+            }
         }
         out.push(nt.id);
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
@@ -1183,6 +1191,90 @@ mod tests {
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         assert!(!gap(&e));
         assert!(e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 1, "start": 0, "end": 10})).is_err());
+    }
+
+    fn assert_default_track_duplicate_and_undo(e: &mut Engine, before: &Session, pad: &Track) {
+        let undo = e.undo_history().len();
+        let default = e.execute("track.duplicate", &json!({"track": pad.id})).unwrap();
+        let id = TrackId(default["tracks"][0].as_u64().unwrap());
+        let default = e.session().track(id).unwrap();
+        assert_ne!(pad.id, default.id);
+        assert_eq!(default.name, "Pad.dup");
+        assert_eq!(default.active_playlist, pad.active_playlist);
+        assert_eq!(default.automation, pad.automation);
+        assert_eq!(default.mixer, pad.mixer);
+        for (original, copied) in pad.playlists.iter().zip(&default.playlists) {
+            assert_eq!(copied.name, original.name);
+            assert_eq!(copied.clips.len(), original.clips.len());
+            for (clip, copy) in original.clips.iter().zip(&copied.clips) {
+                assert_ne!(clip.id, copy.id);
+                assert_eq!(clip.content, copy.content);
+            }
+        }
+        assert_eq!(e.session().groups, before.groups);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+    }
+
+    #[test]
+    fn track_duplicate_options_keep_group_membership_opt_in_and_undo_together() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_duplicate", &json!({"track": "Pad"})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca", "name": "Pad VCA"})).unwrap();
+        e.execute("track.vca", &json!({"track": "Pad", "vca": "Pad VCA"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Pad", "Keys"], "name": "Music", "edit": false})).unwrap();
+        let inactive = e.execute("track.group", &json!({"tracks": ["Pad"], "name": "Pad edits", "mix": false})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": inactive["group"]})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Snare"], "name": "Drums"})).unwrap();
+
+        let before = e.session_arc();
+        let pad = before.track_by_name("Pad").unwrap();
+        let keys = before.track_by_name("Keys").unwrap();
+        assert_eq!(pad.playlists.len(), 2);
+        assert!(pad.playlists.iter().all(|playlist| !playlist.clips.is_empty()));
+        assert!(!pad.automation.is_empty() && pad.mixer.inserts.iter().any(Option::is_some) && pad.mixer.sends.iter().any(Option::is_some));
+        assert!(keys.instrument.is_some() && pad.mixer.vca.is_some());
+        let undo = e.undo_history().len();
+
+        assert_default_track_duplicate_and_undo(&mut e, &before, pad);
+
+        let result = e
+            .execute(
+                "track.duplicate",
+                &json!({
+                    "tracks": [pad.id, keys.id, pad.id], "playlists": false, "automation": false, "inserts": false, "sends": false, "groups": true
+                }),
+            )
+            .unwrap();
+        let ids: Vec<TrackId> = serde_json::from_value(result["tracks"].clone()).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(e.session().edit.selected_tracks, ids);
+        for (id, original) in ids.iter().zip([pad, keys]) {
+            let copy = e.session().track(*id).unwrap();
+            assert_ne!(copy.id, original.id);
+            assert_eq!(copy.playlists.len(), original.playlists.len());
+            assert_eq!(copy.active_playlist, original.active_playlist);
+            assert!(copy.playlists.iter().zip(&original.playlists).all(|(a, b)| a.name == b.name && a.clips.is_empty()));
+            assert!(copy.automation.is_empty());
+            assert!(copy.mixer.inserts.iter().all(Option::is_none));
+            assert!(copy.mixer.sends.iter().all(Option::is_none));
+            assert_eq!(copy.instrument, original.instrument);
+            assert_eq!(copy.mixer.vca, original.mixer.vca);
+            assert_eq!(e.session().track(original.id), Some(original));
+        }
+        let mut expected = before.groups.clone();
+        expected[0].members.extend_from_slice(&ids);
+        expected[1].members.push(ids[0]);
+        assert_eq!(e.session().groups, expected);
+        assert_eq!(e.session().markers, before.markers);
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+        assert_eq!(e.session().groups, before.groups);
+        assert_eq!(e.session().edit.selected_tracks, before.edit.selected_tracks);
+        assert!(ids.iter().all(|id| e.session().track(*id).is_none()));
+        assert!(e.redo());
+        assert_eq!(e.session().groups, expected);
+        assert_eq!(e.session().edit.selected_tracks, ids);
     }
 
     #[test]
