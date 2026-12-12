@@ -337,6 +337,16 @@ fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) ->
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
+fn confirmed_delete_tracks(app: &mut SoundApp, tracks: &[TrackId], names: &[String]) -> Option<(String, Value)> {
+    if delete_tracks_unchanged(app.engine.session(), tracks, names) {
+        Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})))
+    } else {
+        // Something replaced the named tracks while the question was open: delete nothing.
+        app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+        None
+    }
+}
+
 /// The Delete Track question: the track's name, or how many tracks and the first few names. None when none of
 /// `tracks` is in the session.
 fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
@@ -718,13 +728,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(message.as_str());
                     // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
                     if buttons_focused(ui, "Delete", enter, first_frame) {
-                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                        } else {
-                            // Something replaced the named tracks while the question was open: delete nothing.
-                            keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
-                        }
+                        action = confirmed_delete_tracks(app, tracks, names);
+                        keep = action.is_some();
                     }
                 }
                 Dialog::Unloop { clips } => {
