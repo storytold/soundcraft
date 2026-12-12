@@ -98,32 +98,35 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v
 }
 
+/// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
+/// Compensation are left out: their menu items stay disabled until the behaviour exists.
+const MIX_VIEW_LABELS: &[&str] = &[
+    "Inserts A-E",
+    "Inserts F-J",
+    "Sends A-E",
+    "Sends F-J",
+    "I/O",
+    "Track Color",
+    "Comments",
+    "EQ Curve",
+    "Meters and Faders",
+    "All",
+    "Minimal",
+    "Mic Preamps",
+    "Instruments",
+];
+
 /// Mix-view menu paths, allocated once. Rebuilding them on every menu draw leaked a copy per frame.
 fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
     static ALIASES: std::sync::OnceLock<Vec<(&str, &str)>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(|| {
-        [
-            "Inserts A-E",
-            "Inserts F-J",
-            "Sends A-E",
-            "Sends F-J",
-            "I/O",
-            "Track Color",
-            "Comments",
-            "EQ Curve",
-            "Meters and Faders",
-            "All",
-            "Minimal",
-            "Mic Preamps",
-            "Instruments",
-            "Object",
-        ]
-        .into_iter()
-        .map(|sec| {
-            let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
-            (path, "view.mix_section")
-        })
-        .collect()
+        MIX_VIEW_LABELS
+            .iter()
+            .map(|sec| {
+                let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
+                (path, "view.mix_section")
+            })
+            .collect()
     })
 }
 
@@ -411,13 +414,39 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response =
-        if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
     if response.clicked()
         && let Some(id) = id
     {
         invoke_menu(app, &id, &n.path);
         ui.close();
     }
+}
+
+/// Engine commands that only store state for a feature that isn't implemented yet, with what is
+/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
+/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
+/// still reach them and are told so in the result. Remove one when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+
+/// Why the window doesn't run `id`, if its feature isn't implemented yet.
+pub fn not_implemented(id: &str) -> Option<String> {
+    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(c, why)| format!("`{c}` isn't available yet: {why}"))
+}
+
+/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
+/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+
+/// Whether a disabled menu leaf says "Not available yet." on hover.
+fn says_not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
+
+/// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
+/// feature that isn't implemented yet.
+pub fn unavailable(id: &str, path: &str) -> Option<String> {
+    not_implemented(id).or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(p, why)| format!("`{p}` isn't available yet: {why}")))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -514,7 +543,6 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
-        "Object" => "object",
         _ => "",
     }
 }
@@ -609,6 +637,10 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if let Some(why) = unavailable(id, path) {
+        app.ui.status = why;
+        return;
+    }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
         let _ = crate::aaf_import::command(app, &json!({}));
         return;
@@ -838,12 +870,19 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "view.mix_section" => {
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {
+                // Every view in the menu that is available; All and Minimal are actions, not views.
                 "all" => {
-                    app.ui.mix_views =
-                        ["inserts_ae", "inserts_fj", "sends_ae", "sends_fj", "io", "comments", "color"].iter().map(ToString::to_string).collect()
+                    app.ui.mix_views = MIX_VIEW_LABELS
+                        .iter()
+                        .map(|label| mix_section_id(label))
+                        .filter(|id| !matches!(*id, "all" | "minimal" | ""))
+                        .map(ToString::to_string)
+                        .collect()
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
+                // Object routing isn't implemented: the view would show a switch that changes nothing heard.
+                "object" => return Some(Err("the Object view isn't available yet: object routing isn't implemented".into())),
                 s => {
                     if app.ui.mix_views.iter().any(|v| v == s) {
                         app.ui.mix_views.retain(|v| v != s);
@@ -1123,7 +1162,11 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 14);
+        assert_eq!(
+            first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
+            13,
+            "every Mix Window View but the unavailable Object view"
+        );
     }
 
     #[test]
@@ -1337,6 +1380,55 @@ mod tests {
         // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
         // placeholder: nothing claims a synchronization protocol we do not implement.
         assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
+    }
+
+    /// Object routing isn't implemented, so the Object view is not available: its menu item is
+    /// disabled and the command refuses it instead of showing a switch that changes nothing heard.
+    #[test]
+    fn object_view_is_not_available() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = "View > Mix Window Views > Object";
+        assert!(!item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref()).0);
+        let comments = "View > Mix Window Views > Comments";
+        assert!(item_state(&app, comments, command_for_path(comments, &ui_aliases()).as_deref()).0, "other views stay available");
+        let before = app.ui.mix_views.clone();
+        assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
+        assert_eq!(app.ui.mix_views, before);
+        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments));
+    }
+
+    /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
+    /// reports what it turned on.
+    #[test]
+    fn all_mix_views_turns_on_every_available_view() {
+        fn children<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a [MenuNode]> {
+            nodes.iter().find_map(|n| if n.path == path { Some(n.children.as_slice()) } else { children(&n.children, path) })
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let tree = tree();
+        let views = children(&tree, "View > Mix Window Views").expect("the Mix Window Views menu");
+        let all = "View > Mix Window Views > All";
+        invoke_menu(&mut app, &command_for_path(all, &ui_aliases()).expect("All has a command"), all);
+        let shown = app.ui.mix_views.clone();
+        let (mut on, mut off) = (0, 0);
+        for leaf in views.iter().filter(|n| !n.path.ends_with("> All") && !n.path.ends_with("> Minimal")) {
+            let id = command_for_path(&leaf.path, &ui_aliases());
+            let (enabled, checked) = item_state(&app, &leaf.path, id.as_deref());
+            assert_eq!(checked, enabled, "{}: All should show exactly the available views", leaf.path);
+            if enabled {
+                on += 1;
+            } else {
+                off += 1;
+            }
+        }
+        assert!(on > 7, "more views than the old fixed list: {on}");
+        assert!(off > 0, "the unavailable views stay off");
+        // A script's All, from Minimal, turns on the same views and reports them.
+        app.ui.mix_views.clear();
+        let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
+        assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
+        assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
     }
 
     #[test]

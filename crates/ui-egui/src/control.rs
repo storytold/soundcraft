@@ -627,6 +627,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
                     crate::menus::invoke_menu(app, &id, path);
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
