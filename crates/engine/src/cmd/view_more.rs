@@ -4,13 +4,77 @@
 use super::{CommandSpec, always, str_param};
 
 use super::more_util::{exclusive_flag, set_flags, toggle_flag};
-use crate::{Engine, Result, cmd};
+use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_model::EditState;
 
 /// A view toggle: `{value?: bool}` sets it, otherwise it flips.
 macro_rules! flag {
     ($id:literal, $label:literal, [$($m:literal),*], $flag:literal) => {
         cmd!(noundo $id, $label, [$($m),*], None, "{value?: bool} (toggles when omitted)", always, |e, p| toggle_flag(e, p, $flag))
+    };
+}
+
+/// The sections that the Transport window can show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransportSection {
+    Counters,
+    MidiControls,
+    OutputMeters,
+    Expanded,
+}
+
+// Distinguish an intentionally empty compact layout from a legacy session with no flags.
+const TRANSPORT_CONFIGURED: &str = "transport.visibility_configured";
+
+impl TransportSection {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Counters => "view.transport.counters",
+            Self::MidiControls => "view.transport.midi_controls",
+            Self::OutputMeters => "view.transport.output_meters",
+            Self::Expanded => "view.transport.expanded",
+        }
+    }
+
+    fn forced(self, edit: &EditState) -> bool {
+        matches!(self, Self::Counters | Self::MidiControls) && edit.flags.contains(Self::Expanded.flag())
+    }
+
+    pub fn visible(self, edit: &EditState) -> bool {
+        edit.flags.contains(self.flag()) || self.forced(edit) || (self == Self::Counters && edit.flags.is_empty())
+    }
+
+    fn available(self, engine: &Engine) -> std::result::Result<(), String> {
+        if self.forced(&engine.session().edit) { Err("Expanded Transport keeps this section visible".into()) } else { Ok(()) }
+    }
+
+    fn toggle(self, engine: &mut Engine, params: &Value, id: &str) -> Result<Value> {
+        // The dispatcher can defer availability checks to the command when a request names targets.
+        self.available(engine).map_err(|reason| EngineError::Disabled(id.to_owned(), reason))?;
+        let edit = &engine.session().edit;
+        let visible = self.visible(edit);
+        let on = params.get("value").and_then(Value::as_bool).unwrap_or(!visible);
+        if on != visible {
+            let implicit_counters = edit.flags.is_empty() && self != Self::Counters;
+            let edit = &mut engine.session_mut().edit;
+            if implicit_counters {
+                edit.set_flag(Self::Counters.flag(), true);
+            }
+            edit.set_flag(self.flag(), on);
+            edit.set_flag(TRANSPORT_CONFIGURED, true);
+        }
+        Ok(json!({"flag": self.flag(), "value": on}))
+    }
+}
+
+macro_rules! transport_view {
+    ($id:literal, $label:literal, $section:ident) => {
+        cmd!(
+            noundo $id, $label, ["View", "Transport"], None, "{value?: bool} (toggles when omitted)",
+            |e| TransportSection::$section.available(e),
+            |e, p| TransportSection::$section.toggle(e, p, $id)
+        )
     };
 }
 
@@ -181,12 +245,12 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.track_transcription_lane", "Track Transcription Lane", ["View"], "view.track_transcription_lane"),
         flag!("view.dropped_video_frame_indicator", "Dropped Video Frame Indicator", ["View"], "view.dropped_video_frame_indicator"),
         // Transport window views.
-        flag!("view.transport_counters", "Counters", ["View", "Transport"], "view.transport.counters"),
-        flag!("view.transport_midi_controls", "MIDI Controls", ["View", "Transport"], "view.transport.midi_controls"),
+        transport_view!("view.transport_counters", "Counters", Counters),
+        transport_view!("view.transport_midi_controls", "MIDI Controls", MidiControls),
         flag!("view.transport_synchronization", "Synchronization", ["View", "Transport"], "view.transport.synchronization"),
         flag!("view.transport_ableton_link", "Tempo Sync", ["View", "Transport"], "view.transport.ableton_link"),
-        flag!("view.transport_output_meters", "Output Meters", ["View", "Transport"], "view.transport.output_meters"),
-        flag!("view.transport_expanded", "Expanded", ["View", "Transport"], "view.transport.expanded"),
+        transport_view!("view.transport_output_meters", "Output Meters", OutputMeters),
+        transport_view!("view.transport_expanded", "Expanded", Expanded),
         cmd!(query "view.flags", "View Flags", [], None, "{prefix?} — lists the view/option flags that are on", always, |e, p| {
             let pre = str_param(p, "prefix").unwrap_or("");
             let f: Vec<&String> = e.session().edit.flags.iter().filter(|f| f.starts_with(pre)).collect();
@@ -232,6 +296,77 @@ mod tests {
         let back = soundcraft_model::Session::from_json(&text).unwrap();
         assert!(back.edit.flag("edit_view.inserts_ae"));
         assert!(!e.can_undo(), "view toggles are not undo steps");
+    }
+
+    #[test]
+    fn transport_counters_can_stay_hidden_in_an_empty_compact_layout() {
+        let mut e = Engine::default();
+        e.session_mut().edit.flags.clear();
+        assert!(TransportSection::Counters.visible(&e.session().edit));
+        let shown = e.execute("view.transport_counters", &json!({"value": true})).unwrap();
+        assert_eq!(shown["value"], true);
+        assert!(e.session().edit.flags.is_empty(), "setting the already visible counter is a no-op");
+        let hidden = e.execute("view.transport_counters", &json!({})).unwrap();
+        assert_eq!(hidden["value"], false);
+        assert!(!TransportSection::Counters.visible(&e.session().edit));
+
+        let saved = e.session().to_json().unwrap();
+        let mut reopened = Engine::new(soundcraft_model::Session::from_json(&saved).unwrap());
+        assert!(!TransportSection::Counters.visible(&reopened.session().edit));
+        reopened.execute("view.transport_expanded", &json!({})).unwrap();
+        assert!(TransportSection::Counters.visible(&reopened.session().edit));
+        assert!(TransportSection::MidiControls.visible(&reopened.session().edit));
+        assert!(!TransportSection::OutputMeters.visible(&reopened.session().edit));
+        assert!(reopened.execute("view.transport_counters", &json!({})).is_err());
+        assert!(reopened.execute("view.transport_midi_controls", &json!({"value": false})).is_err());
+        reopened.execute("view.transport_expanded", &json!({})).unwrap();
+        assert!(!TransportSection::Counters.visible(&reopened.session().edit));
+        assert!(!TransportSection::MidiControls.visible(&reopened.session().edit));
+        assert!(!reopened.can_undo());
+    }
+
+    #[test]
+    fn expanded_transport_rejects_targeted_toggles_and_keeps_compact_preferences() {
+        let mut e = Engine::default();
+        e.session_mut().edit.flags.clear();
+        let sections = [
+            (TransportSection::Counters, "view.transport_counters", json!({"track": 0})),
+            (TransportSection::MidiControls, "view.transport_midi_controls", json!({"tracks": [], "value": false})),
+        ];
+        for (_, id, _) in &sections {
+            e.execute(id, &json!({"value": true})).unwrap();
+        }
+
+        e.execute("view.transport_expanded", &json!({})).unwrap();
+        let expanded_flags = e.session().edit.flags.clone();
+        for (section, id, params) in &sections {
+            assert!(
+                matches!(e.execute(id, params), Err(EngineError::Disabled(command, _)) if command == *id),
+                "{id} should remain unavailable with target fields"
+            );
+            assert_eq!(e.session().edit.flags, expanded_flags);
+            assert!(section.visible(&e.session().edit));
+        }
+
+        e.execute("view.transport_expanded", &json!({})).unwrap();
+        for (section, id, _) in &sections {
+            assert!(section.visible(&e.session().edit), "{id} should retain its Compact preference");
+            let hidden = e.execute(id, &json!({})).unwrap();
+            assert_eq!(hidden["value"], false);
+            assert!(!section.visible(&e.session().edit));
+        }
+    }
+
+    #[test]
+    fn transport_toggle_preserves_an_existing_legacy_counter_choice() {
+        let mut e = Engine::default();
+        let edit = &mut e.session_mut().edit;
+        edit.flags.clear();
+        edit.set_flag(TransportSection::MidiControls.flag(), true);
+        assert!(!TransportSection::Counters.visible(&e.session().edit));
+        e.execute("view.transport_midi_controls", &json!({})).unwrap();
+        assert!(!TransportSection::MidiControls.visible(&e.session().edit));
+        assert!(!TransportSection::Counters.visible(&e.session().edit));
     }
 
     #[test]

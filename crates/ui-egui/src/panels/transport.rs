@@ -1,4 +1,5 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, json, mono, pos2, vec2};
+use soundcraft_engine::cmd::TransportSection;
 
 pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_transport;
@@ -6,14 +7,20 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    egui::Window::new(crate::localization::text("Transport"))
+    if let Some(window) = egui::Window::new(crate::localization::text("Transport"))
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         .show(ctx, |ui| {
-            let flags = app.engine.session().edit.flags.clone();
-            let expanded = flags.contains("view.transport.expanded");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button(crate::localization::text("Show"), |ui| crate::menus::transport_view_menu(app, ui));
+            });
+            let edit = &app.engine.session().edit;
+            let counters = TransportSection::Counters.visible(edit);
+            let midi_controls = TransportSection::MidiControls.visible(edit);
+            let output_meters = TransportSection::OutputMeters.visible(edit);
+            let expanded = TransportSection::Expanded.visible(edit);
             ui.horizontal(|ui| {
                 for (icon, cmd) in [
                     ("rtz", "transport.rtz"),
@@ -40,7 +47,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
-                if flags.contains("view.transport.output_meters") {
+                if output_meters {
                     let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
                     let m = app.main_meter;
                     crate::widgets::meter(ui, Rect::from_min_size(r.min, vec2(10.0, 26.0)), m.level[0], m.hold[0], m.clip);
@@ -53,7 +60,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             });
             let s = app.engine.session();
             let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
-            if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
+            if counters {
                 ui.label(egui::RichText::new(fmt(app.position())).font(mono(20.0)).color(t.counter_text));
             }
             if expanded {
@@ -76,7 +83,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.end_row();
                 });
             }
-            if flags.contains("view.transport.midi_controls") || expanded {
+            if midi_controls {
                 let (click, countoff, merge, loop_rec, prepost) = {
                     let e = &app.engine.session().edit;
                     (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
@@ -103,7 +110,10 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         .color(t.counter_text),
                 );
             }
-        });
+        })
+    {
+        window.response.container_context_menu(|ui| crate::menus::transport_view_menu(app, ui));
+    }
     app.ui.show_transport = open;
 }
 
