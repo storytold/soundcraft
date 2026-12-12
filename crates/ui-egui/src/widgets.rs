@@ -434,6 +434,40 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     }
 }
 
+/// The clip light along the top of the meter (or row of meters) drawn in `r`, as a control: while it is lit, a click or
+/// the keyboard clears it. Returns true when a lit light was pressed. `name` names the meter for screen readers, which
+/// also hear whether the light is lit. An unlit light takes no clicks and no keyboard focus, except that a light which
+/// holds the focus keeps it: pressing it by keyboard turns it dark on the focused control rather than dropping the focus.
+pub fn clip_light(ui: &mut Ui, r: Rect, id: egui::Id, clip: bool, name: &str) -> bool {
+    // Taller than the 3-point light itself, so it is easy to hit.
+    let band = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 6.0));
+    let live = clip || ui.memory(|m| m.has_focus(id));
+    let resp = ui.interact(band, id, if live { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, live, clip, crate::localized_format!("{name} clip light", name = name)));
+    if resp.has_focus() {
+        focus_ring(ui.painter(), band);
+    }
+    let pressed = clip && resp.clicked();
+    if clip {
+        resp.on_hover_text(crate::localization::text("Clipped: click to clear the clip lights"));
+    }
+    pressed
+}
+
+/// The two tones of [`focus_ring`], outer then inner: one of them stands out from whatever the ring sits on (a panel,
+/// a dark meter body, a lit or dark clip light), and they stand out from each other, in both themes.
+pub(crate) fn focus_ring_colors(t: &Tokens) -> [Color32; 2] {
+    [t.text, t.window_bg]
+}
+
+/// A two-tone keyboard-focus outline drawn just outside `r`, for small controls whose surroundings change between
+/// light and dark (a clip light sits between a panel and a meter body).
+fn focus_ring(p: &Painter, r: Rect) {
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Outside);
+    p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
@@ -1229,6 +1263,60 @@ mod selector_visual_regressions {
                         "text must leave room for the dropdown arrow"
                     );
                 }
+            }
+        }
+    }
+
+    /// A focused clip light shows a focus outline, lit or dark, so Tab and Enter leave a visible mark; an unfocused
+    /// one shows none. Each tone of the outline is 3:1 or better against the other, and at least one is 3:1 or better
+    /// against every surface around a clip light, in both themes.
+    #[test]
+    fn a_focused_clip_light_draws_a_focus_outline_that_stands_out() {
+        // The rendering below reads the process-wide palette, which the appearance tests switch.
+        let _palette = crate::theme::lock_test_palette();
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        let contrast = |a: Color32, b: Color32| (lum(a).max(lum(b)) + 0.05) / (lum(a).min(lum(b)) + 0.05);
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let [outer, inner] = focus_ring_colors(&t);
+            assert!(contrast(outer, inner) >= 3.0, "{name}: the outline's tones are too close");
+            for (what, surface) in [
+                ("panel", t.panel_bg),
+                ("window", t.window_bg),
+                ("strip", t.strip_bg),
+                ("toolbar", t.toolbar_bg),
+                ("meter", t.meter_bg),
+                ("lit light", t.meter_red),
+                ("dark light", t.meter_clip_off),
+            ] {
+                let best = contrast(outer, surface).max(contrast(inner, surface));
+                assert!(best >= 3.0, "{name}: the outline is {best:.2}:1 against the {what}");
+            }
+        }
+        let id = egui::Id::unique("clip-light-under-test");
+        for clip in [true, false] {
+            for focused in [true, false] {
+                let mut h = egui_kittest::Harness::builder().build_ui_state(
+                    |ui, ring: &mut Option<Color32>| {
+                        *ring = Some(focus_ring_colors(&Tokens::current())[0]);
+                        let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(12.0, 60.0));
+                        clip_light(ui, r, id, clip, "Kick");
+                    },
+                    None,
+                );
+                if focused {
+                    h.ctx.memory_mut(|m| m.request_focus(id));
+                }
+                h.run_steps(2);
+                let outer = h.state().unwrap();
+                let drawn =
+                    h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke.color == outer && r.stroke.width > 0.0));
+                assert_eq!(drawn, focused, "lit: {clip}, focused: {focused}");
             }
         }
     }

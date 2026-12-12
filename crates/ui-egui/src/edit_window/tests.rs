@@ -65,12 +65,12 @@ fn repeated_track_controls_are_named_and_valued_per_track() {
         let mode_label = format!("Automation mode for {name}");
         let mode = h.query_by_role_and_label(Role::ComboBox, &mode_label).unwrap_or_else(|| panic!("missing mix automation mode for {name}"));
         assert_eq!(mode.value().as_deref(), Some("auto read"), "mix automation value for {name}");
-        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "Send A"] {
+        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "a, Send A"] {
             assert!(h.query_by_label(&format!("{label} for {name}")).is_some(), "missing mix {label} for {name}");
         }
     }
     // A used send's level is another per-track control; it must name its track too.
-    assert!(h.query_by_label("Send A level for Snare").is_some(), "missing mix send A level for Snare");
+    assert!(h.query_by_label_contains(", Send A level for Snare").is_some(), "missing mix send A level for Snare");
 }
 
 /// Every track's comments editor carries its own name, so label queries and screen readers can
@@ -2741,6 +2741,9 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         frames: 480_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -2975,4 +2978,72 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
+/// the track inside it keeps a plain header and its own name.
+#[test]
+fn folder_headers_take_the_tab_shape_and_say_they_are_folders() {
+    let mut h = harness(1);
+    let child = row_ids(&h)[0];
+    let folder =
+        TrackId(h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    let ids = row_ids(&h);
+    let folder_row = ids.iter().position(|id| *id == folder).unwrap();
+    // A folder-tab outline: closed, with upright sides, a flat tab top and a lower, flat body top.
+    let is_tab = |shape: &Shape| match shape {
+        Shape::Path(p) if p.closed && p.points.len() == 6 => {
+            let q = &p.points;
+            q[0].x == q[1].x && q[1].y == q[2].y && q[3].y == q[4].y && q[4].x == q[5].x && q[4].y > q[2].y && q[4].x > q[2].x
+        }
+        _ => false,
+    };
+    let tabbed = painted_rows(&h, |shape| is_tab(shape).then(|| shape.visual_bounding_rect().center().y));
+    assert_eq!(tabbed, [folder_row], "only the folder's header is drawn with the tab outline");
+    // The cut corner right of the tab is what makes the shape: nothing painted after the outline
+    // may cover it, short of the meter that starts at the header's right end.
+    let shapes = &h.output().shapes;
+    let (at, path) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Path(p) if is_tab(&c.shape) => Some((i, p)),
+            _ => None,
+        })
+        .unwrap();
+    let meter_x = path.points[1].x - 0.5 + layout::HEADER_W - layout::METER_W;
+    let corner = Rect::from_min_max(pos2(path.points[3].x, path.points[2].y + 1.0), pos2(meter_x - 1.0, path.points[4].y - 1.0));
+    assert!(corner.width() > 5.0 && corner.height() > 5.0, "the cut corner is big enough to see");
+    let covering: Vec<_> =
+        shapes[at + 1..].iter().filter(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect).intersects(corner)).map(|c| &c.shape).collect();
+    assert!(covering.is_empty(), "the folder's cut corner is covered by {covering:?}");
+    let head = row(&h, folder_row);
+    let outline = tracks::folder_outline(head);
+    assert!(outline.iter().all(|p| head.contains(*p)), "the outline stays inside the header");
+    let s = h.state().engine.session();
+    let (folder_name, child_name) = (s.track(folder).unwrap().name.clone(), s.track(child).unwrap().name.clone());
+    let folder_label = format!("{folder_name}, folder track");
+    let node = h.get_by_label(&folder_label);
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).role(), Role::Button);
+    assert!(h.query_by_label(&format!("{child_name}, folder track")).is_none(), "a normal track is not named as a folder");
+    assert!(head.contains(node.rect().center()), "the folder-track name belongs to the folder's header");
+}
+
+/// Delete in a track's context menu (the name, header, Track options and Mix strip menus) asks first: it opens the
+/// Delete Track dialog for that track and deletes nothing until the answer.
+#[test]
+fn context_menu_delete_opens_the_delete_track_dialog() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let tracks = app.engine.session().tracks.len();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick), app);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run();
+    assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
+    assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
