@@ -23,8 +23,6 @@ soundcraft-playback.workspace = true
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
 soundcraft-automation.workspace = true
-soundcraft-vst3-host.workspace = true
-serde.workspace = true
 clap.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links", "clipboard"] }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }

@@ -3,7 +3,7 @@
 use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
-use crate::{AUDIO_MODULE_CLASS, ScanProgress, Vst3Descriptor, Vst3Error, parse_id};
+use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,6 @@ pub(crate) const SLOW_LOAD: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Registry {
     scanned: Option<Vec<Vst3Descriptor>>,
-    /// The list in `scanned` came from [`seed`] (an earlier run) and no scan has checked it yet.
-    seeded: bool,
     extra_dirs: Vec<PathBuf>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
@@ -64,82 +62,6 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
             }
         })
         .collect())
-}
-
-struct Running {
-    started: std::time::Instant,
-    done: usize,
-    total: usize,
-    current: String,
-    /// Scans that are running; the progress ends when the last one does.
-    scans: usize,
-}
-
-/// Signalled when the last running scan ends (see [`wait_for_scans`]).
-fn scan_ended() -> &'static std::sync::Condvar {
-    static C: std::sync::Condvar = std::sync::Condvar::new();
-    &C
-}
-
-fn progress_slot() -> &'static Mutex<Option<Running>> {
-    static P: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(None))
-}
-
-/// The scan in progress, or `None` when no scan is running. Cheap and never waits for a scan, so
-/// a UI can poll it every frame.
-pub fn scan_progress() -> Option<ScanProgress> {
-    let slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
-    slot.as_ref().map(|r| ScanProgress { done: r.done, total: r.total, current: r.current.clone(), elapsed: r.started.elapsed() })
-}
-
-/// Whether a scan is running now.
-fn scan_active() -> bool {
-    progress_slot().lock().unwrap_or_else(PoisonError::into_inner).is_some()
-}
-
-/// Waits until no scan is running. Callers hold no registry lock: a scan needs it to finish.
-fn wait_for_scans() {
-    let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
-    while slot.is_some() {
-        slot = scan_ended().wait_timeout(slot, std::time::Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
-    }
-}
-
-/// Marks a scan as running; when the last one is dropped (also if a scan unwinds) the mark is
-/// cleared. Scans that overlap share one progress record.
-struct ProgressGuard;
-
-impl ProgressGuard {
-    fn start() -> ProgressGuard {
-        let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
-        match slot.as_mut() {
-            Some(r) => r.scans += 1,
-            None => *slot = Some(Running { started: std::time::Instant::now(), done: 0, total: 0, current: String::new(), scans: 1 }),
-        }
-        ProgressGuard
-    }
-
-    fn set(&self, done: usize, total: usize, current: &Path) {
-        if let Some(r) = progress_slot().lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            r.done = done;
-            r.total = total;
-            r.current = current.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        }
-    }
-}
-
-impl Drop for ProgressGuard {
-    fn drop(&mut self) {
-        let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(r) = slot.as_mut() {
-            r.scans = r.scans.saturating_sub(1);
-            if r.scans == 0 {
-                *slot = None;
-                scan_ended().notify_all();
-            }
-        }
-    }
 }
 
 /// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
@@ -251,9 +173,6 @@ impl Drop for ScanOwner {
     }
 }
 
-/// The plugins found so far. Without a list, and with a scan already running (the start-up scan),
-/// this answers with an empty list at once instead of scanning a second time or waiting; the list
-/// appears when that scan ends.
 pub fn scan() -> Vec<Vst3Descriptor> {
     ensure_scanned(lock()).scanned.clone().unwrap_or_default()
 }
@@ -414,35 +333,6 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
     }))
 }
 
-/// The descriptor of `id`. A plugin missing from the list is not yet a failure: the list may be a
-/// saved one from an earlier run, or a scan may still be running. So a miss waits for the running
-/// scan, or scans for real when the list was only seeded, and only then reports "not found".
-fn find_descriptor(id: &str) -> Result<Vst3Descriptor, Vst3Error> {
-    for attempt in 0..3 {
-        let seeded = {
-            let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-            if r.failed.contains(id) {
-                return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
-            }
-            if r.scanned.is_none() && !scan_active() {
-                ensure_scanned(&mut r);
-            }
-            if let Some(d) = r.scanned.as_ref().and_then(|l| l.iter().find(|d| d.id == id)) {
-                return Ok(d.clone());
-            }
-            r.seeded
-        };
-        if scan_active() {
-            wait_for_scans();
-        } else if seeded && attempt == 0 {
-            rescan();
-        } else {
-            break;
-        }
-    }
-    Err(Vst3Error::NotFound(id.to_string()))
-}
-
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
@@ -504,62 +394,6 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The progress record is process-wide: tests that start scans take turns.
-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A scan reports the bundles it has been through and the plugin it is on, and reports nothing
-    /// once it is over, even though the broken bundles were skipped.
-    #[test]
-    fn a_scan_reports_progress_only_while_it_runs() {
-        let _turn = one_at_a_time();
-        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-progress-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["Alpha", "Beta", "Gamma"] {
-            std::fs::write(dir.join(format!("{name}.vst3")), b"not a plugin").unwrap();
-        }
-        assert!(scan_progress().is_none(), "nothing is scanning yet");
-        let guard = ProgressGuard::start();
-        assert!(scan_progress().is_some(), "a started scan is reported");
-        scan_dirs(std::slice::from_ref(&dir), Some(&guard));
-        let p = scan_progress().unwrap();
-        assert_eq!(p.total, 3);
-        assert!(p.done < p.total, "the last bundle is still the current one");
-        assert!(!p.current.is_empty());
-        drop(guard);
-        assert!(scan_progress().is_none(), "a finished scan is not reported");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Two scans that overlap are one running scan until the second of them ends, and a list that
-    /// does not exist yet is not scanned a second time meanwhile.
-    #[test]
-    fn overlapping_scans_report_progress_until_the_last_one_ends() {
-        let _turn = one_at_a_time();
-        let first = ProgressGuard::start();
-        let second = ProgressGuard::start();
-        drop(first);
-        assert!(scan_progress().is_some(), "one scan is still running");
-        assert!(scan_active());
-        drop(second);
-        assert!(scan_progress().is_none(), "the last scan ended");
-        assert!(!scan_active());
-    }
-
-    #[test]
-    fn waiting_for_scans_returns_when_the_last_one_ends() {
-        let _turn = one_at_a_time();
-        let guard = ProgressGuard::start();
-        let waiter = std::thread::spawn(wait_for_scans);
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(!waiter.is_finished(), "the waiter holds on while a scan runs");
-        drop(guard);
-        waiter.join().unwrap();
-    }
 
     #[test]
     fn unit_labels_map() {

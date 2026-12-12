@@ -93,8 +93,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Copied {name}: Alt+V on another slot pastes it" => "{name} copiado: Alt+V em outro slot cola",
         "Copy {name}" => "Copiar {name}",
-        "Scanning plug-ins" => "Procurando plug-ins",
-        "{done} of {total}" => "{done} de {total}",
         "Click a take (or the selection) to promote it to the main playlist" => {
             "Clique em uma tomada (ou na seleção) para promovê-la à playlist principal"
         }

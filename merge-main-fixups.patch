@@ -1,0 +1,734 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3323b72f..3fbc0b96 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6488,7 +6488,6 @@ dependencies = [
+  "objc2 0.6.5",
+  "objc2-app-kit 0.3.2",
+  "rfd",
+- "serde",
+  "serde_json",
+  "soundcraft-automation",
+  "soundcraft-clap-host",
+diff --git a/apps/soundcraft/Cargo.toml b/apps/soundcraft/Cargo.toml
+index a3f41d74..fda27418 100644
+--- a/apps/soundcraft/Cargo.toml
++++ b/apps/soundcraft/Cargo.toml
+@@ -23,8 +23,6 @@ soundcraft-playback.workspace = true
+ soundcraft-vst3-host.workspace = true
+ soundcraft-clap-host.workspace = true
+ soundcraft-automation.workspace = true
+-soundcraft-vst3-host.workspace = true
+-serde.workspace = true
+ clap.workspace = true
+ eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links", "clipboard"] }
+ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
+diff --git a/apps/soundcraft/src/main.rs b/apps/soundcraft/src/main.rs
+index d5bccc61..b30dda65 100644
+--- a/apps/soundcraft/src/main.rs
++++ b/apps/soundcraft/src/main.rs
+@@ -27,7 +27,6 @@ mod native_menu;
+ mod nightly_session;
+ mod process_identity;
+ mod switch;
+-mod vst3_startup;
+ 
+ use env::Env;
+ use soundcraft_engine::Engine;
+@@ -114,8 +113,6 @@ impl eframe::App for App {
+         // Unloading plugins below can take seconds on this thread, during which the window would
+         // read "Not responding": it goes first, the process ends when the plugins are gone.
+         soundcraft_vst3_host::hide_windows_for_exit();
+-        // A scan still running is cut short by this exit, not by a plugin crashing it.
+-        vst3_startup::release_marker();
+         if let Some(logger) = self.1 {
+             logger.report_audio_thread();
+         }
+@@ -398,9 +395,9 @@ fn main() -> eframe::Result {
+ 
+     let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+     let prefs = load_prefs(&env).unwrap_or_default();
+-    // Early, so the scan has a head start: the saved plugin list is usable at once and a background
+-    // scan refreshes it.
+-    let vst3_notice = vst3_startup::start(&env);
++    // Early, so the scan has a head start: it runs in helper processes off this thread, reusing
++    // what the plugin-scan cache holds for files that have not changed.
++    let _ = soundcraft_vst3_host::scan_in_background();
+     let mut options = eframe::NativeOptions {
+         viewport: egui::ViewportBuilder::default()
+             .with_title(os_window::name_for(os_window::identity()))
+@@ -493,9 +490,6 @@ fn main() -> eframe::Result {
+                 };
+                 notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
+             }
+-            if let Some(notice) = vst3_notice.filter(|_| app.ui.status.is_empty()) {
+-                app.ui.status = notice;
+-            }
+             #[cfg(target_os = "macos")]
+             {
+                 app.services.at_exit = Some(Box::new(finish_at_exit));
+diff --git a/apps/soundcraft/src/vst3_startup.rs b/apps/soundcraft/src/vst3_startup.rs
+deleted file mode 100644
+index 69730a17..00000000
+--- a/apps/soundcraft/src/vst3_startup.rs
++++ /dev/null
+@@ -1,180 +0,0 @@
+-//! VST3 discovery at start-up: the plugin list of the last run is available at once, and a
+-//! background scan refreshes it and saves it for the next launch.
+-//!
+-//! The list lives in `<settings dir>/vst3-cache.json`. A marker file, `vst3-scan.running`, exists
+-//! only while a scan runs: scanning loads every plugin binary in-process, so a plugin that
+-//! crashes the scan would otherwise crash every launch. When the marker is left over, the
+-//! automatic scan stays off until it is deleted; the cached list and the manual scan still work.
+-//! Runs without preferences (`SOUNDCRAFT_NO_PREFS`) neither read, write nor scan.
+-
+-use crate::env::Env;
+-use soundcraft_vst3_host::Vst3Descriptor;
+-use std::path::{Path, PathBuf};
+-
+-const CACHE_FILE: &str = "vst3-cache.json";
+-const SCAN_MARKER: &str = "vst3-scan.running";
+-/// Bumped when the cache layout changes; a cache of another version is ignored.
+-const CACHE_VERSION: u32 = 1;
+-
+-#[derive(serde::Serialize, serde::Deserialize)]
+-struct CacheFile {
+-    version: u32,
+-    plugins: Vec<Vst3Descriptor>,
+-}
+-
+-/// Seeds the registry from the saved list and starts the background scan. Returns a notice for
+-/// the status line when the automatic scan was skipped.
+-pub(crate) fn start(env: &Env) -> Option<String> {
+-    if !env.prefs_enabled() {
+-        return None;
+-    }
+-    let dir = env.config_dir.as_deref();
+-    let cache = dir.map(|d| d.join(CACHE_FILE));
+-    if let Some(path) = &cache {
+-        let saved = load_cache(path);
+-        // Seeding an empty list would hide the plugins until the scan ends; leave it to the scan.
+-        if !saved.is_empty() {
+-            log::info!("VST3: {} plugins from the saved list", saved.len());
+-            soundcraft_vst3_host::seed(saved);
+-        }
+-    }
+-    if !auto_scan_allowed(dir) {
+-        let marker = dir.map(|d| d.join(SCAN_MARKER)).unwrap_or_default();
+-        log::warn!("VST3: the previous scan did not finish; automatic scanning is off until {} is deleted", marker.display());
+-        return Some(format!(
+-            "The previous VST3 scan did not finish, so VST3 plugins are not scanned at start-up. Delete {} to turn it back on.",
+-            marker.display()
+-        ));
+-    }
+-    // The marker goes down before the scan starts and comes up when it ends, however it ends: a
+-    // scan that crashes the process never gets there, which is what the marker is there to catch.
+-    let marker = dir.map(|d| d.join(SCAN_MARKER));
+-    if let Some(m) = &marker {
+-        let _ = std::fs::write(m, b"");
+-        let _ = SCAN_MARKER_PATH.set(m.clone());
+-    }
+-    let release = MarkerRelease(marker);
+-    let spawned = soundcraft_vst3_host::rescan_in_background(move |found| {
+-        if let Some(path) = &cache
+-            && let Err(e) = save_cache(path, &found)
+-        {
+-            log::warn!("VST3: cannot save the plugin list to {}: {e}", path.display());
+-        }
+-        log::info!("VST3: scan finished, {} plugins", found.len());
+-        drop(release);
+-    });
+-    if let Err(e) = spawned {
+-        log::warn!("VST3: cannot start the scan: {e}");
+-    }
+-    None
+-}
+-
+-/// Where the marker of the scan running now is, for [`release_marker`].
+-static SCAN_MARKER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+-
+-/// Removes the scan marker. The app calls it as it exits: a scan that is still going then is cut
+-/// short by a normal exit, not by a crashing plugin, so the next launch may scan again.
+-pub(crate) fn release_marker() {
+-    if let Some(m) = SCAN_MARKER_PATH.get() {
+-        let _ = std::fs::remove_file(m);
+-    }
+-}
+-
+-/// Removes the marker when dropped: the scan ended, also by unwinding.
+-struct MarkerRelease(Option<PathBuf>);
+-
+-impl Drop for MarkerRelease {
+-    fn drop(&mut self) {
+-        if let Some(m) = &self.0 {
+-            let _ = std::fs::remove_file(m);
+-        }
+-    }
+-}
+-
+-/// False while the marker of an unfinished scan is present.
+-fn auto_scan_allowed(dir: Option<&Path>) -> bool {
+-    dir.is_none_or(|d| !d.join(SCAN_MARKER).exists())
+-}
+-
+-/// The saved list without the plugins whose files are gone; empty when the file is missing,
+-/// damaged or of another version.
+-fn load_cache(path: &Path) -> Vec<Vst3Descriptor> {
+-    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+-    match serde_json::from_slice::<CacheFile>(&bytes) {
+-        Ok(c) if c.version == CACHE_VERSION => c.plugins.into_iter().filter(|d| d.path.exists()).collect(),
+-        Ok(c) => {
+-            log::info!("VST3: ignoring {} (version {})", path.display(), c.version);
+-            Vec::new()
+-        }
+-        Err(e) => {
+-            log::warn!("VST3: ignoring {}: {e}", path.display());
+-            Vec::new()
+-        }
+-    }
+-}
+-
+-/// Writes the list through a temporary file, so a crash never leaves half a cache.
+-fn save_cache(path: &Path, plugins: &[Vst3Descriptor]) -> std::io::Result<()> {
+-    let body = serde_json::to_vec(&CacheFile { version: CACHE_VERSION, plugins: plugins.to_vec() }).map_err(std::io::Error::other)?;
+-    let tmp: PathBuf = path.with_extension("json.tmp");
+-    std::fs::write(&tmp, body)?;
+-    std::fs::rename(&tmp, path)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use serde_json::json;
+-
+-    fn descriptor(name: &str, path: &Path) -> Vst3Descriptor {
+-        serde_json::from_value(json!({
+-            "id": format!("vst3:{name}"), "class_id": name, "name": name, "vendor": "V", "version": "1", "sdk_version": "3",
+-            "sub_categories": ["Fx"], "category": "Eq", "is_instrument": false, "path": path,
+-        }))
+-        .unwrap()
+-    }
+-
+-    fn scratch(name: &str) -> PathBuf {
+-        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-startup-{}-{name}", std::process::id()));
+-        let _ = std::fs::remove_dir_all(&dir);
+-        std::fs::create_dir_all(&dir).unwrap();
+-        dir
+-    }
+-
+-    #[test]
+-    fn the_saved_list_comes_back_without_plugins_that_were_removed() {
+-        let dir = scratch("roundtrip");
+-        let kept = dir.join("Kept.vst3");
+-        std::fs::write(&kept, b"").unwrap();
+-        let cache = dir.join(CACHE_FILE);
+-        save_cache(&cache, &[descriptor("Kept", &kept), descriptor("Gone", &dir.join("Gone.vst3"))]).unwrap();
+-        let back = load_cache(&cache);
+-        assert!(back.iter().any(|d| d.name == "Kept"), "an installed plugin is kept");
+-        assert!(back.iter().all(|d| d.name != "Gone"), "a removed plugin is dropped");
+-        let _ = std::fs::remove_dir_all(&dir);
+-    }
+-
+-    #[test]
+-    fn a_missing_damaged_or_foreign_cache_gives_an_empty_list() {
+-        let dir = scratch("bad");
+-        let cache = dir.join(CACHE_FILE);
+-        assert!(load_cache(&cache).is_empty(), "missing");
+-        std::fs::write(&cache, b"{not json").unwrap();
+-        assert!(load_cache(&cache).is_empty(), "damaged");
+-        std::fs::write(&cache, br#"{"version":999,"plugins":[]}"#).unwrap();
+-        assert!(load_cache(&cache).is_empty(), "another version");
+-        let _ = std::fs::remove_dir_all(&dir);
+-    }
+-
+-    #[test]
+-    fn an_unfinished_scan_turns_the_automatic_scan_off_until_its_marker_is_deleted() {
+-        let dir = scratch("marker");
+-        assert!(auto_scan_allowed(Some(&dir)));
+-        assert!(auto_scan_allowed(None), "no settings folder, nothing to guard");
+-        std::fs::write(dir.join(SCAN_MARKER), b"").unwrap();
+-        assert!(!auto_scan_allowed(Some(&dir)));
+-        std::fs::remove_file(dir.join(SCAN_MARKER)).unwrap();
+-        assert!(auto_scan_allowed(Some(&dir)));
+-        let _ = std::fs::remove_dir_all(&dir);
+-    }
+-}
+diff --git a/crates/ui-egui/locales/pt-BR/mod.rs b/crates/ui-egui/locales/pt-BR/mod.rs
+index 6e2c3876..9bea1c78 100644
+--- a/crates/ui-egui/locales/pt-BR/mod.rs
++++ b/crates/ui-egui/locales/pt-BR/mod.rs
+@@ -93,8 +93,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
+         }
+         "Copied {name}: Alt+V on another slot pastes it" => "{name} copiado: Alt+V em outro slot cola",
+         "Copy {name}" => "Copiar {name}",
+-        "Scanning plug-ins" => "Procurando plug-ins",
+-        "{done} of {total}" => "{done} de {total}",
+         "Click a take (or the selection) to promote it to the main playlist" => {
+             "Clique em uma tomada (ou na seleção) para promovê-la à playlist principal"
+         }
+diff --git a/crates/ui-egui/locales/zh-Hans/mod.rs b/crates/ui-egui/locales/zh-Hans/mod.rs
+index 32d7484c..9975b0cd 100644
+--- a/crates/ui-egui/locales/zh-Hans/mod.rs
++++ b/crates/ui-egui/locales/zh-Hans/mod.rs
+@@ -934,7 +934,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
+         "Scale..." => "缩放...",
+         "Scan CLAP" => "扫描 CLAP",
+         "Scan VST3" => "扫描 VST3",
+-        "Scanning plug-ins" => "正在扫描插件",
+         "Scene And Take" => "场次与镜次",
+         "Sci-Fi" => "Sci-Fi",
+         "Score Editor" => "乐谱编辑器",
+@@ -1381,7 +1380,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
+         "{clips} audio clips checked · {issues} issues" => "已检查 {clips} 个音频片段 · {issues} 个问题",
+         "{device} · {rate} Hz · {channels} ch" => "{device} · {rate} Hz · {channels} 声道",
+         "{device} · {rate} Hz · {channels} ch · {buffer}" => "{device} · {rate} Hz · {channels} 声道 · {buffer}",
+-        "{done} of {total}" => "{done} / {total}",
+         "{menu} — {command}" => "{menu} — {command}",
+         "{mode} mode ({fkey}); Shift-click adds Snap to Grid" => "{mode}模式（{fkey}）；Shift 单击可加入吸附到网格",
+         "{name} (not connected)" => "{name}（未连接）",
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index c523b484..c90f99b4 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -406,7 +406,6 @@ impl SoundApp {
+         dialogs::show(self, &ctx);
+         aaf_import::show(self, &ctx);
+         updates_ui::show(self, &ctx);
+-        crate::scan_overlay::show(&ctx);
+         self.run_framework_dialogs(ui);
+         // The sampler's drop rects are current now, so route any captured drop in this pass.
+         self.route_dropped_files();
+diff --git a/crates/ui-egui/src/i18n/zh-hans.tsv b/crates/ui-egui/src/i18n/zh-hans.tsv
+index 1576fde1..d004371c 100644
+--- a/crates/ui-egui/src/i18n/zh-hans.tsv
++++ b/crates/ui-egui/src/i18n/zh-hans.tsv
+@@ -1440,8 +1440,6 @@ automation	trim	微调
+ 	Multichannel	多声道
+ 	Unspecified	未指定
+ 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+-	Scanning plug-ins	正在扫描插件
+-	{done} of {total}	{done} / {total}
+ 	Copy {name}	复制 {name}
+ 	Copied {name}: Alt+V on another slot pastes it	已复制 {name}：在另一个插槽按 Alt+V 粘贴
+ 	Click to change or remove the send · Alt-drag (or Alt+C, Alt+V) to copy it	点击可更改或移除发送 · Alt 拖动（或 Alt+C、Alt+V）可复制
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 103841ad..4421cb8b 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -36,7 +36,6 @@ pub mod palette;
+ pub mod panels;
+ pub mod plugin_windows;
+ pub mod preferences;
+-mod scan_overlay;
+ pub mod shortcuts;
+ pub mod theme;
+ pub mod toolbar;
+diff --git a/crates/ui-egui/src/mix_window.rs b/crates/ui-egui/src/mix_window.rs
+index cae0b64f..831b0400 100644
+--- a/crates/ui-egui/src/mix_window.rs
++++ b/crates/ui-egui/src/mix_window.rs
+@@ -307,8 +307,9 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
+ /// meters, with its interactions.
+ /// The height of the strip's footer: volume readout and name plate.
+ const STRIP_FOOT_H: f32 = 64.0;
+-/// The least height of a strip's fader.
+-const MIN_FADER_H: f32 = 120.0;
++/// The least height of a strip's fader. Raising it makes the faders taller in a short window:
++/// the strip then needs more room than the window has, and the Mix scrolls down to it.
++const MIN_FADER_H: f32 = 200.0;
+ /// The height of the comments box at the foot of a strip, under the name plate.
+ const COMMENTS_H: f32 = 44.0;
+ 
+diff --git a/crates/ui-egui/src/scan_overlay.rs b/crates/ui-egui/src/scan_overlay.rs
+deleted file mode 100644
+index de12c716..00000000
+--- a/crates/ui-egui/src/scan_overlay.rs
++++ /dev/null
+@@ -1,107 +0,0 @@
+-//! The card shown while the plugin scan runs: what it is doing, the plugin it is on and how far it
+-//! has got. The scan itself runs on a background thread (see `soundcraft_vst3_host::rescan`), so
+-//! the card does not block the window; it only appears when a scan takes noticeable time.
+-
+-use crate::theme::Tokens;
+-use soundcraft_vst3_host::ScanProgress;
+-use std::time::Duration;
+-
+-/// A scan that finishes sooner than this (a refresh from the saved list, say) shows no card.
+-const SHOW_AFTER: Duration = Duration::from_millis(500);
+-/// How often the card redraws while a scan runs.
+-const REDRAW: Duration = Duration::from_millis(100);
+-const CARD_WIDTH: f32 = 340.0;
+-
+-/// Draws the card for the scan in progress, if there is one and it has run for a while.
+-pub(crate) fn show(ctx: &egui::Context) {
+-    let Some(progress) = soundcraft_vst3_host::scan_progress() else { return };
+-    // The scan changes without any input, so keep drawing until it is over.
+-    ctx.request_repaint_after(REDRAW);
+-    if due(&progress) {
+-        card(ctx, &progress);
+-    }
+-}
+-
+-fn due(progress: &ScanProgress) -> bool {
+-    progress.elapsed >= SHOW_AFTER
+-}
+-
+-/// How much of the scan is done, from 0 to 1 (0 while the number of bundles is not known yet).
+-fn fraction(progress: &ScanProgress) -> f32 {
+-    if progress.total == 0 {
+-        return 0.0;
+-    }
+-    (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0)
+-}
+-
+-fn card(ctx: &egui::Context, progress: &ScanProgress) {
+-    let t = Tokens::current();
+-    egui::Area::new(egui::Id::unique("plugin_scan_card"))
+-        .order(egui::Order::Foreground)
+-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+-        .interactable(false)
+-        .show(ctx, |ui| {
+-            egui::Frame::new()
+-                .fill(t.panel_bg)
+-                .stroke(egui::Stroke::new(1.0, t.border_light))
+-                .corner_radius(6.0)
+-                .inner_margin(egui::Margin::same(18))
+-                .show(ui, |ui| {
+-                    ui.set_width(CARD_WIDTH);
+-                    ui.label(egui::RichText::new(crate::localization::text("Scanning plug-ins")).strong().size(16.0).color(t.text));
+-                    ui.add_space(4.0);
+-                    // The plugin on its own line, so a long name doesn't move the bar; the count
+-                    // under the bar, on the card's own background where its colour reads, says the
+-                    // same thing as the bar for anyone who can't see the fill.
+-                    ui.add(egui::Label::new(egui::RichText::new(&progress.current).color(t.text_dim)).truncate());
+-                    ui.add_space(8.0);
+-                    let count = crate::localized_format!("{done} of {total}", done = progress.done, total = progress.total);
+-                    ui.add(egui::ProgressBar::new(fraction(progress)).desired_width(CARD_WIDTH).fill(t.accent));
+-                    ui.add_space(4.0);
+-                    ui.label(egui::RichText::new(count).color(t.text_dim));
+-                });
+-        });
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn progress(done: usize, total: usize, elapsed_ms: u64) -> ScanProgress {
+-        ScanProgress { done, total, current: "Plugin".into(), elapsed: Duration::from_millis(elapsed_ms) }
+-    }
+-
+-    #[test]
+-    fn the_bar_grows_with_the_scan_and_stays_within_its_range() {
+-        assert!(fraction(&progress(1, 10, 0)) < fraction(&progress(5, 10, 0)));
+-        assert!(fraction(&progress(5, 10, 0)) < fraction(&progress(9, 10, 0)));
+-        assert_eq!(fraction(&progress(0, 0, 0)), 0.0, "no count yet");
+-        assert!(fraction(&progress(12, 10, 0)) <= 1.0);
+-    }
+-
+-    #[test]
+-    fn only_a_scan_that_takes_a_while_gets_a_card() {
+-        assert!(!due(&progress(1, 10, 100)));
+-        assert!(due(&progress(1, 10, 5_000)));
+-    }
+-
+-    #[test]
+-    fn the_card_names_the_plugin_being_loaded() {
+-        let ctx = egui::Context::default();
+-        ctx.enable_accesskit();
+-        // A new area is laid out invisibly on its first frame, and later updates carry only what changed.
+-        let mut names = Vec::new();
+-        for _ in 0..3 {
+-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| card(ui.ctx(), &progress(3, 10, 5_000)));
+-            out.textures_delta.clear();
+-            for (_, n) in out.platform_output.accesskit_update.into_iter().flat_map(|u| u.nodes) {
+-                names.extend(n.label().map(str::to_owned));
+-                names.extend(n.value().map(str::to_owned));
+-            }
+-        }
+-        let named = |name: &str| names.iter().any(|n| n == name);
+-        assert!(named("Plugin"), "the plugin's name is exposed");
+-        assert!(named("Scanning plug-ins"), "the heading is exposed");
+-        assert!(named("3 of 10"), "the count is exposed");
+-    }
+-}
+diff --git a/crates/vst3-host/Cargo.toml b/crates/vst3-host/Cargo.toml
+index 3119874d..829aeeea 100644
+--- a/crates/vst3-host/Cargo.toml
++++ b/crates/vst3-host/Cargo.toml
+@@ -26,7 +26,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std",
+ 
+ # The Windows editor host window (a top-level HWND the plugin view's child window lives in).
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ 
+ # The X11 editor host window on Linux and the BSDs (a top-level window the plugin view embeds
+ # into) and the view's run loop (polling the descriptors plugins register).
+diff --git a/crates/vst3-host/src/lib.rs b/crates/vst3-host/src/lib.rs
+index 35301531..ef06cd5e 100644
+--- a/crates/vst3-host/src/lib.rs
++++ b/crates/vst3-host/src/lib.rs
+@@ -131,6 +131,9 @@ mod api {
+     pub fn rescan() -> Vec<Vst3Descriptor> {
+         registry::rescan()
+     }
++    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
++        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
++    }
+     pub fn scan_in_background() -> ScanState {
+         registry::scan_in_background()
+     }
+@@ -171,6 +174,9 @@ mod api {
+     pub fn rescan() -> Vec<Vst3Descriptor> {
+         Vec::new()
+     }
++    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
++        None
++    }
+     pub fn scan_in_background() -> ScanState {
+         ScanState::Ready(Vec::new())
+     }
+@@ -206,6 +212,28 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
+     api::rescan()
+ }
+ 
++/// A Space press made while a plugin's editor window had the keyboard.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct EditorTransportKey {
++    pub shift: bool,
++    /// Ctrl (Windows, Linux) or Cmd (macOS).
++    pub command: bool,
++}
++
++/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
++/// app maps it to the same transport command as Space in its own window. Only Windows editors
++/// report keys so far; elsewhere this is always `None`.
++pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
++    api::take_editor_transport_key()
++}
++
++/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
++/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
++/// responding" until the process ends. Call it on the thread that owns the windows.
++pub fn hide_windows_for_exit() {
++    api::hide_windows_for_exit()
++}
++
+ /// Where [`scan_in_background`] got to.
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum ScanState {
+diff --git a/crates/vst3-host/src/registry.rs b/crates/vst3-host/src/registry.rs
+index d21a03b7..8c71f6a4 100644
+--- a/crates/vst3-host/src/registry.rs
++++ b/crates/vst3-host/src/registry.rs
+@@ -3,7 +3,7 @@
+ use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
+ use crate::plugin::Vst3Plugin;
+ use crate::scan as paths;
+-use crate::{AUDIO_MODULE_CLASS, ScanProgress, Vst3Descriptor, Vst3Error, parse_id};
++use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
+ use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
+ use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+@@ -20,8 +20,6 @@ pub(crate) const SLOW_LOAD: Duration = Duration::from_secs(5);
+ #[derive(Default)]
+ struct Registry {
+     scanned: Option<Vec<Vst3Descriptor>>,
+-    /// The list in `scanned` came from [`seed`] (an earlier run) and no scan has checked it yet.
+-    seeded: bool,
+     extra_dirs: Vec<PathBuf>,
+     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
+     /// number of distinct installed plugins).
+@@ -66,82 +64,6 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
+         .collect())
+ }
+ 
+-struct Running {
+-    started: std::time::Instant,
+-    done: usize,
+-    total: usize,
+-    current: String,
+-    /// Scans that are running; the progress ends when the last one does.
+-    scans: usize,
+-}
+-
+-/// Signalled when the last running scan ends (see [`wait_for_scans`]).
+-fn scan_ended() -> &'static std::sync::Condvar {
+-    static C: std::sync::Condvar = std::sync::Condvar::new();
+-    &C
+-}
+-
+-fn progress_slot() -> &'static Mutex<Option<Running>> {
+-    static P: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
+-    P.get_or_init(|| Mutex::new(None))
+-}
+-
+-/// The scan in progress, or `None` when no scan is running. Cheap and never waits for a scan, so
+-/// a UI can poll it every frame.
+-pub fn scan_progress() -> Option<ScanProgress> {
+-    let slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
+-    slot.as_ref().map(|r| ScanProgress { done: r.done, total: r.total, current: r.current.clone(), elapsed: r.started.elapsed() })
+-}
+-
+-/// Whether a scan is running now.
+-fn scan_active() -> bool {
+-    progress_slot().lock().unwrap_or_else(PoisonError::into_inner).is_some()
+-}
+-
+-/// Waits until no scan is running. Callers hold no registry lock: a scan needs it to finish.
+-fn wait_for_scans() {
+-    let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
+-    while slot.is_some() {
+-        slot = scan_ended().wait_timeout(slot, std::time::Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
+-    }
+-}
+-
+-/// Marks a scan as running; when the last one is dropped (also if a scan unwinds) the mark is
+-/// cleared. Scans that overlap share one progress record.
+-struct ProgressGuard;
+-
+-impl ProgressGuard {
+-    fn start() -> ProgressGuard {
+-        let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
+-        match slot.as_mut() {
+-            Some(r) => r.scans += 1,
+-            None => *slot = Some(Running { started: std::time::Instant::now(), done: 0, total: 0, current: String::new(), scans: 1 }),
+-        }
+-        ProgressGuard
+-    }
+-
+-    fn set(&self, done: usize, total: usize, current: &Path) {
+-        if let Some(r) = progress_slot().lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+-            r.done = done;
+-            r.total = total;
+-            r.current = current.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+-        }
+-    }
+-}
+-
+-impl Drop for ProgressGuard {
+-    fn drop(&mut self) {
+-        let mut slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
+-        if let Some(r) = slot.as_mut() {
+-            r.scans = r.scans.saturating_sub(1);
+-            if r.scans == 0 {
+-                *slot = None;
+-                scan_ended().notify_all();
+-            }
+-        }
+-    }
+-}
+-
+ /// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
+ /// given id wins.
+ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
+@@ -251,9 +173,6 @@ impl Drop for ScanOwner {
+     }
+ }
+ 
+-/// The plugins found so far. Without a list, and with a scan already running (the start-up scan),
+-/// this answers with an empty list at once instead of scanning a second time or waiting; the list
+-/// appears when that scan ends.
+ pub fn scan() -> Vec<Vst3Descriptor> {
+     ensure_scanned(lock()).scanned.clone().unwrap_or_default()
+ }
+@@ -414,35 +333,6 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
+     }))
+ }
+ 
+-/// The descriptor of `id`. A plugin missing from the list is not yet a failure: the list may be a
+-/// saved one from an earlier run, or a scan may still be running. So a miss waits for the running
+-/// scan, or scans for real when the list was only seeded, and only then reports "not found".
+-fn find_descriptor(id: &str) -> Result<Vst3Descriptor, Vst3Error> {
+-    for attempt in 0..3 {
+-        let seeded = {
+-            let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+-            if r.failed.contains(id) {
+-                return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
+-            }
+-            if r.scanned.is_none() && !scan_active() {
+-                ensure_scanned(&mut r);
+-            }
+-            if let Some(d) = r.scanned.as_ref().and_then(|l| l.iter().find(|d| d.id == id)) {
+-                return Ok(d.clone());
+-            }
+-            r.seeded
+-        };
+-        if scan_active() {
+-            wait_for_scans();
+-        } else if seeded && attempt == 0 {
+-            rescan();
+-        } else {
+-            break;
+-        }
+-    }
+-    Err(Vst3Error::NotFound(id.to_string()))
+-}
+-
+ /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
+ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
+     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
+@@ -505,62 +395,6 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
+ mod tests {
+     use super::*;
+ 
+-    /// The progress record is process-wide: tests that start scans take turns.
+-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+-        static TURN: Mutex<()> = Mutex::new(());
+-        TURN.lock().unwrap_or_else(PoisonError::into_inner)
+-    }
+-
+-    /// A scan reports the bundles it has been through and the plugin it is on, and reports nothing
+-    /// once it is over, even though the broken bundles were skipped.
+-    #[test]
+-    fn a_scan_reports_progress_only_while_it_runs() {
+-        let _turn = one_at_a_time();
+-        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-progress-{}", std::process::id()));
+-        let _ = std::fs::remove_dir_all(&dir);
+-        std::fs::create_dir_all(&dir).unwrap();
+-        for name in ["Alpha", "Beta", "Gamma"] {
+-            std::fs::write(dir.join(format!("{name}.vst3")), b"not a plugin").unwrap();
+-        }
+-        assert!(scan_progress().is_none(), "nothing is scanning yet");
+-        let guard = ProgressGuard::start();
+-        assert!(scan_progress().is_some(), "a started scan is reported");
+-        scan_dirs(std::slice::from_ref(&dir), Some(&guard));
+-        let p = scan_progress().unwrap();
+-        assert_eq!(p.total, 3);
+-        assert!(p.done < p.total, "the last bundle is still the current one");
+-        assert!(!p.current.is_empty());
+-        drop(guard);
+-        assert!(scan_progress().is_none(), "a finished scan is not reported");
+-        let _ = std::fs::remove_dir_all(&dir);
+-    }
+-
+-    /// Two scans that overlap are one running scan until the second of them ends, and a list that
+-    /// does not exist yet is not scanned a second time meanwhile.
+-    #[test]
+-    fn overlapping_scans_report_progress_until_the_last_one_ends() {
+-        let _turn = one_at_a_time();
+-        let first = ProgressGuard::start();
+-        let second = ProgressGuard::start();
+-        drop(first);
+-        assert!(scan_progress().is_some(), "one scan is still running");
+-        assert!(scan_active());
+-        drop(second);
+-        assert!(scan_progress().is_none(), "the last scan ended");
+-        assert!(!scan_active());
+-    }
+-
+-    #[test]
+-    fn waiting_for_scans_returns_when_the_last_one_ends() {
+-        let _turn = one_at_a_time();
+-        let guard = ProgressGuard::start();
+-        let waiter = std::thread::spawn(wait_for_scans);
+-        std::thread::sleep(std::time::Duration::from_millis(150));
+-        assert!(!waiter.is_finished(), "the waiter holds on while a scan runs");
+-        drop(guard);
+-        waiter.join().unwrap();
+-    }
+-
+     #[test]
+     fn unit_labels_map() {
+         assert_eq!(unit_from_label("dB"), Unit::Db);

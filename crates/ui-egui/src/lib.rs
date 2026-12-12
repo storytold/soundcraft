@@ -36,7 +36,6 @@ pub mod palette;
 pub mod panels;
 pub mod plugin_windows;
 pub mod preferences;
-mod scan_overlay;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;

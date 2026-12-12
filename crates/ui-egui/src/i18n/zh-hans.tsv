@@ -1440,8 +1440,6 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
-	Scanning plug-ins	正在扫描插件
-	{done} of {total}	{done} / {total}
 	Copy {name}	复制 {name}
 	Copied {name}: Alt+V on another slot pastes it	已复制 {name}：在另一个插槽按 Alt+V 粘贴
 	Click to change or remove the send · Alt-drag (or Alt+C, Alt+V) to copy it	点击可更改或移除发送 · Alt 拖动（或 Alt+C、Alt+V）可复制

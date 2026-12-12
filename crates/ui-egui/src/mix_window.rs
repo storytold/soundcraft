@@ -307,8 +307,9 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
-/// The least height of a strip's fader.
-const MIN_FADER_H: f32 = 120.0;
+/// The least height of a strip's fader. Raising it makes the faders taller in a short window:
+/// the strip then needs more room than the window has, and the Mix scrolls down to it.
+const MIN_FADER_H: f32 = 200.0;
 /// The height of the comments box at the foot of a strip, under the name plate.
 const COMMENTS_H: f32 = 44.0;
 
