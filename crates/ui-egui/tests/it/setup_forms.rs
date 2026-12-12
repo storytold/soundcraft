@@ -270,3 +270,31 @@ fn opening_a_setup_form_again_while_it_is_open_keeps_it_open_with_its_edits() {
         }
     }
 }
+
+#[test]
+fn create_asks_to_save_unsaved_changes_and_keeps_the_session_until_answered() {
+    let mut h = harness(|app| {
+        app.run("file.score_setup", json!({"title": "Unsaved"})).unwrap();
+        menus::invoke_menu(app, "session.new", "File > New Session...");
+    });
+    assert!(h.state().engine.is_dirty(), "the session has unsaved changes");
+    let before = h.state().engine.session().name.clone();
+    type_over(&mut h, "Fresh");
+    tab_to(&mut h, "Create");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "Create asks to save the unsaved changes first");
+    assert_eq!(h.state().engine.session().name, before, "the open session stays until the question is answered");
+    assert_eq!(score_setup(h.state_mut())["title"], "Unsaved", "with its changes");
+}
+
+#[test]
+fn a_host_client_cancelling_a_setup_form_closes_it() {
+    let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
+    let id =
+        h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some("file.score_setup")).expect("Score Setup is open").id;
+    let ctx = h.ctx.clone();
+    assert!(h.state_mut().framework_dialogs.cancel_by_id(&ctx, id), "the host cancels the form");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "the cancel closes Score Setup");
+    assert!(h.state().framework_dialogs.open_dialogs().iter().all(|d| d.key.as_deref() != Some("file.score_setup")), "and it does not reopen");
+}

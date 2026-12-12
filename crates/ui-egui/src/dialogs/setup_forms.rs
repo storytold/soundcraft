@@ -187,8 +187,10 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
     Outcome::Open
 }
 
-/// Applies the answer the host has for the open setup form, right after the host ran, so OK's command runs in the pass
-/// that pressed it: a control client that sent Enter reads the applied values in its next query.
+/// Applies the answer the host has for the open setup form: right after the host ran, so OK's command runs in the pass
+/// that pressed it (a control client that sent Enter reads the applied values in its next query), and again before the
+/// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
+/// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
     let Some(Hosted(id, _)) = app.dialogs.hosted else { return };
     let answer = match app.framework_dialogs.take_by_id::<HostedParamDialog>(id) {
@@ -201,9 +203,11 @@ pub(crate) fn finish(app: &mut SoundApp) {
     let Some(mut d) = app.dialogs.open.take_if(|d| handles(d)) else { return };
     let Some(DialogResult::Ok(result)) = answer else { return };
     store(&mut d, &result.fields);
-    if let Some((cmd, params)) = action(&d)
-        && let Err(e) = super::run_then(app, &cmd, params)
-    {
+    let Some((cmd, params)) = action(&d) else { return };
+    if super::ask_to_save(app, &cmd, &params) {
+        return;
+    }
+    if let Err(e) = super::run_then(app, &cmd, params) {
         app.ui.status = e;
     }
 }
