@@ -1241,13 +1241,35 @@ fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> s
 /// Writes `bytes` over `file` in place, so it stays the same file with every access rule it has.
 /// The old contents are first copied to a private file beside it. If the write fails they are
 /// written back and the copy removed; if even that fails, the copy is kept and the error names
-/// it. `write` puts the new bytes in the opened file.
+/// it. The file is locked while it is written, so two saves of it can't mix, and it ends at the
+/// last byte written. `write` puts the new bytes in the opened file.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
-    use std::io::{Seek as _, Write as _};
+    use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    let old = std::fs::read(file).map_err(|err| failed(&err))?;
+    // The old contents are read to keep a copy of them, so reading the file must be allowed too.
+    crate::file_access::check_read(file).map_err(EngineError::Io)?;
+    // Same checks as `write_export_checked`: only this one regular file is written, never another
+    // name of it through a hard link (#1359).
+    let opened = std::fs::OpenOptions::new().read(true).write(true).open(file).and_then(|f| {
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        if m.nlink() > 1 {
+            return Err(hard_link_export_error());
+        }
+        Ok(f)
+    });
+    let mut target = opened.map_err(|err| failed(&err))?;
+    // A save already writing this file is waited for by nobody: this one is refused. Where the file
+    // system has no locks, the length set after the write still leaves no older bytes behind.
+    if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
+        return Err(failed(&"another save of this file is still running"));
+    }
+    let mut old = Vec::new();
+    target.read_to_end(&mut old).map_err(|err| failed(&err))?;
     let mut backup = None;
     for name in temp_names(file) {
         crate::file_access::check_write(&name).map_err(EngineError::Io)?;
@@ -1272,27 +1294,19 @@ fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, 
         sync_dir(dir);
         result
     };
-    // Same checks as `write_export_checked`: only this one regular file is written, never another
-    // name of it through a hard link (#1359).
-    let opened = std::fs::OpenOptions::new().write(true).open(file).and_then(|f| {
-        let m = f.metadata()?;
-        if !m.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        if m.nlink() > 1 {
-            return Err(hard_link_export_error());
-        }
-        Ok(f)
-    });
-    let mut target = match opened {
-        Ok(f) => f,
-        Err(err) => return drop_backup(Err(failed(&err))),
+    let rewrite = |target: &mut std::fs::File, contents: &[u8], write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>| {
+        target.set_len(0)?;
+        target.rewind()?;
+        write(target, contents)?;
+        // Ends the file where these bytes end, whatever else was written into it meanwhile.
+        let end = target.stream_position()?;
+        target.set_len(end)?;
+        target.sync_all()
     };
-    let Err(err) = target.set_len(0).and_then(|()| write(&mut target, bytes)).and_then(|()| target.sync_all()) else {
+    let Err(err) = rewrite(&mut target, bytes, &write) else {
         return drop_backup(Ok(()));
     };
-    let restored = target.set_len(0).and_then(|()| target.rewind()).and_then(|()| target.write_all(&old)).and_then(|()| target.sync_all());
-    match restored {
+    match rewrite(&mut target, &old, &|f, contents| f.write_all(contents)) {
         Ok(()) => drop_backup(Err(failed(&err))),
         Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
     }
@@ -2020,6 +2034,39 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!((after.ino(), after.mode() & 0o777), (inode, 0o640), "it is still the same file, with its permissions");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two saves of one file never mix: one still writing it turns the other away, and a longer
+    /// write that slips in anyway leaves none of its bytes past the end of this one. A file the
+    /// read root doesn't hold is never copied.
+    #[cfg(unix)]
+    #[test]
+    fn writing_in_place_never_mixes_two_saves() {
+        use std::io::Write as _;
+        let dir = scratch("in-place-race");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old preset").unwrap();
+        let held = std::fs::File::open(&file).unwrap();
+        held.lock().unwrap();
+        assert!(write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).is_err(), "a save in progress turns this one away");
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old preset");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
+
+        let racing = |f: &mut std::fs::File, bytes: &[u8]| {
+            std::fs::OpenOptions::new().write(true).open(&file)?.write_all(b"a much longer preset another save wrote")?;
+            f.write_all(bytes)
+        };
+        write_in_place(&file, b"short", racing).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"short", "no bytes of the longer write are left");
+
+        let elsewhere = dir.join("read-root");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&elsewhere], &[&dir]).unwrap();
+        let copied = crate::file_access::confine(roots.as_ref(), || write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)));
+        assert!(copied.is_err(), "a file outside the read root is not read to keep a copy");
+        assert_eq!(std::fs::read(&file).unwrap(), b"short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
