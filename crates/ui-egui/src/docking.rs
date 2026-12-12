@@ -466,6 +466,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<
     if app.plugin_slot.reveal && workspace.layout().panel_state(&Panel::PluginSlot) == PanelState::Open {
         checked(workspace, |next| next.apply(Action::activate(Panel::PluginSlot), false, permissions).map(drop))?;
     }
+    // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
+    if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::activate(Panel::PluginBrowser), false, permissions).map(drop))?;
+    }
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
         set_visible(workspace, Panel::Midi, app.ui.show_midi_editor)?;
@@ -484,7 +488,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         app.plugin_manager.reopened();
     }
     if shown(Panel::PluginBrowser) && !app.ui.show_plugin_browser {
-        app.plugin_browser.stale = true;
+        // Put back on its own, not from a slot: a pick goes to the selected track, as opening it from the menu does.
+        app.plugin_browser.target = None;
+        app.plugin_browser.empty_only = false;
+        app.plugin_browser.opened();
     }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
@@ -492,6 +499,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     // Brought to the front once; a tab picked over it afterwards stays picked.
     if app.ui.show_plugin_slot {
         app.plugin_slot.reveal = false;
+    }
+    if app.ui.show_plugin_browser {
+        app.plugin_browser.reveal = false;
     }
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
