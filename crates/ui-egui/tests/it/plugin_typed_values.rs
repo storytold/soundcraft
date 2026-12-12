@@ -118,9 +118,10 @@ fn a_value_past_the_range_is_held_to_its_end() {
     assert_eq!(value(&h, kick, "input_gain"), input.max);
 }
 
-/// Whether the window said that the entry was refused.
-fn said_refused(h: &Harness<'_, SoundApp>) -> bool {
-    h.state().ui.status.contains("Not a value for this parameter")
+/// Whether Kick's first plugin window shows, inside itself, that an entry was refused.
+fn said_refused(h: &Harness<'_, SoundApp>, kick: TrackId) -> bool {
+    let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", kick.0, 0usize)))).unwrap();
+    h.query_all_by_label_contains("Not a value for this parameter").any(|n| window.contains_rect(n.rect()))
 }
 
 #[test]
@@ -148,16 +149,21 @@ fn blank_text_is_refused_and_said_so() {
     let (mut h, kick) = kick_eq();
     let steps = undo_steps(&h);
     type_into(&mut h, "Input", "", Key::Enter);
+    h.run_steps(2);
     assert_eq!(value(&h, kick, "input_gain"), 6.0, "blank text changed Input");
     assert_eq!(undo_steps(&h), steps, "blank text added an undo step");
-    assert!(said_refused(&h), "blank text was not said to be refused");
+    assert!(said_refused(&h, kick), "the window did not say blank text was refused");
 }
 
 #[test]
-fn refused_text_is_said_so() {
-    let (mut h, _) = kick_eq();
+fn refused_text_is_said_so_in_the_window_until_a_value_applies() {
+    let (mut h, kick) = kick_eq();
     type_into(&mut h, "Input", "loud", Key::Enter);
-    assert!(said_refused(&h), "refused text was not said to be refused");
+    h.run_steps(2);
+    assert!(said_refused(&h, kick), "the window did not say the text was refused");
+    type_into(&mut h, "Input", "-3", Key::Enter);
+    h.run_steps(2);
+    assert!(!said_refused(&h, kick), "the refusal stayed after a value applied");
 }
 
 #[test]

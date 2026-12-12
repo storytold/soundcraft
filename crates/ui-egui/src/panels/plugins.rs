@@ -69,6 +69,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if info.id == "eq_7band" || info.id == "eq_1band" {
                     eq_curve(ui, info.id, &ins);
                 }
+                // The window's last refused entry, above the list so it shows wherever the list is
+                // scrolled to, until a typed value applies.
+                let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
+                if let Some(said) = ui.data(|d| d.get_temp::<String>(refusal_id)) {
+                    ui.colored_label(ui.visuals().error_fg_color, said);
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
                         // Built-in parameters are translated; a third-party plugin supplies its own names.
@@ -125,13 +131,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             let mut fence = false;
                             if typed {
                                 match value_field(ui, label_text, p, x) {
-                                    Entry::Value(entered) if (entered - v).abs() > f32::EPSILON => {
-                                        x = entered;
-                                        fence = true;
-                                        app.engine.end_merge();
+                                    Entry::Value(entered) => {
+                                        ui.data_mut(|d| d.remove::<String>(refusal_id));
+                                        if (entered - v).abs() > f32::EPSILON {
+                                            x = entered;
+                                            fence = true;
+                                            app.engine.end_merge();
+                                        }
                                     }
-                                    Entry::Refused(said) => app.ui.status = said,
-                                    _ => {}
+                                    Entry::Refused(said) => {
+                                        ui.data_mut(|d| d.insert_temp(refusal_id, said));
+                                    }
+                                    Entry::None => {}
                                 }
                             }
                             if (x - v).abs() > f32::EPSILON && instrument {
