@@ -88,11 +88,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clear Recent" => "Limpar recentes",
         "Clear…" => "Limpar…",
         "Click" => "Clique",
-        "Click to change or remove the send · Alt-drag (or Alt+C, Alt+V) to copy it" => {
-            "Clique para mudar ou remover o envio · Alt-arrastar (ou Alt+C, Alt+V) para copiá-lo"
-        }
-        "Copied {name}: Alt+V on another slot pastes it" => "{name} copiado: Alt+V em outro slot cola",
-        "Copy {name}" => "Copiar {name}",
         "Click a take (or the selection) to promote it to the main playlist" => {
             "Clique em uma tomada (ou na seleção) para promovê-la à playlist principal"
         }

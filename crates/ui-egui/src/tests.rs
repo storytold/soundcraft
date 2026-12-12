@@ -432,7 +432,7 @@ fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
         // What a plugin editor reports each frame of a drag, and the state the plugin marked dirty.
         let gain = -10.0 + f32::from(frame) / 10.0;
         app.engine.execute_merged("mix.insert_param", &json!({"track": kick.0, "slot": 0, "param": "gain", "value": gain}), "param:drag").unwrap();
-        app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
+        let _ = app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
     }
     assert_eq!(app.engine.undo_history().len(), steps + 1);
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes(), Some(vec![59, 1]));

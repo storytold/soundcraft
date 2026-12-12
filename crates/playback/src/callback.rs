@@ -1244,7 +1244,7 @@ impl Side {
     /// what those instances already have, not a change to apply.
     fn note_states(&mut self, states: &PluginStates) {
         for (t, slot, data) in states {
-            self.known_state.insert((*t, *slot), Some(data.clone()));
+            self.known_state.insert((*t, *slot), state_of(Some(data.clone())));
         }
     }
 
@@ -1300,16 +1300,17 @@ impl Side {
             // A stored state that is not the one this instance has was set from outside (an insert
             // copied onto the same plugin): only a new instance carries it. An instance that was
             // never given a state keeps running while the session still has none for it.
-            let state_kept = self.known_state.get(&key).is_none_or(|k| *k == spec.state);
-            if same && state_kept {
+            if keeps_instance(same, self.known_state.get(&key), &spec.state) {
                 continue;
             }
             self.forget(key);
             let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
-            self.known_state.insert(key, spec.state.clone());
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+                // Only now: an instance that could not be made never got this state, and recording
+                // it would say the slot is up to date when it is not.
+                self.known_state.insert(key, state_of(spec.state.clone()));
                 if let Some(e) = plugin.editor() {
                     self.add_editor(key, e);
                 }
@@ -1324,6 +1325,19 @@ impl Side {
         }
         out
     }
+}
+
+/// Whether the live instance in a slot can stay: the same plugin and channel count (`same`), and
+/// the state the session now holds (`wanted`) is the one that instance has (`known`). An instance
+/// that was never given a state keeps running while the session still holds none for it.
+pub(crate) fn keeps_instance(same: bool, known: Option<&Option<Vec<u8>>>, wanted: &Option<Vec<u8>>) -> bool {
+    same && known.is_none_or(|k| *k == state_of(wanted.clone()))
+}
+
+/// A state as the session would hold it: no bytes and no state are the same thing (a plugin that
+/// saves nothing, against `Insert::set_state_bytes`, which stores nothing for empty bytes).
+pub(crate) fn state_of(state: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    state.filter(|s| !s.is_empty())
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.

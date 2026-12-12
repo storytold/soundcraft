@@ -105,8 +105,10 @@ pub(super) fn drop_target(app: &mut SoundApp, ui: &Ui, r: Rect, kind: SlotKind, 
 /// has the settings the plugin has now.
 fn copy_to(app: &mut SoundApp, drag: SlotDrag, track: TrackId, slot: usize) {
     let Some((id, params)) = copy_request(drag, track, slot) else { return };
-    if drag.kind == SlotKind::Insert {
-        app.capture_plugin_states();
+    if drag.kind == SlotKind::Insert && !app.capture_plugin_states() {
+        // The copy would carry settings older than the plugin's own.
+        app.ui.status = crate::localization::text("The plugin's settings could not be read, so it was not copied").to_string();
+        return;
     }
     if let Err(e) = app.run(id, params) {
         app.ui.status = e;
@@ -144,12 +146,17 @@ pub(super) fn key_action(focused: bool, copy: bool, paste: bool, filled: bool, h
 /// The keyboard way to copy, for a slot that has keyboard focus (Tab reaches it): Alt+C takes the
 /// slot, Alt+V puts a copy of the one taken onto this slot.
 pub(super) fn keyboard(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, kind: SlotKind, track: TrackId, slot: usize, name: Option<&str>) {
+    // Before taking the keys, not after: every slot runs this, and a key consumed by one of them
+    // never reaches the slot that has the keyboard.
+    if !resp.has_focus() {
+        return;
+    }
     let ctx = ui.ctx();
     let taken_id = egui::Id::NULL.with("slot_copy_taken");
     let (copy, paste) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::V)));
     let here = SlotDrag { kind, track, slot };
     let taken = ctx.data(|d| d.get_temp::<SlotDrag>(taken_id));
-    match key_action(resp.has_focus(), copy, paste, name.is_some(), here, taken) {
+    match key_action(true, copy, paste, name.is_some(), here, taken) {
         Some(KeyAction::Take(d)) => {
             ctx.data_mut(|data| data.insert_temp(taken_id, d));
             if let Some(name) = name {

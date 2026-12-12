@@ -52,13 +52,17 @@ pub(crate) fn editor_changes(
 impl SoundApp {
     /// Reads every live third-party plugin's state and stores it on its insert
     /// (`mix.insert_state`), so saves and bounces include it.
-    pub fn capture_plugin_states(&mut self) {
-        let Some(p) = &self.player else { return };
+    /// Reads the live plugins' settings into the session. `false` when one could not be stored
+    /// (the engine refused it): what the session holds for that plugin is then older than the
+    /// plugin's own settings.
+    pub fn capture_plugin_states(&mut self) -> bool {
+        let Some(p) = &self.player else { return true };
         let states = p.capture_states();
-        self.store_plugin_states(states);
+        self.store_plugin_states(states)
     }
 
-    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
+    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> bool {
+        let mut all = true;
         for (t, slot, data) in states {
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
             let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
@@ -70,8 +74,10 @@ impl SoundApp {
             };
             if let Err(e) = stored {
                 log::warn!("storing plugin state: {e}");
+                all = false;
             }
         }
+        all
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
@@ -140,7 +146,7 @@ impl SoundApp {
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.store_plugin_states(states);
+        let _ = self.store_plugin_states(states);
     }
 }
 

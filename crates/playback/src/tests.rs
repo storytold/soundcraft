@@ -642,29 +642,32 @@ fn side_creates_each_missing_instance_once() {
     assert!(side.shadow.is_empty());
 }
 
+/// A slot keeps its live plugin while the session holds the state that plugin has, and gets a new
+/// one when the stored state is another (an insert copied onto the same plugin, an undo).
 #[test]
-fn a_slot_whose_stored_state_was_replaced_gets_a_new_instance_but_a_captured_state_does_not() {
+fn a_slot_keeps_its_instance_until_the_stored_state_is_a_different_one() {
+    use crate::callback::keeps_instance;
+    let live = Some(b"live".to_vec());
+    assert!(keeps_instance(true, Some(&live), &live), "the state it already has");
+    assert!(!keeps_instance(true, Some(&live), &Some(b"copied".to_vec())), "a copied state needs a new instance");
+    assert!(!keeps_instance(false, Some(&live), &live), "another plugin or channel count");
+    assert!(keeps_instance(true, None, &None), "never given a state, and none stored");
+    assert!(keeps_instance(true, Some(&None), &Some(Vec::new())), "no bytes and no state are the same thing");
+}
+
+/// A plugin that could not be made records no state: saying the slot has one would stop the next
+/// attempt from ever applying it.
+#[test]
+fn a_slot_whose_plugin_could_not_be_made_records_no_state() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let mut ins = Insert::new("clap:does.not.exist");
     ins.set_state_bytes(b"first");
-    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
-    side.prepare(&s);
-    let k = (t, 0);
-    assert_eq!(side.known_state.get(&k), Some(&Some(b"first".to_vec())), "created from the stored state");
-    // The plugin's own state is read and stored: the instance already has it.
-    side.known_state.insert(k, Some(b"live".to_vec()));
-    ins.set_state_bytes(b"live");
-    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
-    side.prepare(&s);
-    assert_eq!(side.known_state.get(&k), Some(&Some(b"live".to_vec())), "a stored capture is not a change");
-    // A copy of the same plugin lands on the slot with other settings.
-    ins.set_state_bytes(b"copied");
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     side.prepare(&s);
-    assert_eq!(side.known_state.get(&k), Some(&Some(b"copied".to_vec())), "the slot is made again from the copied state");
+    assert_eq!(side.known_state.get(&(t, 0)), None, "nothing was made, so nothing has this state");
 }
 
 #[test]
