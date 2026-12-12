@@ -550,3 +550,96 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+/// Three tracks; `used[t]` lists the slots that hold a plugin on track `t`.
+fn bypass_session(used: [&[usize]; 3]) -> (Engine, Vec<TrackId>) {
+    let mut s = Session::default();
+    let ids: Vec<TrackId> = ["One", "Two", "Three"].iter().map(|n| s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n))).collect();
+    let mut e = Engine::new(s);
+    for (t, slots) in ids.iter().zip(used) {
+        for &slot in slots {
+            e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "gain"})).unwrap();
+        }
+    }
+    (e, ids)
+}
+
+fn bypassed(e: &Engine, t: TrackId) -> Vec<Option<bool>> {
+    e.session().track(t).unwrap().mixer.inserts.iter().map(|i| i.as_ref().map(|i| i.bypass)).collect()
+}
+
+#[test]
+fn bypass_without_a_value_flips_each_slot_and_with_one_sets_them_alike() {
+    let (mut e, t) = bypass_session([&[0, 1, 3], &[], &[]]);
+    e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slot": "a"})).unwrap();
+    // A mixed run swaps its states; the empty slot between is skipped, not an error.
+    e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slots": ["a", "b", "c", "d"]})).unwrap();
+    assert_eq!(&bypassed(&e, t[0])[..4], [Some(false), Some(true), None, Some(true)]);
+    let r = e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slots": [0, 1, 2, 3], "value": false})).unwrap();
+    assert_eq!(&bypassed(&e, t[0])[..4], [Some(false), Some(false), None, Some(false)]);
+    assert_eq!(r["changed"].as_array().map(Vec::len), Some(3));
+}
+
+#[test]
+fn bypass_reaches_all_tracks_or_only_the_selected_ones() {
+    let (mut e, t) = bypass_session([&[2], &[2], &[1]]);
+    e.session_mut().edit.selected_tracks = vec![t[1]];
+    e.execute("mix.insert_bypass", &json!({"tracks": "selected", "slot": "c"})).unwrap();
+    assert_eq!([bypassed(&e, t[0])[2], bypassed(&e, t[1])[2]], [Some(false), Some(true)]);
+    e.execute("mix.insert_bypass", &json!({"tracks": "all", "slot": "c"})).unwrap();
+    assert_eq!([bypassed(&e, t[0])[2], bypassed(&e, t[1])[2]], [Some(true), Some(false)], "each flips on its own");
+    assert_eq!(bypassed(&e, t[2])[1], Some(false), "another slot letter is left alone");
+}
+
+#[test]
+fn a_bypass_across_tracks_and_slots_is_one_undo_step() {
+    let (mut e, t) = bypass_session([&[0, 1], &[0], &[0]]);
+    let before: Vec<_> = t.iter().map(|&t| bypassed(&e, t)).collect();
+    e.execute("mix.insert_bypass", &json!({"tracks": "all", "slots": ["a", "b"], "value": true})).unwrap();
+    assert!(t.iter().all(|&t| bypassed(&e, t).iter().flatten().all(|b| *b)));
+    assert!(e.undo());
+    assert_eq!(t.iter().map(|&t| bypassed(&e, t)).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn bypass_refuses_bad_targets_and_reaching_no_plugin() {
+    let (mut e, t) = bypass_session([&[0], &[], &[]]);
+    let one = t[0].0;
+    for p in [
+        json!({"track": one, "slot": "k"}),
+        json!({"track": one, "slots": []}),
+        json!({"track": one, "slots": ["a", 12]}),
+        json!({"track": one, "slot": "a", "slots": ["a"]}),
+        json!({"track": one}),
+        json!({"tracks": "some", "slot": "a"}),
+        json!({"tracks": 3, "slot": "a"}),
+        json!({"track": one, "tracks": [one], "slot": "a"}),
+        json!({"track": one, "slot": "a", "value": "yes"}),
+        json!({"tracks": "selected", "slot": "a"}),
+        json!({"track": one, "slot": "b"}),
+        json!({"tracks": [t[1].0, t[2].0], "slots": ["a", "b"]}),
+    ] {
+        assert!(e.execute("mix.insert_bypass", &p).is_err(), "{p} should be refused");
+    }
+    assert_eq!(bypassed(&e, t[0])[0], Some(false), "a refused call changes nothing");
+}
+
+/// With several tracks selected, a call without `tracks` keeps the single-track behaviour it always
+/// had: the first selected track, and its singular `bypass` result. Several tracks only when asked.
+#[test]
+fn a_bypass_without_tracks_reaches_only_the_first_selected_track() {
+    let (mut e, t) = bypass_session([&[0], &[0], &[0]]);
+    e.session_mut().edit.selected_tracks = vec![t[1], t[2]];
+    let r = e.execute("mix.insert_bypass", &json!({"slot": 0})).unwrap();
+    assert_eq!(r["bypass"], true, "the singular result is kept");
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(true), Some(false)], "only the first selected track flips");
+    let r = e.execute("mix.insert_bypass", &json!({"slot": 0, "value": false})).unwrap();
+    assert_eq!(r["bypass"], false);
+    assert_eq!(bypassed(&e, t[2])[0], Some(false));
+    // Opting in reaches every selected track, by name or as a list.
+    e.execute("mix.insert_bypass", &json!({"tracks": "selected", "slot": 0})).unwrap();
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(true), Some(true)]);
+    e.execute("mix.insert_bypass", &json!({"tracks": [t[1].0, t[2].0], "slot": 0})).unwrap();
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(false), Some(false)]);
+    assert_eq!(bypassed(&e, t[0])[0], Some(false), "an unselected track is left alone");
+}

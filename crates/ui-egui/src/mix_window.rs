@@ -24,7 +24,7 @@ pub(crate) use routing::{input_name, route_name, route_popup};
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{send_slot, send_window};
-pub(crate) use slots::{insert_slot, instrument_slot};
+pub(crate) use slots::{finish_bypass_gesture, gesture_holds_merge, insert_slot, instrument_slot};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -40,12 +40,18 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
+    let id = egui::ViewportId::from_hash_of("soundcraft.mix");
+    ctx.show_viewport_immediate(id, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
+        // inside the main window instead, the main window's pass runs it.
+        if ui.ctx().viewport_id() == id {
+            finish_bypass_gesture(app, &ui.ctx().clone());
+        }
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
