@@ -602,9 +602,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::TrackBounce(request) => {
-                    if let Some(params) = request.form(ui, &app.engine, enter) {
-                        action = Some(("track.bounce".into(), params));
-                    }
+                    action = request.form(ui, &app.engine, enter).map(|params| ("track.bounce".into(), params));
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
