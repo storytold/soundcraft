@@ -16,10 +16,28 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default)]
 pub struct LookWindowState {
     section: usize,
-    /// Hex text typed into a colour's field and not yet applied, by token path.
-    drafts: BTreeMap<&'static str, String>,
+    /// Hex text typed into a colour's field and not yet applied, by the mode it was typed for and token path, so a
+    /// draft applies to the mode whose field took it even after the mode on show changes.
+    drafts: BTreeMap<(DraftMode, &'static str), String>,
     /// The last colour or file the look refused, and why.
     error: Option<String>,
+}
+
+/// The mode a draft was typed for (`Mode` is not ordered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DraftMode {
+    Dark,
+    Light,
+}
+
+impl DraftMode {
+    fn of(mode: Mode) -> Self {
+        if mode == Mode::Light { Self::Light } else { Self::Dark }
+    }
+
+    fn mode(self) -> Mode {
+        if self == Self::Light { Mode::Light } else { Mode::Dark }
+    }
 }
 
 /// `window.ui_customization {value, section}`: opens, closes or toggles the window, and with `section` (an id of
@@ -125,13 +143,18 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
 /// drawn before the fields, so a field that loses focus to a footer click would otherwise apply after the action.
 /// False when one is refused; the action then does not run, and the refusal shows.
 fn commit_drafts(app: &mut SoundApp, ctx: &egui::Context) -> bool {
-    let mode = crate::look::showing();
-    let drafts = std::mem::take(&mut app.extra.look.drafts);
+    commit_drafts_where(app, ctx, |_| true)
+}
+
+/// Apply the drafts whose mode `which` picks, each to the mode it was typed for; the others stay drafts.
+fn commit_drafts_where(app: &mut SoundApp, ctx: &egui::Context, which: impl Fn(DraftMode) -> bool) -> bool {
+    let (picked, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut app.extra.look.drafts).into_iter().partition(|((m, _), _)| which(*m));
+    app.extra.look.drafts = kept;
     let mut ok = true;
-    for (path, draft) in drafts {
+    for ((draft_mode, path), draft) in picked {
         let Some(token) = ColorToken::from_path(path) else { continue };
-        let current = token_color(&Tokens::current(), token).map(hex);
-        if current.as_deref() != Some(draft.trim()) {
+        let mode = draft_mode.mode();
+        if hex(crate::look::effective(&app.ui.custom_look, mode, token)) != draft.trim() {
             ok &= set(app, ctx, mode, token, Some(draft));
         }
     }
@@ -171,6 +194,9 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         ui.separator();
     }
     let mode = crate::look::showing();
+    // A field typed into for the other mode lost its row when the mode changed: apply it to that mode, as leaving the
+    // field would have.
+    let _ = commit_drafts_where(app, ui.ctx(), |m| m != DraftMode::of(mode));
     let note =
         if mode == Mode::Light { "Editing the Light look. Dark keeps its own colors." } else { "Editing the Dark look. Light keeps its own colors." };
     ui.label(RichText::new(text(note)).font(regular(11.0)).color(t.text_dim));
@@ -201,17 +227,17 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     if swatch.changed() && picked != current {
         set(app, ui.ctx(), mode, token, Some(hex(picked)));
     }
-    let path = token.path();
-    let mut typed = app.extra.look.drafts.get(path).cloned().unwrap_or_else(|| hex(current));
+    let key = (DraftMode::of(mode), token.path());
+    let mut typed = app.extra.look.drafts.get(&key).cloned().unwrap_or_else(|| hex(current));
     let field =
         egui::TextEdit::singleline(&mut typed).desired_width(96.0).min_size(vec2(96.0, 0.0)).clip_text(false).font(mono(12.0)).hint_text("#rrggbb");
     let field = crate::widgets::named_text_field(ui.add(field), &crate::localized_format!("{}, hex color", name));
     if field.changed() {
-        app.extra.look.drafts.insert(path, typed);
+        app.extra.look.drafts.insert(key, typed);
     }
     if field.lost_focus() {
         let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if let Some(draft) = app.extra.look.drafts.remove(path)
+        if let Some(draft) = app.extra.look.drafts.remove(&key)
             && !cancelled
             && draft.trim() != hex(current)
         {

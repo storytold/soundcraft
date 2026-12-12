@@ -240,12 +240,18 @@ pub(crate) fn token_color(t: &crate::theme::Tokens, token: ColorToken) -> Option
 }
 
 /// The colour `token` shows in `mode` with `look` in force.
-fn effective(look: &CustomLook, mode: Mode, token: ColorToken) -> Color32 {
+pub(crate) fn effective(look: &CustomLook, mode: Mode, token: ColorToken) -> Color32 {
     look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::builtin_theme(), mode).get(token)))
 }
 
 /// `ui.theme.colors`, `ui.theme.color`, `ui.theme.reset`, `ui.theme.export`, `ui.theme.import`; `None` for other ids.
 pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    let ours = matches!(id, "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.interface_scale");
+    // Parameters are named, so anything but an object is a mistake: an array or a string read as "no scope" would
+    // make `ui.theme.reset` clear every colour. The control channel passes `{}` when a request has no parameters.
+    if ours && !p.is_object() {
+        return Some(Err(format!("`{id}` takes named parameters (a JSON object), not {p}")));
+    }
     Some(match id {
         "ui.theme.colors" => Ok(colors(app)),
         "ui.theme.color" => set_color(app, p),
@@ -453,6 +459,19 @@ mod tests {
         assert!(app.ui.custom_look.color(Mode::Dark, ColorToken::SurfacePanel).is_none());
         assert!(app.ui.custom_look.color(Mode::Light, ColorToken::SurfacePanel).is_none(), "without a mode, both modes");
         assert!(app.ui.custom_look.color(Mode::Dark, ColorToken::OverlayGrid).is_some());
+    }
+
+    #[test]
+    fn reset_params_that_are_not_an_object_are_refused() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "surface.panel", "color": "#405060", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        for params in [json!(["general"]), json!("general"), json!(7), json!(null)] {
+            assert!(app.run("ui.theme.reset", params.clone()).is_err(), "{params}");
+        }
+        assert_eq!(app.ui.custom_look, ours, "a refused reset clears nothing");
+        app.run("ui.theme.reset", json!({})).unwrap();
+        assert_eq!(app.ui.custom_look, CustomLook::default(), "`{{}}` is still the deliberate full reset");
     }
 
     #[test]

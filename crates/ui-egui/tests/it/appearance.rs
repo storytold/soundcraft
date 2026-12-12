@@ -106,6 +106,31 @@ fn export_takes_a_color_still_being_typed() {
 }
 
 #[test]
+fn a_color_being_typed_stays_in_its_own_mode_when_the_mode_changes() {
+    let _look = one_look_at_a_time();
+    use craft_theme::{ColorToken, Mode};
+    let file = std::env::temp_dir().join(format!("soundcraft-look-mode-draft-{}.json", std::process::id()));
+    let target = file.clone();
+    let services = Services { pick_save: Some(Box::new(move |_, _| Some(target.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    app.run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
+    let mut h = customization_window(app);
+    type_color(&mut h, "Panels, hex color", "#203040");
+    // The mode changes while the Dark field still holds the typed color, then a footer action commits drafts.
+    h.state_mut().run("ui.theme", serde_json::json!({"mode": "light"})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Export…").click();
+    h.run_steps(3);
+    let _ = std::fs::remove_file(&file);
+    let look = &h.state().ui.custom_look;
+    assert_eq!(look.color(Mode::Light, ColorToken::SurfacePanel), None, "a color typed for Dark never lands in Light");
+    assert_eq!(look.color(Mode::Dark, ColorToken::SurfacePanel), Some(egui::Color32::from_rgb(0x20, 0x30, 0x40)), "it lands in Dark");
+    let _ = h.state_mut().run("ui.theme.reset", serde_json::json!({}));
+    let _ = h.state_mut().run("ui.theme", serde_json::json!({"mode": "dark"}));
+    h.run_steps(2);
+}
+
+#[test]
 fn a_hard_to_read_pair_is_said_next_to_the_color() {
     let _look = one_look_at_a_time();
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
