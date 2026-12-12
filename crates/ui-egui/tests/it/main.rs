@@ -12,6 +12,7 @@ mod clip_gain_fader;
 mod clip_gain_line;
 mod clip_looping;
 mod clip_menu;
+mod color_palette;
 mod command_reachability;
 mod commands_filter;
 mod docking_columns;

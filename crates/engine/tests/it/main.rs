@@ -23,4 +23,5 @@ mod split_into_mono;
 mod sysex_import;
 mod time_key_signatures;
 mod track_name_collisions;
+mod track_palette_color;
 mod trim_to_selection;

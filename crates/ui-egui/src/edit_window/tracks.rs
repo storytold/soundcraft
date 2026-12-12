@@ -490,11 +490,11 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
     });
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
-        for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
+        for c in soundcraft_model::TRACK_COLORS {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
-            ui.painter().rect_filled(r, 2.0, rgb(*c));
+            ui.painter().rect_filled(r, 2.0, rgb(c));
             if resp.clicked() {
-                let _ = app.run("track.color", json!({"tracks": selection, "color": i}));
+                let _ = app.run("track.color", json!({"tracks": selection, "color": c}));
             }
         }
     });

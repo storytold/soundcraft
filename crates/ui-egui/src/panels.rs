@@ -8,6 +8,7 @@ use soundcraft_model::{ClipId, SourceId};
 
 mod about;
 mod clips;
+mod color_palette;
 mod history;
 mod memory;
 mod plugins;
