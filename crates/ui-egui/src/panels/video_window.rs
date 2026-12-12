@@ -18,40 +18,83 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>) -> String {
-    match pic {
-        Some((_, Err(why), ..)) => why.clone(),
-        Some((k, ..)) => match app.video.info(*k) {
-            Some(Ok(i)) => format!("{}x{}  {:.3} fps  {}", i.width, i.height, i.frame_rate, i.codec_detail),
-            Some(Err(e)) => e.clone(),
-            None => "opening…".into(),
+/// The clip under the playhead: its movie, the movie's path or why it has none, and where in it to look.
+type Picture = (MovieKey, Result<String, String>, f64, f64);
+
+/// What the window says in place of the picture when it has no frame to show: the track is offline, the movie
+/// cannot be opened or read, or the frame could not be decoded. `None` while there is a frame, or nothing to say.
+fn surface_message(app: &SoundApp, pic: Option<&Picture>, on: bool) -> Option<String> {
+    if !on {
+        return Some(crate::localization::text("Video Track Offline").to_string());
+    }
+    let why = match pic? {
+        (_, Err(why), ..) => why.clone(),
+        (k, ..) if app.video.current(*k).is_some() => return None,
+        (k, ..) => match app.video.current_error(*k) {
+            Some(e) => e.to_string(),
+            None => app.video.info(*k)?.as_ref().err()?.clone(),
         },
+    };
+    Some(crate::localization::text(&why).to_string())
+}
+
+/// The window's status line: the message shown in place of the picture, whole (the picture may only have
+/// room for part of it), otherwise the movie's size, rate and codec.
+fn video_status_text(app: &SoundApp, pic: Option<&Picture>, on: bool) -> String {
+    if let Some(message) = surface_message(app, pic, on) {
+        return message;
+    }
+    match pic.map(|(k, ..)| app.video.info(*k)) {
+        Some(Some(Ok(i))) => format!("{}x{}  {:.3} fps  {}", i.width, i.height, i.frame_rate, i.codec_detail),
+        Some(Some(Err(e))) => e.clone(),
+        Some(None) => "opening…".into(),
         None => String::new(),
     }
 }
 
-fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>, on: bool) {
-    let msg = if !on {
-        Some(crate::localization::text("Video Track Offline").to_string())
+fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&Picture>, on: bool) {
+    if let Some(m) = surface_message(app, pic, on) {
+        let galley = message_galley(painter, m, img.size());
+        painter.galley(pos2(img.center().x, img.center().y - galley.size().y / 2.0), galley, Color32::from_gray(170));
+    } else if let Some((k, ..)) = pic
+        && let Some(tex) = app.video.current(*k)
+    {
+        painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
+/// The space kept free on each side of a message shown in place of the picture.
+const MESSAGE_MARGIN: f32 = 8.0;
+
+/// A message shown in place of the picture, centred and wrapped to fit a picture of `size`: a reason can be a
+/// whole sentence ("hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)"), longer than the
+/// window at its default size. It takes the lines the picture has room for, and ends in an ellipsis when that
+/// is not all of it (the window's status line has the whole text). Drawn at the top centre of where it goes.
+fn message_galley(painter: &egui::Painter, text: String, size: egui::Vec2) -> std::sync::Arc<egui::Galley> {
+    let font = regular(12.0);
+    let wrap = (size.x - 2.0 * MESSAGE_MARGIN).max(40.0);
+    let row = painter.fonts_mut(|f| f.row_height(&font));
+    let mut job = egui::text::LayoutJob::simple(text, font, Color32::from_gray(170), wrap);
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = ((size.y / row).floor() as usize).max(1);
+    // One line that is cut ends where the room does, not at the last whole word.
+    job.wrap.break_anywhere = job.wrap.max_rows == 1;
+    painter.layout_job(job)
+}
+
+/// The window's status on one line. What does not fit is cut with an ellipsis, and the whole text shows on
+/// hover; a cut line also takes keyboard focus (Tab) and shows the whole text while it has it.
+fn status_line(ui: &mut egui::Ui, text: String) -> egui::Response {
+    let (font, ink) = (regular(10.5), Color32::from_gray(150));
+    let cut = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x > ui.available_width();
+    let label = egui::Label::new(egui::RichText::new(&text).font(font).color(ink)).truncate();
+    let resp = ui.add(label.sense(if cut { Sense::focusable_noninteractive() } else { Sense::hover() }));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(2.0), 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+        egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, resp.rect).show(|ui| ui.label(text.as_str()));
+        resp
     } else {
-        match pic {
-            None => None,
-            Some((_, Err(why), ..)) => Some(crate::localization::text(why).to_string()),
-            Some((k, ..)) => match (app.video.current(*k), app.video.current_error(*k)) {
-                (Some(tex), _) => {
-                    painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    None
-                }
-                (None, Some(e)) => Some(crate::localization::text(e).to_string()),
-                (None, None) => match app.video.info(*k) {
-                    Some(Err(e)) => Some(crate::localization::text(e).to_string()),
-                    _ => None,
-                },
-            },
-        }
-    };
-    if let Some(m) = msg {
-        painter.text(img.center(), Align2::CENTER_CENTER, m, regular(12.0), Color32::from_gray(170));
+        resp.on_hover_text(text)
     }
 }
 
@@ -80,8 +123,10 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
-                let text = video_status_text(app, pic.as_ref());
-                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
+                // One line beside the checkbox: what does not fit is cut with an ellipsis and shown in full on
+                // hover. A reason the picture cannot be shown is also written out, wrapped, where the picture goes.
+                let text = video_status_text(app, pic.as_ref(), on);
+                status_line(ui, text);
             });
             let avail = ui.available_rect_before_wrap();
             let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
@@ -215,7 +260,8 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_position, thumb_xs};
+    use super::{MESSAGE_MARGIN, message_galley, status_line, strip_position, surface_message, thumb_xs, video_status_text};
+    use egui::vec2;
 
     #[test]
     fn thumbnails_of_a_clip_far_left_of_the_strip_are_evenly_spaced() {
@@ -254,5 +300,94 @@ mod tests {
         assert_eq!(strip_position(0.0, LEFT, WIDTH, END, -48_000), -48_000);
         assert_eq!(strip_position(52.0, LEFT, WIDTH, END, -48_000), -48_000);
         assert_eq!(strip_position(200.0, LEFT, WIDTH, END, -48_000), 100_000);
+    }
+
+    /// #1756: a reason longer than the window is wide was drawn on one line and cut off at the window's edge.
+    #[test]
+    fn a_long_message_wraps_inside_the_picture() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let long = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let mut laid = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let lay = |text: &str, width: f32| message_galley(ui.painter(), text.to_string(), vec2(width, 300.0));
+            laid = Some((lay(long, 300.0), lay(long, 2000.0), lay("Video Track Offline", 300.0)));
+        })
+        .textures_delta
+        .clear();
+        let (narrow, wide, short) = laid.unwrap();
+        assert!(narrow.rows.len() > 1, "wrapped: {} row(s)", narrow.rows.len());
+        assert!(narrow.size().x <= 300.0 - 2.0 * MESSAGE_MARGIN, "inside the picture: {}", narrow.size().x);
+        assert_eq!(narrow.text(), long, "nothing is left out");
+        assert_eq!((wide.rows.len(), short.rows.len()), (1, 1), "what fits stays on one line");
+    }
+
+    /// A picture too small for the wrapped lines shows the lines it has room for, ending in an ellipsis,
+    /// in place of lines cut through at its top and bottom edges.
+    #[test]
+    fn a_message_keeps_to_the_lines_a_small_picture_has_room_for() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut laid = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let lay = |size: egui::Vec2| message_galley(ui.painter(), "Video Track Offline".to_string(), size);
+            laid = Some((lay(vec2(64.0, 36.0)), lay(vec2(64.0, 200.0))));
+        })
+        .textures_delta
+        .clear();
+        let (small, tall) = laid.unwrap();
+        assert!(tall.rows.len() > 2 && !tall.elided, "with the height for it, every line: {} row(s)", tall.rows.len());
+        assert!(small.size().y <= 36.0, "inside the picture: {} high", small.size().y);
+        assert!(small.elided && small.rows.len() < tall.rows.len(), "cut with an ellipsis: {} row(s)", small.rows.len());
+    }
+
+    /// A status line too long for the window takes keyboard focus and shows the whole text while it has it;
+    /// one that fits is no Tab stop.
+    #[test]
+    fn a_cut_status_line_shows_the_whole_text_from_the_keyboard() {
+        use egui_kittest::kittest::Queryable as _;
+        let long = "1920x1080  23.976 fps  Apple ProRes 422 HQ, 10-bit 4:2:2, Rec. 709, progressive";
+        let narrow = |text: &'static str| {
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(200.0, 120.0)).build_ui(
+                move |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Before");
+                        status_line(ui, text.to_string());
+                    });
+                },
+            )
+        };
+        let mut h = narrow(long);
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_label(long).count(), 1, "the line itself, cut on screen");
+        h.get_by_label("Before").focus();
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label(long).count(), 2, "focused, the whole text is shown beside it");
+        let mut h = narrow("opening…");
+        h.run_steps(2);
+        h.get_by_label("Before").focus();
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("opening…").count(), 1, "a line that fits is not a Tab stop");
+    }
+
+    /// The status line says what the picture says, whole: a small picture may only have room for part of it.
+    #[test]
+    fn the_status_line_carries_the_message_shown_in_place_of_the_picture() {
+        use crate::video_track::MovieKey;
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Offline, with no clip at the playhead.
+        let offline = surface_message(&app, None, false);
+        assert_eq!(offline.as_deref(), Some("Video Track Offline"));
+        assert_eq!(Some(video_status_text(&app, None, false)), offline);
+        // A clip whose movie cannot be shown.
+        let why = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let pic = (MovieKey(soundcraft_model::SourceId(1), 0), Err(why.to_string()), 0.0, 24.0);
+        assert_eq!(surface_message(&app, Some(&pic), true).as_deref(), Some(why));
+        assert_eq!(video_status_text(&app, Some(&pic), true), why);
+        // Online with nothing at the playhead: an empty picture and an empty line.
+        assert_eq!(surface_message(&app, None, true), None);
+        assert_eq!(video_status_text(&app, None, true), "");
     }
 }
