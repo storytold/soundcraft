@@ -343,7 +343,10 @@ impl GuiLink {
                     g.accepted_size = Some((w, h));
                 } else {
                     let vt = GuiLink::vt(&g);
-                    let resizable = vt.and_then(|v| v.can_resize).is_some_and(|f| unsafe { f(g.plugin) });
+                    let resizable = vt.and_then(|v| v.can_resize).is_some_and(|f| {
+                        // SAFETY: live plugin, main thread; this only queries whether the GUI can resize.
+                        unsafe { f(g.plugin) }
+                    });
                     let (fw, fh) = hostwin::fit_client_at(win, f64::from(w), f64::from(h));
                     let (mut tw, mut th) = (fw, fh);
                     if resizable

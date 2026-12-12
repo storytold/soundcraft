@@ -2,7 +2,9 @@ use clap_sys::ext::gui::clap_window_handle;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -161,6 +163,90 @@ impl HostWindow {
     }
 }
 
+/// Adds the work area of one monitor found by `EnumDisplayMonitors` to the vector in `data`.
+unsafe extern "system" fn collect_work_area(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM) -> i32 {
+    // SAFETY: zero is a valid bit pattern for this plain Win32 struct before `cbSize` is set.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    // SAFETY: `monitor` is live for this enumeration callback and `info` is valid, writable memory.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        // SAFETY: `data` is the `Vec<RECT>` passed to `EnumDisplayMonitors`; the vector outlives
+        // the enumeration and the callback does not retain the pointer.
+        unsafe { &mut *(data as *mut Vec<RECT>) }.push(info.rcWork);
+    }
+    1
+}
+
+/// The work areas of the monitors `rect` intersects.
+fn work_areas_intersecting(rect: RECT) -> Vec<RECT> {
+    let mut areas = Vec::new();
+    // SAFETY: `rect` is readable for the call, `areas` is writable and outlives the enumeration,
+    // and the callback does not retain its data pointer.
+    let _ = unsafe { EnumDisplayMonitors(std::ptr::null_mut(), &rect, Some(collect_work_area), (&mut areas as *mut Vec<RECT>) as LPARAM) };
+    areas
+}
+
+/// An outer rectangle at `x`,`y` with dimensions `w`×`h`.
+fn rect_at(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) }
+}
+
+/// Whether every part of `rect` lies in at least one of the monitor work areas. This is stronger
+/// than a bounding-box check: gaps between monitors and vertically staggered monitor layouts do not
+/// count as covered.
+fn rect_covered_by_work_areas(rect: RECT, areas: &[RECT]) -> bool {
+    if areas.is_empty() {
+        return false;
+    }
+    let mut xs = vec![rect.left, rect.right];
+    for area in areas {
+        if area.left < rect.right && rect.left < area.right && area.top < rect.bottom && rect.top < area.bottom {
+            xs.push(area.left.clamp(rect.left, rect.right));
+            xs.push(area.right.clamp(rect.left, rect.right));
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    for slab in xs.windows(2) {
+        let (left, right) = (slab[0], slab[1]);
+        if left == right {
+            continue;
+        }
+        let mut vertical: Vec<(i32, i32)> = areas
+            .iter()
+            .filter(|area| area.left < right && left < area.right && area.top < rect.bottom && rect.top < area.bottom)
+            .map(|area| (area.top.max(rect.top), area.bottom.min(rect.bottom)))
+            .collect();
+        if vertical.is_empty() {
+            return false;
+        }
+        vertical.sort_unstable();
+        let mut covered_to = rect.top;
+        for (top, bottom) in vertical {
+            if bottom <= covered_to {
+                continue;
+            }
+            if top > covered_to {
+                return false;
+            }
+            covered_to = bottom;
+            if covered_to >= rect.bottom {
+                break;
+            }
+        }
+        if covered_to < rect.bottom {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where a resize anchored at `x`,`y` should go: kept there while the resized window remains
+/// covered by the monitors it spans, or fitted into `work` when it would leave the visible desktop.
+fn resize_position(x: i32, y: i32, w: i32, h: i32, areas: &[RECT], work: RECT) -> (i32, i32) {
+    if rect_covered_by_work_areas(rect_at(x, y, w, h), areas) { (x, y) } else { place_inside(x, y, w, h, work) }
+}
+
 /// The largest client area that fits the work area of the monitor under the pointer, so a caller
 /// can negotiate a smaller GUI size before the window exists (#1448). The window chrome is ours,
 /// so it is subtracted from the work area rather than clamped.
@@ -171,11 +257,23 @@ pub fn fit_client(w: f64, h: f64) -> (f64, f64) {
     fit_to_work(w, h, work_area_at(pt))
 }
 
-/// Like [`fit_client`], but against the work area of the monitor `window` is on — for a window
-/// that already exists, where the pointer may be on another monitor (#1448).
+/// Like [`fit_client`], but for a window that already exists, where the pointer may be on another
+/// monitor (#1448). A size the window can take without leaving the monitor work areas it spans is
+/// allowed unchanged; otherwise the fit uses the work area of the monitor the window is mostly on.
 pub fn fit_client_at(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
+    // SAFETY: `IsWindow` accepts any value and only reports whether it names a window.
     if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
         return fit_client(w, h);
+    }
+    let mut rect = RECT::default();
+    // SAFETY: a live window of this thread; `rect` is valid, writable memory.
+    if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+        return fit_to_work(w, h, work_area_of(window));
+    }
+    let (ow, oh) = outer_size(STYLE, 0, w, h);
+    let candidate = rect_at(rect.left, rect.top, ow, oh);
+    if rect_covered_by_work_areas(candidate, &work_areas_intersecting(candidate)) {
+        return (w, h);
     }
     fit_to_work(w, h, work_area_of(window))
 }
@@ -208,9 +306,11 @@ pub fn bounds(window: *mut c_void) -> Option<(i32, i32, f64, f64)> {
 
 /// Resizes a host window's client area to the negotiated `w`×`h` (`window` from
 /// [`HostWindow::raw`]); main thread only. The size the caller negotiated with the plugin is
-/// kept — even when it is bigger than the work area, where the window is moved so its title bar
+/// kept — even when it is bigger than one work area, where the window is moved so its title bar
 /// stays reachable and its clipped side can be dragged into view — and the client size actually
-/// applied comes back so the caller can tell the plugin the agreed size (#1448).
+/// applied comes back so the caller can tell the plugin the agreed size (#1448). A window whose
+/// resized rectangle remains covered by the monitor work areas it spans is not moved onto one
+/// monitor merely because a plugin asked for a resize.
 pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
     // SAFETY: `IsWindow` accepts any value.
     if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
@@ -224,7 +324,8 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) -> (f64, f64) {
     if unsafe { GetWindowRect(window, &mut rect) } == 0 {
         return (w, h);
     }
-    let (x, y) = place_inside(rect.left, rect.top, ow, oh, work_area_of(window));
+    let candidate = rect_at(rect.left, rect.top, ow, oh);
+    let (x, y) = resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work_area_of(window));
     // SAFETY: as above; the window keeps its negotiated size and stays reachable.
     unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
     // Windows can cap a window's extent: report the client size it actually applied.
@@ -300,6 +401,23 @@ mod tests {
     use super::*;
 
     const WORK: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+    const RIGHT_WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+    #[test]
+    fn resize_position_keeps_a_window_covered_across_two_monitors() {
+        let areas = [WORK, RIGHT_WORK];
+        assert!(rect_covered_by_work_areas(rect_at(-100, 100, 300, 300), &areas));
+        assert_eq!(resize_position(-100, 100, 300, 300, &areas, WORK), (-100, 100));
+    }
+
+    #[test]
+    fn work_area_coverage_rejects_gaps_and_staggered_monitor_layouts() {
+        let gapped_right = RECT { left: 100, top: 0, right: 2020, bottom: 1040 };
+        assert!(!rect_covered_by_work_areas(rect_at(-100, 100, 300, 300), &[WORK, gapped_right]));
+
+        let staggered_right = RECT { left: 0, top: 200, right: 1920, bottom: 1200 };
+        assert!(!rect_covered_by_work_areas(rect_at(-100, 0, 200, 1200), &[WORK, staggered_right]));
+    }
 
     #[test]
     fn place_inside_keeps_oversized_windows_draggable() {

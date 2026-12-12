@@ -214,6 +214,7 @@ impl EditorLink {
         // its title bar on-screen so every control stays reachable by dragging, never clipped.
         let (fw, fh) = window::fit_client(w, h);
         let mut negotiated = false;
+        // SAFETY: valid view; this only queries whether the view can resize.
         if (fw, fh) != (w, h) && unsafe { view.canResize() } == sb::kResultTrue {
             let mut fit = sb::ViewRect { left: r.left, top: r.top, right: r.left + fw as i32, bottom: r.top + fh as i32 };
             // SAFETY: valid view; `fit` is writable and the plugin may adjust it in place.
