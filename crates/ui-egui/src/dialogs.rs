@@ -1072,7 +1072,8 @@ fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String
     let new_name = name.trim();
     let ready = !new_name.is_empty() && new_name != old;
     let action_name = if bus { "rename_bus" } else { "rename_output" };
-    dialog_buttons(ui, "OK", enter, ready, false, true).then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
+    dialog_buttons(ui, "OK", enter, ready, false, true)
+        .then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
 }
 
 /// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
