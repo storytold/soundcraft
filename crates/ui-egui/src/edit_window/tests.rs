@@ -2727,6 +2727,72 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
+/// The clip menu offers split and join only where they would act on the edit selection (storytold/soundcraft#1678).
+#[test]
+fn clip_menu_offers_split_and_join_by_selection() {
+    use soundcraft_model::{ChannelFormat, SourceId, TrackKind};
+    // One track: two clips from different files side by side, then two split pieces of one file.
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ids = Vec::new();
+    for (src, offset, start) in [(1, 0, 0), (2, 0, 1_000), (3, 0, 5_000), (3, 1_000, 6_000)] {
+        let id = s.new_clip_id();
+        s.track_mut(t).and_then(Track::playlist_mut).unwrap().clips.push(Clip::audio(id, "c", SourceId(src), offset, start, 1_000));
+        ids.push(id);
+    }
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    let items = |s: &Session, clicked| super::input::clip_edit_items(s, clicked).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+    let select = |s: &mut Session, start, end| {
+        s.edit.selected_tracks = vec![t];
+        s.edit.selected_clips.clear();
+        s.edit.selection = Range::new(start, end);
+    };
+
+    // An insertion point inside a clip: split it, nothing to join.
+    select(&mut s, 500, 500);
+    assert_eq!(items(&s, a), vec!["edit.separate"]);
+    // A clip outside the selection gets none of them.
+    assert!(items(&s, b).is_empty());
+    // Separate leaves a locked clip whole, so the menu does not offer it there.
+    for lock in [(|c: &mut Clip| c.time_locked = true) as fn(&mut Clip), |c: &mut Clip| c.edit_locked = true] {
+        let mut locked = s.clone();
+        lock(&mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0]);
+        assert!(!items(&locked, a).contains(&"edit.separate"));
+    }
+    // A range over two clips from different files: Consolidate joins them; Heal cannot and Separate is hidden.
+    select(&mut s, 0, 2_000);
+    assert_eq!(items(&s, b), vec!["edit.consolidate"]);
+    // Consolidate refuses a range that holds a locked clip, so the menu does not offer it then.
+    for lock in [(|c: &mut Clip| c.time_locked = true) as fn(&mut Clip), |c: &mut Clip| c.edit_locked = true] {
+        let mut locked = s.clone();
+        lock(&mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0]);
+        assert!(!items(&locked, b).contains(&"edit.consolidate"));
+    }
+    // An insertion point on the seam of two pieces of one file: Heal joins them.
+    select(&mut s, 6_000, 6_000);
+    assert!(items(&s, d).contains(&"edit.heal"));
+    assert!(!items(&s, c).contains(&"edit.consolidate"));
+    // Consolidate renders sound only, so a selected video track keeps it out of the menu even beside an audio track
+    // it would join.
+    let v = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
+    for (src, start) in [(4, 0), (5, 1_000)] {
+        let id = s.new_clip_id();
+        s.track_mut(v).and_then(Track::playlist_mut).unwrap().clips.push(Clip::video(id, "v", SourceId(src), 0, start, 1_000));
+    }
+    select(&mut s, 0, 2_000);
+    s.edit.selected_tracks.push(v);
+    assert!(!items(&s, b).contains(&"edit.consolidate"));
+    // A selected clip the selection no longer reaches: clicking another track's name keeps the clip selected, and
+    // Separate would cut that track's clip instead.
+    let t2 = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let long = s.new_clip_id();
+    s.track_mut(t2).and_then(Track::playlist_mut).unwrap().clips.push(Clip::audio(long, "e", SourceId(6), 0, 0, 2_000));
+    select(&mut s, 0, 1_000);
+    s.edit.selected_clips = vec![a];
+    s.edit.selected_tracks = vec![t2];
+    assert!(items(&s, a).is_empty());
+}
+
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
 /// 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`. A 96_000 long butts B.
 fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, ClipId, ClipId) {

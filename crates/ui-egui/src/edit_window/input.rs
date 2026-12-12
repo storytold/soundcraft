@@ -573,6 +573,10 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     // A clip of the edit selection acts on the whole selection (the commands default to it); any other clip acts alone.
     let in_selection = clip_in_selection(app.engine.session(), c);
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
+    // Each item shows its command's shortcut only when pressing it would do the same as clicking the item. With no
+    // clip given, a shortcut acts on the selected clips or else the clips the edit selection touches.
+    let shortcut_clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    let same_clips = in_selection || shortcut_clips == [c];
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
         ("Edit Lock/Unlock", "clip.edit_lock"),
@@ -582,16 +586,31 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Bring to Front", "clip.bring_to_front"),
         ("Send to Back", "clip.send_to_back"),
     ] {
-        if ui.button(label).clicked() {
+        if menu_button(ui, label, cmd, same_clips) {
             let _ = app.run(cmd, target.clone());
         }
     }
+    // Split and join act on the edit selection, as their Edit menu items do; each is offered only
+    // when it would change something there.
+    let edits = clip_edit_items(app.engine.session(), c);
+    if !edits.is_empty() {
+        ui.separator();
+        for (label, cmd) in edits {
+            if menu_button(ui, label, cmd, true) {
+                let _ = app.run(cmd, json!({}));
+            }
+        }
+    }
     ui.separator();
-    if ui.button(crate::localization::text("Rename...")).clicked() {
+    // Rename's shortcut renames the first of those clips.
+    if menu_button(ui, "Rename...", "clip.rename", shortcut_clips.first() == Some(&c)) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
     }
-    if ui.button(crate::localization::text("Delete")).clicked() {
+    // Delete runs Clear, its shortcut, for a range selection. Selected clips it removes by id and deselects, while
+    // Clear clears their span, which can take other material, and leaves the removed clips selected.
+    let delete_as_shortcut = in_selection && app.engine.session().edit.selected_clips.is_empty();
+    if menu_button(ui, "Delete", "edit.clear", delete_as_shortcut) {
         let s = app.engine.session();
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
         let track: Vec<u64> = s.find_clip(c).map(|(t, _)| t.0).into_iter().collect();
@@ -606,6 +625,57 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
             let _ = app.run("edit.clear", json!({"clips": selected, "tracks": track, "start": 0}));
         }
     }
+}
+
+/// A clip menu item with its translated label. When `same_as_shortcut` says clicking it does what the shortcut of
+/// `cmd` does, it shows that shortcut as the menu bar does; otherwise it shows none, so the menu promises nothing the
+/// keys would not do.
+fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
+    let mut button = egui::Button::new(crate::localization::text(label));
+    let mac = ui.ctx().os().is_mac();
+    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(s, mac));
+    // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the
+    // item's accessible name.
+    if same_as_shortcut && let Some(text) = shortcut.filter(|t| !t.is_empty()) {
+        button = button.shortcut_text(text);
+    }
+    ui.add(button).clicked()
+}
+
+/// The split and join commands the clip menu offers for a right-click on `clicked`: (label, command id). They act on
+/// the selected tracks and the selection range, so they are offered only when that selection reaches the clicked clip
+/// (an insertion point counts when it is inside the clip or on its edge) and, when clips are selected, the clicked
+/// clip is one of them; each only when it would act there. Separate needs a cut point strictly inside a clip and no
+/// more than one clip in the selection on any track; Heal Separation needs a seam it would join; Consolidate needs a
+/// range that covers two or more clips on a track, and no video track selected.
+pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str, &'static str)> {
+    let r = s.edit.selection;
+    // A selected clip is checked too: clicking a track name moves the track selection but keeps the clip selection.
+    let reached = s.find_clip(clicked).is_some_and(|(t, c)| {
+        s.edit.selected_tracks.contains(&t) && if r.is_empty() { c.start <= r.start && r.start <= c.end() } else { c.range().overlaps(&r) }
+    }) && (s.edit.selected_clips.is_empty() || s.edit.selected_clips.contains(&clicked));
+    if !reached {
+        return Vec::new();
+    }
+    let tracks: Vec<&Track> = s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).collect();
+    let in_range = |t: &Track| t.clips().iter().filter(|c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).count();
+    let points: &[Samples] = if r.is_empty() { &[r.start] } else { &[r.start, r.end] };
+    // Separate leaves time- and edit-locked clips whole, so they offer no cut.
+    let cuts = |t: &Track| t.clips().iter().any(|c| !ops::locked(c) && points.iter().any(|&p| p > c.start && p < c.end()));
+    let mut items = Vec::new();
+    if tracks.iter().all(|t| in_range(t) <= 1) && tracks.iter().any(|t| cuts(t)) {
+        items.push(("Separate", "edit.separate"));
+    }
+    if tracks.iter().any(|t| ops::can_heal(s, t.id, ops::heal_range(r))) {
+        items.push(("Heal Separation", "edit.heal"));
+    }
+    // Consolidate refuses a range that holds a locked clip on any selected track. It renders sound only, so on a
+    // selected video track it would put a silent audio clip in place of the picture.
+    let unfit = |t: &&Track| t.kind == soundcraft_model::TrackKind::Video || ops::holds_locked(s, t.id, r);
+    if !r.is_empty() && tracks.iter().any(|t| in_range(t) >= 2) && !tracks.iter().any(unfit) {
+        items.push(("Consolidate", "edit.consolidate"));
+    }
+    items
 }
 
 /// Whether `c` is part of the edit selection: one of the selected clips or, when no clip is selected, a clip on a
