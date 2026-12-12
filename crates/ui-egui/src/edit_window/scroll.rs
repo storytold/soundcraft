@@ -94,7 +94,8 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
     match (&app.engine.session().edit.zoom_toggle, l.zoom_back) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
-            let content_top = l.rows.first().map_or(0.0, |(_, r)| r[1]);
+            // The top of the content, not of its first row: a folder in the first row has a gutter above it.
+            let content_top = l.timeline[1] - l.scroll_y;
             if let Some((_, r)) = l.rows.iter().find(|(id, _)| z.heights.iter().any(|(t, _)| t.0 == *id)) {
                 l.scroll_y = r[1] - content_top;
             }

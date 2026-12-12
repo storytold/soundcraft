@@ -156,9 +156,10 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
         let gutter = match after {
             Some(after) => {
                 folders(after, &mut next);
-                let leaves = this.iter().any(|f| !next.contains(f));
+                // Above a folder the gutter is wide whatever the row leaves.
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f));
                 std::mem::swap(&mut this, &mut next);
-                if after.is_folder() || leaves { FOLDER_GUTTER } else { GUTTER }
+                if wide { FOLDER_GUTTER } else { GUTTER }
             }
             None if this.is_empty() => GUTTER,
             None => FOLDER_GUTTER,

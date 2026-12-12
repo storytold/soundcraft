@@ -3019,4 +3019,11 @@ fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
     assert_eq!(above, wide, "a folder in the first row gets the wide gutter above it");
     let end = timeline(&h).min.y + h.state().edit_layout.content_h;
     assert_eq!(end - row(&h, 4).max.y, wide, "a folder's member in the last row gets the wide gutter below it");
+    // Zoom Toggle on the first-row folder brings that folder to the top of the track area, past its gutter.
+    h.state_mut().engine.session_mut().edit.selected_tracks = [top].into_iter().collect();
+    let tl = timeline(&h);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[0], top);
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "the fitted folder starts at the top of the track area");
 }
