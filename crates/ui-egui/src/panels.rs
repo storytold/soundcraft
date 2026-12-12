@@ -8,6 +8,7 @@ use soundcraft_model::{ClipId, SourceId};
 
 mod about;
 mod clips;
+mod color_palette;
 mod history;
 mod memory;
 mod plugins;
@@ -16,6 +17,8 @@ mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub use color_palette::PaletteTarget;
+pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 use plugins::plugin_windows;
