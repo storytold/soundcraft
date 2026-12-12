@@ -426,7 +426,12 @@ mod tests {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .collect();
-        for (locale, lookup) in [("zh-Hans", super::zh_hans::translate as Lookup), ("pt-BR", super::pt_br::translate), ("es", super::es::translate), ("ka", super::ka::translate)] {
+        for (locale, lookup) in [
+            ("zh-Hans", super::zh_hans::translate as Lookup),
+            ("pt-BR", super::pt_br::translate),
+            ("es", super::es::translate),
+            ("ka", super::ka::translate),
+        ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
             if !missing.is_empty() {

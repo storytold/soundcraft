@@ -351,6 +351,50 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "32-bit float" => "32 ბიტი (მცურავი)",
         "clip" => "კლიპი",
         "file" => "ფაილი",
+        "Marker" => "მარკერი",
+        "Ruler" => "სახაზავი",
+        "Color" => "ფერი",
+        "No color" => "ფერის გარეშე",
+        "{name}, folder track" => "{name}, საქაღალდის ტრეკი",
+        "Expanded folder. Clips are shown on their tracks." => "გაშლილი საქაღალდე. კლიპები თავ-თავის ტრეკებზე ჩანს.",
+        "Collapsed folder. No clips on the active playlists." => "ჩაკეცილი საქაღალდე. აქტიურ პლეილისტებზე კლიპები არ არის.",
+        "Collapsed folder. No clips in view." => "ჩაკეცილი საქაღალდე. ხილულ არეში კლიპები არ არის.",
+        "From {start} to {end}." => "დასაწყისი: {start}, დასასრული: {end}.",
+        "Collapsed folder. Clips play at these times. {times}" => "ჩაკეცილი საქაღალდე. კლიპების დაკვრის დრო: {times}",
+        "{name} clip preview" => "{name}: კლიპების მინიატურა",
+        "Clipped: click to clear the clip lights" => "გადატვირთვა: დააწკაპეთ გადატვირთვის ინდიკატორების გასაქრობად",
+        "{name} clip light" => "{name}: გადატვირთვის ინდიკატორი",
+        "{place} is now a kept window" => "{place} ახლა მუდმივი ფანჯარაა",
+        "Insert {letter}" => "ინსერტი {letter}",
+        "Scanning plugins…" => "პლაგინების სკანირება…",
+        "Click to change or remove the send" => "დააწკაპეთ გაგზავნის შესაცვლელად ან მოსაშორებლად",
+        "{letter}, Send {which} for {track}" => "{letter}, გაგზავნა {which}, ტრეკი: {track}",
+        "{dest}, Send {which} level for {track}" => "{dest}, გაგზავნის დონე ({which}), ტრეკი: {track}",
+        "Device default ({} samples)" => "მოწყობილობის ნაგულისხმევი ({} სემპლი)",
+        "Keep this window" => "ამ ფანჯრის მუდმივად დატოვება",
+        "A kept window stays open; the reusable one shows the next insert you click" => {
+            "მუდმივი ფანჯარა ღია რჩება; საერთო ფანჯარა იმ ინსერტს აჩვენებს, რომელსაც შემდეგ დააწკაპებთ"
+        }
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "ეს პარამეტრები ცვლილებისთანავე ინახება; „გაუქმება“ მათ არ აბრუნებს."
+        }
+        "Let AI agents use this window" => "AI აგენტებისთვის ამ ფანჯრის გამოყენების ნების დართვა",
+        "Browse… isn't available on this page yet: type the folder's path." => "„არჩევა…“ ამ გვერდზე ჯერ არ მუშაობს: აკრიფეთ საქაღალდის მისამართი.",
+        "Copy full sources when saving" => "შენახვისას სრული წყაროების კოპირება",
+        "Clips retain all available audio before and after each edit." => "კლიპები ყოველი ჭრის წინ და შემდეგ არსებულ მთელ აუდიოს ინარჩუნებს.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "კლიპის მუდმივი გაძლიერება და გადასვლების ხანგრძლივობა გადმოდის. ეფექტებსა და მიახლოებებზე იხილეთ იმპორტის გაფრთხილებები."
+        }
+        "Multichannel" => "მრავალარხიანი",
+        "Unspecified" => "მითითებული არ არის",
+        "Cannot import: {}" => "იმპორტირება ვერ ხერხდება: {}",
+        "{} folder: {}" => "საქაღალდე {}: {}",
+        "{} folder" => "საქაღალდე {}",
+        " The tracks inside the folder stay in the session." => " საქაღალდის შიგნით არსებული ტრეკები სესიაში რჩება.",
+        "The tracks changed since Delete was chosen; nothing was deleted." => "„წაშლის“ არჩევის შემდეგ ტრეკები შეიცვალა; არაფერი წაშლილა.",
+        "Delete the track \"{name}\"?" => "წაიშალოს ტრეკი „{name}“?",
+        "{names} and {n} more" => "{names} და კიდევ {n}",
+        "Delete {n} tracks ({names})?" => "წაიშალოს {n} ტრეკი ({names})?",
         _ => return menu_translate(source),
     })
 }
