@@ -1068,7 +1068,9 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
 /// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
 /// created private), and on Linux its access control list and security label; on Windows its
-/// access list and attributes. If they can't be kept, the old file stays.
+/// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
+/// access lists where no safe interface reaches them, so there a file is replaced in place by
+/// [`write_in_place`], which keeps it the same file.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -1087,6 +1089,10 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         Ok(m) => Some(m),
         Err(_) => None,
     };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if replaced.is_some() {
+        return write_in_place(&file, bytes, std::io::Write::write_all);
+    }
     for tmp in temp_names(&file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
         // Only a name nothing holds yet is used; an entry already there, even a link, is never
@@ -1225,11 +1231,71 @@ fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std:
     Ok(())
 }
 
-/// Other Unix systems keep access control lists where no safe interface reaches them, so they
-/// are not copied there.
+/// Other Unix systems replace a file in place ([`write_in_place`]), so it keeps its access rules
+/// and only a new file, which has none to copy, comes here.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Writes `bytes` over `file` in place, so it stays the same file with every access rule it has.
+/// The old contents are first copied to a private file beside it. If the write fails they are
+/// written back and the copy removed; if even that fails, the copy is kept and the error names
+/// it. `write` puts the new bytes in the opened file.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    use std::io::{Seek as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    let old = std::fs::read(file).map_err(|err| failed(&err))?;
+    let mut backup = None;
+    for name in temp_names(file) {
+        crate::file_access::check_write(&name).map_err(EngineError::Io)?;
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
+            Ok(mut copy) => {
+                if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
+                    let _ = std::fs::remove_file(&name);
+                    return Err(failed(&err));
+                }
+                backup = Some(name);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(&err)),
+        }
+    }
+    let Some(backup) = backup else { return Err(failed(&"no free name to keep the old file under")) };
+    let dir = file.parent().unwrap_or(Path::new(""));
+    sync_dir(dir);
+    let drop_backup = |result: Result<()>| {
+        let _ = std::fs::remove_file(&backup);
+        sync_dir(dir);
+        result
+    };
+    // Same checks as `write_export_checked`: only this one regular file is written, never another
+    // name of it through a hard link (#1359).
+    let opened = std::fs::OpenOptions::new().write(true).open(file).and_then(|f| {
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        if m.nlink() > 1 {
+            return Err(hard_link_export_error());
+        }
+        Ok(f)
+    });
+    let mut target = match opened {
+        Ok(f) => f,
+        Err(err) => return drop_backup(Err(failed(&err))),
+    };
+    let Err(err) = target.set_len(0).and_then(|()| write(&mut target, bytes)).and_then(|()| target.sync_all()) else {
+        return drop_backup(Ok(()));
+    };
+    let restored = target.set_len(0).and_then(|()| target.rewind()).and_then(|()| target.write_all(&old)).and_then(|()| target.sync_all());
+    match restored {
+        Ok(()) => drop_backup(Err(failed(&err))),
+        Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
+    }
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
@@ -1889,13 +1955,15 @@ mod export_replacement_tests {
         assert_ne!(set, inherited, "the test preset's access list changed");
         write_file_replacing(path, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
-        assert_eq!(access_list(), set, "the replaced preset kept its access list");
+        let kept = access_list();
+        println!("access list before the save:{set}access list after the save:{kept}comparing the two");
+        assert_eq!(kept, set, "the replaced preset kept its access list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// On Linux a preset's access control list survives a save. The test adds an entry for the
-    /// preset's own owner, which grants nothing new. Skipped, with the reason printed, where
-    /// `setfacl` or ACL support is missing.
+    /// preset's own owner, which grants nothing new. Where `setfacl` or ACL support is missing it
+    /// is skipped with the reason printed, except under CI (`CI` set), where that fails it.
     #[cfg(target_os = "linux")]
     #[test]
     fn replacing_keeps_an_access_control_list() {
@@ -1912,6 +1980,7 @@ mod export_replacement_tests {
         match std::process::Command::new("setfacl").args(["-m", &entry]).arg(&file).output() {
             Ok(out) if out.status.success() => {}
             other => {
+                assert!(std::env::var_os("CI").is_none(), "setfacl is missing or this filesystem has no ACLs ({other:?})");
                 eprintln!("skipped: setfacl is missing or this filesystem has no ACLs ({other:?})");
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
@@ -1920,7 +1989,37 @@ mod export_replacement_tests {
         let set = access_list(&file).unwrap();
         write_file_replacing(path, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
-        assert_eq!(access_list(&file).unwrap(), set, "the replaced preset kept its access list");
+        let kept = access_list(&file).unwrap();
+        println!("comparing the access list before ({} bytes) and after ({} bytes) the save", set.len(), kept.len());
+        assert_eq!(kept, set, "the replaced preset kept its access list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving in place, as macOS and FreeBSD replace a preset, keeps the same file. A write that
+    /// fails halfway puts the old contents back and leaves nothing beside the preset. It runs on
+    /// every Unix so Linux CI covers it.
+    #[cfg(unix)]
+    #[test]
+    fn writing_in_place_survives_a_failed_write() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch("in-place");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old preset").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let half_then_fail = |f: &mut std::fs::File, bytes: &[u8]| {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("the disk filled up"))
+        };
+        assert!(write_in_place(&file, b"a new preset that never lands", half_then_fail).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old preset", "the old contents were put back");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
+        write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!((after.ino(), after.mode() & 0o777), (inode, 0o640), "it is still the same file, with its permissions");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
