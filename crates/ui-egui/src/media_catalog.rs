@@ -18,6 +18,7 @@ pub struct MediaCatalog {
     /// The folders as edited in Preferences and not applied yet.
     draft: Option<(Settings, Settings)>,
     page: usize,
+    pub(crate) announcement: String,
     scan: Option<Scan>,
     /// A session was opened: search when it is missing recordings the folders may hold.
     look_for_missing: Option<PendingSearch>,
@@ -53,6 +54,7 @@ impl MediaCatalog {
 
     /// The folders changed: what was found in the old ones doesn't stand.
     pub(crate) fn forget(&mut self) {
+        self.announcement.clear();
         (self.scan, self.files, self.problems, self.page) = (None, Vec::new(), Vec::new(), 0);
     }
 
@@ -82,6 +84,7 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
     match std::thread::Builder::new().name("media-folders".into()).spawn(work) {
         // Replacing a search that still runs stops it.
         Ok(_) => {
+            app.media.announcement.clear();
             app.media.scan = Some(Scan { stop, rx });
             app.engine.catalog_busy = true;
         }
@@ -115,6 +118,7 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
         Ok(found) => found,
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            app.media.announcement.clone_from(&app.ui.status);
             return;
         }
     };
@@ -130,6 +134,7 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     } else {
         crate::localized_format!("Found {n} recording(s) in the Media Folders.", n = app.media.files.len())
     };
+    app.media.announcement.clone_from(&app.ui.status);
 }
 
 fn offline_recording(src: &soundcraft_model::Source) -> bool {
