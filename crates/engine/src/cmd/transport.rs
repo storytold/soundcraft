@@ -4,6 +4,7 @@ use super::{CommandSpec, always, bad, f64_or, position_param};
 
 use crate::{Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
+use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -23,24 +24,65 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| locate(e, 0)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
-        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: 1}", always, |e, p| {
-            let s = e.session();
-            let d = s.sample_rate.samples(f64_or(p, "seconds", 1.0).clamp(0.0, 86_400.0));
-            let at = (cur(e) - d).max(0);
-            locate(e, at)
-        }),
-        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: 1}", always, |e, p| {
-            let s = e.session();
-            let d = s.sample_rate.samples(f64_or(p, "seconds", 1.0).clamp(0.0, 86_400.0));
-            let at = cur(e) + d;
-            locate(e, at)
-        }),
+        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
+        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
         cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
             let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
             locate(e, at.max(0))
         }),
         cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
     ]
+}
+
+fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
+    let session = e.session();
+    let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
+    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
+    let at = if bars {
+        adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
+    } else {
+        let distance = session.sample_rate.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
+        if forward { position + distance } else { (position - distance).max(0) }
+    };
+    let result = locate(e, at)?;
+    // A stopped locate can move the playhead while retaining a containing selection.
+    // Only continue that step until a new edit or transport action chooses an origin.
+    e.stopped_bar_step_revision = (bars && !e.transport.playing && !e.session().edit.selection.is_empty()).then_some(e.revision);
+    Ok(result)
+}
+
+fn adjacent_bar(session: &soundcraft_model::Session, position: i64, forward: bool) -> i64 {
+    let tempo = &session.tempo;
+    let rate = session.sample_rate;
+    // As for the musical grid, correct the inverse in sample space: a bar can round to this
+    // sample even when the fractional tick is still before it.
+    let mut tick = tempo.samples_to_ticks_f(position, rate).floor() as i64;
+    if tempo.tick_to_samples(tick, rate) > position {
+        tick -= 1;
+    } else if tempo.tick_to_samples(tick + 1, rate) <= position {
+        tick += 1;
+    }
+    let bar = bar_start(tempo, tick);
+    let start = tempo.tick_to_samples(bar, rate);
+    if forward {
+        let end = bar + tempo.meter_at_tick(bar).ticks_per_bar();
+        // A meter from a saved map may start before the current bar would otherwise end.
+        let next_meter = tempo.meters().iter().find(|meter| meter.tick > bar);
+        let target = tempo.tick_to_samples(next_meter.map_or(end, |meter| end.min(meter.tick)), rate);
+        if target <= MAX_POSITION { target } else { position }
+    } else if start < position {
+        start
+    } else if bar > 0 {
+        tempo.tick_to_samples(bar_start(tempo, bar - 1), rate)
+    } else {
+        0
+    }
+}
+
+fn bar_start(tempo: &TempoMap, tick: i64) -> i64 {
+    // Beat and tick within the bar stay meaningful even if a renumbered display label saturates.
+    let beat = tempo.bar_beat_at_tick(tick);
+    tick - (beat.beat - 1) * tempo.meter_at_tick(tick).ticks_per_beat() - beat.tick
 }
 
 fn cur(e: &Engine) -> i64 {
@@ -55,4 +97,135 @@ fn locate(e: &mut Engine, at: i64) -> Result<Value> {
     }
     e.transport_requests.push(TransportRequest::Locate(at));
     Ok(json!({"at": at}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_time::Range;
+
+    fn assert_step(e: &mut Engine, from: i64, command: &str, params: Value, to: i64) {
+        e.execute("transport.locate", &json!({"at": from})).unwrap();
+        assert_step_with_selection(e, command, params, to, Range::point(to));
+    }
+
+    fn assert_step_with_selection(e: &mut Engine, command: &str, params: Value, to: i64, selection: Range) {
+        e.transport_requests.clear();
+        assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command}");
+        assert_eq!(e.session().edit.playhead, to);
+        assert_eq!(e.session().edit.selection, selection);
+        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Locate(at)] if *at == to));
+    }
+
+    fn quarter_bar_selection() -> Engine {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 1, 4).unwrap();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        e.execute("transport.locate", &json!({"at": 24_000})).unwrap();
+        e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
+        e.transport.position = 30_000;
+        e
+    }
+
+    #[test]
+    fn stopped_bar_steps_continue_from_the_last_locate_inside_the_selection() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("transport.status", &json!({})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
+
+        let mut e = quarter_bar_selection();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        assert_step_with_selection(&mut e, "transport.rewind", json!({}), 0, selection);
+    }
+
+    #[test]
+    fn a_new_edit_or_play_request_resets_the_stopped_bar_step_origin() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("transport.play", &json!({})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+    }
+
+    #[test]
+    fn playing_bar_steps_and_seconds_steps_use_their_existing_origins() {
+        let mut e = quarter_bar_selection();
+        let selection = Range::new(0, 36_000);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({"seconds": 0.25}), 12_000, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 24_000, selection);
+        e.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
+
+        let mut e = quarter_bar_selection();
+        e.transport.playing = true;
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 48_000, Range::point(48_000));
+    }
+
+    #[test]
+    fn implicit_bars_beats_steps_follow_tempo_and_meter_boundaries() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        let tempo = &mut e.session_mut().tempo;
+        tempo.set_tempo(3_840, 60.0).unwrap();
+        tempo.set_meter(7_680, 3, 4).unwrap();
+
+        for (from, previous, next) in [
+            (0, 0, 96_000),
+            (95_999, 0, 96_000),
+            (96_000, 0, 288_000),
+            (96_001, 96_000, 288_000),
+            (288_000, 96_000, 432_000),
+            (300_000, 288_000, 432_000),
+            (432_000, 288_000, 576_000),
+        ] {
+            assert_step(&mut e, from, "transport.rewind", json!({}), previous);
+            assert_step(&mut e, from, "transport.fast_forward", json!({}), next);
+        }
+    }
+
+    #[test]
+    fn an_exact_bar_sample_can_be_rounded_down_from_a_fractional_position() {
+        let mut e = Engine::default();
+        e.execute("session.new", &json!({"sample_rate": 8_000})).unwrap();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        let tempo = &mut e.session_mut().tempo;
+        tempo.set_tempo(0, 999.0).unwrap();
+        tempo.set_meter(0, 1, 64).unwrap();
+
+        // A 1/64 bar is 1/16 of a quarter note, or about 30.030 samples here.
+        assert_step(&mut e, 299, "transport.fast_forward", json!({}), 300);
+        assert_step(&mut e, 300, "transport.fast_forward", json!({}), 330);
+        assert_step(&mut e, 300, "transport.rewind", json!({}), 270);
+        assert_step(&mut e, 301, "transport.rewind", json!({}), 300);
+    }
+
+    #[test]
+    fn implicit_bar_steps_stay_in_the_legal_timeline() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        let last_bar = MAX_POSITION / 96_000 * 96_000;
+        assert_step(&mut e, last_bar - 1, "transport.fast_forward", json!({}), last_bar);
+        assert_step(&mut e, last_bar, "transport.fast_forward", json!({}), last_bar);
+        assert_step(&mut e, MAX_POSITION, "transport.rewind", json!({}), last_bar);
+        assert_step(&mut e, MAX_POSITION, "transport.fast_forward", json!({}), MAX_POSITION);
+    }
+
+    #[test]
+    fn explicit_seconds_and_other_counters_keep_their_steps() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
+        assert_step(&mut e, 96_000, "transport.rewind", json!({"seconds": 0.5}), 72_000);
+        assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+
+        for format in ["min_secs", "timecode", "feet_frames", "samples"] {
+            e.execute("view.main_counter", &json!({"format": format})).unwrap();
+            assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_000);
+            assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_000);
+        }
+    }
 }
