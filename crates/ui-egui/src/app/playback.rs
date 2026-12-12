@@ -87,6 +87,8 @@ impl SoundApp {
         }
         self.audition = false;
         if let Some(p) = &self.player {
+            // As Stop does: half-speed set during the audition must not carry over to the next Play.
+            p.set_speed(1.0);
             p.stop();
         }
         self.sim = None;
