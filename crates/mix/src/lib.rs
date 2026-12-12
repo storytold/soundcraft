@@ -303,7 +303,8 @@ impl MixEngine {
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
-    /// audio (a VST3 processor's only flushes notes), and activating them again clears it.
+    /// audio (a VST3 processor that ignores leaving the processing state keeps its tail), and
+    /// activating them again clears it.
     /// Offline only: plugins allocate when they activate.
     pub(crate) fn reset_and_reprepare(&mut self) {
         self.reset();

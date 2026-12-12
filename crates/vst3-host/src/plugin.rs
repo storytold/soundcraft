@@ -301,6 +301,10 @@ impl Plugin for Vst3Plugin {
         self.controls.clear();
         self.all_notes_off();
         self.held = [false; 128];
+        // What the processor still holds (a reverb's tail) would play when the transport starts
+        // again (#2011). The releases above are sent with the next block, which processing
+        // again begins.
+        self.inst.stop_processing();
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {

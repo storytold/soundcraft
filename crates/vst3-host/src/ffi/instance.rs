@@ -407,6 +407,21 @@ impl Instance {
         }
     }
 
+    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
+    /// enters it again. The API allows this on the audio thread and means it for what a host
+    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
+    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    pub fn stop_processing(&mut self) {
+        if !self.processing {
+            return;
+        }
+        if let Some(p) = self.processor() {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+        }
+        self.processing = false;
+    }
+
     /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
     /// touching its parameters. Follows the same lifecycle rules as [`Instance::shutdown`]:
     /// `setProcessing(false)` only if processing had started, then `setActive(false)`,
