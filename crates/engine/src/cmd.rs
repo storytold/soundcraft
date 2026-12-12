@@ -186,6 +186,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
 }
 
+/// Commands only the open desktop window runs, as it is their subject: this registry doesn't
+/// have them. The UI crate checks that it registers each one.
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+
+/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
+/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+pub fn needs_window(id: &str) -> bool {
+    WINDOW_ONLY.contains(&id)
+}
+
 // ---- enablement --------------------------------------------------------------------------
 
 pub fn always(_: &Engine) -> std::result::Result<(), String> {
