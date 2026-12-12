@@ -1031,6 +1031,15 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
+/// Whether `a` and `b` name the same file: compared resolved (`..`, links and, where the file
+/// system ignores case, case), or as spelled when either can't be resolved.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
@@ -1148,7 +1157,9 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+/// A name whose first file or any later part is already there is skipped; an error names the track
+/// when none of the 1,000 names after the session's sources is free.
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -1174,8 +1185,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
             // A name is free only when neither its first file nor any later part of a take by that
             // name is there: an unused first file is deleted while a part kept as a clip's source
             // stays, and the recorder can't go on into a part that exists.
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p)).unwrap_or_else(|| file(take_no));
-            (t.id, inputs, path)
+            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p)).ok_or_else(|| {
+                EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
+            })?;
+            Ok((t.id, inputs, path))
         })
         .collect()
 }
@@ -1185,10 +1198,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<
 fn has_take_parts(names: &[String], first: &Path) -> bool {
     let Some(stem) = first.file_stem().and_then(OsStr::to_str) else { return false };
     names.iter().any(|name| {
-        let lower = name.to_ascii_lowercase();
+        let lower = name.to_lowercase();
         lower
             .strip_suffix(".wav")
-            .and_then(|n| n.strip_prefix(&format!("{}-", stem.to_ascii_lowercase())))
+            .and_then(|n| n.strip_prefix(&format!("{}-", stem.to_lowercase())))
             .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     })
 }

@@ -790,6 +790,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Stop on a punch that starts in a take's second file, then an interruption before the
+    /// finished session is autosaved: the autosave still holds the pass as unfinished, and
+    /// recovering it still places the punch from the second file. Stop must not have removed the
+    /// first, pre-roll-only file, where recovery starts the take.
+    #[test]
+    fn a_punch_in_a_later_file_survives_stop_then_recovery_from_the_unfinished_pass() {
+        use crate::io::Take;
+        let dir = folder("autosave-punch-part");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
+        std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+        };
+        // The autosave as the pass was under way, with its plan.
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan.clone()));
+        drop(w);
+        // Stop places the punch; the session it gives is never autosaved.
+        let placed = crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
+        assert_eq!(placed.len(), 1);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
+        assert_eq!(clips, [("Vox_01-2".into(), 48_400, 150)], "the punch is recovered from the second file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take's parts after an empty one, or one that isn't a take, are not recovered: the take
     /// ends there, as where they go depends on what it holds.
     #[test]

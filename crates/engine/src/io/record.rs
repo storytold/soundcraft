@@ -54,16 +54,23 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
     add_recording_in(e, plan.start, takes, plan.pass, plan.punch).0
 }
 
-/// [`place_recording`] at the end of a pass, which then deletes the take files nothing was placed
-/// from: a pass stopped in the pre-roll, before the punch range, leaves no file behind. A file the
-/// session already uses as a source, or one that couldn't be read (that is reported), is kept.
+/// [`place_recording`] at the end of a pass, which then deletes the files of each take nothing was
+/// placed from: a pass stopped in the pre-roll, before the punch range, leaves no file behind. A
+/// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
+/// finished session is saved, recovering an interrupted session finds the take from its first
+/// file on. A take with a file that couldn't be read (that is reported) is kept, and so is a file
+/// the session already uses as a source.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
     let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
     for path in unused {
         let in_use = e.session().sources.iter().any(|src| {
             let named = Path::new(&src.path);
-            named == path || dir.as_ref().is_some_and(|d| named.is_relative() && d.join(named) == path)
+            let named = match &dir {
+                Some(d) if named.is_relative() => d.join(named),
+                _ => named.to_path_buf(),
+            };
+            super::same_file(&named, &path)
         });
         if !in_use && let Err(err) = super::remove_file(&path) {
             log::warn!("recording: couldn't remove the unused take: {err}");
@@ -84,8 +91,8 @@ pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBu
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
-/// the material around the punch isn't overwritten. Also returns the files that were read and
-/// that nothing was placed from.
+/// the material around the punch isn't overwritten. Also returns the files of the takes nothing
+/// was placed from, whose files could all be read.
 fn add_recording_in(
     e: &mut Engine,
     start: Samples,
@@ -111,18 +118,22 @@ fn add_recording_in(
     let mut unused = Vec::new();
     for (tid, paths) in tracks {
         let mut files = Vec::new();
+        let count = paths.len();
         for path in paths {
             let read = if every_file_placed { read_take_file(&path, hz) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
             files.push(file);
         }
+        let all_read = files.len() == count;
         let (clips, skipped, problems) = place_take(e.session_mut(), tid, files, start, pass, punch);
         for problem in problems {
             e.message(problem);
         }
         out.extend(clips);
-        unused.extend(skipped);
+        if all_read {
+            unused.extend(skipped);
+        }
     }
     if !out.is_empty() {
         e.push_undo("Record", before);
@@ -170,8 +181,8 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
 /// holds a kept span and isn't decoded yet is decoded now; one that can't be ends the take there,
-/// as an unreadable file does, and what went wrong is returned beside the clips, after the files
-/// nothing was placed from.
+/// as an unreadable file does, and what went wrong is returned beside the clips, after the take's
+/// files when nothing at all was placed from it.
 fn place_take(
     s: &mut Session,
     tid: TrackId,
@@ -257,6 +268,9 @@ fn place_take(
             out.push(cid);
         }
     }
+    // Only a take nothing at all is placed from, whose files could all be read, is unused: a kept
+    // take's other files stay with it.
+    let unused = if sources.is_empty() && problems.is_empty() { unused } else { Vec::new() };
     (out, unused, problems)
 }
 
@@ -297,9 +311,9 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 2");
         let gtr = armed(&mut e, "Gtr", "stereo", "In 3-4");
         write_take(&dir.join("Audio Files/Vox_01.wav"), 10);
-        let plan = plan_takes(&e, &dir, 4);
+        let plan = plan_takes(&e, &dir, 4).unwrap();
         assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
-        assert_eq!(plan_takes(&e, &dir, 2)[1].1, vec![0, 1]);
+        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, vec![0, 1]);
 
         let session = dir.join("Song.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
@@ -427,16 +441,15 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A take whose first file held only pre-roll loses that file but keeps its later part; once
-    /// the placement is undone, the next take must not reuse the name, as it couldn't go on into
-    /// the part that is still there.
+    /// A take with a clip in its second file keeps its first, pre-roll-only file: recovering an
+    /// interrupted session finds a take from its first file on.
     #[test]
-    fn a_take_name_whose_later_part_survives_is_not_planned_again() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-part-left-{}", std::process::id()));
+    fn a_kept_take_keeps_its_pre_roll_only_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-part-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let first = plan_takes(&e, &dir, 2)[0].2.clone();
+        let first = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
         let part = take_part(&first, 2);
         write_take(&first, 1_000);
         write_take(&part, 1_000);
@@ -448,11 +461,60 @@ mod record_tests {
             takes: vec![Take { track: vox, path: first.clone(), channels: 1 }],
         };
         assert_eq!(finish_recording(&mut e, &plan, vec![(vox, first.clone()), (vox, part.clone())]).len(), 1);
-        assert!(!first.exists() && part.exists(), "only the pre-roll file goes");
-        e.execute("edit.undo", &json!({})).unwrap();
-        let next = plan_takes(&e, &dir, 2)[0].2.clone();
+        assert!(first.exists() && part.exists(), "both files of the kept take stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take name with a later part left on disk is not planned again: the recorder couldn't go
+    /// on into the part that is still there. With every name taken, planning says so instead of
+    /// handing out a name already in use.
+    #[test]
+    fn take_names_in_use_are_skipped_and_running_out_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        armed(&mut e, "Vox", "mono", "In 1");
+        let first = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
+        write_take(&take_part(&first, 2), 10);
+        let next = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
         assert_ne!(next, first, "a name with a part left over is taken");
         assert!(!next.exists() && !take_part(&next, 2).exists());
+
+        for n in 2..=1_000 {
+            std::fs::write(dir.join(format!("Audio Files/Vox_{n:02}.wav")), b"").unwrap();
+        }
+        let err = plan_takes(&e, &dir, 2).unwrap_err().to_string();
+        assert!(err.contains("Vox"), "the error names the track: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source spelled another way (`sub/../`) still names the take file it uses, which stays.
+    #[test]
+    fn a_take_file_a_source_names_by_another_spelling_stays() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let take = dir.join("Audio Files/Take.wav");
+        write_take(&take, 1_000);
+        std::fs::create_dir_all(dir.join("Audio Files/sub")).unwrap();
+        let alias = dir.join("Audio Files/sub/../Take.wav");
+        add_source(
+            e.session_mut(),
+            "Take",
+            AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 100]] },
+            Some(&alias.to_string_lossy()),
+            FileFormat::Wav,
+        );
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: Some(Range::new(5_000, 6_000)),
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
+        assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
+        assert!(take.exists(), "the file the source names stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -463,7 +525,7 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let take = plan_takes(&e, &dir, 2)[0].2.clone();
+        let take = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
         write_take(&take, 1_000);
         let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
