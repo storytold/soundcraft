@@ -1,23 +1,35 @@
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
-/// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format.
+/// An empty slot opens the picker. An occupied slot opens actions for its current insert.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
+    if occupied {
+        let mut bypassed = app
+            .engine
+            .session()
+            .track(id)
+            .and_then(|track| track.mixer.inserts.get(slot))
+            .and_then(Option::as_ref)
+            .is_some_and(|insert| insert.bypass);
+        if ui.checkbox(&mut bypassed, crate::localization::text("Bypass")).changed() {
+            run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot, "value": bypassed}));
+        }
+        if ui.button(crate::localization::text("Remove Insert")).clicked() {
+            run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
+        }
+        ui.separator();
+        ui.menu_button(crate::localization::text("Replace"), |ui| insert_picker(app, ui, id, slot));
+    } else {
+        insert_picker(app, ui, id, slot);
+    }
+}
+
+fn insert_picker(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
     let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
     if search.typing() {
         if let Some(plugin) = plugin_search(ui, &search, false) {
             pick_insert(app, ui, id, slot, &plugin);
         }
         return;
-    }
-    if occupied {
-        if ui.button(crate::localization::text("Bypass")).clicked() {
-            run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
-        }
-        if ui.button(crate::localization::text("no insert")).clicked() {
-            run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
-        }
-        ui.separator();
     }
     let mut cats: Vec<soundcraft_dsp::Category> = Vec::new();
     for p in soundcraft_dsp::plugins() {
