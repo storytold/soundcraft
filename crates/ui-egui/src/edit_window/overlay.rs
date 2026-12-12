@@ -9,21 +9,27 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
-/// Marker lines down `area`, when View > Marker Displays > Ruler Lines is on. They are painted
-/// with the backgrounds: once over the window behind the tracks, where they show in the gutters
-/// and below the last track, and once on each lane before its clips, so clips cover them and a
-/// waveform is never crossed by one.
-pub(super) fn marker_lines(painter: &egui::Painter, s: &Session, tl: Rect, area: Rect) {
-    if !s.edit.flag("view.marker.ruler_lines") {
-        return;
+/// The marker lines of one frame, when View > Marker Displays > Ruler Lines is on: the markers
+/// in the horizontal view, with their x and colour, worked out once and drawn many times. They
+/// are painted with the backgrounds: once over the window behind the tracks, where they show in
+/// the gutters and below the last track, and once on each lane (alternate playlist lanes too)
+/// before its clips, so clips cover them and a waveform is never crossed by one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MarkerLines(Vec<(f32, Color32)>);
+
+impl MarkerLines {
+    pub(super) fn new(s: &Session, tl: Rect) -> Self {
+        if !s.edit.flag("view.marker.ruler_lines") {
+            return Self(Vec::new());
+        }
+        let colour = |c: Option<[u8; 3]>| c.map_or(Color32::from_rgba_unmultiplied(232, 200, 64, 70), |c| rgb(c).gamma_multiply(0.4));
+        Self(s.markers.iter().map(|m| (x_of(s, tl, m.start), colour(m.color))).filter(|(x, _)| *x > tl.min.x && *x < tl.max.x).collect())
     }
-    for m in &s.markers {
-        let x = x_of(s, tl, m.start);
-        if x > tl.min.x && x < tl.max.x {
-            painter.line_segment(
-                [pos2(x, area.min.y), pos2(x, area.max.y)],
-                Stroke::new(1.0, m.color.map_or(Color32::from_rgba_unmultiplied(232, 200, 64, 70), |c| rgb(c).gamma_multiply(0.4))),
-            );
+
+    /// Draw the lines down `area`.
+    pub(super) fn draw(&self, painter: &egui::Painter, area: Rect) {
+        for &(x, colour) in &self.0 {
+            painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0, colour));
         }
     }
 }
