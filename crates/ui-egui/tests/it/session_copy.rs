@@ -9,7 +9,8 @@ fn copy_dialog_blocks_missing_audio_and_cancel_still_works() {
     let source = app.engine.session().sources[0].id;
     app.engine.session_mut().pool.remove(source);
     assert!(app.dialogs.open_for_command(&app.engine, "session.save_copy"));
-    let dest = std::env::temp_dir().join(format!("soundcraft-session-copy-ui-{}.scraft", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("copy.scraft");
     let Dialog::PathPrompt { path, .. } = app.dialogs.open.as_mut().unwrap() else { panic!("missing path prompt") };
     *path = dest.to_string_lossy().into_owned();
 

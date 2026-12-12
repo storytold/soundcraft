@@ -120,3 +120,40 @@ fn mismatched_metadata_and_dangling_clip_references_do_not_publish_a_copy() {
     assert!(e.execute("session.save_copy", &json!({"path": dangling})).is_err());
     assert!(!dangling.parent().unwrap().exists());
 }
+
+#[test]
+fn same_folder_stream_copy_is_complete_deduplicated_and_never_publishes_a_truncated_take() {
+    let dir = Scratch::new("same-folder");
+    let audio_dir = dir.0.join("Audio Files");
+    std::fs::create_dir(&audio_dir).unwrap();
+    let input = audio_dir.join("Impulse.wav");
+    let mut e = fixture();
+    let session = e.session_mut();
+    let id = session.sources[0].id;
+    let audio = session.pool.get(id).unwrap().buffer.clone();
+    let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let data = craft_audio::encode(&audio, &opts).unwrap();
+    std::fs::write(&input, &data).unwrap();
+    session.folder = Some(dir.0.clone());
+    session.sources[0].path = "Audio Files/Impulse.wav".into();
+    session.pool.insert(id, soundcraft_mix::open_streamed(&input, audio.sample_rate, 0).unwrap().unwrap());
+
+    let copy = dir.0.join("Copy.scraft");
+    e.execute("session.save_copy", &json!({"path": copy})).unwrap();
+    assert_eq!(std::fs::read(&input).unwrap(), data, "the original name stays untouched");
+    let again = e.execute("session.save_copy", &json!({"path": dir.0.join("Again.scraft")})).unwrap();
+    assert_eq!(again["audio_files_written"], 0);
+    let mut reopened = Engine::default();
+    assert!(io::open_session(&mut reopened, &copy).unwrap().is_empty());
+    let copied = &reopened.session().pool.get(id).unwrap().buffer;
+    assert_eq!(copied.channels[0].iter().map(|n| n.to_bits()).collect::<Vec<_>>(), audio.channels[0].iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+
+    let before: std::collections::HashSet<_> = std::fs::read_dir(&audio_dir).unwrap().map(|item| item.unwrap().file_name()).collect();
+    let file = std::fs::OpenOptions::new().write(true).open(&input).unwrap();
+    file.set_len(20).unwrap();
+    let broken = dir.0.join("Broken.scraft");
+    assert!(e.execute("session.save_copy", &json!({"path": broken})).is_err());
+    assert!(!broken.exists(), "a short source must not publish the session");
+    let after: std::collections::HashSet<_> = std::fs::read_dir(&audio_dir).unwrap().map(|item| item.unwrap().file_name()).collect();
+    assert_eq!(after, before, "failed writes clean up their isolated stage");
+}

@@ -833,10 +833,7 @@ fn write_session(session: &Session, path: &str, mode: SessionWrite) -> Result<(S
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
-        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-        let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-        let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-        let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
+        let (name, new) = store_source_wav(&audio_dir, stem, audio, package_audio)?;
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -981,6 +978,94 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
 fn same_path(a: &Path, b: &Path) -> bool {
     let full = |p: &Path| if p.as_os_str().is_empty() { Path::new(".").canonicalize() } else { p.canonicalize() };
     a == b || matches!((full(a), full(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Package an opened stream without keeping a whole decoded take or WAV in memory.
+fn store_source_wav(dir: &Path, stem: &str, audio: &Arc<SourceAudio>, _package_audio: bool) -> Result<(String, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if _package_audio && let Some(stream) = soundcraft_mix::streamed(audio) {
+        return store_stream_wav(dir, stem, &stream, audio.buffer.sample_rate);
+    }
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+    let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+    store_wav(dir, stem, &bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_stream_wav(dir: &Path, stem: &str, stream: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+    use std::io::{BufWriter, Write};
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let io_err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", dir.display()));
+    let channels = u16::try_from(stream.channels()).map_err(|err| EngineError::Io(err.to_string()))?;
+    let header = craft_audio::wav_float_header(rate, channels, stream.frames()).map_err(|err| EngineError::Io(err.to_string()))?;
+    // A unique sibling stage lives only until its complete contents can be published without clobber.
+    let mut stage = tempfile::Builder::new().prefix(".scraft-copy-").tempfile_in(dir).map_err(io_err)?;
+    {
+        let mut out = BufWriter::new(stage.as_file_mut());
+        out.write_all(&header).map_err(io_err)?;
+        stream
+            .visit_decoded_blocks(rate, |block| {
+                for frame in 0..block[0].len() {
+                    for channel in block {
+                        out.write_all(&channel[frame].to_le_bytes()).map_err(|err| err.to_string())?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(EngineError::Io)?;
+        out.flush().map_err(io_err)?;
+    }
+    stage.as_file().sync_all().map_err(io_err)?;
+    for k in 0..10_000u32 {
+        let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+        let path = dir.join(&name);
+        match stage.persist_noclobber(&path) {
+            Ok(_) => return Ok((name, true)),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                stage = err.file;
+                // Only compare readable regular files. The stage is our own and its handle is reused.
+                if same_stream_wav(&stage, &path) {
+                    return Ok((name, false));
+                }
+            }
+            Err(err) => return Err(EngineError::Io(format!("{}: {}", path.display(), err.error))),
+        }
+    }
+    Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_stream_wav(stage: &tempfile::NamedTempFile, path: &Path) -> bool {
+    use std::io::Read;
+    let compare = || -> std::io::Result<bool> {
+        if crate::file_access::check_read(path).is_err() {
+            return Ok(false);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+        let mut other = options.open(path)?;
+        let mut src = stage.reopen()?;
+        let md = other.metadata()?;
+        let mut remaining = md.len();
+        if !md.is_file() || src.metadata()?.len() != remaining {
+            return Ok(false);
+        }
+        let (mut a, mut b) = ([0; 8192], [0; 8192]);
+        while remaining != 0 {
+            let n = remaining.min(a.len() as u64) as usize;
+            src.read_exact(&mut a[..n])?;
+            other.read_exact(&mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Ok(false);
+            }
+            remaining -= n as u64;
+        }
+        Ok(src.read(&mut a[..1])? == 0 && other.read(&mut b[..1])? == 0)
+    };
+    compare().unwrap_or(false)
 }
 
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
