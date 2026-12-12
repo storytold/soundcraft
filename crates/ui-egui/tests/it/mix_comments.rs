@@ -1,5 +1,5 @@
 //! With Comments shown, a Mix strip's comments box sits at the foot of the strip, under the name plate
-//! and over the track colour band, and only the fader gives up room for it.
+//! and down to the track colour band, and only the fader gives up room for it.
 
 use egui::{Key, Modifiers, Rect, Shape, vec2};
 use egui_kittest::Harness;
@@ -87,8 +87,32 @@ fn footer(h: &Harness<'_, SoundApp>, track: &str) -> Footer {
     Footer {
         readout: painted_rect(h, track, "volume readout", |r| near(r.height(), 15.0) && near(r.width(), w - 16.0)),
         plate: painted_rect(h, track, "name plate", |r| near(r.height(), 18.0) && near(r.width(), w - 8.0)),
-        band: painted_rect(h, track, "colour band", |r| r.height() < 8.0 && near(r.width(), w)),
+        band: colour_band(h, track),
     }
+}
+
+/// The band of colour across the foot of the track's strip: its rows (and the gutters between them), from the
+/// lowest up while each meets the one below.
+fn colour_band(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
+    let x = column_x(h, track);
+    let w = strip_width(false);
+    let mut rows: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.height() < 8.0 && (r.rect.width() - w).abs() < 1.0 && x.contains(r.rect.center().x) => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.max.y.total_cmp(&a.max.y));
+    let mut band = *rows.first().unwrap_or_else(|| panic!("the {track} strip paints no colour band"));
+    for row in &rows[1..] {
+        if row.max.y >= band.min.y - 0.01 {
+            band = band.union(*row);
+        }
+    }
+    band
 }
 
 /// Asserts that `rects` run down the strip in order with no two overlapping.
@@ -108,6 +132,16 @@ fn assert_strip_stacks(h: &Harness<'_, SoundApp>, track: &str, comments: bool) {
     }
     parts.push(("colour band", f.band));
     stacked(&parts);
+}
+
+/// The comments box runs down to meet the colour band, leaving no gap of strip between them.
+#[test]
+fn the_comments_box_comes_down_to_the_colour_band() {
+    let h = mix(Views::Comments);
+    for track in ["Kick", "Keys"] {
+        let (comments, band) = (rect_of(&h, &format!("Comments for {track}")), footer(&h, track).band);
+        assert!((band.min.y - comments.max.y).abs() < 0.5, "{track}: the comments box ends at {}, the band starts at {}", comments.max.y, band.min.y);
+    }
 }
 
 #[test]
