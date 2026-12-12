@@ -221,6 +221,29 @@ pub struct Tokens {
     pub slot_face: [Color32; 2],
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// The MIDI Editor's piano roll.
+    pub midi: MidiRollTokens,
+}
+
+/// Colours of the MIDI Editor's piano roll.
+#[derive(Clone, Copy, Debug)]
+pub struct MidiRollTokens {
+    /// Rows of white and black keys.
+    pub row_white: Color32,
+    pub row_black: Color32,
+    pub key_white: Color32,
+    pub key_black: Color32,
+    /// Note names on the keys.
+    pub key_label: Color32,
+    /// The line under each C, and the grid's beat and bar lines.
+    pub octave_line: Color32,
+    pub grid_line: Color32,
+    pub bar_line: Color32,
+    /// The velocity lane's background.
+    pub lane_bg: Color32,
+    /// Selected notes and velocity stems, and every note's outline.
+    pub note_selected: Color32,
+    pub note_outline: Color32,
 }
 
 impl Tokens {
@@ -313,6 +336,19 @@ impl Tokens {
         slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(40, 40, 42),
+            row_black: Color32::from_rgb(30, 30, 32),
+            key_white: Color32::from_rgb(225, 225, 225),
+            key_black: Color32::from_rgb(20, 20, 20),
+            key_label: Color32::from_rgb(40, 40, 40),
+            octave_line: Color32::from_rgb(64, 64, 68),
+            grid_line: Color32::from_rgb(50, 50, 54),
+            bar_line: Color32::from_rgb(80, 80, 86),
+            lane_bg: Color32::from_rgb(28, 28, 30),
+            note_selected: Color32::WHITE,
+            note_outline: Color32::BLACK,
+        },
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -404,6 +440,19 @@ impl Tokens {
         slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(236, 236, 238),
+            row_black: Color32::from_rgb(222, 222, 226),
+            key_white: Color32::from_rgb(250, 250, 250),
+            key_black: Color32::from_rgb(60, 60, 64),
+            key_label: Color32::from_rgb(60, 60, 60),
+            octave_line: Color32::from_rgb(168, 168, 176),
+            grid_line: Color32::from_rgb(200, 200, 208),
+            bar_line: Color32::from_rgb(160, 160, 170),
+            lane_bg: Color32::from_rgb(226, 226, 230),
+            note_selected: Color32::from_rgb(36, 36, 44),
+            note_outline: Color32::from_rgb(40, 40, 48),
+        },
     };
 
     pub fn current() -> Tokens {
@@ -686,6 +735,20 @@ mod tests {
                 assert_eq!(is_light(), latest == egui::Theme::Light);
                 assert_eq!(ctx.global_style().visuals.dark_mode, latest != egui::Theme::Light);
                 frame(&mut app, &ctx, Some(latest), latest == egui::Theme::Light);
+            }
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = |a: Color32, b: Color32| craft_theme::contrast::contrast_ratio(a.into(), b.into());
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
             }
         }
     }
