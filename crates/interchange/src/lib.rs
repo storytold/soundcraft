@@ -155,6 +155,9 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             frames: m.frames,
             sample_rate: m.sample_rate,
             format: soundcraft_model::FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });

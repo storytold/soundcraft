@@ -150,8 +150,10 @@ fn a_press_in_the_session_view_takes_the_keyboard_from_a_toolbar_button() {
     assert_eq!(focused(&h), edit_view(), "the click");
     let markers = h.state().engine.session().markers.len();
     press(&mut h, Modifiers::NONE, Key::Enter);
-    assert_eq!(h.state().engine.session().markers.len(), markers + 1, "Enter adds a marker");
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
     assert_eq!(h.state().engine.session().edit.tool, tool, "and leaves the button alone");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().engine.session().markers.len(), markers, "the cancelled dialog adds nothing");
     button(&mut h, at, true);
     button(&mut h, at, false);
     assert_eq!(focused(&h), edit_view(), "a press in the focused view");
