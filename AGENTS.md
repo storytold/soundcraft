@@ -85,7 +85,7 @@ Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, efram
 - Progress docs: `ROADMAP.md`, `docs/gaps.md`, `docs/roadmap.md`, `docs/target-app-parity.md` and the per-area `docs/*-parity.md`. Releases: `docs/releasing.md` (push to `release`; `cargo xtask version [set X.Y.Z]`). Control protocol: `docs/control-protocol.md`.
 
 ### Checks
-For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask layers`, `cargo xtask wasm`, `cargo xtask parity`. `cargo xtask ci` runs them together.
+For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`. On a machine with VST3 or CLAP plugins installed, set `SOUNDCRAFT_NO_SYSTEM_PLUGINS=1` for `cargo test` (`cargo xtask ci` sets it): a debug build then leaves out the system plugin folders, since some plugins never let a test process exit. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask layers`, `cargo xtask wasm`, `cargo xtask parity`. `cargo xtask ci` runs them together.
 
 ### Paths and conventions
 - `unsafe` is allowed only in `crates/clap-host`, `crates/vst3-host` and `crates/au-host`.

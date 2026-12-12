@@ -16,7 +16,11 @@ fn cargo_bin() -> String {
 }
 
 fn cargo(args: &[&str]) -> Result<(), String> {
-    let st = Command::new(cargo_bin()).args(args).current_dir(root()).status().map_err(|e| e.to_string())?;
+    cargo_with_env(args, &[])
+}
+
+fn cargo_with_env(args: &[&str], env: &[(&str, &str)]) -> Result<(), String> {
+    let st = Command::new(cargo_bin()).args(args).envs(env.iter().copied()).current_dir(root()).status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("cargo {} failed", args.join(" "))) }
 }
 
@@ -183,11 +187,15 @@ fn harness_false_tests(manifest: &str) -> Vec<String> {
         .collect()
 }
 
+/// Tests never load the machine's installed plugins: some never let a process exit once loaded,
+/// which hangs the run (seen on Windows with large plugin collections).
+const TEST_ENV: &[(&str, &str)] = &[("SOUNDCRAFT_NO_SYSTEM_PLUGINS", "1")];
+
 /// Workspace tests: cargo nextest when installed, else cargo test. Doctests run apart.
 fn test() -> Result<(), String> {
     if !nextest_available() {
         eprintln!("note: cargo-nextest is not installed, running cargo test (cargo install cargo-nextest --locked)");
-        return cargo(&[&["test"][..], &TEST_TARGETS[..]].concat());
+        return cargo_with_env(&[&["test"][..], &TEST_TARGETS[..]].concat(), TEST_ENV);
     }
     let own = own_main_tests()?;
     let mut args = vec!["nextest", "run"];
@@ -197,7 +205,7 @@ fn test() -> Result<(), String> {
         // A binary-level filter keeps nextest from running these binaries to list their tests.
         args.extend(["-E", &skip]);
     }
-    cargo(&args)?;
+    cargo_with_env(&args, TEST_ENV)?;
     if own.is_empty() {
         return Ok(());
     }
@@ -210,12 +218,12 @@ fn test() -> Result<(), String> {
     for t in targets {
         args.extend(["--test", t]);
     }
-    cargo(&args)
+    cargo_with_env(&args, TEST_ENV)
 }
 
 /// nextest does not run doctests.
 fn doctest() -> Result<(), String> {
-    cargo(&["test", "--workspace", "--doc"])
+    cargo_with_env(&["test", "--workspace", "--doc"], TEST_ENV)
 }
 
 fn ci() -> Result<(), String> {

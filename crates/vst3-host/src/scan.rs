@@ -34,7 +34,9 @@ impl Os {
 }
 
 /// The standard VST3 search locations for this OS (existing or not), followed by every entry of
-/// the `VST3_PATH` environment variable.
+/// the `VST3_PATH` environment variable. In a debug build with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set (test runs:
+/// `cargo xtask ci` sets it), only `VST3_PATH`: tests must not load the machine's installed
+/// plugins, some of which never let the process exit once loaded.
 pub fn default_search_paths() -> Vec<PathBuf> {
     default_search_paths_with(Os::current(), |name| std::env::var_os(name), std::env::current_exe().ok())
 }
@@ -42,19 +44,35 @@ pub fn default_search_paths() -> Vec<PathBuf> {
 /// [`default_search_paths`] with the environment lookup and executable path injected, so the
 /// Windows common-files fallback, `VST3_PATH` and the application-local folders are testable.
 fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsString>, executable: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut v = search_paths(
-        os,
-        var("HOME").map(PathBuf::from),
-        // A 32-bit process on 64-bit Windows sees the x86 directory in COMMONPROGRAMFILES.
-        var("COMMONPROGRAMW6432").or_else(|| var("COMMONPROGRAMFILES")).map(PathBuf::from),
-        var("COMMONPROGRAMFILES(X86)").map(PathBuf::from),
-        var("LOCALAPPDATA").map(PathBuf::from),
-        executable,
-    );
+    let mut v = if skips_system_plugins(var("SOUNDCRAFT_NO_SYSTEM_PLUGINS"), cfg!(debug_assertions)) {
+        Vec::new()
+    } else {
+        search_paths(
+            os,
+            var("HOME").map(PathBuf::from),
+            // A 32-bit process on 64-bit Windows sees the x86 directory in COMMONPROGRAMFILES.
+            var("COMMONPROGRAMW6432").or_else(|| var("COMMONPROGRAMFILES")).map(PathBuf::from),
+            var("COMMONPROGRAMFILES(X86)").map(PathBuf::from),
+            var("LOCALAPPDATA").map(PathBuf::from),
+            executable,
+        )
+    };
     if let Some(cp) = var("VST3_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
+}
+
+/// Whether a scan leaves out the machine's own plugin folders: only in a debug build (test runs;
+/// `cargo xtask ci` sets the variable) with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set and not empty. A
+/// release build ignores the variable, so a stray setting can't empty a user's plugin list, and
+/// a debug build that honours it says so in the log.
+fn skips_system_plugins(value: Option<std::ffi::OsString>, debug_build: bool) -> bool {
+    let skip = debug_build && value.is_some_and(|v| !v.is_empty());
+    if skip {
+        log::warn!("SOUNDCRAFT_NO_SYSTEM_PLUGINS is set: the system VST3 folders are not scanned");
+    }
+    skip
 }
 
 /// Builds the search list without reading process state, so every OS layout is testable anywhere.
@@ -337,7 +355,45 @@ mod tests {
 
     #[test]
     fn default_paths_are_not_empty() {
-        assert!(!default_search_paths().is_empty());
+        // The machine's own environment, without the test-run switch `cargo xtask ci` sets.
+        let var = |name: &str| std::env::var_os(name).filter(|_| name != "SOUNDCRAFT_NO_SYSTEM_PLUGINS");
+        assert!(!default_search_paths_with(Os::current(), var, std::env::current_exe().ok()).is_empty());
+    }
+
+    #[test]
+    fn only_a_debug_build_honours_the_no_system_plugins_switch() {
+        assert!(skips_system_plugins(Some("1".into()), true));
+        assert!(!skips_system_plugins(Some("1".into()), false), "a release build scans the system folders");
+        assert!(!skips_system_plugins(Some("".into()), true));
+        assert!(!skips_system_plugins(None, true));
+    }
+
+    /// The scan itself with the switch set: a debug build keeps only `VST3_PATH`, a release build
+    /// scans the system folders as well. Run in release (`cargo test --release`) this fails if the
+    /// scan honours the switch regardless of the build.
+    #[test]
+    fn no_system_plugins_keeps_only_vst3_path() {
+        let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "HOME" => Some("/home/u".into()),
+            "VST3_PATH" => Some(extra.clone()),
+            _ => None,
+        };
+        let only_path = vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")];
+        let expected = if cfg!(debug_assertions) {
+            only_path
+        } else {
+            [search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None), only_path].concat()
+        };
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), expected);
+        // Set but empty counts as unset.
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("".into()),
+            "HOME" => Some("/home/u".into()),
+            _ => None,
+        };
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None));
     }
 
     #[test]
