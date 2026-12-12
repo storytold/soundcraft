@@ -1,16 +1,15 @@
 use super::AUDIO_THREAD;
 
 /// Mark the calling thread as the realtime audio thread (`soundcraft_playback`'s cpal callbacks
-/// do, every call: one thread-local store). Strips [`MixEngine::render`] hands to worker threads
-/// count as the audio thread while they render for it. Code that might run there asks
+/// do, every call: one thread-local store). [`MixEngine::render`] renders every strip on that
+/// thread itself instead of handing strips to worker threads. Code that might run there asks
 /// [`on_audio_thread`] before doing anything that blocks; the desktop app's logger does, so a
 /// `log::` record from the audio thread never takes a lock or touches a file.
 pub fn mark_audio_thread() {
     AUDIO_THREAD.set(true);
 }
 
-/// True on the thread [`mark_audio_thread`] marked, and on a worker while it renders strips for
-/// it. Lock-free and allocation-free.
+/// True on the thread [`mark_audio_thread`] marked. Lock-free and allocation-free.
 pub fn on_audio_thread() -> bool {
     AUDIO_THREAD.get()
 }
@@ -29,7 +28,11 @@ fn as_audio_thread(audio: bool, f: impl FnOnce()) {
     f();
 }
 
-/// Process strips, in parallel on native targets when there are enough of them.
+/// Process strips: in parallel on native targets when there are enough of them, except on the
+/// realtime audio thread. There they render one after the other on the thread itself: the pool's
+/// workers run at normal priority, so under load the callback would wait for starved workers
+/// (priority inversion) and miss its deadline, and waiting on them blocks, which the callback
+/// never may. Offline renders (bounces) keep the parallelism.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_strips<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
     use rayon::prelude::*;
