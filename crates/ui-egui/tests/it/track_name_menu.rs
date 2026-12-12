@@ -3,6 +3,8 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn right_click(h: &mut Harness<SoundApp>, at: Pos2) {
@@ -42,4 +44,92 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     let strip = h.get_by_label_contains("Record enable").rect();
     right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
+}
+
+fn activation_harness(window: MainWindow) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Voice A", "Voice B"] {
+        engine.execute("track.new", &json!({"name": name})).unwrap();
+    }
+    engine.execute("track.make_inactive", &json!({"tracks": ["Voice B"], "inactive": true})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.window = window;
+    Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        )
+}
+
+fn activation_tracks(app: &SoundApp) -> [TrackId; 2] {
+    ["Voice A", "Voice B"].map(|name| app.engine.session().track_by_name(name).unwrap().id)
+}
+
+fn activation_flags(app: &SoundApp) -> [bool; 2] {
+    activation_tracks(app).map(|id| app.engine.session().track(id).unwrap().inactive)
+}
+
+fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId>) {
+    h.run_steps(4);
+    let Some(id) = context_track else {
+        h.get_by_label("Track").click();
+        h.run_steps(3);
+        return;
+    };
+    let at = match h.state().ui.window {
+        MainWindow::Edit => {
+            let (_, row) = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id).unwrap();
+            pos2(row[0] + 60.0, row[1] + 10.0)
+        }
+        MainWindow::Mix => {
+            let name = &h.state().engine.session().track(id).unwrap().name;
+            let label = format!("Record enable for {name}");
+            let strip = h.get_by_label_contains(&label).rect();
+            pos2(strip.center().x, 900.0 - 17.0)
+        }
+    };
+    right_click(h, at);
+}
+
+fn check_activation(h: &mut Harness<SoundApp>, selected: &[TrackId], context_track: Option<TrackId>, label: &str, after: [bool; 2]) {
+    h.state_mut().engine.session_mut().edit.selected_tracks = selected.to_vec();
+    assert_eq!(activation_flags(h.state()), [false, true]);
+    open_activation_menu(h, context_track);
+    assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
+    h.get_by_label(label).click();
+    h.run_steps(4);
+    assert_eq!(activation_flags(h.state()), after, "{label}");
+    assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
+    h.key_press(egui::Key::Escape);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(activation_flags(h.state()), [false, true]);
+    assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
+}
+
+#[test]
+fn track_menu_labels_follow_active_inactive_and_mixed_selection() {
+    let mut h = activation_harness(MainWindow::Edit);
+    let [active, inactive] = activation_tracks(h.state());
+    check_activation(&mut h, &[active], None, "Make Inactive", [true, true]);
+    check_activation(&mut h, &[inactive], None, "Make Active", [false, false]);
+    check_activation(&mut h, &[active, inactive], None, "Make Inactive/Active", [true, true]);
+}
+
+#[test]
+fn edit_and_mix_activation_labels_follow_the_context_targets() {
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        let mut h = activation_harness(window);
+        let [active, inactive] = activation_tracks(h.state());
+        check_activation(&mut h, &[active], Some(active), "Make Inactive", [true, true]);
+        check_activation(&mut h, &[inactive], Some(inactive), "Make Active", [false, false]);
+        check_activation(&mut h, &[active, inactive], Some(inactive), "Make Inactive/Active", [true, true]);
+        check_activation(&mut h, &[active], Some(inactive), "Make Active", [false, false]);
+    }
 }

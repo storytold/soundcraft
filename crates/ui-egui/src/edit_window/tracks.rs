@@ -404,6 +404,11 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
     for (label, cmd) in items {
+        let label = if cmd == "track.make_inactive" {
+            crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
+        } else {
+            label
+        };
         if ui.button(label).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
