@@ -688,7 +688,9 @@ impl MixEngine {
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if strip.muted {
+            // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
+            // pre-fader send taps the signal before them and keeps sending.
+            if strip.muted && !snd.pre_fader {
                 continue;
             }
             let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
