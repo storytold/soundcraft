@@ -244,3 +244,50 @@ fn scan_for_plugins_is_a_named_button_in_the_tab_order() {
     let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins");
     assert!(button.accesskit_node().data().supports_action(egui::accesskit::Action::Focus), "reachable by keyboard");
 }
+
+#[test]
+fn tab_into_a_scrolled_list_lands_on_a_row_in_view_not_the_hidden_highlight() {
+    let mut h = opened(true);
+    let first = effects_and_instruments_first(&mut h);
+    // Highlight the first row, go back to the search, then scroll the list well past it.
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(focused(&h), Some(plugin_browser::row_id(&first)));
+    press(&mut h, Key::Escape);
+    let list = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
+    let over = egui::pos2(((list.x0 + list.x1) / 2.0) as f32, ((list.y0 + list.y1) / 2.0) as f32);
+    h.event(Event::PointerMoved(over));
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(6);
+    assert_eq!(h.state().plugin_browser.highlighted.as_deref(), Some(first.as_str()), "the highlight stays on the first row");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Tab);
+    let at = focused(&h).expect("a row has focus");
+    assert!(h.state().plugin_browser.row_ids().contains(&at), "Tab still enters the list");
+    assert_ne!(at, plugin_browser::row_id(&first), "not the highlighted row scrolled out of view");
+    // The row Tab reached is inside the list's visible area.
+    let row = h.ctx.read_response(at).expect("the focused row was drawn").rect;
+    let list = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
+    assert!(row.top() >= list.y0 as f32 - 0.5 && row.bottom() <= list.y1 as f32 + 0.5, "{row:?} is inside {list:?}");
+}
+
+#[test]
+fn a_mark_changed_meanwhile_by_an_agent_is_announced_as_the_engine_left_it() {
+    let mut h = opened(true);
+    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
+    h.run_steps(3);
+    let (id, name) = effects()[0].clone();
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)));
+    // An agent marks it while the window still shows it unmarked.
+    h.state_mut().engine.execute("plugins.set_favorite", &json!({"plugin": id, "value": true})).unwrap();
+    press(&mut h, Key::F);
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.starts_with(&format!("{name} is no longer a favorite")), "F toggled the agent's mark off, and says so: {note}");
+}

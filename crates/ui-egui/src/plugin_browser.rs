@@ -155,10 +155,15 @@ impl PluginBrowser {
         self.focus = Some(Focus::Search);
     }
 
-    /// Scan for plugins (hosts that haven't scanned yet scan now) and list what they found.
+    /// Scan for plugins (hosts that haven't scanned yet scan now) and list what they found. Where the hosts
+    /// can't scan (the web build), says so instead.
     pub fn scan(&mut self) {
-        self.scan_next = true;
-        self.stale = true;
+        if SCAN_AVAILABLE {
+            self.scan_next = true;
+            self.stale = true;
+        } else {
+            self.note = crate::localization::text(SCAN_UNAVAILABLE).to_string();
+        }
     }
 
     /// The ids of the rows listed now.
@@ -171,6 +176,10 @@ impl PluginBrowser {
         self.reads
     }
 }
+
+/// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
+const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
+const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
@@ -266,18 +275,19 @@ fn insert(app: &mut SoundApp, row: &Row) {
 /// Toggle a mark and read the list again.
 fn mark(app: &mut SoundApp, row: &Row, command: &str) {
     let (result, warnings) = run_noted(app, command, json!({"plugin": row.id}));
-    let saved = match result {
-        Ok(v) => v["saved"] == true,
+    // Announced from what the engine did, not the row as last listed: an agent may have changed the mark since.
+    let (saved, now) = match result {
+        Ok(v) => (v["saved"] == true, v[if command == "plugins.set_favorite" { "favorite" } else { "hidden" }] == true),
         Err(e) => {
             app.plugin_browser.note = crate::localization::error_text(&e);
             return;
         }
     };
     let b = &mut app.plugin_browser;
-    let done = match (command, row.favorite, row.hidden) {
-        ("plugins.set_favorite", false, _) => crate::localized_format!("{plugin} is a favorite", plugin = row.name),
-        ("plugins.set_favorite", true, _) => crate::localized_format!("{plugin} is no longer a favorite", plugin = row.name),
-        (_, _, false) => crate::localized_format!("{plugin} hidden", plugin = row.name),
+    let done = match (command, now) {
+        ("plugins.set_favorite", true) => crate::localized_format!("{plugin} is a favorite", plugin = row.name),
+        ("plugins.set_favorite", false) => crate::localized_format!("{plugin} is no longer a favorite", plugin = row.name),
+        (_, true) => crate::localized_format!("{plugin} hidden", plugin = row.name),
         _ => crate::localized_format!("{plugin} shown", plugin = row.name),
     };
     // An unsaved mark says so in the same announcement, with the engine's reason, so neither hides the other.
@@ -340,7 +350,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         crate::widgets::checkbox(ui, &mut filters.favorites, crate::localization::text("Favorites only"));
         crate::widgets::checkbox(ui, &mut filters.hidden, crate::localization::text("Show hidden"));
         // Hosts scan once per run, when first asked; this asks now. It can take a while: every plugin is loaded.
-        if ui.button(crate::localization::text("Scan for Plugins")).clicked() {
+        if SCAN_AVAILABLE && ui.button(crate::localization::text("Scan for Plugins")).clicked() {
             app.plugin_browser.scan();
         }
     });
@@ -356,7 +366,9 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
 
     let rows = std::rc::Rc::clone(&app.plugin_browser.rows);
     let hosted = matches!(app.plugin_browser.filters.format.as_deref(), None | Some("clap" | "vst3"));
-    if !app.plugin_browser.scanned && hosted {
+    if !SCAN_AVAILABLE && hosted {
+        ui.label(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim));
+    } else if !app.plugin_browser.scanned && hosted {
         ui.label(
             egui::RichText::new(crate::localization::text(
                 "No CLAP or VST3 scan has run yet, so only plugins already found are listed. Scan for Plugins finds the rest.",
@@ -383,12 +395,15 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     let list = ui.scope_builder(builder, |ui| {
         // Only the rows in view are laid out and drawn.
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-            // The list's one Tab stop: the highlighted row when it is in view, else the first row in view.
-            let stop = highlighted_at.filter(|i| range.contains(i)).unwrap_or(range.start);
+            // The list's one Tab stop: the highlighted row when it is wholly in view, else the first row that is.
+            // `show_rows` lays out a row or so past each edge, so being in `range` isn't enough.
+            let row_top = |i: usize| ui.max_rect().top() + (i as f32 - range.start as f32) * (ROW_HEIGHT + spacing);
+            let clip = ui.clip_rect();
+            let in_view = |i: &usize| row_top(*i) >= clip.top() - 0.5 && row_top(*i) + ROW_HEIGHT <= clip.bottom() + 0.5;
+            let stop = highlighted_at.filter(|i| range.contains(i) && in_view(i)).or_else(|| range.clone().find(in_view)).unwrap_or(range.start);
             if let Some(at) = pending_at.filter(|i| !range.contains(i)) {
                 // Focus is going to a row out of view: bring it into view and focus it next frame.
-                let top = ui.max_rect().top() + (at as f32 - range.start as f32) * (ROW_HEIGHT + spacing);
-                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), vec2(1.0, ROW_HEIGHT)), None);
+                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), row_top(at)), vec2(1.0, ROW_HEIGHT)), None);
                 pending_unseen = true;
             }
             for i in range {
@@ -524,6 +539,9 @@ fn row_ui(ui: &mut Ui, c: &RowColors, row: &Row, is_stop: bool, highlighted: boo
         });
         if take_focus {
             resp.request_focus();
+        }
+        // However focus arrived (arrow keys, Tab, a click), the row it is on is brought into view.
+        if take_focus || resp.gained_focus() {
             resp.scroll_to_me(None);
         }
         if highlighted {
