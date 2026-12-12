@@ -1178,6 +1178,23 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
+/// (made absolute) and the file's name. The plan may give the folder as given or as its real path
+/// (which preview hands back, and which on a mapped drive names the share the roots refuse as
+/// text); it is compared as text, so the caller's path is never looked up.
+/// [`check_in_media_dir`] still checks the rebuilt path's real folder.
+pub(crate) fn media_file_path(path: &str, media_dir: &str) -> Result<String> {
+    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    let outside = || EngineError::Io(format!("{path} is outside the media folder {media_dir}"));
+    let given = std::path::absolute(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+    let real = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+    let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
+    if folder != given && folder != real {
+        return Err(outside());
+    }
+    Ok(given.join(name).to_string_lossy().into_owned())
+}
+
 /// Bounded, root-checked media read for interchange imports.
 pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -1199,14 +1216,17 @@ pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> 
 pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, PathBuf)> {
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let path = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    let real = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
     // Its real path: on a mapped drive that names the share, which the roots allow from here.
-    crate::file_access::check_read_canonical(&path).map_err(EngineError::Io)?;
-    if !path.is_file() || !Path::new(media_dir).is_dir() {
+    crate::file_access::check_read_canonical(&real).map_err(EngineError::Io)?;
+    if !real.is_file() || !Path::new(media_dir).is_dir() {
         return Err(EngineError::Io("choose an AAF file and its media folder".into()));
     }
-    let file = std::fs::File::open(&path).map_err(|e| EngineError::Io(e.to_string()))?;
-    Ok((file, path))
+    let file = std::fs::File::open(&real).map_err(|e| EngineError::Io(e.to_string()))?;
+    // The path as given, made absolute, is what an import opens again: on a mapped drive the real
+    // path names the share, which the roots refuse as text.
+    let given = std::path::absolute(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    Ok((file, given))
 }
 
 /// An opened AAF's size in bytes and modification time (nanoseconds from the Unix epoch, signed),
@@ -1255,11 +1275,12 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    let real_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    let given_dir = std::path::absolute(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
+    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some((given_dir, real_dir)) })
         .map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
 }
@@ -1267,36 +1288,42 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 /// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalMedia {
-    /// Canonical relink folder. `None` keeps the locator's own path.
-    pub media_dir: Option<PathBuf>,
+    /// The relink folder as given (made absolute) and its real path. `None` keeps the locator's
+    /// own path.
+    pub media_dir: Option<(PathBuf, PathBuf)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
-        let source = lenient_canonical(locator);
+        // Text from the AAF file: one naming another computer or a device is refused from the
+        // text alone, before anything below looks it up.
+        crate::file_access::refuse_network_and_device(locator)
+            .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
         let (path, relinked_from) = match &self.media_dir {
-            None => (source, None),
-            Some(dir) => {
-                let name = source.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", source.display())))?;
-                let chosen = dir.join(name);
-                let resolved = lenient_canonical(&chosen);
-                if resolved.parent() != Some(dir.as_path()) {
+            None => {
+                crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;
+                (lenient_canonical(locator), None)
+            }
+            // Only the locator's file name is used: the file is looked up in the chosen folder.
+            Some((given, real)) => {
+                let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                let chosen = given.join(name);
+                if lenient_canonical(&chosen).parent() != Some(real.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
-                let from = (chosen != source).then(|| source.display().to_string());
-                (resolved, from)
+                let from = (chosen != locator).then(|| locator.display().to_string());
+                (chosen, from)
             }
         };
         if !path.is_file() {
             return Err(MediaError::Missing(path.display().to_string()));
         }
-        // A relinked file's path is the media folder's real path (a share, on a mapped drive)
-        // and its name; a locator's own path is text from the AAF file.
+        // A relinked path is the folder as given and a name; a locator's own path is its real path.
         match self.media_dir {
-            Some(_) => crate::file_access::check_read_canonical(&path),
-            None => crate::file_access::check_read(&path),
+            Some(_) => crate::file_access::check_read(&path),
+            None => crate::file_access::check_read_canonical(&path),
         }
         .map_err(MediaError::Invalid)?;
         let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;

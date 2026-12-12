@@ -308,6 +308,19 @@ pub fn check_read_canonical(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Read))
 }
 
+/// `Err` when `path`, read as text, names a file on another computer or a device (on Windows;
+/// elsewhere such paths name local files), whether or not roots are in force. For paths taken from
+/// a file's contents, such as an AAF locator: refused before anything looks them up.
+pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        refuse_remote(path, path)?;
+        if let Ok(absolute) = std::path::absolute(path) {
+            refuse_remote(&absolute, path)?;
+        }
+    }
+    Ok(())
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))

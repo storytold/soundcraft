@@ -160,6 +160,11 @@ fn external(plan_value: &Value, params: &Value) -> Result<(Imported, Decode)> {
     // The plan comes from the caller, so its media is confined again here, not only at analysis.
     let media_dir = params.get("media_dir").and_then(Value::as_str).ok_or_else(|| bad("`media_dir` used for file.preview_aaf is required"))?;
     crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    // Each source must be a file in the media folder; preview may hand back the folder's real
+    // path, which on a mapped drive names the share.
+    for src in &mut plan.sources {
+        src.path = crate::io::media_file_path(&src.path, media_dir)?;
+    }
     let selected = selection(params, plan.tracks.len())?;
     let mut i = 0;
     plan.tracks.retain(|_| {

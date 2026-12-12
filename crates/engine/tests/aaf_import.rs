@@ -291,9 +291,8 @@ fn an_absolute_locator_only_names_a_file_in_the_chosen_media_folder() {
     let preview = with_locator(&f, "file:///etc/Dlogo%20%C3%A1_1.wav").unwrap();
     let w: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
     assert!(
-        w.iter().any(
-            |w| w.starts_with("Missing media") && w.contains(&std::fs::canonicalize(&f.dir).unwrap().join("Dlogo á_1.wav").display().to_string())
-        ),
+        w.iter()
+            .any(|w| w.starts_with("Missing media") && w.contains(&std::path::absolute(&f.dir).unwrap().join("Dlogo á_1.wav").display().to_string())),
         "{w:?}"
     );
 }
@@ -329,13 +328,26 @@ impl Cfb {
     }
 }
 
+/// A locator naming a file on another computer, plain or percent-encoded, is refused from its text
+/// before anything looks it up, even with a media folder that would only take its file name.
+#[cfg(windows)]
+#[test]
+fn a_locator_on_another_computer_is_refused_before_it_is_looked_up() {
+    for url in [r"\\127.0.0.1\no-such-share\aa.wav", "%5C%5C127.0.0.1%5Cshare%5Caa.wav", "%2F%2F127.0.0.1%2Fshare%2Faa.wav"] {
+        let f = AafFolder::new();
+        let err = with_locator(&f, url).unwrap_err().to_string();
+        assert!(err.contains("another computer"), "{url}: {err}");
+    }
+}
+
 /// Whether the preview found the dialogue file in the media folder, relinked from `locator`.
 fn found_in_media_folder(f: &AafFolder, preview: &Value) {
     let plan = &preview["plan"];
     let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
     assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
     assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
-    let found = std::fs::canonicalize(&f.dir).unwrap().join("Diálogo á #1.wav");
+    // The folder as given, not its real path: what an import opens again.
+    let found = std::path::absolute(&f.dir).unwrap().join("Diálogo á #1.wav");
     assert_eq!(plan["sources"][0]["path"], json!(found.display().to_string()));
     assert!(warnings.iter().any(|w| w.starts_with("Relinked ")), "{warnings:?}");
 }
@@ -548,6 +560,49 @@ fn separate_mono_pcm_wav_aaf_imports_one_mono_track_per_file() {
     assert!(e.session().tracks.iter().all(|t| t.channels() == 1 && t.clips().len() == 1));
     let sources: Vec<_> = e.session().tracks.iter().map(|t| t.clips()[0].source()).collect();
     assert_ne!(sources[0], sources[1], "each channel file is its own source");
+}
+
+/// `dir` reached the way a mapped drive reaches a share: through a folder link to this computer's
+/// own administrative share, so its real path is `\\?\UNC\localhost\…` while the path given
+/// is a local one. `None` where links or that share aren't available.
+#[cfg(windows)]
+fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
+    let text = dir.to_string_lossy().into_owned();
+    let share = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+    let link = dir.with_extension("mapped");
+    if let Err(e) = std::os::windows::fs::symlink_dir(&share, &link) {
+        eprintln!("skipped: cannot link {} to {}: {e}", link.display(), share.display());
+        return None;
+    }
+    match std::fs::canonicalize(&link) {
+        Ok(real) if real.to_string_lossy().starts_with(r"\\?\UNC\") => Some(link),
+        other => {
+            eprintln!("skipped: {} does not reach a share: {other:?}", link.display());
+            let _ = std::fs::remove_dir(&link);
+            None
+        }
+    }
+}
+
+/// With the roots on a mapped drive, what preview hands back (plan source paths, the embedded
+/// preview token) opens again at import, for external WAVs and embedded audio alike.
+#[cfg(windows)]
+#[test]
+fn a_plan_previewed_on_a_mapped_drive_imports() {
+    for embedded in [false, true] {
+        let f = MonoWavAaf::generate(1, embedded);
+        let Some(mapped) = through_a_share(&f.dir) else { return };
+        let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+        let params = json!({"path": mapped.join("Separate mono.aaf"), "media_dir": mapped});
+        let result = file_access::confine(roots.as_ref(), || {
+            let mut e = Engine::default();
+            let preview = e.execute("file.preview_aaf", &params)?;
+            e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]}))?;
+            Ok::<_, soundcraft_engine::EngineError>(e.session().tracks.len())
+        });
+        let _ = std::fs::remove_dir(&mapped);
+        assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
+    }
 }
 
 #[test]
