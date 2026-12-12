@@ -50,13 +50,13 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
         // per call (to the agent folders while agents are let in), never the whole process.
-        let settings = config_dir.clone();
         let mut cfg = LiveConfig::new(
             config_dir,
             Box::new(move || {
-                // Nothing is read here: each command reads the marks under the per-call roots.
+                // Nothing is read here: each command reads the marks under the per-call roots. The same settings
+                // rules as without a window (none with SOUNDCRAFT_NO_PREFS, Nightly's own folder).
                 let mut e = Engine::default();
-                e.set_settings_dir(&settings);
+                super::session::with_user_settings(&mut e);
                 Ok(Headless::new(e))
             }),
         );
