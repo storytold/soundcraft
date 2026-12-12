@@ -257,8 +257,30 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     }
 }
 
+/// Audition chords use Command on macOS and Control on other platforms.
+fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    if mods.shift || (mac && mods.ctrl) {
+        return None;
+    }
+    match (key, mods.alt, mods.command) {
+        (Key::ArrowLeft, true, false) => Some("pre_roll"),
+        (Key::ArrowRight, false, true) => Some("post_roll"),
+        (Key::ArrowLeft, false, true) => Some("start"),
+        (Key::ArrowLeft, true, true) => Some("start_with_pre_roll"),
+        (Key::ArrowRight, true, false) => Some("end"),
+        (Key::ArrowRight, true, true) => Some("end_with_post_roll"),
+        _ => None,
+    }
+}
+
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    if let Some(part) = audition_part(key, m, mac)
+        && !piano_roll_has_pointer(app)
+    {
+        let _ = app.run("transport.audition", json!({"part": part}));
+        return true;
+    }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
         // `=` is what a bare press of the unlabeled +/- key reports (it has no shift held, so it

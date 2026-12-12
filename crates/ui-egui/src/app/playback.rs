@@ -30,6 +30,7 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.auditioning = false;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
             // One round for both places: a second call would replace the first one's cues.
@@ -67,6 +68,7 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.recording = false;
+        let auditioning = std::mem::take(&mut self.auditioning);
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -74,7 +76,7 @@ impl SoundApp {
             let s = self.engine.session();
             (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
         };
-        if follow_insertion {
+        if follow_insertion && !auditioning {
             let pos = self.engine.transport.position;
             self.engine.session_mut().edit.selection = Range::point(pos);
         }
@@ -149,6 +151,7 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.auditioning = false;
         self.record_heard_lag = 0;
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output
@@ -438,6 +441,7 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
+                    self.auditioning = false;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
@@ -466,6 +470,7 @@ impl SoundApp {
                             *sim = (at, None, None);
                         }
                         self.play_loop = None;
+                        self.auditioning = false;
                         self.last_write_at = i64::MIN;
                         self.engine.transport.position = at;
                     } else {
@@ -518,6 +523,12 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
+                TransportRequest::Audition(range) => {
+                    if !self.is_playing() && !self.engine.transport.recording {
+                        self.start_play(range.start, Some(range.end), None);
+                        self.auditioning = true;
+                    }
+                }
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
@@ -562,15 +573,15 @@ impl SoundApp {
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();
-            *pos += (f64::from(dt) * sr) as i64;
+            *pos = pos.saturating_add((f64::from(dt) * sr) as i64);
             if let Some(l) = looped
                 && *pos >= l.end
             {
                 *pos = l.start;
             }
-            let stop = end.is_some_and(|e| *pos >= e);
-            self.engine.transport.position = *pos;
-            if stop {
+            let finished = end.filter(|&end| *pos >= end);
+            self.engine.transport.position = if self.auditioning { finished.unwrap_or(*pos) } else { *pos };
+            if finished.is_some() {
                 self.stop_play();
             }
         }
@@ -586,6 +597,47 @@ impl SoundApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audition_plays_the_captured_range_once_and_stop_keeps_the_current_selection() {
+        let mut session = soundcraft_model::Session::default();
+        let unit = i64::from(session.sample_rate.hz());
+        session.edit.selection = Range::new(4 * unit, 6 * unit);
+        session.edit.pre_roll = unit;
+        session.edit.post_roll = 2 * unit;
+        session.edit.pre_post_roll = true;
+        session.edit.loop_playback = true;
+        session.edit.insertion_follows_playback = true;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
+        app.run("transport.audition", json!({"part": "start_with_pre_roll"})).unwrap();
+        app.run("edit.select", json!({"start": 10 * unit, "end": 12 * unit})).unwrap();
+        app.run("options.post_roll", json!({"length": 0})).unwrap();
+        let later_selection = app.engine.session().edit.selection;
+
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some((3 * unit, Some(6 * unit), None)));
+        assert!(app.is_playing());
+        app.handle_transport(2.5);
+        assert!(app.is_playing());
+        app.handle_transport(1.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.transport.position, 6 * unit);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.audition", json!({"part": "pre_roll"})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.engine.session().edit.selection, later_selection);
+
+        app.run("transport.play", json!({"from": 7 * unit})).unwrap();
+        app.handle_transport(0.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.engine.session().edit.selection, Range::point(7 * unit));
+    }
 
     #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {

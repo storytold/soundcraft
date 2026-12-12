@@ -34,6 +34,63 @@ fn start(app: &SoundApp) -> i64 {
 }
 
 #[test]
+fn selection_audition_chords_queue_the_six_ranges_on_each_platform() {
+    use soundcraft_time::Range;
+
+    for (os, command) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+        app.run("options.pre_roll", json!({"length": 30})).unwrap();
+        app.run("options.post_roll", json!({"length": 20})).unwrap();
+        let command_alt = Modifiers { alt: true, ..command };
+        for (key, mods, from, to) in [
+            (Key::ArrowLeft, Modifiers::ALT, 370, 400),
+            (Key::ArrowRight, command, 600, 620),
+            (Key::ArrowLeft, command, 400, 420),
+            (Key::ArrowLeft, command_alt, 370, 420),
+            (Key::ArrowRight, Modifiers::ALT, 570, 600),
+            (Key::ArrowRight, command_alt, 570, 620),
+        ] {
+            press(&ctx, &mut app, key, mods);
+            assert_eq!(
+                std::mem::take(&mut app.engine.transport_requests),
+                [TransportRequest::Audition(Range::new(from, to))],
+                "{os:?} {key:?} {mods:?}"
+            );
+        }
+        for key in [Key::ArrowLeft, Key::ArrowRight] {
+            press(&ctx, &mut app, key, Modifiers::NONE);
+        }
+        assert!(app.engine.transport_requests.is_empty());
+        assert_eq!(app.engine.session().edit.selection, Range::new(400, 600));
+    }
+}
+
+#[test]
+fn selection_audition_chords_leave_a_focused_text_field_alone() {
+    let (ctx, mut app) = rig(OperatingSystem::Mac);
+    app.run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+    app.run("options.post_roll", json!({"length": 20})).unwrap();
+    let id = egui::Id::unique("audition-test-field");
+    let mut text = String::from("Track name");
+    ctx.run_ui(RawInput::default(), |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus();
+    })
+    .textures_delta
+    .clear();
+
+    let raw = RawInput { events: keys(Key::ArrowRight, MAC_CMD), ..Default::default() };
+    ctx.run_ui(raw, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        shortcuts::handle(&mut app, ui.ctx());
+        assert_eq!(ui.ctx().memory(|m| m.focused()), Some(id));
+    })
+    .textures_delta
+    .clear();
+    assert!(app.engine.transport_requests.is_empty());
+}
+
+#[test]
 fn shift_equals_and_minus_step_the_grid_value_and_with_alt_the_nudge_value() {
     for (os, _) in OSES {
         let (ctx, mut app) = rig(os);
@@ -202,6 +259,7 @@ fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
     let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
     soundcraft_ui_egui::framework::install_headless(&ctx);
     let frame = |app: &mut SoundApp, events: Vec<Event>| {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -226,6 +284,10 @@ fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {
         }
     };
     let before = pitch(&app);
+    app.run("options.post_roll", json!({"length": 20})).unwrap();
+    frame(&mut app, keys(Key::ArrowRight, MAC_CMD));
+    assert!(app.engine.transport_requests.is_empty(), "audition must not take the piano roll's arrows");
+    assert!(!app.is_playing());
     for modifiers in [ALT_SHIFT, Modifiers::ALT, MAC_CMD, Modifiers::CTRL] {
         frame(&mut app, keys(Key::ArrowUp, modifiers));
     }
