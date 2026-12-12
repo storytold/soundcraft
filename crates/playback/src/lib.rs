@@ -157,6 +157,18 @@ struct Shared {
     output_latency: OutputLatency,
 }
 
+impl Shared {
+    fn new() -> Arc<Shared> {
+        Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        })
+    }
+}
+
 /// The output latency the stream's callbacks report: from a callback to when its first frame is
 /// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
 /// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
@@ -222,10 +234,11 @@ pub struct Player {
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
     side: Mutex<Side>,
+    _stream: Option<Held>,
+    /// Where the output device answers when it had not within [`OPEN_LIMIT`] (see
+    /// [`Player::late_output`]); `None` once it has answered, and when it answered in time.
     #[cfg(not(target_arch = "wasm32"))]
-    _stream: Option<cpal::Stream>,
-    #[cfg(target_arch = "wasm32")]
-    _stream: Option<cpal::Stream>,
+    late: Mutex<Option<Receiver<Tried>>>,
     pub device_name: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
@@ -240,6 +253,41 @@ pub struct Player {
     pub silent: bool,
 }
 
+/// How long opening the output device may hold the calling thread (the UI thread: at startup the
+/// window is not up yet). A device that takes longer is taken up when it answers
+/// ([`Player::late_output`]). Core Audio opens a cold device in about half a second; an audio
+/// system that is stuck does not answer at all (#2222).
+#[cfg(not(target_arch = "wasm32"))]
+const OPEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The open output stream as the player keeps it: it plays until it is dropped. Off the browser it
+/// is built on the opening thread and handed over, and a test stands something else in for it.
+#[cfg(not(target_arch = "wasm32"))]
+type Held = Box<dyn Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type Held = cpal::Stream;
+
+/// An output stream that was built and started, and what its callback shares with the player.
+struct Output {
+    shared: Arc<Shared>,
+    stream: Held,
+    tx: Sender<Cmd>,
+    grx: Receiver<Vec<Box<dyn Plugin>>>,
+    fault: Arc<Fault>,
+    name: String,
+    config: cpal::StreamConfig,
+    buffer_range: Option<(u32, u32)>,
+    running: Option<u32>,
+}
+
+/// What opening the output device came to.
+enum Tried {
+    Opened(Box<Output>),
+    /// The device is there, but no stream configuration starts on it.
+    NoStream,
+    NoDevice,
+}
+
 impl Player {
     /// Open the default output device. Never fails: without a device it runs a silent clock.
     pub fn new(session: Arc<Session>) -> Player {
@@ -249,11 +297,15 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg);
-        p.side().return_old_sessions(&p.tx);
+        Player::open(Arc::clone(&session), cfg).started(session)
+    }
+
+    /// Hand the player the session it starts with.
+    fn started(self, session: Arc<Session>) -> Player {
+        self.side().return_old_sessions(&self.tx);
         // Hand the initial session's third-party plugins over.
-        p.update_session(session);
-        p
+        self.update_session(session);
+        self
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -286,94 +338,142 @@ impl Player {
         self.side.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Open the output device for `session`, trying the requested buffer size before the device default, then build
-    /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
-    /// the session rate.
+    /// Open the output device for `session` and build the player on it; a silent clock at the
+    /// session rate when the device cannot be opened, or has not answered within [`OPEN_LIMIT`].
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
+        let (for_open, cfg) = (Arc::clone(&session), cfg.clone());
+        Player::open_within(session, OPEN_LIMIT, move || try_output(&for_open, &cfg))
+    }
+
+    /// The browser has one thread, and its audio answers at once or not at all.
+    #[cfg(target_arch = "wasm32")]
+    fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        Player::on(try_output(&session, cfg), &session)
+    }
+
+    /// Run `open` on a thread of its own and build the player on what it comes to. The audio
+    /// system is asked from there because a stuck one (Core Audio in #2222) never returns, and the
+    /// caller is the UI thread. When `open` has not answered within `limit`, the player runs the
+    /// silent clock and keeps listening: [`Player::late_output`] has the device once it answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_within(session: Arc<Session>, limit: std::time::Duration, open: impl FnOnce() -> Tried + Send + 'static) -> Player {
+        let (answer, answered) = channel();
+        let spawn = std::thread::Builder::new().name("soundcraft-audio-open".into()).spawn(move || {
+            // Nobody listening: the player was replaced meanwhile, and the stream closes here.
+            let _ = answer.send(open());
         });
-        let want = session.sample_rate.hz();
-        let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
-        let side_rate = session.sample_rate.as_f64() as f32;
+        if let Err(e) = spawn {
+            log::warn!("audio open thread failed: {e}; using a silent clock");
+            return Player::on(Tried::NoDevice, &session);
+        }
+        match answered.recv_timeout(limit) {
+            Ok(tried) => Player::on(tried, &session),
+            Err(_) => {
+                log::warn!("the audio output has not answered after {limit:?}; using a silent clock until it does");
+                let mut p = Player::on(Tried::NoDevice, &session);
+                p.device_name = "Audio device not answering (silent)".into();
+                p.late = Mutex::new(Some(answered));
+                p
+            }
+        }
+    }
+
+    /// A player whose output device does not answer until `answer` does, for tests of what the
+    /// app shows meanwhile: `true` and the device opens (a stand-in that plays nothing), anything
+    /// else and it cannot be opened.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn waiting_for_output(session: Arc<Session>, answer: Receiver<bool>) -> Player {
+        let rate = session.sample_rate.hz();
+        let open = move || {
+            if answer.recv() != Ok(true) {
+                return Tried::NoDevice;
+            }
+            let (tx, _) = channel();
+            let (_, grx) = channel();
+            let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+            let stream: Held = Box::new(());
+            let (shared, fault, name) = (Shared::new(), Arc::default(), "Late device".to_string());
+            Tried::Opened(Box::new(Output { shared, stream, tx, grx, fault, name, config, buffer_range: None, running: None }))
+        };
+        Player::open_within(Arc::clone(&session), std::time::Duration::ZERO, open).started(session)
+    }
+
+    /// True while the output device has not answered yet: the player runs the silent clock, and
+    /// [`Player::late_output`] has the device when it does.
+    pub fn output_pending(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.late.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// The player on the output device that answered after the time limit, once, ready to take
+    /// this one's place with `session`. `None` while the device has not answered, and when its
+    /// answer was that it cannot be opened (this player's silent clock then stays).
+    pub fn late_output(&self, session: Arc<Session>) -> Option<Player> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let answer = late.as_ref()?.try_recv();
+            if matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return None;
+            }
+            *late = None;
+            match answer {
+                Ok(tried @ Tried::Opened(_)) => Some(Player::on(tried, &session).started(session)),
+                _ => None,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            None
+        }
+    }
+
+    /// The player on what opening the output came to: the device, else a silent clock.
+    fn on(tried: Tried, session: &Arc<Session>) -> Player {
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            let mut side = Side::new(side_rate, garbage);
-            side.gone_tracks(&session);
+            let mut side = Side::new(session.sample_rate.as_f64() as f32, garbage);
+            side.gone_tracks(session);
             Mutex::new(side)
         };
-        match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name, buffer_range)) => {
-                // The chosen buffer size first; if the device refuses it, its default.
-                let mut attempts = vec![config];
-                if config.buffer_size != cpal::BufferSize::Default {
-                    attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
-                }
-                let opened = first_started(
-                    attempts,
-                    |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
-                        let rate = config.sample_rate;
-                        let channels = usize::from(config.channels);
-                        let (tx, rx) = channel();
-                        let (gtx, grx) = channel();
-                        let state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx);
-                        let fault = Arc::new(Fault::default());
-                        let stream = match format {
-                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, channels, &fault, &shared),
-                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, channels, &fault, &shared),
-                            _ => build_output::<f32>(&device, *config, state, channels, &fault, &shared),
-                        }?;
-                        Ok(Opened { stream, tx, grx, fault })
+        match tried {
+            Tried::Opened(output) => {
+                let Output { shared, stream, tx, grx, fault, name, config, buffer_range, running } = *output;
+                Player {
+                    shared,
+                    fault,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    watch: Mutex::new(None),
+                    tx,
+                    side: new_side(grx),
+                    _stream: Some(stream),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    late: Mutex::new(None),
+                    device_name: name,
+                    device_rate: config.sample_rate,
+                    device_channels: config.channels,
+                    device_buffer: match config.buffer_size {
+                        cpal::BufferSize::Fixed(n) => Some(n),
+                        cpal::BufferSize::Default => None,
                     },
-                    |opened| start_stream(&opened.stream),
-                );
-                match opened {
-                    Some((config, Opened { stream, tx, grx, fault })) => {
-                        let rate = config.sample_rate;
-                        let channels = usize::from(config.channels);
-                        let buffer = match config.buffer_size {
-                            cpal::BufferSize::Fixed(n) => Some(n),
-                            cpal::BufferSize::Default => None,
-                        };
-                        let running = running_buffer(&stream);
-                        log::info!(
-                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}{}",
-                            buffer.map_or("default".to_string(), |n| n.to_string()),
-                            running.map_or(String::new(), |n| format!(" (runs at {n})"))
-                        );
-                        Player {
-                            shared,
-                            fault,
-                            #[cfg(not(target_arch = "wasm32"))]
-                            watch: Mutex::new(None),
-                            tx,
-                            side: new_side(grx),
-                            _stream: Some(stream),
-                            device_name: name,
-                            device_rate: rate,
-                            device_channels: config.channels,
-                            device_buffer: buffer,
-                            device_buffer_range: buffer_range,
-                            device_buffer_running: running,
-                            silent: false,
-                        }
-                    }
-                    None => {
-                        log::warn!("no usable audio stream; using a silent clock");
-                        let (tx, rx) = channel();
-                        let (gtx, grx) = channel();
-                        Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
-                    }
+                    device_buffer_range: buffer_range,
+                    device_buffer_running: running,
+                    silent: false,
                 }
             }
-            Err(e) => {
-                log::warn!("no audio output: {e}; using a silent clock");
+            Tried::NoStream => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), new_side(grx), gtx)
+                Player::silent_clock(Shared::new(), tx, rx, session.sample_rate.hz(), new_side(grx), gtx)
+            }
+            Tried::NoDevice => {
+                let (tx, rx) = channel();
+                let (gtx, grx) = channel();
+                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), new_side(grx), gtx)
             }
         }
     }
@@ -431,6 +531,7 @@ impl Player {
             tx,
             side,
             _stream: None,
+            late: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
             device_rate: rate,
             device_channels: 0,
@@ -643,6 +744,63 @@ impl Player {
         let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
         take_meter_snapshot(&mut source, out)
     }
+}
+
+/// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
+/// device default, and start its stream.
+fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
+    let want = session.sample_rate.hz();
+    let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
+    let (device, config, format, name, buffer_range) = match open_device(want, want_ch, cfg) {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("no audio output: {e}; using a silent clock");
+            return Tried::NoDevice;
+        }
+    };
+    let shared = Shared::new();
+    // The chosen buffer size first; if the device refuses it, its default.
+    let mut attempts = vec![config];
+    if config.buffer_size != cpal::BufferSize::Default {
+        attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
+    }
+    let opened = first_started(
+        attempts,
+        |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
+            let rate = config.sample_rate;
+            let channels = usize::from(config.channels);
+            let (tx, rx) = channel();
+            let (gtx, grx) = channel();
+            let state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx);
+            let fault = Arc::new(Fault::default());
+            let stream = match format {
+                cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, channels, &fault, &shared),
+                cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, channels, &fault, &shared),
+                _ => build_output::<f32>(&device, *config, state, channels, &fault, &shared),
+            }?;
+            Ok(Opened { stream, tx, grx, fault })
+        },
+        |opened| start_stream(&opened.stream),
+    );
+    let Some((config, opened)) = opened else {
+        log::warn!("no usable audio stream; using a silent clock");
+        return Tried::NoStream;
+    };
+    let running = running_buffer(&opened.stream);
+    log::info!(
+        "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",
+        config.sample_rate,
+        config.channels,
+        match config.buffer_size {
+            cpal::BufferSize::Fixed(n) => n.to_string(),
+            cpal::BufferSize::Default => "default".to_string(),
+        },
+        running.map_or(String::new(), |n| format!(" (runs at {n})"))
+    );
+    let Opened { stream, tx, grx, fault } = opened;
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream: Held = Box::new(stream);
+    Tried::Opened(Box::new(Output { shared, stream, tx, grx, fault, name, config, buffer_range, running }))
 }
 
 #[cfg(test)]

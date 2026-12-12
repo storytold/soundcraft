@@ -42,6 +42,7 @@ impl SoundApp {
             record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
+            output_wait_said: false,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -245,6 +246,7 @@ impl SoundApp {
             }
         }
         self.watch_output();
+        self.await_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
