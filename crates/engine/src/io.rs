@@ -1192,10 +1192,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     Ok(plan)
 }
 
-/// A file name as the file system compares it: lowercased where names ignore case (Windows,
-/// macOS), as it is elsewhere.
+/// A file name as take names are compared: lowercased on every system, as the folder may be on a
+/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
 fn fold_case(name: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) { name.to_lowercase() } else { name.to_string() }
+    name.to_lowercase()
 }
 
 /// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,

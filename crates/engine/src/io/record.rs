@@ -512,6 +512,21 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Names that differ only in case would clash on a volume that ignores case, whatever the
+    /// system: two tracks "Vox" and "vox" get take files that differ in more than case.
+    #[test]
+    fn tracks_whose_names_differ_only_in_case_get_their_own_take_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        armed(&mut e, "Vox", "mono", "In 1");
+        armed(&mut e, "vox", "mono", "In 2");
+        let plan = plan_takes(&e, &dir, 2).unwrap();
+        let names: Vec<String> = plan.iter().map(|(_, _, p)| p.file_name().unwrap().to_string_lossy().to_lowercase()).collect();
+        assert_ne!(names[0], names[1], "{plan:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A source spelled another way (`sub/../`) still names the take file it uses, which stays.
     #[test]
     fn a_take_file_a_source_names_by_another_spelling_stays() {
