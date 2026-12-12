@@ -1205,6 +1205,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Type: AAF • external PCM WAV" => "类型：AAF • 外部 PCM WAV",
         "UI Customization" => "界面自定义",
         "UI frame time: {:.1} ms" => "界面帧时间：{:.1} ms",
+        "Show frame time in the status bar" => "在状态栏显示帧时间",
         "UI frame time: {ms} ms" => "界面帧时间：{ms} 毫秒",
         "UNDO HISTORY" => "撤销历史",
         "Undo" => "撤销",

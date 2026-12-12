@@ -146,6 +146,8 @@ pub struct UiState {
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
+    /// The status bar shows the UI frame time, a readout for debugging; Window › System Usage always shows it.
+    pub show_frame_time: bool,
     pub show_task_manager: bool,
     pub show_metadata: bool,
     pub show_event_list: bool,
@@ -230,6 +232,7 @@ impl Default for UiState {
             show_color_palette: false,
             show_disk_usage: false,
             show_system_usage: false,
+            show_frame_time: false,
             show_task_manager: false,
             show_metadata: false,
             show_event_list: false,

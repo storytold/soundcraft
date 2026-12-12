@@ -175,6 +175,7 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 140.0), |ui| {
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
+        ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
         ui.label(crate::localized_format!(
             "Audio: {}",
             app.player.as_ref().map_or_else(
