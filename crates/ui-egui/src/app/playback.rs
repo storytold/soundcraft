@@ -472,6 +472,57 @@ impl SoundApp {
         }
     }
 
+    fn request_play_from(&mut self, at: Samples) {
+        if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+            // Retargeting the backing alone would orphan the prepared take.
+            return;
+        }
+        if self.is_playing() {
+            // Playing on from `at` drops the end and loop of the earlier selection.
+            if let Some(p) = &self.player {
+                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                if p.play_session(self.engine.session_arc(), at, None, None).is_err() {
+                    self.ui.status = crate::localization::text("Cannot play: audio output is unavailable").into();
+                    return;
+                }
+            }
+            if let Some(sim) = &mut self.sim {
+                *sim = (at, None, None);
+            }
+            self.play_loop = None;
+            self.last_write_at = i64::MIN;
+            self.engine.transport.position = at;
+        } else {
+            self.start_play(at, None, None);
+        }
+    }
+
+    fn request_locate(&mut self, at: Samples) {
+        if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
+            // The take plan belongs to the original backing position. Stop first
+            // rather than pairing that plan with audio from a different location.
+            self.stop_play();
+            if let Some(p) = &self.player {
+                p.locate(at);
+            }
+        }
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                // One round for both places, so the loop start keeps the destination's cue.
+                match self.play_loop.filter(|looped| looped.start != at) {
+                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                }
+                p.locate(at);
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        self.engine.transport.position = at;
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -504,30 +555,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayFrom(at) => {
-                    if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
-                        // Retargeting the backing alone would orphan the prepared take.
-                        continue;
-                    }
-                    if self.is_playing() {
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            if p.play_session(self.engine.session_arc(), at, None, None).is_err() {
-                                self.ui.status = crate::localization::text("Cannot play: audio output is unavailable").into();
-                                continue;
-                            }
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            *sim = (at, None, None);
-                        }
-                        self.play_loop = None;
-                        self.last_write_at = i64::MIN;
-                        self.engine.transport.position = at;
-                    } else {
-                        self.start_play(at, None, None);
-                    }
-                }
+                TransportRequest::PlayFrom(at) => self.request_play_from(at),
                 TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
@@ -550,31 +578,7 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => {
-                    if self.record_waits_for_play && self.player.as_ref().is_some_and(|p| p.start_pending()) {
-                        // The take plan belongs to the original backing position. Stop first
-                        // rather than pairing that plan with audio from a different location.
-                        self.stop_play();
-                        if let Some(p) = &self.player {
-                            p.locate(at);
-                        }
-                    }
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
-                    }
-                    self.engine.transport.position = at;
-                }
+                TransportRequest::Locate(at) => self.request_locate(at),
                 TransportRequest::PlaySelection => {
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.
