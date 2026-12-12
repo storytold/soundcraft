@@ -1,6 +1,9 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::dialogs::Dialog;
@@ -50,7 +53,7 @@ fn strip_silence_extract_keeps_what_strip_removes() {
     let (mut h, track, before) = strip_silence_dialog();
     h.get_by_role_and_label(Role::Button, "Extract").click();
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open after its action");
     let extracted = clips(&h, track);
     let strip = stripped(track);
     assert!(!extracted.is_empty() && !strip.is_empty());
@@ -62,7 +65,7 @@ fn strip_silence_separate_cuts_the_clips_and_removes_nothing() {
     let (mut h, track, before) = strip_silence_dialog();
     h.get_by_role_and_label(Role::Button, "Separate").click();
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open after its action");
     let separated = clips(&h, track);
     assert!(separated.len() > before.len());
     assert_eq!(covered(&separated), covered(&before));
@@ -75,7 +78,7 @@ fn enter_on_a_focused_separate_separates_and_does_not_strip() {
     h.run_steps(2);
     h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open after its action");
     let separated = clips(&h, track);
     assert!(separated.len() > before.len());
     assert_eq!(covered(&separated), covered(&before), "Enter on Separate keeps all the audio");
@@ -94,7 +97,7 @@ fn enter_on_a_focused_cancel_closes_the_dialog_and_strips_nothing() {
 
 #[test]
 fn enter_right_after_switching_between_strip_silence_and_rename_presses_the_new_default_button() {
-    let (mut h, _, _) = strip_silence_dialog();
+    let (mut h, track, before) = strip_silence_dialog();
     let enter = |h: &mut Harness<'static, SoundApp>| {
         for pressed in [true, false] {
             h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
@@ -117,7 +120,8 @@ fn enter_right_after_switching_between_strip_silence_and_rename_presses_the_new_
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"));
     enter(&mut h);
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None, "the next Enter presses Strip in Strip Silence");
+    assert_ne!(clips(&h, track), before, "the next Enter presses Strip in Strip Silence");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "which stays open after it");
 }
 
 #[test]
@@ -125,7 +129,7 @@ fn strip_silence_strip_removes_the_silence() {
     let (mut h, track, before) = strip_silence_dialog();
     h.get_by_role_and_label(Role::Button, "Strip Silence").click();
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open after its action");
     let strip = clips(&h, track);
     assert_eq!(strip, stripped(track));
     assert!(covered(&strip) < covered(&before));
@@ -169,6 +173,8 @@ fn strip_silence_opens_with_the_values_strip_used() {
     set_values(&mut h, CHANGED);
     h.get_by_role_and_label(Role::Button, "Strip Silence").click();
     h.run_steps(2);
+    h.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
     assert_eq!(reopen(&mut h), CHANGED);
 }
 
@@ -184,4 +190,204 @@ fn strip_silence_keeps_its_values_through_rename_and_cancel() {
     h.get_by_role_and_label(Role::Button, "Cancel").click();
     h.run_steps(2);
     assert_eq!(reopen(&mut h), CHANGED);
+}
+
+/// A focused slider rail yields to the zoom keys instead of blocking them (#1380).
+#[test]
+fn zoom_keys_work_while_a_strip_silence_slider_has_focus() {
+    let (mut h, _, _) = strip_silence_dialog();
+    let spp = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.zoom.samples_per_px;
+    let before = spp(&h);
+    {
+        let sliders: Vec<_> = h.get_all_by_role(Role::Slider).collect();
+        assert!(!sliders.is_empty(), "Strip Silence shows its sliders");
+        sliders[0].focus();
+    }
+    h.run_steps(2);
+    assert!(h.get_all_by_role(Role::Slider).any(|s| s.is_focused()), "a slider rail has focus");
+    h.key_press(Key::T);
+    h.run_steps(2);
+    assert!(spp(&h) < before, "T zooms in while a slider rail has focus");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// An arrow key on a focused slider rail moves that slider and leaves the timeline alone: the
+/// floating window keeps the arrows for the control that has the focus (#1380).
+#[test]
+fn arrow_keys_move_a_focused_strip_silence_slider() {
+    let (mut h, _, _) = strip_silence_dialog();
+    let threshold = |h: &Harness<'_, SoundApp>| match h.state().dialogs.open {
+        Some(Dialog::StripSilence { threshold, .. }) => threshold,
+        _ => panic!("Strip Silence is not open"),
+    };
+    let selection = |h: &Harness<'_, SoundApp>| {
+        let e = &h.state().engine.session().edit;
+        (e.selection.start, e.selection.end, e.zoom.scroll)
+    };
+    h.get_by_role_and_label(Role::Slider, "Threshold dB").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused(), "the Threshold rail has focus");
+    let (before, view) = (threshold(&h), selection(&h));
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert!(threshold(&h) > before, "Right moves the focused slider");
+    assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused(), "and the rail keeps the focus");
+    assert_eq!(selection(&h), view, "the arrow does not also move the selection or the view");
+}
+
+/// The zoom keys still work while the number beside a slider is being typed in: the letters are
+/// no part of a number (#1380).
+#[test]
+fn zoom_keys_work_while_a_strip_silence_number_is_being_edited() {
+    let (mut h, _, _) = strip_silence_dialog();
+    let spp = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.zoom.samples_per_px;
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is open for typing");
+    let before = spp(&h);
+    h.key_press(Key::T);
+    h.run_steps(2);
+    assert!(spp(&h) < before, "T zooms in while a value box is being edited");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// A key that no shortcut uses leaves the focus where it was, so a following Enter still presses
+/// the focused Separate instead of the default Strip Silence, which would remove audio.
+#[test]
+fn an_unbound_key_leaves_separate_focused_for_enter() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Separate").focus();
+    h.run_steps(2);
+    h.key_press(Key::F11);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Separate").is_focused(), "Separate keeps the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let separated = clips(&h, track);
+    assert!(separated.len() > before.len(), "Enter separated");
+    assert_eq!(covered(&separated), covered(&before), "and removed no audio");
+}
+
+/// Holding Enter on a focused button runs its action once: the key's repeats don't rerun the scan.
+#[test]
+fn holding_enter_on_a_focused_button_runs_it_once() {
+    let (mut h, _, _) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Extract").focus();
+    h.run_steps(2);
+    let steps = h.state().engine.undo_history().len();
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(1);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one Extract, not one per repeat");
+}
+
+/// A shortcut with Ctrl on a focused slider rail still runs: the rail keeps only its plain arrows.
+#[test]
+fn ctrl_arrow_shortcuts_work_while_a_strip_silence_slider_has_focus() {
+    let (mut h, track, _) = strip_silence_dialog();
+    let height = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().height;
+    h.get_by_role_and_label(Role::Slider, "Threshold dB").focus();
+    h.run_steps(2);
+    let before = height(&h);
+    h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert_ne!(height(&h), before, "Ctrl+Up makes the selected track taller");
+}
+
+/// Enter in another panel's field is that field's: it never confirms Strip Silence, which would
+/// remove audio.
+#[test]
+fn enter_in_another_panels_field_does_not_strip() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder().is_some_and(|p| p.contains("Find clips")))
+        .expect("the Clips panel's find field")
+        .click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the find field has the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Enter in the find field strips nothing");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// Ctrl+Tab (Tab back to the previous clip boundary off macOS) still moves the edit cursor while
+/// Strip Silence is open: only plain Tab and Shift+Tab move the focus in its window.
+#[test]
+fn ctrl_tab_moves_to_the_previous_boundary_while_strip_silence_is_open() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let at = before[0].1 + 1000;
+    h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": at, "end": at})).unwrap();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selection.start < at, "Ctrl+Tab moved the cursor back");
+}
+
+/// A control outside the window with the focus (a track's volume readout) keeps the shortcuts
+/// off, as with no window open: Delete must not clear the selected audio behind Strip Silence.
+#[test]
+fn delete_with_a_control_outside_the_window_focused_removes_nothing() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.state_mut().run("view.edit_io", json!({})).unwrap();
+    h.run_steps(2);
+    h.get_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Kick volume")))
+        .expect("Kick's volume readout")
+        .focus();
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.focused().is_some()) && !h.ctx.text_edit_focused(), "the readout has the focus");
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Delete cleared nothing");
+}
+
+/// Space runs play/stop while a value box is being edited, and its typed space stays out of the box.
+#[test]
+fn space_in_a_strip_silence_value_box_plays_without_typing_a_space() {
+    let (mut h, ..) = strip_silence_dialog();
+    let value = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::SpinButton, "Threshold dB").accesskit_node().value().map(|v| v.to_string());
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    let typed = value(&h);
+    let playing = h.state().engine.transport.playing;
+    // A keyboard sends the key and the text it types in the same pass (`event` would give each its own).
+    let events = &mut h.input_mut().events;
+    events.push(Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    events.push(Event::Text(" ".into()));
+    h.run_steps(2);
+    assert_ne!(h.state().engine.transport.playing, playing, "Space ran play/stop");
+    assert_eq!(value(&h), typed, "no space was typed into the box");
+}
+
+/// While a value box is being edited, only its own chords (copy, cut, paste, select all, undo,
+/// redo) stay with it: Ctrl+Tab still moves the edit cursor back to the previous clip boundary.
+#[test]
+fn ctrl_tab_works_while_a_strip_silence_value_box_is_being_edited() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let at = before[0].1 + 1000;
+    h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": at, "end": at})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    h.event(Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selection.start < at, "Ctrl+Tab moved the cursor back");
+}
+
+/// Ctrl+S saves while a value box is being edited, as it does anywhere else.
+#[test]
+fn ctrl_s_saves_while_a_strip_silence_value_box_is_being_edited() {
+    let (mut h, ..) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    h.event(Event::Key { key: Key::S, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.run_steps(2);
+    assert_ne!(h.state().dialogs.open_name(), Some("strip_silence"), "Ctrl+S asked where to save the new session");
 }

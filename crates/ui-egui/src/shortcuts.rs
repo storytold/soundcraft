@@ -1,6 +1,7 @@
 //! Keyboard shortcuts. Most come from the command registry's `shortcut` strings; a few
 //! context-sensitive keys (Space, Enter, F-keys, nudge, Tab) are handled here.
 
+use crate::dialogs::Dialog;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
@@ -74,7 +75,15 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    if crate::framework::widget_has_keyboard(ctx) || dialog_open(app) {
+    let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
+    // A floating window leaves the shortcuts working while one of its controls has the focus, even
+    // a value box being typed in (below). Any other focused widget blocks them, with or without a
+    // window open: a click or arrow key would reach both the widget and its shortcut, a text field
+    // takes letters as text, and Delete must not clear the selection behind a focused readout.
+    let in_window = floating && focus_in_floating_window(app, ctx);
+    app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
+    let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
+    if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -97,22 +106,83 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let focused = floating && crate::framework::widget_has_keyboard(ctx);
+    let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
-        if repeat {
-            if let Some((id, params)) = repeating_command(key, mods, mac) {
-                let _ = app.run(id, params);
-            }
+        // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
+        // the keys a focused control acts on itself (see `kept_by_focus`). Tab with Ctrl, Alt or
+        // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
+        let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
+        if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
-        if fixed(app, key, mods, mac) {
-            continue;
-        }
-        if !registered(app, key, mods, mac)
-            && let Some(base) = shifted_symbol_base(key, physical, mods)
-        {
-            registered(app, base, mods, mac);
+        let ran = if repeat {
+            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+        } else {
+            fixed(app, key, mods, mac)
+                || registered(app, key, mods, mac)
+                || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+        };
+        // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
+        // on it too (Space must not also press a focused button). A key no shortcut uses stays
+        // with the control, and so does the focus, so a following Enter still presses the focused
+        // button rather than the window's default one.
+        if ran && focused {
+            take_key(ctx, key, mods);
         }
     }
+}
+
+/// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
+/// (they move a slider) and, while a value box is being typed in, the keys that edit a number
+/// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
+/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
+fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
+    let chord = mods.command || mods.ctrl || mods.alt;
+    let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+    let edits_number = matches!(
+        key,
+        Key::Num0
+            | Key::Num1
+            | Key::Num2
+            | Key::Num3
+            | Key::Num4
+            | Key::Num5
+            | Key::Num6
+            | Key::Num7
+            | Key::Num8
+            | Key::Num9
+            | Key::Minus
+            | Key::Plus
+            | Key::Period
+            | Key::Comma
+            | Key::Backspace
+            | Key::Delete
+            | Key::Home
+            | Key::End
+    );
+    let own_chord = (mods.command || mods.ctrl) && !mods.alt && matches!(key, Key::C | Key::X | Key::V | Key::A | Key::Z | Key::Y);
+    (arrow && !chord) || (typing && (own_chord || (!chord && edits_number)))
+}
+
+/// Whether the focused widget is one of the floating window's own controls.
+fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer)
+}
+
+/// Removes this pass's presses of `key` with `mods`, and the text a letter key would type, so the
+/// focused control does not act on a key that ran a shortcut.
+fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
+    // Space types " ", which its name doesn't match.
+    let typed = if key == Key::Space { " " } else { key.symbol_or_name() };
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } => !(*k == key && *modifiers == mods),
+            egui::Event::Text(t) => !t.eq_ignore_ascii_case(typed),
+            _ => true,
+        })
+    });
 }
 
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
