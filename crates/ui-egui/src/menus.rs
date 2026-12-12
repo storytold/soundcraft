@@ -637,8 +637,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     if id == "view.zoom_toggle" {
-        // Sized to the track area on screen, as from the toolbar and shortcut.
-        crate::edit_window::zoom_toggle(app);
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        crate::edit_window::zoom_toggle_to_track_area(app);
         return;
     }
     let params = params_for(path, id);

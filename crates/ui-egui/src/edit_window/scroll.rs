@@ -93,13 +93,19 @@ pub fn zoom_toggle(app: &mut SoundApp) {
         let _ = app.run("view.zoom_toggle_cancel", json!({}));
         return;
     }
+    zoom_toggle_to_track_area(app);
+}
+
+/// Zoom Toggle sized to the track area on screen, whatever modifiers are held (the menu item).
+pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
     let [x0, y0, x1, y1] = app.edit_layout.timeline;
     let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0}));
 }
 
 /// The engine fits the tracks Zoom Toggle selects with a one-point gap below each of them. What
-/// the Edit window draws between the first selected row and the last beyond that (wider folder
-/// gutters, and rows left out of the selection with their gutters) comes out of a supplied
+/// the Edit window draws from the first selected row to the last beyond that (wider folder
+/// gutters, rows left out of the selection with their gutters, and the alternate playlist lanes
+/// of selected tracks in Playlists view) comes out of a supplied
 /// `height_px` first, so every caller of [`SoundApp::run`] (shortcut, toolbar, menu, control
 /// channel) gets the selection inside the height it asked for.
 pub(crate) fn leave_room_for_gutters(s: &soundcraft_model::Session, params: &mut serde_json::Value) {
@@ -110,7 +116,8 @@ pub(crate) fn leave_room_for_gutters(s: &soundcraft_model::Session, params: &mut
     let between = &rows[first..last];
     let picked = between.iter().filter(|(t, ..)| selected(t)).count();
     let drawn: f32 = between.iter().map(|(t, _, gutter)| gutter + if selected(t) { 0.0 } else { track_height(t) }).sum();
-    let wider = drawn - picked as f32 * GUTTER;
+    let lanes: f32 = rows[first..=last].iter().filter(|(t, ..)| selected(t)).map(|(t, ..)| track_height(t) - t.height.points()).sum();
+    let wider = drawn + lanes - picked as f32 * GUTTER;
     params["height_px"] = json!(height - f64::from(wider));
 }
 
