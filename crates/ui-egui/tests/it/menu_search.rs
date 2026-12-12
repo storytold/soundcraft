@@ -160,7 +160,7 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     let mut h = harness(engine);
     let bus = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().busses.iter().find(|b| b.name == name).unwrap().id;
 
-    open(&mut h, "Send C for Vox");
+    open(&mut h, "c, Send C for Vox");
     type_text(&mut h, "del");
     assert!(h.query_by_label("Verb").is_none());
     press(&mut h, Key::Enter);
