@@ -89,15 +89,21 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
             };
             let t = tau as f32 + shift.clamp(-1.0, 1.0);
             let frequency = sample_rate / t;
-            // At the ceiling use a phase-based estimate for a nearly pure
-            // tone. It avoids frame-start-dependent bias in the parabola
-            // without accepting a tone just above the cutoff.
+            // Near the ceiling use phase for a nearly pure tone. An
+            // out-of-band parabola (or a missing right neighbor at the final
+            // lag) can bias the estimate too far to use it as the cross-check.
+            let short_period = frequency > max_hz;
             if near_ceiling
-                && (t - min_lag).abs() <= 0.01
+                && ((t - min_lag).abs() <= 0.01 || short_period)
                 && let Some(hz) = sinusoidal_frequency(frame, sample_rate, min_lag)
             {
                 const NUMERICAL_HZ: f64 = 0.001;
-                if (sample_rate as f64 / hz - f64::from(t)).abs() <= 0.02 {
+                let phase_lag = f64::from(sample_rate) / hz;
+                let agrees_with_parabola = (phase_lag - f64::from(t)).abs() <= 0.02;
+                // The selected whole-sample lag is a fallback cross-check,
+                // not permission to use a later (octave-aliased) period.
+                let agrees_with_sample = short_period && (phase_lag - tau as f64).abs() <= 0.5;
+                if agrees_with_parabola || agrees_with_sample {
                     // The same floating-point allowance applies at either edge.
                     return (max_hz >= min_hz && hz >= f64::from(min_hz) - NUMERICAL_HZ && hz <= f64::from(max_hz) + NUMERICAL_HZ)
                         .then(|| (hz as f32).clamp(min_hz, max_hz));
@@ -198,6 +204,30 @@ mod tests {
                     for offset in [0, 19] {
                         let pitch = yin(&audio[offset..offset + win], sr, 50.0, max_hz, 0.15);
                         assert!(pitch.is_some_and(|hz| hz <= max_hz && hz > max_hz * 0.999), "{sr} Hz, {frequency} Hz: {pitch:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_refinement_rescues_an_in_range_tone_when_lag_interpolation_overshoots() {
+        for (sr, win, low, high, cases) in [
+            (8_000.0, 368, 50.0, 1500.0, [(1500.0, true), (1500.01, false), (1499.99, true), (1501.0, false)]),
+            (44_100.0, 2048, 1000.0, 1001.0, [(1000.0, true), (1001.01, false), (1001.0, true), (999.99, false)]),
+        ] {
+            for (frequency, voiced) in cases {
+                let samples: Vec<_> =
+                    (0..win + 92).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+                for offset in [0, 19, 92] {
+                    let result = yin(&samples[offset..offset + win], sr, low, high, 0.15);
+                    if voiced {
+                        assert!(
+                            result.is_some_and(|hz| (low..=high).contains(&hz) && (f64::from(hz) - frequency).abs() < 0.002),
+                            "{sr} Hz, {frequency} Hz at {offset}: {result:?}"
+                        );
+                    } else {
+                        assert_eq!(result, None, "{sr} Hz, {frequency} Hz at {offset}");
                     }
                 }
             }
