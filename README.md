@@ -330,9 +330,9 @@ and web backend defaults are unchanged.
 
 **If SoundCraft is slow and keeps the processor busy on Windows:** a graphics card without a
 DirectX 12 driver leaves only Windows' software renderer ("Microsoft Basic Render Driver"), which
-draws every frame on the CPU. At start, SoundCraft lists the DirectX 12 adapters (without setting
-any of them up), and when only that software renderer is there it draws with OpenGL on the graphics
-card's own driver instead. `soundcraft.log` names the renderer it picked and why. If OpenGL can't
+draws every frame on the CPU. At start, SoundCraft asks wgpu which DirectX 12 adapters exist (it
+creates no window surface and keeps no device), and when only that software renderer is there it
+draws with OpenGL on the graphics card's own driver instead. `soundcraft.log` names the renderer it picked and why. If OpenGL can't
 start either, SoundCraft stays on the software renderer and says so in the status line; updating
 the graphics driver should fix it. Setting `WGPU_BACKEND` skips the check. In v0.21.0 and earlier,
 which always use DirectX 12, start SoundCraft with `$env:WGPU_BACKEND = "gl"` as in the example

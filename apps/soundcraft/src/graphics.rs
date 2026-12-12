@@ -1,4 +1,4 @@
-//! Windows graphics: which wgpu backend draws the window, decided before wgpu can initialize any driver.
+//! Windows graphics: which wgpu backend draws the window, decided before the window's graphics start.
 
 use eframe::{
     NativeOptions,
@@ -38,7 +38,7 @@ impl Renderer {
 }
 
 /// Picks the renderer and says why, for the log. `list_dx12` lists the DirectX 12 adapters
-/// without creating a device, or returns `None` when it cannot; it isn't called at all when
+/// (keeping no device), or returns `None` when it cannot; it isn't called at all when
 /// `WGPU_BACKEND` is set.
 pub fn choose(backend_override: Option<Backends>, list_dx12: impl FnOnce() -> Option<Vec<ListedAdapter>>) -> (Renderer, String) {
     if let Some(backends) = backend_override {
@@ -54,7 +54,8 @@ pub fn choose(backend_override: Option<Backends>, list_dx12: impl FnOnce() -> Op
     (Renderer::Gl, format!("no DirectX 12 adapter other than software renderers {names:?}"))
 }
 
-/// Lists the DirectX 12 adapters through a throwaway wgpu instance: no device and no surface.
+/// Asks a throwaway wgpu instance which DirectX 12 adapters exist. It makes no surface and keeps no
+/// device; wgpu's DirectX 12 backend may open one of its own while listing, to read features.
 #[cfg(target_os = "windows")]
 pub fn list_dx12_adapters(options: &NativeOptions) -> Option<Vec<ListedAdapter>> {
     use std::{
