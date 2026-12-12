@@ -101,14 +101,19 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
-type FolderSpans = std::collections::HashMap<TrackId, Vec<Range>>;
+struct FolderTrackSpans {
+    track: TrackId,
+    ranges: Vec<Range>,
+}
 
-/// Only the outermost collapsed ancestor can show a clip's span. Walk each track's parent
-/// chain once, regardless of order or disclosure inside that folder.
+type FolderSpans = std::collections::HashMap<TrackId, Vec<FolderTrackSpans>>;
+
+/// Only the outermost collapsed ancestor can show a member's clips. Keep the session track order
+/// and merge overlaps within each member's active playlist, keeping simultaneous tracks distinct.
 fn folder_spans(s: &Session) -> FolderSpans {
     let folders: std::collections::HashMap<_, _> = s.tracks.iter().filter(|t| t.is_folder()).map(|t| (t.id, t)).collect();
     let mut spans = FolderSpans::new();
-    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.clips().is_empty()) {
+    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.is_folder()) {
         let mut parent = track.folder;
         let mut collapsed = None;
         // Bound malformed parent chains just as the session's visibility check does.
@@ -125,26 +130,24 @@ fn folder_spans(s: &Session) -> FolderSpans {
         if parent.is_none()
             && let Some(folder) = collapsed
         {
-            spans.entry(folder).or_default().extend(track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()));
+            let mut ranges: Vec<_> = track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            ranges.dedup_by(|next, prev| {
+                if next.start < prev.end {
+                    prev.end = prev.end.max(next.end);
+                    true
+                } else {
+                    false
+                }
+            });
+            spans.entry(folder).or_default().push(FolderTrackSpans { track: track.id, ranges });
         }
-    }
-    for ranges in spans.values_mut() {
-        ranges.sort_unstable_by_key(|r| r.start);
-        ranges.dedup_by(|next, prev| {
-            if next.start < prev.end {
-                prev.end = prev.end.max(next.end);
-                true
-            } else {
-                false
-            }
-        });
     }
     spans
 }
 
 fn cached_folder_spans(app: &SoundApp, ctx: &egui::Context, s: &Session) -> std::sync::Arc<FolderSpans> {
     use std::sync::Arc;
-
     let key = egui::Id::unique("folder_clip_spans");
     let revision = app.engine.revision;
     let cached = ctx.data(|d| d.get_temp::<(u64, Arc<FolderSpans>)>(key));
@@ -163,20 +166,66 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-fn draw_folder_preview(painter: &egui::Painter, s: &Session, spans: &[Range], tl: Rect, lane: Rect) {
-    let band = lane.shrink2(vec2(0.0, lane.height() * 0.3));
-    let color = Tokens::current().accent;
-    for span in spans {
-        let x0 = x_of(s, tl, span.start).max(lane.min.x);
-        let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(lane.max.x);
-        if x0 < x1 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, band.min.y), pos2(x1, band.max.y)), 1.0, color);
+struct FolderPreviewRow<'a> {
+    member: &'a Track,
+    spans: &'a [Range],
+    band: Rect,
+}
+
+struct FolderPreview<'a> {
+    rows: Vec<FolderPreviewRow<'a>>,
+    omitted: &'a [FolderTrackSpans],
+}
+
+/// Size from the unclipped lane so scrolling past its edges does not change which members fit.
+fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> FolderPreview<'a> {
+    const MIN_ROW: f32 = 4.0;
+    const MAX_ROW: f32 = 10.0;
+    let space = lane.shrink2(vec2(0.0, 1.0));
+    let count = rows.len().min((space.height() / MIN_ROW) as usize);
+    let (fitted, omitted) = rows.split_at(count);
+    if count == 0 || !clip.is_positive() {
+        return FolderPreview { rows: Vec::new(), omitted };
+    }
+    let height = (space.height() / count as f32).min(MAX_ROW);
+    let top = space.center().y - (count as f32 * height) * 0.5;
+    let rows = fitted
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let y = top + index as f32 * height;
+            let band = Rect::from_min_max(pos2(lane.min.x, y + 0.5), pos2(lane.max.x, y + height - 0.5)).intersect(clip);
+            if !band.is_positive() {
+                return None;
+            }
+            Some(FolderPreviewRow { member: s.track(row.track)?, spans: visible_folder_spans(&row.ranges, view), band })
+        })
+        .collect();
+    FolderPreview { rows, omitted }
+}
+
+fn draw_folder_preview(painter: &egui::Painter, s: &Session, preview: &FolderPreview<'_>, tl: Rect) {
+    for row in &preview.rows {
+        for span in row.spans {
+            let x0 = x_of(s, tl, span.start).max(row.band.min.x);
+            let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(row.band.max.x);
+            if x0 < x1 {
+                painter.rect_filled(Rect::from_min_max(pos2(x0, row.band.min.y), pos2(x1, row.band.max.y)), 1.0, rgb(row.member.color));
+            }
         }
     }
 }
 
 /// Expose one read-only graphic per folder lane without registering a pointer widget.
-fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range], tl: Rect, bounds: Rect) {
+fn describe_folder_preview(
+    ui: &Ui,
+    s: &Session,
+    track: &Track,
+    members: &[FolderTrackSpans],
+    preview: &FolderPreview<'_>,
+    view: Range,
+    bounds: Rect,
+) {
     if !ui.is_visible() || !bounds.is_positive() {
         return;
     }
@@ -184,26 +233,50 @@ fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range]
     let ctx = ui.ctx();
     ctx.register_accesskit_parent(id, ui.unique_id());
     let _ = ctx.accesskit_node_builder(id, |node| {
-        let view = Range::new(sample_at(s, tl, bounds.left()), sample_at(s, tl, bounds.right()));
-        let visible = visible_folder_spans(ranges, view);
-        let description = if track.folder_open {
+        let mut description = if track.folder_open {
             crate::localization::text("Expanded folder. Clips are shown on their tracks.").to_owned()
-        } else if ranges.is_empty() {
-            crate::localization::text("Collapsed folder. No clips on the active playlists.").to_owned()
-        } else if visible.is_empty() {
-            crate::localization::text("Collapsed folder. No clips in view.").to_owned()
         } else {
-            let times = visible
+            let times = preview
+                .rows
                 .iter()
-                .map(|span| {
-                    let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
-                    let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
-                    crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                .map(|row| {
+                    let spans = row
+                        .spans
+                        .iter()
+                        .map(|span| {
+                            let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
+                            let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
+                            crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let times = if spans.is_empty() { crate::localization::text("None") } else { &spans };
+                    format!("{}: {times}", row.member.name)
                 })
                 .collect::<Vec<_>>()
-                .join(" ");
-            crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+                .join("\n");
+            if preview.rows.iter().any(|row| !row.spans.is_empty()) {
+                crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+            } else {
+                let summary = if members.iter().all(|member| member.ranges.is_empty()) {
+                    crate::localization::text("Collapsed folder. No clips on the active playlists.")
+                } else if members.iter().any(|member| !visible_folder_spans(&member.ranges, view).is_empty()) {
+                    crate::localization::text("Collapsed folder. Clips in view are on hidden preview rows.")
+                } else {
+                    crate::localization::text("Collapsed folder. No clips in view.")
+                };
+                if times.is_empty() { summary.to_owned() } else { format!("{summary} {times}") }
+            }
         };
+        if !preview.omitted.is_empty() {
+            let names = preview.omitted.iter().filter_map(|row| s.track(row.track)).map(|track| track.name.as_str()).collect::<Vec<_>>().join(", ");
+            description.push('\n');
+            description.push_str(&crate::localized_format!(
+                "Preview rows not shown ({count}): {names}.",
+                count = preview.omitted.len(),
+                names = names
+            ));
+        }
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(crate::localized_format!("{name} clip preview", name = track.name));
         node.set_description(description);
@@ -229,14 +302,23 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let main_h = track.height.points();
     let lane = lane_rect(track, row, tl);
+    let bounds = lane.intersect(ui.clip_rect());
+    let spans = (track.is_folder() && !track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
+    let members = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
+    let folder = track.is_folder().then(|| {
+        let view = Range::new(sample_at(&s, tl, bounds.left()), sample_at(&s, tl, bounds.right()));
+        (fit_folder_preview(&s, members, view, lane, bounds), view)
+    });
+
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
-    track_header(app, ui, track, head, selected, head_bg);
+    let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
+    track_header(app, ui, track, head, selected, head_bg, omitted_rows);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
-    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
@@ -244,11 +326,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if track.is_folder() {
-        let spans = (!track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
-        let ranges = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
-        draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
-        describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     let auto_view = AutoParam::parse(&track.view);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in

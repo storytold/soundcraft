@@ -2127,7 +2127,7 @@ fn the_rating_stars_follow_the_rating_switch_whatever_the_name_switch_says() {
 }
 
 #[test]
-fn collapsed_folders_paint_only_visible_active_descendant_spans() {
+fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     use egui::accesskit::Action;
     use egui_kittest::kittest::NodeT;
     use soundcraft_model::{ChannelFormat, Playlist};
@@ -2145,10 +2145,15 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     let first = session.add_track(TrackKind::Audio, channel, Some("Direct"));
     let deep = session.add_track(TrackKind::Audio, channel, Some("Nested audio"));
     let last = session.add_track(TrackKind::Audio, channel, Some("Other direct"));
+    let extra = session.add_track(TrackKind::Audio, channel, Some("Fourth member"));
     let beyond = session.add_track(TrackKind::Audio, channel, Some("Beyond view"));
     let outside = session.add_track(TrackKind::Audio, channel, Some("Outside"));
-    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (beyond, offscreen)] {
+    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (extra, parent), (beyond, offscreen)] {
         session.track_mut(child).unwrap().folder = Some(folder);
+    }
+    let colors = [[177, 23, 111], [22, 137, 191], [184, 141, 31], [125, 51, 187]];
+    for (track, color) in [first, deep, last, extra].into_iter().zip(colors) {
+        session.track_mut(track).unwrap().color = color;
     }
     session.edit.main_counter = TimeFormat::Samples;
     session.edit.zoom.scroll = 10_000;
@@ -2161,7 +2166,9 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     let s = h.state_mut().engine.session_mut();
     for (track, start, len) in [
         (first, 5_000, 20_000),
-        (deep, 40_000, 8_000),
+        (first, 20_000, 13_000),
+        (deep, 18_000, 8_000),
+        (extra, 65_000, 6_000),
         (last, right - 8_000, 16_000),
         (outside, 65_000, 7_000),
         (last, right + 30_000, 4_000),
@@ -2182,20 +2189,20 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
         click(h, point);
         h.run_steps(2);
     };
-    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(f32, f32)> {
+    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(Color32, Rect)> {
         let row = folder_row(h, id);
         let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
-        let accent = Tokens::current().accent;
+        let fills = colors.map(crate::theme::rgb);
         let mut spans: Vec<_> = h
             .output()
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(r) if r.fill == accent && lane.contains(r.rect.center()) => Some((r.rect.min.x, r.rect.max.x)),
+                Shape::Rect(r) if fills.contains(&r.fill) && lane.contains(r.rect.center()) => Some((r.fill, r.rect)),
                 _ => None,
             })
             .collect();
-        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        spans.sort_by(|(_, a), (_, b)| a.min.y.total_cmp(&b.min.y));
         spans
     };
     let x = |h: &Harness<SoundApp>, at| x_of(h.state().engine.session(), tl, at);
@@ -2209,26 +2216,86 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
         assert!(!node.data().supports_action(Action::Click), "{label} cannot be clicked through accessibility");
         assert_eq!(preview.children().count(), 0, "{label} is one graphic for the lane");
     };
-    let times = |h: &Harness<SoundApp>, intervals: &[(Samples, Samples)]| {
+    let times = |h: &Harness<SoundApp>, rows: &[(&str, Samples, Samples)]| {
         let s = h.state().engine.session();
-        let mut text = String::from("Collapsed folder. Clips play at these times.");
-        for &(start, end) in intervals {
-            let start = s.format_position(start, TimeFormat::Samples);
-            let end = s.format_position(end, TimeFormat::Samples);
-            text.push_str(&format!(" From {start} to {end}."));
+        let names = rows
+            .iter()
+            .map(|&(name, start, end)| {
+                let start = s.format_position(start, TimeFormat::Samples);
+                let end = s.format_position(end, TimeFormat::Samples);
+                format!("{name}: From {start} to {end}.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("Collapsed folder. Clips play at these times. {names}")
+    };
+
+    let assert_marker = |h: &Harness<SoundApp>, id, expected| {
+        let row = folder_row(h, id);
+        let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
+        let markers: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(text) = &shape.shape else { return None };
+                let digits = text.galley.text().strip_prefix('+')?;
+                if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return None;
+                }
+                let glyphs = text.visual_bounding_rect();
+                row.contains(glyphs.center()).then_some((text.galley.text(), glyphs, shape.clip_rect))
+            })
+            .collect();
+        if let Some(expected) = expected {
+            let [(label, glyphs, clip)] = markers.as_slice() else { panic!("expected one folder overflow marker: {markers:?}") };
+            assert_eq!(*label, expected);
+            assert!(row.intersect(*clip).contains_rect(*glyphs));
+            assert!(glyphs.right() < row.left() + 114.0, "the count must fit before Playlists");
+            let badge = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Rect(rect) = &shape.shape else { return None };
+                    (rect.fill == Tokens::current().counter_bg && rect.rect.contains_rect(*glyphs)).then_some(rect.rect.intersect(shape.clip_rect))
+                })
+                .expect("the count has a painted background");
+            assert!(badge.right() < lane.left(), "badge {badge:?} must be disjoint from lane {lane:?}");
+        } else {
+            assert!(markers.is_empty(), "{markers:?}");
         }
-        text
+    };
+
+    let assert_blocks = |h: &Harness<SoundApp>, id, expected: &[(usize, Samples, Samples)]| {
+        let painted = blocks(h, id);
+        assert_eq!(painted.len(), expected.len());
+        for ((fill, rect), &(color, start, end)) in painted.iter().zip(expected) {
+            assert_eq!(*fill, crate::theme::rgb(colors[color]));
+            let end_x = if end == right { tl.max.x } else { x(h, end) };
+            assert_eq!((rect.min.x, rect.max.x), (x(h, start), end_x));
+        }
+        assert!(
+            painted
+                .windows(2)
+                .all(|rows| rows[0].1.max.y < rows[1].1.min.y || (rows[0].1.top() == rows[1].1.top() && rows[0].1.right() < rows[1].1.left()))
+        );
     };
 
     assert!(blocks(&h, parent).is_empty());
     assert_preview(&h, "Parent", "Expanded folder. Clips are shown on their tracks.");
     toggle(&mut h, nested);
-    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    let nested_preview = [(1, 18_000, 26_000)];
+    assert_blocks(&h, nested, &nested_preview);
     assert!(!row_ids(&h).contains(&deep));
-    assert_preview(&h, "Nested", &times(&h, &[(40_000, 48_000)]));
+    assert_preview(&h, "Nested", &times(&h, &[("Nested audio", 18_000, 26_000)]));
     toggle(&mut h, parent);
-    assert_eq!(blocks(&h, parent), [(tl.min.x, x(&h, 25_000)), (x(&h, 40_000), x(&h, 48_000)), (x(&h, right - 8_000), tl.max.x)]);
-    assert_preview(&h, "Parent", &times(&h, &[(10_000, 25_000), (40_000, 48_000), (right - 8_000, right)]));
+    let parent_preview = [(0, 10_000, 33_000), (1, 18_000, 26_000), (2, right - 8_000, right), (3, 65_000, 71_000)];
+    let parent_names =
+        [("Direct", 10_000, 33_000), ("Nested audio", 18_000, 26_000), ("Other direct", right - 8_000, right), ("Fourth member", 65_000, 71_000)];
+    assert_blocks(&h, parent, &parent_preview);
+    assert_preview(&h, "Parent", &times(&h, &parent_names));
+    assert_marker(&h, parent, None);
     assert!(h.query_by_role_and_label(Role::Image, "Nested clip preview").is_none());
     assert!(h.query_by_role_and_label(Role::Image, "Outside clip preview").is_none());
     assert!(row_ids(&h).contains(&outside));
@@ -2236,18 +2303,81 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     toggle(&mut h, empty);
     assert!(blocks(&h, empty).is_empty());
     assert_preview(&h, "Empty", "Collapsed folder. No clips on the active playlists.");
-    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view.");
+    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view. Beyond view: None");
 
-    let point = pos2(x(&h, 44_000), folder_row(&h, parent).center().y);
+    h.state_mut().run("track.height", json!({"tracks": [parent.0], "height": 16.0})).unwrap();
+    h.run_steps(2);
+    // A short folder fits only the first three rows. The fourth is named and counted separately.
+    assert_blocks(&h, parent, &parent_preview[..3]);
+    assert_preview(&h, "Parent", &format!("{}\nPreview rows not shown (1): Fourth member.", times(&h, &parent_names[..3])));
+    assert_marker(&h, parent, Some("+1"));
+
+    // The compact middle row reaches across the location where the old lane badge painted.
+    let s = h.state_mut().engine.session_mut();
+    let middle_start = right - 900;
+    let middle_end = right - 400;
+    let middle = test_clip(s.new_clip_id().0, middle_start, middle_end - middle_start);
+    let middle_id = middle.id;
+    s.track_mut(deep).unwrap().playlist_mut().unwrap().clips.push(middle);
+    h.run_steps(2);
+    assert_blocks(&h, parent, &[parent_preview[0], parent_preview[1], (1, middle_start, middle_end), parent_preview[2]]);
+    assert_marker(&h, parent, Some("+1"));
+
+    let row = folder_row(&h, parent);
+    click(&mut h, pos2(row.left() + 64.0, row.top() + 8.0));
+    assert!(h.state().engine.session().edit.selected_tracks.contains(&parent));
+    click(&mut h, pos2(row.left() + 119.5, row.top() + 8.0));
+    assert!(h.query_by_label("Duplicate...").is_some(), "the ordinary Playlists button remains clickable");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.state_mut().engine.session_mut().track_mut(deep).unwrap().playlist_mut().unwrap().clips.retain(|clip| clip.id != middle_id);
+    h.run_steps(2);
+
+    let point = blocks(&h, parent)[1].1.center();
     click(&mut h, point);
     assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
+
+    // The narrow view intersects only the fourth member, whose row does not fit.
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    let original_zoom = (zoom.scroll, zoom.samples_per_px);
+    (zoom.scroll, zoom.samples_per_px) = (60_000, 8.0);
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. Clips in view are on hidden preview rows. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (1): Fourth member.",
+    );
+    assert_marker(&h, parent, Some("+1"));
+
+    // Both omitted rows count even when neither has a clip in the horizontal view.
+    let session = h.state_mut().engine.session_mut();
+    let fifth = session.add_track(TrackKind::Audio, channel, Some("Fifth member"));
+    let far_clip = test_clip(session.new_clip_id().0, right + 40_000, 4_000);
+    let track = session.track_mut(fifth).unwrap();
+    track.folder = Some(parent);
+    track.playlist_mut().unwrap().clips.push(far_clip);
+    session.edit.zoom.scroll = 40_000;
+    h.run_steps(2);
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(
+        &h,
+        "Parent",
+        "Collapsed folder. No clips in view. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (2): Fourth member, Fifth member.",
+    );
+    assert_marker(&h, parent, Some("+2"));
+
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    (zoom.scroll, zoom.samples_per_px) = original_zoom;
+
     toggle(&mut h, parent);
     assert!(blocks(&h, parent).is_empty());
-    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    assert_marker(&h, parent, None);
+    assert_blocks(&h, nested, &nested_preview);
     toggle(&mut h, nested);
     assert!(row_ids(&h).contains(&deep));
     assert_preview(&h, "Nested", "Expanded folder. Clips are shown on their tracks.");
-    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(40_000, 48_000));
+    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(18_000, 26_000));
 }
 
 #[test]

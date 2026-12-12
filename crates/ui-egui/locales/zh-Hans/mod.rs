@@ -10,6 +10,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
         "Expanded folder. Clips are shown on their tracks." => "文件夹已展开。片段显示在各自的轨道上。",
         "Collapsed folder. No clips on the active playlists." => "文件夹已折叠。当前播放列表中没有片段。",
+        "Collapsed folder. Clips in view are on hidden preview rows." => "文件夹已折叠。当前视图中的片段位于隐藏的预览行。",
+        "Preview rows not shown ({count}): {names}." => "未显示的预览行（{count}）：{names}。",
         "Collapsed folder. No clips in view." => "文件夹已折叠。当前视图中没有片段。",
         "From {start} to {end}." => "从 {start} 到 {end}。",
         "Collapsed folder. Clips play at these times. {times}" => "文件夹已折叠。片段在以下时间段播放。{times}",
