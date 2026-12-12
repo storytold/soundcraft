@@ -868,6 +868,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 },
                 Err(e) => return Some(Err(e.to_string())),
             };
+            // `reveal`: a hidden track, or one in a closed folder, is shown first, so there is a row to scroll to.
+            if p.get("reveal").and_then(Value::as_bool) == Some(true)
+                && let Err(e) = app.run("track.reveal", json!({"track": track.0}))
+            {
+                return Some(Err(e.to_string()));
+            }
             app.edit_scroll_into_view = Some(track);
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})

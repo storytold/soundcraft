@@ -90,6 +90,10 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The control that opened the dialog, which takes the keyboard focus back when it closes.
+    return_focus: Option<egui::Id>,
+    /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
+    duplicate_of: Option<GroupId>,
 }
 
 impl Dialogs {
@@ -187,6 +191,14 @@ impl Dialogs {
         true
     }
 
+    /// Create Group, with `tracks` already in the group: Cmd+G and the Groups list's New Group button pass the
+    /// selection, a track name's Group… the tracks it acts on.
+    pub fn open_group(&mut self, e: &Engine, tracks: &[TrackId]) {
+        let s = e.session();
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), tracks.contains(&t.id))).collect();
+        self.set(Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members });
+    }
+
     /// Clip List › Clear: confirm before clips and files leave the session. False when there is nothing to clear.
     pub fn open_clear(&mut self, e: &Engine, clips: Vec<ClipId>, sources: Vec<SourceId>) -> bool {
         let Some(message) = clear_message(e.session(), &clips, &sources) else { return false };
@@ -215,6 +227,28 @@ impl Dialogs {
     pub(crate) fn set(&mut self, d: Dialog) {
         self.open = Some(d);
         self.shown = false;
+        self.duplicate_of = None;
+    }
+
+    /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
+    /// control they started at.
+    pub(crate) fn return_focus_to(&mut self, opener: egui::Id) {
+        if self.open.is_some() {
+            self.return_focus = Some(opener);
+        }
+    }
+
+    /// Groups list › Duplicate…: Create Group, filled in from group `source` (its tracks, linking and a free name).
+    /// Nothing is made until OK, which copies the group with these values and its other settings. False when the
+    /// group is gone.
+    pub fn open_duplicate_group(&mut self, e: &Engine, source: GroupId) -> bool {
+        let s = e.session();
+        let Some(g) = s.group(source) else { return false };
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
+        let name = soundcraft_engine::cmd::duplicate_group_name(s, &g.name);
+        self.set(Dialog::Group { id: None, name, edit: g.edit, mix: g.mix, members });
+        self.duplicate_of = Some(source);
+        true
     }
 
     /// Clip List › Auto Rename: the clips' naming scheme, filled in from the first clip's. False
@@ -293,9 +327,8 @@ impl Dialogs {
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms }
             }
             "track.group" => {
-                let s = e.session();
-                let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
-                Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+                self.open_group(e, &e.session().edit.selected_tracks);
+                return true;
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {
@@ -324,6 +357,20 @@ impl Dialogs {
         };
         self.set(d);
         true
+    }
+}
+
+fn group_dialog_command(id: Option<GroupId>, duplicate_of: Option<GroupId>, params: &mut Value) -> &'static str {
+    match (id, duplicate_of) {
+        (Some(group), _) => {
+            params["group"] = json!(group.0);
+            "track.group_modify"
+        }
+        (None, Some(source)) => {
+            params["group"] = json!(source.0);
+            "track.group_duplicate"
+        }
+        (None, None) => "track.group",
     }
 }
 
@@ -563,6 +610,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
+        app.dialogs.duplicate_of = None;
+        if let Some(opener) = app.dialogs.return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(opener));
+        }
         return;
     };
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
@@ -816,13 +867,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
                         let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => "track.group",
-                        };
+                        let cmd = group_dialog_command(*id, app.dialogs.duplicate_of, &mut params);
                         action = Some((cmd.into(), params));
                     }
                 }
@@ -974,7 +1019,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                Err(e) => app.ui.status = e,
+                Err(e) => {
+                    // A group the command refuses (a name already in use) keeps its form, so what was typed
+                    // and ticked can be corrected instead of entered again.
+                    keep = matches!(d, Dialog::Group { .. });
+                    app.ui.status = e;
+                }
             }
         }
     }

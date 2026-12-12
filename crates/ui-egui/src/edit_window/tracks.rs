@@ -423,7 +423,9 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
-pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
+/// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
+/// a dialog this menu opens closes.
+pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
     let tid = id.0;
     let items: [(&str, &str); 10] = [
         ("Rename...", "ui.rename_track"),
@@ -446,6 +448,12 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
+                app.dialogs.return_focus_to(opener);
+            } else if cmd == "track.group" {
+                // The "…" promises a dialog, as Cmd+G opens: the group is made only on its OK.
+                let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();
+                app.dialogs.open_group(&app.engine, &tracks);
+                app.dialogs.return_focus_to(opener);
             } else if cmd == "track.delete" {
                 app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect());
             } else {
