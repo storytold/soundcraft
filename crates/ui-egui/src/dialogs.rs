@@ -39,6 +39,8 @@ pub enum Dialog {
     RenameClip { id: ClipId, name: String },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
+    // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
+    RenamePath { bus: bool, old: String, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
@@ -103,6 +105,7 @@ impl Dialogs {
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
+            Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::DeleteTracks { .. } => "delete_tracks",
@@ -144,6 +147,7 @@ impl Dialogs {
                 Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
+                    | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::DeleteTracks { .. }
@@ -162,6 +166,11 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    /// Rename… on an Input or Output selector: renames the bus (`bus`) or output path called `old`.
+    pub fn open_rename_path(&mut self, bus: bool, old: &str) {
+        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string() });
     }
 
     /// The memory-location dialog for a new location of `kind`, at `at` (or where `markers.add` would put it) on
@@ -569,7 +578,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
     if first_frame {
-        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+        });
     }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
@@ -588,6 +600,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
+        Dialog::RenamePath { bus: true, .. } => "Rename Bus",
+        Dialog::RenamePath { bus: false, .. } => "Rename Output",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
@@ -695,6 +709,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Dialog::MemoryLocation(l) => {
                     action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
                 }
+                Dialog::RenamePath { bus, old, name } => action = rename_path_action(ui, *bus, old, name, enter),
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
@@ -1050,15 +1065,42 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
     pressed && !canceled
 }
 
-/// A name field that takes the focus with its text selected, so typing replaces the old name.
+/// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
+/// disabled while the name is empty or unchanged, since the engine would refuse either.
+fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
+    name_field(ui, name);
+    let new_name = name.trim();
+    let ready = !new_name.is_empty() && new_name != old;
+    let action_name = if bus { "rename_bus" } else { "rename_output" };
+    dialog_buttons(ui, "OK", enter, ready, false, true)
+        .then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
+}
+
+/// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
+fn name_field_focused_id() -> egui::Id {
+    egui::Id::unique("dialog_name_field_focused")
+}
+
+/// A name field that takes the focus with its text selected when its dialog opens, so typing replaces the old name.
+/// It takes the focus only then, and after an Enter in it that leaves the dialog open: Tab can move it to Cancel or
+/// OK, and Enter presses the button it is on.
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    if !out.response.has_focus() {
+    // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that
+    // opened the dialog can still be in its first frame's input.
+    let focused = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id())).unwrap_or(false);
+    if !focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), true));
         out.response.request_focus();
         let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
         out.state.cursor.set_char_range(Some(all));
         out.state.store(ui.ctx(), out.response.id);
+    }
+    // Enter in the field gives the focus up. When OK isn't ready the dialog stays open, so the field takes the focus
+    // back next frame and typing goes on in it; a dialog that closes isn't drawn again. A Tab or a click away is kept.
+    if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), false));
     }
 }
 
@@ -1640,6 +1682,103 @@ mod tests {
         assert_eq!(send(LoopBy::Length, "soon"), None);
         assert_eq!(send(LoopBy::Fill, "soon"), Some(json!({"fill": true})));
         assert!(soundcraft_engine::command_specs().iter().any(|c| c.id == "clip.loop"));
+    }
+
+    /// A dialog body like Rename Bus: Name, a spare button to click, and an OK that waits for a new name.
+    struct NameDialog {
+        name: String,
+        submitted: Option<String>,
+    }
+
+    fn name_dialog() -> egui_kittest::Harness<'static, NameDialog> {
+        let mut h =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
+                |ui, d: &mut NameDialog| {
+                    name_field(ui, &mut d.name);
+                    let _ = ui.button("Elsewhere");
+                    // As `show` reads it: a fresh Enter, while no widget or a text field has the keyboard.
+                    let fresh = ui.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+                    });
+                    let enter = fresh && (!crate::framework::widget_has_keyboard(ui.ctx()) || ui.ctx().text_edit_focused());
+                    let ready = !d.name.trim().is_empty() && d.name.trim() != "Bus 1";
+                    if dialog_buttons(ui, "OK", enter, ready, false, true) {
+                        d.submitted = Some(d.name.clone());
+                    }
+                },
+                NameDialog { name: "Bus 1".into(), submitted: None },
+            );
+        h.run_steps(3);
+        h
+    }
+
+    /// Enter in Name while OK is not ready leaves the dialog open, and Name keeps the keyboard, so typing
+    /// goes on replacing the name without a Tab or a click.
+    #[test]
+    fn enter_on_an_unchanged_name_keeps_typing_in_name() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        let name = || egui::accesskit::Role::TextInput;
+        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "the dialog opens in Name");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().submitted, None, "OK is not ready on the unchanged name");
+        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "Name has the keyboard again after Enter");
+        h.event(egui::Event::Text("Drums".into()));
+        h.run_steps(2);
+        assert_eq!(h.state().name, "Drums", "the typed name replaced the old one");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "Enter on the new name presses OK");
+    }
+
+    /// Only Enter in Name brings the focus back to it: a click elsewhere or a Tab keeps the focus where it went.
+    #[test]
+    fn a_click_or_a_tab_away_from_name_is_not_undone() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        let (input, button) = (egui::accesskit::Role::TextInput, egui::accesskit::Role::Button);
+        h.get_by_role_and_label(button, "Elsewhere").click();
+        h.run_steps(3);
+        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "a click away from Name keeps it away");
+
+        let mut h = name_dialog();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(input, "Name").is_focused());
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "Tab after the Enter moves on and stays moved");
+    }
+
+    /// A held Enter's repeats don't press OK once Tab has moved the focus there; a fresh Enter does.
+    #[test]
+    fn a_held_enters_repeats_do_not_press_a_focused_ok() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = name_dialog();
+        h.event(egui::Event::Text("Drums".into()));
+        h.run_steps(2);
+        let enter =
+            |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        // Enter goes down on another button and stays held while Tab moves on to OK.
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        h.event(enter(true, false));
+        h.run_steps(2);
+        assert_eq!(h.state().submitted, None, "Enter on another button is not OK");
+        for _ in 0..2 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+        }
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "Tab reached OK");
+        h.event(enter(true, true));
+        h.run_steps(2);
+        assert_eq!(h.state().submitted, None, "a repeat of a held Enter is not a press of OK");
+        h.event(enter(false, false));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "a fresh Enter on OK presses it");
     }
 
     /// Track › Delete asks first: the question names the track, the keyboard focus moves into it, Escape keeps the
