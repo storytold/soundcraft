@@ -403,6 +403,7 @@ impl GuiLink {
     /// Called by the instance before it destroys the plugin.
     pub(super) fn kill(&self) {
         let mut g = self.lock();
+        let mut cut_off = None;
         if g.created {
             if on_main_thread() {
                 GuiLink::destroy(&mut g);
@@ -412,14 +413,19 @@ impl GuiLink {
                 // Window calls are main-thread only: leave the host window rather than crash, but
                 // cut its resize handling off from the plugin.
                 g.window = None;
-                if let Some(s) = g.sizer.take() {
-                    s.set_target(None, false);
-                }
+                cut_off = g.sizer.take();
             }
         }
         g.alive = false;
         #[cfg(all(unix, not(target_os = "macos")))]
         self.host.run_loop.clear();
+        drop(g);
+        // Not under the link's lock: a user resize on the main thread holds the sizer's lock while
+        // it calls the plugin, and a nested call into the link from there (`close`, `idle`) would
+        // wait for ours. This waits for that call to return; the plugin is destroyed after.
+        if let Some(s) = cut_off {
+            s.set_target(None, false);
+        }
     }
 
     /// Calls the plugin back for its ready descriptors and due timers (main thread, under the
@@ -501,6 +507,68 @@ mod tests {
         show: None,
         hide: None,
     };
+
+    /// The link the fake `adjust_size` below calls into from a nested event loop, the drop it
+    /// lets start, and the signal that the drop is under way.
+    static KILLED_LINK: Mutex<Option<KilledLink>> = Mutex::new(None);
+    type KilledLink = (Arc<GuiLink>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+    unsafe extern "C" fn adjust_while_dropped(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        let killed = KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((link, start, started)) = killed {
+            // A failure here (the test gave up) only shows as the test's own timeout.
+            let _ = start.send(());
+            let _ = started.recv();
+            // Gives the drop time to take the link's lock and reach the sizer's.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            link.close();
+            let _ = link.idle();
+        }
+        true
+    }
+
+    /// An instance dropped off the main thread while a user resize runs in the plugin, whose
+    /// nested event loop calls into the editor link, finishes without either thread waiting on
+    /// the other for ever.
+    #[test]
+    fn an_off_thread_drop_during_a_user_resize_does_not_deadlock() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        let link = Arc::new(GuiLink::default());
+        let sizer = Arc::new(GuiSizer::new(400, 300));
+        sizer.set_target(Some(SizeTarget { plugin, adjust_size: Some(adjust_while_dropped), set_size: Some(accept_size) }), true);
+        {
+            let mut g = link.lock();
+            g.plugin = plugin;
+            g.alive = true;
+            g.created = true;
+            g.visible = true;
+            g.sizer = Some(sizer.clone());
+        }
+        let (start_tx, start) = channel();
+        let (started_tx, started) = channel();
+        *KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some((link.clone(), start_tx, started));
+        let (done_tx, done) = channel::<&str>();
+        let resize_done = done_tx.clone();
+        // `clap.gui` calls are main-thread only, and the link checks: the resize runs on "main".
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(move || {
+                sizer.user_resized(500.0, 350.0, |_, _| {});
+                resize_done.send("resize").unwrap();
+            })
+            .expect("spawn");
+        std::thread::spawn(move || {
+            start.recv().unwrap();
+            started_tx.send(()).unwrap();
+            link.kill();
+            done_tx.send("drop").unwrap();
+        });
+        let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
+        finished.sort_unstable();
+        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked");
+    }
 
     #[test]
     fn a_close_during_adjust_size_waits_for_it_to_return() {
