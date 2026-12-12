@@ -12,7 +12,7 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         return;
     }
     // Third-party plugins keep state the session can't see: store it first.
-    app.capture_plugin_states();
+    let _ = app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
         Ok(job) => app.bounce = Some(job),
         Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),

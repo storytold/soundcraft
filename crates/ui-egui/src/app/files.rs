@@ -30,7 +30,7 @@ impl SoundApp {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
-        self.capture_plugin_states();
+        let _ = self.capture_plugin_states();
         self.autosave_to(&dir);
     }
 
@@ -91,7 +91,7 @@ impl SoundApp {
         }
         let keep = self.has_unsaved_changes() && (recording || !self.quit_requested);
         if keep {
-            self.capture_plugin_states();
+            let _ = self.capture_plugin_states();
             self.write_autosave();
         }
         self.release_autosave(keep);

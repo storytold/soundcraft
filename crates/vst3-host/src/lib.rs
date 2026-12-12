@@ -46,6 +46,8 @@
 pub mod scan;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod editor_keys;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,6 +122,9 @@ pub enum Vst3Error {
 mod api {
     use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
+    pub fn scan_done() -> bool {
+        registry::scan_done()
+    }
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
@@ -128,6 +133,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
     }
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
@@ -150,12 +158,19 @@ mod api {
     pub fn shutdown() {
         ffi::exit_modules();
     }
+    pub fn hide_windows_for_exit() {
+        #[cfg(windows)]
+        ffi::hide_thread_windows();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
     use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error};
 
+    pub fn scan_done() -> bool {
+        true
+    }
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
     }
@@ -164,6 +179,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        None
     }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
@@ -184,6 +202,7 @@ mod api {
         None
     }
     pub fn shutdown() {}
+    pub fn hide_windows_for_exit() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -193,9 +212,32 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
 }
 
-/// Forgets the cached scan (and remembered failures) and scans again.
+/// Forgets the cached scan (and remembered failures) and scans again. The scan runs without
+/// holding the registry lock, so [`scan`] and [`cached`] answer from the previous list meanwhile.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// A Space press made while a plugin's editor window had the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTransportKey {
+    pub shift: bool,
+    /// Ctrl (Windows, Linux) or Cmd (macOS).
+    pub command: bool,
+}
+
+/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
+/// app maps it to the same transport command as Space in its own window. Only Windows editors
+/// report keys so far; elsewhere this is always `None`.
+pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
+    api::take_editor_transport_key()
+}
+
+/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
+/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
+/// responding" until the process ends. Call it on the thread that owns the windows.
+pub fn hide_windows_for_exit() {
+    api::hide_windows_for_exit()
 }
 
 /// Where [`scan_in_background`] got to.
@@ -205,6 +247,12 @@ pub enum ScanState {
     Ready(Vec<Vst3Descriptor>),
     /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
     Scanning { done: usize, total: usize },
+}
+
+/// Whether the plugin list is ready. Copies nothing and starts nothing, so a UI can ask every
+/// frame while it draws the scan's progress ([`isolated::progress`]).
+pub fn scan_done() -> bool {
+    api::scan_done()
 }
 
 /// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting

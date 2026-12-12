@@ -110,6 +110,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
         cmd!(
+            "mix.insert_copy",
+            "Copy Insert",
+            [],
+            None,
+            "{track?, from, to_track? (default: track), to? (default: first free slot)} copies the insert with its settings (parameters, bypass, preset and a hosted plugin's stored state); a plugin already in the target slot is replaced",
+            has_selection,
+            insert_copy
+        ),
+        cmd!(
+            "mix.send_copy",
+            "Copy Send",
+            [],
+            None,
+            "{track?, from, to_track? (default: track), to? (default: first free slot)} copies the send with its destination, level, pan, mute and pre/post setting; a send already in the target slot is replaced",
+            has_selection,
+            send_copy
+        ),
+        cmd!(
             "mix.send",
             "Assign Send",
             [],
@@ -486,6 +504,60 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.mixer.inserts.swap(from, to);
     }
     Ok(json!({}))
+}
+
+/// Where `mix.insert_copy` and `mix.send_copy` put the copy: the track (`to_track`, else the source
+/// track), and the slot (`to`, else the first free one). Copying a slot onto itself is an error.
+fn copy_target(
+    e: &Engine,
+    p: &Value,
+    cmd: &str,
+    max: usize,
+    from_track: TrackId,
+    from: usize,
+    free: impl Fn(&soundcraft_model::Track) -> Option<usize>,
+) -> Result<(TrackId, usize)> {
+    let to_track = cmd::track_param(e, cmd, p, "to_track")?.unwrap_or(from_track);
+    let tr = e.session().track(to_track).ok_or_else(|| bad(cmd, "no track"))?;
+    let to = match p.get("to") {
+        None | Some(Value::Null) => free(tr).ok_or_else(|| bad(cmd, "all slots on the target track are in use"))?,
+        Some(_) => slot_of(p, "to", max).ok_or_else(|| bad(cmd, format!("`to` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char)))?,
+    };
+    if (to_track, to) == (from_track, from) {
+        return Err(bad(cmd, "the copy would land on the slot it is copied from"));
+    }
+    Ok((to_track, to))
+}
+
+fn insert_copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_copy";
+    let from_track = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`from` must be an insert slot"))?;
+    let source = e
+        .session()
+        .track(from_track)
+        .and_then(|t| t.mixer.inserts.get(from).cloned().flatten())
+        .ok_or_else(|| bad(CMD, "the slot to copy from is empty"))?;
+    let (to_track, to) = copy_target(e, p, CMD, INSERT_SLOTS, from_track, from, |t| t.mixer.inserts.iter().position(Option::is_none))?;
+    let slot = e.session_mut().track_mut(to_track).and_then(|t| t.mixer.inserts.get_mut(to)).ok_or_else(|| bad(CMD, "no such slot"))?;
+    let plugin = source.plugin.clone();
+    *slot = Some(source);
+    Ok(json!({"track": to_track, "slot": to, "plugin": plugin}))
+}
+
+fn send_copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.send_copy";
+    let from_track = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let from = slot_of(p, "from", SEND_SLOTS).ok_or_else(|| bad(CMD, "`from` must be a send slot"))?;
+    let source = e
+        .session()
+        .track(from_track)
+        .and_then(|t| t.mixer.sends.get(from).cloned().flatten())
+        .ok_or_else(|| bad(CMD, "the slot to copy from is empty"))?;
+    let (to_track, to) = copy_target(e, p, CMD, SEND_SLOTS, from_track, from, |t| t.mixer.sends.iter().position(Option::is_none))?;
+    let slot = e.session_mut().track_mut(to_track).and_then(|t| t.mixer.sends.get_mut(to)).ok_or_else(|| bad(CMD, "no such slot"))?;
+    *slot = Some(source);
+    Ok(json!({"track": to_track, "slot": to}))
 }
 
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {

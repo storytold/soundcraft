@@ -177,6 +177,12 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     ensure_scanned(lock()).scanned.clone().unwrap_or_default()
 }
 
+/// Whether the plugin list is ready. For a UI asking every frame: unlike [`cached`] it copies
+/// nothing, and unlike [`scan_in_background`] it never starts a scan.
+pub fn scan_done() -> bool {
+    registry().lock().unwrap_or_else(PoisonError::into_inner).scanned.is_some()
+}
+
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     registry().lock().unwrap_or_else(PoisonError::into_inner).scanned.clone()
 }

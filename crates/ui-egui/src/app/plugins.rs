@@ -1,5 +1,17 @@
 use super::{SoundApp, TrackId, json, mix_window};
 
+/// The transport command for a Space press made in a plugin's editor window: the same ones Space
+/// runs in the main window (see `shortcuts`).
+pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> &'static str {
+    if key.command {
+        "transport.record"
+    } else if key.shift {
+        "transport.half_speed"
+    } else {
+        "transport.toggle"
+    }
+}
+
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
 /// gesture lasts while its editor reports a change every frame, and its state is read on the first
@@ -40,13 +52,17 @@ pub(crate) fn editor_changes(
 impl SoundApp {
     /// Reads every live third-party plugin's state and stores it on its insert
     /// (`mix.insert_state`), so saves and bounces include it.
-    pub fn capture_plugin_states(&mut self) {
-        let Some(p) = &self.player else { return };
+    /// Reads the live plugins' settings into the session. `false` when one could not be stored
+    /// (the engine refused it): what the session holds for that plugin is then older than the
+    /// plugin's own settings.
+    pub fn capture_plugin_states(&mut self) -> bool {
+        let Some(p) = &self.player else { return true };
         let states = p.capture_states();
-        self.store_plugin_states(states);
+        self.store_plugin_states(states)
     }
 
-    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
+    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> bool {
+        let mut all = true;
         for (t, slot, data) in states {
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
             let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
@@ -58,8 +74,10 @@ impl SoundApp {
             };
             if let Err(e) = stored {
                 log::warn!("storing plugin state: {e}");
+                all = false;
             }
         }
+        all
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
@@ -80,6 +98,14 @@ impl SoundApp {
             let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
             let reason = crate::localization::error_text(&e.to_string());
             self.ui.status = format!("{name}: {reason}");
+        }
+    }
+
+    /// Space typed in a plugin's editor window, which has the keyboard to itself, plays or stops
+    /// just as it does in this window.
+    pub(super) fn apply_editor_keys(&mut self) {
+        if let Some(key) = soundcraft_vst3_host::take_editor_transport_key() {
+            let _ = self.run(editor_key_command(key), json!({}));
         }
     }
 
@@ -120,7 +146,7 @@ impl SoundApp {
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.store_plugin_states(states);
+        let _ = self.store_plugin_states(states);
     }
 }
 
@@ -135,4 +161,24 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = t.name
     ))
+}
+
+#[cfg(test)]
+mod editor_key_tests {
+    use super::editor_key_command;
+    use crate::{Services, SoundApp};
+    use soundcraft_vst3_host::EditorTransportKey;
+
+    /// Space, Shift+Space and Ctrl+Space in an editor window each run their own transport command,
+    /// and every one of them is a command the app knows.
+    #[test]
+    fn each_editor_space_press_runs_its_own_registered_transport_command() {
+        let keys = [(false, false), (true, false), (false, true)].map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        for id in keys {
+            let result = app.run(id, serde_json::json!({}));
+            assert!(result.as_ref().is_ok_and(|_| true) || !format!("{result:?}").to_lowercase().contains("unknown"), "{id}: {result:?}");
+        }
+    }
 }
