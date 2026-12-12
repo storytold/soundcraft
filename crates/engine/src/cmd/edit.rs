@@ -9,7 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId};
+use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -1030,11 +1030,12 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "edit.consolidate", p)?;
+    let mut tracks = tracks_required(e, "edit.consolidate", p)?;
     let r = range_param(e, "edit.consolidate", p)?;
     if r.is_empty() {
         return Err(bad("edit.consolidate", "selection is empty"));
     }
+    tracks.retain(|&id| e.session().track(id).is_some_and(|track| track.kind != TrackKind::Video));
     if tracks.iter().any(|&t| ops::holds_locked(e.session(), t, r)) {
         return Err(bad("edit.consolidate", ops::LOCKED_IN_RANGE));
     }
