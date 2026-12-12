@@ -180,3 +180,23 @@ fn an_outside_change_that_alters_the_rows_is_announced() {
     h.run_steps(4);
     assert!(h.state().plugin_manager.note.contains("1 match"), "the live region follows the table: {}", h.state().plugin_manager.note);
 }
+
+#[test]
+fn a_manager_restored_with_the_layout_reads_on_its_first_draw_without_taking_the_keyboard() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_plugins = true;
+    let h = harness(app);
+    assert!(h.state().plugin_manager.lists_read() > 0, "the restored window has its list");
+    assert_ne!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()), "a restore leaves the keyboard alone");
+}
+
+#[test]
+fn a_search_finds_the_category_as_shown_in_the_interface_language() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(2);
+    h.state_mut().plugin_manager.search = "dinâmica".into();
+    h.run_steps(4);
+    let note = h.state().plugin_manager.note.clone();
+    assert!(!note.is_empty() && !note.contains("Nenhum") && !note.contains("No plugins match"), "{note}");
+}
