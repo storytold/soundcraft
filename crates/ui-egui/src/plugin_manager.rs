@@ -109,7 +109,8 @@ impl Column {
         }
     }
 
-    fn key(self, r: &Row) -> String {
+    /// The sort key; `new` is whether the row shows as new in this window (it stays so after it is marked seen).
+    fn key(self, r: &Row, new: bool) -> String {
         match self {
             // Installed formats before the built-in plugins.
             Self::Format => match r.format.as_str() {
@@ -123,12 +124,12 @@ impl Column {
             Self::Name => r.name.to_lowercase(),
             Self::Category => category_label(&r.category).to_string(),
             Self::Version => r.version.clone(),
-            // New first, then failed, scanned and switched off.
+            // New first, then failed, scanned and switched off: as the status column shows them.
             Self::Status => match r.status.as_str() {
-                "new" => "0",
                 "failed" => "1",
-                "scanned" => "2",
-                _ => "3",
+                "disabled" => "3",
+                _ if new => "0",
+                _ => "2",
             }
             .to_string(),
         }
@@ -185,6 +186,8 @@ pub struct PluginManager {
     changes_read: u64,
     /// The last read was started by a change from elsewhere: the live region says how many rows match now.
     recount: bool,
+    /// The last read gave warnings: a recount keeps them in the live region beside the count.
+    read_warned: bool,
     /// The control that had the keyboard last frame, to scroll a newly focused one into view.
     last_focus: Option<egui::Id>,
 }
@@ -198,9 +201,12 @@ impl PluginManager {
         self.new_here.clear();
     }
 
-    /// The window was put back by docking: read everything afresh, but leave the keyboard where it is.
+    /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
+    /// and the new plugins are marked seen), but leave the keyboard where it is.
     pub fn reopened(&mut self) {
         self.stale = true;
+        self.opening = true;
+        self.new_here.clear();
     }
 
     /// How many times the window has read `plugins.list`.
@@ -319,11 +325,13 @@ fn refresh(app: &mut SoundApp) {
         app.plugin_manager.recount |= !app.plugin_manager.stale;
         app.plugin_manager.stale = true;
     }
-    if !app.plugin_manager.stale {
+    // Read at least once: a window restored from the saved layout was never opened.
+    if !app.plugin_manager.stale && app.plugin_manager.reads > 0 {
         return;
     }
     app.plugin_manager.stale = false;
     app.plugin_manager.reads += 1;
+    let messages_before = app.engine.messages_total();
     if let Ok(v) = run_noted(app, "plugins.list", json!({"all": true})) {
         let m = &mut app.plugin_manager;
         let mut rows: Vec<Row> = v["plugins"].as_array().map(|a| a.iter().filter_map(Row::from_value).collect()).unwrap_or_default();
@@ -355,6 +363,7 @@ fn refresh(app: &mut SoundApp) {
         let ids: Vec<String> = m.new_here.iter().cloned().collect();
         let _ = run_noted(app, "plugins.mark_seen", json!({"plugins": ids}));
     }
+    app.plugin_manager.read_warned = app.engine.messages_total() != messages_before;
     // Counted after this read's own changes (marking plugins seen), so they don't start another read.
     app.plugin_manager.changes_read = app.engine.plugin_changes();
 }
@@ -411,17 +420,25 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             Show::Failed => r.is_failed(),
             Show::Hidden => r.hidden,
         })
-        .filter(|r| needle.is_empty() || r.haystack.contains(&needle))
+        // The category as shown in the interface language too, which can change while the window is open.
+        .filter(|r| {
+            needle.is_empty()
+                || r.haystack.contains(&needle)
+                || crate::localization::text(category_label(&r.category)).to_lowercase().contains(&needle)
+        })
         .collect();
     let (sort, descending) = (app.plugin_manager.sort, app.plugin_manager.descending);
-    shown.sort_by_cached_key(|r| (sort.key(r), r.name.to_lowercase(), r.id.clone()));
+    shown.sort_by_cached_key(|r| (sort.key(r, is_new(r)), r.name.to_lowercase(), r.id.clone()));
     if descending {
         shown.reverse();
     }
     let asked = Some((show, needle));
     if std::mem::take(&mut app.plugin_manager.recount) && asked == app.plugin_manager.announced {
         // An agent or script changed the catalog: the rows may have changed under the same search.
-        app.plugin_manager.note = match_count(shown.len());
+        // A warning the read gave (a settings file moved aside) stays, ahead of the count.
+        let count = match_count(shown.len());
+        let m = &mut app.plugin_manager;
+        m.note = if std::mem::take(&mut m.read_warned) && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
     }
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
@@ -640,7 +657,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 });
                 row.col(|ui| {
                     let (label, colour) = match r.status.as_str() {
-                        "failed" => (crate::localized_format!("Failed: {reason}", reason = r.reason), t.rec),
+                        // The label says it failed; the text keeps body contrast.
+                        "failed" => (crate::localized_format!("Failed: {reason}", reason = r.reason), t.text),
                         "disabled" => (crate::localization::text("Format off").to_string(), t.text_dim),
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
@@ -653,7 +671,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     }
                     let mut hidden = r.hidden;
                     let name = crate::localized_format!("Hide {plugin}", plugin = r.name);
-                    let resp = ui.checkbox(&mut hidden, "");
+                    // Keyed by the plugin, not the row: a reread that moves rows never gives focus to another plugin's box.
+                    let resp = ui.push_id(("hide", &r.id), |ui| ui.checkbox(&mut hidden, "")).inner;
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
                     into_view(&resp);
                     if resp.changed() {
@@ -672,7 +691,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         ("Rescan", json!({"plugin": r.id}))
                     };
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
-                    let resp = ui.small_button(crate::localization::text(label));
+                    let resp = ui.push_id(("scan", &r.id), |ui| ui.small_button(crate::localization::text(label))).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                     into_view(&resp);
                     if resp.clicked() {
@@ -749,4 +768,20 @@ fn act(app: &mut SoundApp, ask: Ask) {
 /// Where the folder picker starts: the last folder added, else the user's home.
 fn dirs_start(app: &SoundApp) -> std::path::PathBuf {
     app.plugin_manager.formats.iter().flat_map(|f| f.folders.iter()).last().map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Column, Row};
+    use serde_json::json;
+
+    /// A plugin this window still shows as new sorts with the new ones after a reread reports it scanned.
+    #[test]
+    fn the_status_sort_follows_the_status_shown() {
+        let row = |name: &str| Row::from_value(&json!({"id": name, "name": name, "status": "scanned"})).expect("row");
+        let (shown_new, scanned) = (row("Zeta"), row("Alpha"));
+        assert!(Column::Status.key(&shown_new, true) < Column::Status.key(&scanned, false));
+        let off = Row::from_value(&json!({"id": "x", "name": "x", "status": "disabled"})).expect("row");
+        assert!(Column::Status.key(&scanned, false) < Column::Status.key(&off, true), "a switched-off format stays last");
+    }
 }

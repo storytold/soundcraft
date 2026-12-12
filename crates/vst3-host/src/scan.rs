@@ -161,7 +161,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
 }
 
 /// The `Contents/<dir>` folder names that hold this machine's binaries, most specific first.
-fn arch_dirs(os: Os) -> &'static [&'static str] {
+pub(crate) fn arch_dirs(os: Os) -> &'static [&'static str] {
     match os {
         Os::MacOs => &["MacOS"],
         Os::Windows => {

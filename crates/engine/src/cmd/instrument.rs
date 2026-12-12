@@ -70,8 +70,8 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.instrument = Some(ins);
     }
-    // The plugin windows' Recent list; a save that fails keeps it for this run (plugins.list says saved: false).
-    let _ = e.plugin_marks.note_recent(info.id);
+    // The plugin windows' Recent list; a save that fails keeps it for this run and says so.
+    super::plugins::note_recent(e, info.id);
     Ok(json!({"track": t, "plugin": info.id}))
 }
 
