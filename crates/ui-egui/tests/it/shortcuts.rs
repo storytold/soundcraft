@@ -167,6 +167,74 @@ fn left_and_right_arrows_centre_the_edit_window_on_the_selected_clip() {
     assert_eq!(app.engine.session().edit.zoom.scroll, scroll);
 }
 
+#[test]
+fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+
+    let (start, end) = (100_000, 200_000);
+    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+    for (edge, endpoint) in [(Key::ArrowRight, end), (Key::ArrowLeft, start)] {
+        for (zoom_key, zoom_in) in [(Key::T, true), (Key::R, false)] {
+            app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+            app_frame(&ctx, &mut app, arrow(edge));
+            let (before_x, middle) = x_and_middle(&app, endpoint);
+            assert!((before_x - middle).abs() < 1.0, "{edge:?}: endpoint at {before_x}, middle at {middle}");
+            if edge == Key::ArrowRight {
+                assert!(x_and_middle(&app, start).0 < app.edit_layout.timeline[0]);
+            }
+            let before_zoom = app.engine.session().edit.zoom.samples_per_px;
+
+            let mut events = arrow(zoom_key);
+            let steps = if edge == Key::ArrowRight {
+                // A second key-down before release arrives as a host auto-repeat.
+                events.insert(1, events[0].clone());
+                2
+            } else {
+                1
+            };
+            app_frame(&ctx, &mut app, events);
+
+            let after_zoom = app.engine.session().edit.zoom.samples_per_px;
+            let step_factor: f64 = if zoom_in { 0.5 } else { 2.0 };
+            assert_eq!(after_zoom, before_zoom * step_factor.powi(steps));
+            let (after_x, _) = x_and_middle(&app, endpoint);
+            assert!((after_x - before_x).abs() < 1.0, "{edge:?} then {zoom_key:?}: endpoint moved from {before_x} to {after_x}");
+        }
+    }
+}
+
+#[test]
+fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.window = MainWindow::Edit;
+    app.edit_layout.timeline = [0.0, 0.0, 2680.45, 100.0];
+    let ctx = egui::Context::default();
+    let (start, end) = (100_000, 1_000_000);
+    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+    app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+    press(&ctx, &mut app, Key::ArrowRight, Modifiers::NONE);
+    let (before, middle) = x_and_middle(&app, end);
+    assert!((before - middle).abs() < 1.0);
+    assert!(x_and_middle(&app, start).0 < app.edit_layout.timeline[0]);
+
+    // A first press and three host repeats arrive before the key is released.
+    let mut events = arrow(Key::R);
+    let down = events[0].clone();
+    for _ in 0..3 {
+        events.insert(1, down.clone());
+    }
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| shortcuts::handle(&mut app, ui.ctx())).textures_delta.clear();
+
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, 160.0);
+    let (after, middle) = x_and_middle(&app, end);
+    assert!((after - middle).abs() < 1.0, "selection end at {after}, midpoint at {middle}");
+}
+
 /// Over the piano roll the arrows move the selected note and leave the Edit window's view alone.
 #[test]
 fn the_piano_roll_keeps_the_plain_arrows() {
