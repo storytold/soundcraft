@@ -6,6 +6,16 @@ fn param(unit: Unit) -> &'static ParamInfo {
     plugins().iter().flat_map(|p| p.params).find(|p| p.unit == unit && p.min < p.max).unwrap_or_else(|| panic!("no built-in {unit:?} parameter"))
 }
 
+/// Half of the last decimal place `format` writes for `unit` at `v`.
+fn half_last_place(unit: Unit, v: f32) -> f32 {
+    match unit {
+        Unit::Percent | Unit::Semitones | Unit::Cents => 0.5,
+        Unit::Hz if v >= 1000.0 => 5.0,
+        Unit::Db | Unit::Hz | Unit::Ms | Unit::Ratio => 0.05,
+        _ => 0.005,
+    }
+}
+
 /// The text a value reads as goes back to that value, for every continuous built-in parameter, at
 /// the precision the text shows.
 #[test]
@@ -16,8 +26,8 @@ fn every_formatted_value_reads_back_near_itself() {
                 let v = p.from_normalized(t);
                 let text = p.format(v);
                 let read = p.parse(&text).unwrap_or_else(|| panic!("{}.{}: {text:?} did not read", info.id, p.id));
-                // The text keeps two significant places past its unit's step at the least.
-                let tolerance = (v.abs() * 0.01).max(0.51);
+                // Half the last place the text shows, and float slack.
+                let tolerance = half_last_place(p.unit, v) + v.abs().max(1.0) * 1e-5;
                 assert!(
                     (p.clamp(read) - v).abs() <= tolerance || text.starts_with("-inf"),
                     "{}.{}: {v} wrote {text:?}, which read {read}",

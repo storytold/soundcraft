@@ -203,3 +203,15 @@ fn whole_number_parameters_take_no_fraction() {
     let n = root.params.get("root_note").copied().unwrap_or(60.0).round() as u8;
     let _ = h.get_by_label(&format!("{} ({n})", soundcraft_midi::note_name(n)));
 }
+
+#[test]
+fn a_clicked_field_takes_typing_in_place_of_its_value() {
+    let (mut h, kick) = kick_eq();
+    // No select-all first: a click into the field selects its value, so typing replaces it rather than adding to it.
+    h.get_by_role_and_label(Role::SpinButton, "Input").click();
+    h.run_steps(2);
+    h.event(Event::Text("-6".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter);
+    assert_eq!(value(&h, kick, "input_gain"), -6.0, "the typing was added to the old value");
+}
