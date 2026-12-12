@@ -402,7 +402,7 @@ impl SoundApp {
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);
-        dialogs::show(self, &ctx);
+        dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
