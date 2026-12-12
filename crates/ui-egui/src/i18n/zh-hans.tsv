@@ -1440,3 +1440,8 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+	Show unavailable settings	显示不可用的设置
+	Choose the app's light or dark appearance, or follow the system setting.	选择应用的浅色或深色外观，或跟随系统设置。
+	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
+	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
+	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。
