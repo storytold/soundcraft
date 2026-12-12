@@ -98,6 +98,9 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
         frames: audio.frames() as u64,
         sample_rate: s.sample_rate.hz(),
         format,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: true,
     });

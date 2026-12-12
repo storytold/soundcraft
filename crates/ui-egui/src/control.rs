@@ -13,7 +13,7 @@
 //! - `app.quit`
 //! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //!
-//! An agent's request (through the ArtCraft Launcher's switch, `crate::agents`) runs inside its
+//! An agent's request (through the shared agent link, `crate::agents`) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
 //! has applied it. A screenshot path is checked before the capture, which writes it later.
@@ -35,7 +35,7 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
-    /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
+    /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
 }
@@ -393,7 +393,11 @@ pub(crate) fn synthetic_delivered(app: &mut SoundApp, delivered: usize) {
 pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.clock_now();
     if app.injected_acks.iter().any(|ack| now >= ack.deadline) {
-        WindowHost::of(ctx).withdraw_injected(egui::ViewportId::ROOT);
+        // A timed-out request is abandoned, not retargeted: `withdraw_injected` keeps keys and text
+        // queued for the current focus. `end_injection` drops everything still queued or in flight
+        // and queues the release of any key, button or modifier a delivered press still holds, so a
+        // tap cut between its press and release does not leave the key down.
+        WindowHost::of(ctx).end_injection();
         for mut ack in std::mem::take(&mut app.injected_acks) {
             if let Some(tx) = ack.reply.take() {
                 let _ = tx.send(err("synthetic input was not delivered"));
@@ -500,7 +504,9 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
+    app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    app.remote_request = false;
     if roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = roots;
     }
@@ -552,7 +558,7 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": "{}"}));
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
         }
     }
     ok(list)
@@ -594,7 +600,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "device": player.device_name,
                     "silent": player.silent,
                     "sample_rate": player.device_rate,
-                    "buffer_frames": player.device_buffer,
+                    // On the device default, the size the open stream runs at.
+                    "buffer_frames": player.device_buffer.or(player.device_buffer_running),
+                    "buffer_default": !player.silent && player.device_buffer.is_none(),
                     "health": h,
                 }))
             }

@@ -30,6 +30,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.about", "About SoundCraft", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
+    ("window.plugin", "Show Plugin Window", "", None),
+    ("window.plugin_close", "Close Plugin Window", "", None),
+    ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
@@ -160,6 +163,8 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
+    "track.delete",
+    "markers.add",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -534,9 +539,9 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
-/// `ui.agent_settings`: the agent settings of Preferences › AI Agents
-/// (`{controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`); without params,
-/// the settings and where the agents link stands.
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
+/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
+/// without params, the settings and where the agents link stands.
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
@@ -544,9 +549,18 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
         return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
     }
+    // Who lets agents in is the person's own choice: never a control request (`--control` has no
+    // token, so any local program could send it) nor the input one queued (a click on the page).
+    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
+    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
+        return Err(
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+                .into(),
+        );
+    }
     match app.agents_mut() {
         Some(agents) => agents.command(p),
-        None => Err("this window doesn't take agents: the ArtCraft Launcher lets agents into a Stable SoundCraft window".into()),
+        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
     }
 }
 
@@ -652,6 +666,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
+    }
+    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+        return Some(r);
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
@@ -813,7 +830,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_preferences = false;
             app.preferences.discard_draft();
             app.ui.show_automation = false;
-            app.ui.plugin_windows.clear();
+            app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
             json!({})
