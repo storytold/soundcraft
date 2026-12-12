@@ -111,9 +111,17 @@ const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
 /// couldn't be read or saved), so an automation client that never sees the message queue learns it too.
 fn warned(e: &mut Engine, p: &Value, f: impl FnOnce(&mut Engine, &Value) -> Result<Value>) -> Result<Value> {
     let before = e.messages_total();
-    let mut v = f(e, p)?;
+    let result = f(e, p);
     let new = usize::try_from(e.messages_total().saturating_sub(before)).unwrap_or(usize::MAX);
     let warnings = e.messages_since(before).to_vec();
+    // A refused call still says what it found on the way (a settings file moved aside, and where to).
+    let mut v = match result {
+        Ok(v) => v,
+        Err(crate::EngineError::BadParams(id, why)) if !warnings.is_empty() => {
+            return Err(crate::EngineError::BadParams(id, format!("{why} (meanwhile: {})", warnings.join("; "))));
+        }
+        Err(err) => return Err(err),
+    };
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
         if new > warnings.len() {
@@ -142,6 +150,16 @@ fn format_param(id: &str, p: &Value, allowed: &[Format]) -> Result<Format> {
 }
 
 /// Reports a change that couldn't be saved, when there is a settings folder to save to.
+/// Puts an inserted plugin first in the Recent list. The insert stands either way; a save that fails is said (with a
+/// settings folder: without one, keeping the list for the run is the intent) and kept for the next save.
+pub(crate) fn note_recent(e: &mut Engine, id: &str) {
+    if let Err(why) = e.plugin_marks.note_recent(id)
+        && e.plugin_marks.has_dir()
+    {
+        e.message(format!("plugin recent list not saved: {why}"));
+    }
+}
+
 fn note_unsaved(e: &mut Engine, saved: &std::result::Result<(), String>) -> bool {
     match saved {
         Ok(()) => true,
@@ -212,15 +230,20 @@ fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
 fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     let id = if add { "plugins.add_folder" } else { "plugins.remove_folder" };
     let format = format_param(id, p, &[Format::Clap, Format::Vst3])?;
-    let path = str_param(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.trim().to_string();
+    // Taken exactly as given (a name may end in a space); only a blank one is refused.
+    let given = str_param(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?;
+    // Kept as the absolute folder it names now, so a later run from another working folder finds the same one.
+    let absolute = std::path::absolute(given).map_or_else(|_| given.to_string(), |a| a.display().to_string());
     if add {
         // Scanning reads every file in the folder: the automation roots in force must allow it.
-        crate::file_access::check_read(std::path::Path::new(&path)).map_err(|e| bad(id, e.to_string()))?;
-        if !crate::io::folder_found(&path) {
-            return Err(bad(id, format!("`{path}` is not a folder")));
+        crate::file_access::check_read(std::path::Path::new(&absolute)).map_err(|e| bad(id, e.to_string()))?;
+        if !crate::io::folder_found(&absolute) {
+            return Err(bad(id, format!("`{given}` is not a folder")));
         }
     }
-    marks_now(e);
+    let marks = marks_now(e);
+    // Removed by the path as kept, whether it was given as kept or as the folder it names (gone or not).
+    let path = if !add && marks.folders(format).iter().any(|f| f.as_os_str() == given) { given.to_string() } else { absolute };
     let key = format!("{}:{path}", format.id());
     let saved = match e.plugin_marks.set(Mark::Folder, &key, Some(add), true) {
         SetOutcome::Done { saved, .. } => saved,
@@ -229,15 +252,33 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     let saved = note_unsaved(e, &saved);
     let marks = e.plugin_marks.current();
     plugin_catalog::sync_hosts(&marks);
+    // The folder's plugins come in (or a removed one's leave) at once, when its format is on and its host has
+    // scanned already; otherwise at the next scan. Folder settings alone never load anything.
+    if marks.format_on(format) {
+        let scanned = match format {
+            Format::Clap => soundcraft_clap_host::cached().is_some().then(soundcraft_clap_host::scan_new).is_some(),
+            _ => soundcraft_vst3_host::cached().is_some().then(soundcraft_vst3_host::scan_new).is_some(),
+        };
+        if scanned {
+            e.plugin_marks.touch();
+        }
+    }
     let folders: Vec<String> = marks.folders(format).iter().map(|p| p.display().to_string()).collect();
     Ok(json!({"format": format.id(), "folders": folders, "saved": saved}))
 }
 
 fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.scan";
+    // Left out (or null), a selector picks nothing; given, it must be a string: a mistyped one never falls back to
+    // a scan of everything.
+    let named = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| bad(ID, format!("`{key}` must be a string"))),
+    };
+    let (file, plugin, mode) = (named("file")?, named("plugin")?, named("mode")?);
     let marks = marks_now(e);
     let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
-    if let Some(file) = str_param(p, "file") {
+    if let Some(file) = file {
         // Only a file a scan already tried: the command loads what it reads, so it takes no other path.
         let (format, path) = [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())]
             .into_iter()
@@ -248,7 +289,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         e.plugin_marks.touch();
         return Ok(rescan_one(format, &path));
     }
-    if let Some(plugin) = str_param(p, "plugin") {
+    if let Some(plugin) = plugin {
         let entry = plugin_catalog::entries(false)
             .into_iter()
             .find(|x| x.id == plugin)
@@ -256,11 +297,17 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         if !marks.format_on(entry.format) {
             return Err(bad(ID, format!("`{plugin}` is a {} plugin, and that format is switched off (plugins.set_format)", entry.format.id())));
         }
-        let path = entry.path.ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
+        // The host's own path, not the listed text (a file name that isn't valid text reads back as another one).
+        let path = match entry.format {
+            Format::Clap => soundcraft_clap_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
+            Format::Vst3 => soundcraft_vst3_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
+            _ => None,
+        }
+        .ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
         e.plugin_marks.touch();
-        return Ok(rescan_one(entry.format, std::path::Path::new(&path)));
+        return Ok(rescan_one(entry.format, &path));
     }
-    let all = match str_param(p, "mode").unwrap_or("new") {
+    let all = match mode.unwrap_or("new") {
         "new" => false,
         "all" => true,
         m => return Err(bad(ID, format!("unknown mode `{m}` (new or all)"))),
@@ -346,6 +393,10 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let marks = &marks_now(e);
     let saved = e.plugin_marks.saved();
     let entries = plugin_catalog::entries_with(scan, |f| marks.format_on(f));
+    if scan {
+        // What a scan found shows in open windows too.
+        e.plugin_marks.touch();
+    }
     let total = entries.len();
     let mut found: Vec<(bool, PluginEntry)> = entries
         .into_iter()
@@ -1048,7 +1099,8 @@ mod tests {
         let file = dir.join(crate::plugin_catalog::PREFS_FILE);
         let mut e = Engine::default();
         e.set_settings_dir(&dir);
-        e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "maker"})).unwrap();
+        let first = e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "maker"})).unwrap();
+        assert_eq!(first["saved"], true, "the file the watcher reads is written: {first}");
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let reads = std::sync::Arc::new(AtomicUsize::new(0));
         let watcher = {
@@ -1068,16 +1120,28 @@ mod tests {
                 without
             })
         };
-        // The changes start once the watcher is reading, so it can't miss them all.
-        while reads.load(Ordering::Relaxed) == 0 {
+        // The changes start once the watcher is reading, so it can't miss them all; it gets ten seconds to start.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reads.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
+        let started = reads.load(Ordering::Relaxed) > 0;
         let before = reads.load(Ordering::Relaxed);
-        for value in ["az", "maker"].iter().cycle().take(60) {
-            e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": value})).unwrap();
-        }
+        // Every change saved (or the first that wasn't), with the watcher stopped before any assertion.
+        let unsaved = if started {
+            ["az", "maker"]
+                .iter()
+                .cycle()
+                .take(60)
+                .map(|value| e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": value})).unwrap())
+                .find(|v| v["saved"] != true)
+        } else {
+            None
+        };
         done.store(true, Ordering::Relaxed);
         let without = watcher.join().unwrap();
+        assert!(started, "the watcher never read the file");
+        assert!(unsaved.is_none(), "every change reaches the file: {unsaved:?}");
         assert!(reads.load(Ordering::Relaxed) > before, "the watcher read the file while the changes ran");
         assert_eq!(without, 0, "a reader never sees the setting cleared or doubled between saves");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1176,5 +1240,136 @@ mod tests {
         assert_eq!(r["saved"], true, "{r}");
         assert!(std::fs::metadata(&path).unwrap().len() <= crate::plugin_catalog::MAX_PREFS_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An insert that couldn't put its plugin in the saved Recent list still stands, and says why (here the broken
+    /// settings file it found, and where it was kept).
+    #[test]
+    fn an_insert_says_when_its_recent_entry_couldnt_be_saved() {
+        let dir = settings_dir("recent-note");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), "{not json").unwrap();
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Tone"));
+        s.edit.selected_tracks = vec![t];
+        let mut e = Engine::new(s);
+        e.set_settings_dir(&dir);
+        e.execute("mix.insert", &json!({"plugin": "compressor"})).expect("the insert stands");
+        assert!(e.messages.iter().any(|m| m.contains("kept as")), "told where the old file went: {:?}", e.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused call still reports what it found on the way, so a client that only reads replies learns it.
+    #[test]
+    fn a_refused_call_still_reports_what_it_found() {
+        let dir = settings_dir("refused-warns");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), "{not json").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let err = e.execute("plugins.set_favorite", &json!({"plugin": "no-such-plugin", "value": true})).unwrap_err();
+        assert!(err.to_string().contains("kept as"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan selector of the wrong type is refused, never taken as missing (which would scan everything).
+    #[test]
+    fn mistyped_scan_selectors_are_refused() {
+        let mut e = Engine::default();
+        for p in [json!({"plugin": 42}), json!({"file": 7}), json!({"mode": false})] {
+            let err = e.execute("plugins.scan", &p).unwrap_err();
+            assert!(err.to_string().contains("must be a string"), "{p}: {err}");
+        }
+    }
+
+    /// An insert this run couldn't save is merged into the list another engine saved meanwhile at the next save,
+    /// without dropping that engine's newer insert.
+    #[test]
+    fn an_unsaved_insert_merges_into_a_newer_saved_list() {
+        let dir = settings_dir("recent-merge");
+        let old: Vec<String> = (0..crate::plugin_catalog::RECENT_CAP).map(|i| format!("old{i}")).collect();
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), json!({"recent": old}).to_string()).unwrap();
+        let (mut a, mut b) = (Engine::default(), Engine::default());
+        a.set_settings_dir(&dir);
+        b.set_settings_dir(&dir);
+        a.execute("plugins.list", &json!({})).unwrap();
+        let held = crate::io::try_lock_file(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap().expect("lock");
+        assert!(a.plugin_marks.note_recent("x").is_err(), "busy: kept for later");
+        drop(held);
+        b.plugin_marks.note_recent("newer").unwrap();
+        a.plugin_marks.note_recent("c").unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap()).unwrap();
+        let recent: Vec<&str> = saved["recent"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(&recent[..2], ["c", "x"], "{recent:?}");
+        assert!(recent.contains(&"newer"), "the other engine's insert is kept: {recent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Built-in plugins can't be switched off, whatever a settings file says.
+    #[test]
+    fn built_in_plugins_stay_on_whatever_the_file_says() {
+        let dir = settings_dir("builtin-on");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), json!({"formats_off": ["builtin"]}).to_string()).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        assert!(list(&mut e, json!({})).iter().any(|id| id == "compressor"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Marks another engine changed count as a change here once read, as one made here does, so an open window
+    /// reads its list again; a list call that scans counts too.
+    #[test]
+    fn changes_read_from_another_engine_or_a_scan_count_as_changes() {
+        let dir = settings_dir("changes-read");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), json!({"formats_off": ["clap", "vst3", "au"]}).to_string()).unwrap();
+        let (mut e, mut other) = (Engine::default(), Engine::default());
+        e.set_settings_dir(&dir);
+        other.set_settings_dir(&dir);
+        e.execute("plugins.list", &json!({})).unwrap();
+        other.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        let before = e.plugin_marks.changes();
+        e.execute("plugins.list", &json!({})).unwrap();
+        assert!(e.plugin_marks.changes() > before, "the other engine's favorite counts");
+        let before = e.plugin_marks.changes();
+        e.execute("plugins.list", &json!({"scan": true})).unwrap();
+        assert!(e.plugin_marks.changes() > before, "a scanning list counts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder is kept as the absolute folder it named when added, so a later run elsewhere finds the same one;
+    /// it can be taken out again by that name or by the one first given.
+    #[test]
+    fn a_folder_is_kept_by_its_absolute_path() {
+        let dir = settings_dir("folder-absolute");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), json!({"formats_off": ["clap"]}).to_string()).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let v = e.execute("plugins.add_folder", &json!({"format": "clap", "path": "src"})).unwrap();
+        let kept = v["folders"][0].as_str().unwrap().to_string();
+        assert!(std::path::Path::new(&kept).is_absolute() && kept.ends_with("src"), "{kept}");
+        let v = e.execute("plugins.remove_folder", &json!({"format": "clap", "path": "src"})).unwrap();
+        assert!(v["folders"].as_array().unwrap().is_empty(), "taken out by the name first given");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An insert a confined call couldn't save keeps only itself for the run: the Recent list already read from the
+    /// settings file stays out of what that call (or a later confined one) is shown.
+    #[test]
+    fn a_confined_insert_never_shows_the_saved_recent_list() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("recent-confined");
+        let agent = settings_dir("recent-confined-agent");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), r#"{"recent": ["room_reverb"]}"#).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Tone"));
+        s.edit.selected_tracks = vec![t];
+        let mut e = Engine::new(s);
+        e.set_settings_dir(&dir);
+        assert_eq!(list(&mut e, json!({"recent": true})), vec!["room_reverb".to_string()], "read unconfined");
+        confine(Some(&roots), || {
+            e.execute("mix.insert", &json!({"plugin": "compressor"})).unwrap();
+            assert_eq!(list(&mut e, json!({"recent": true})), vec!["compressor".to_string()], "only this run's insert");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
     }
 }
