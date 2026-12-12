@@ -1,0 +1,245 @@
+//! With Track Color shown, every Mix strip has a band in its track's colour across its top and its foot, as tall as
+//! its name plate, so strips can be told apart by colour from across the room. A member's band starts at its outer
+//! edge with the colours of the folders round it, outermost first. Without Track Color, only a folder's strip keeps
+//! its top bar.
+
+use egui::epaint::Shape;
+use egui::{Color32, Rect, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::mix_window::strip_width;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+/// Kick and Keys at the top level, Snare inside the Drums folder, each in its own colour, with comments shown.
+const COLOURS: [(&str, [u8; 3]); 4] = [("Kick", [220, 60, 50]), ("Keys", [40, 170, 120]), ("Drums", [230, 170, 40]), ("Snare", [90, 110, 230])];
+
+fn mix() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for name in ["Kick", "Snare", "Keys"] {
+        app.run("track.new", json!({"name": name})).unwrap();
+    }
+    app.run("track.move_to_new_folder", json!({"tracks": ["Snare"], "name": "Drums"})).unwrap();
+    for (name, colour) in COLOURS {
+        app.run("track.color", json!({"tracks": [name], "color": colour})).unwrap();
+    }
+    harness(app)
+}
+
+/// `app` in the Mix window with comments shown.
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    harness_wide(app, 1400.0)
+}
+
+/// `app` in the Mix window with comments shown, `width` points wide.
+fn harness_wide(mut app: SoundApp, width: f32) -> Harness<'static, SoundApp> {
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "comments"})).unwrap();
+    assert!(app.ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown by default");
+    app.engine.session_mut().edit.selected_tracks.clear();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(6);
+    h
+}
+
+fn shapes(h: &Harness<'_, SoundApp>) -> Vec<Shape> {
+    fn flat(shape: &Shape, out: &mut Vec<Shape>) {
+        match shape {
+            Shape::Vec(list) => list.iter().for_each(|s| flat(s, out)),
+            other => out.push(other.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    h.output().shapes.iter().for_each(|c| flat(&c.shape, &mut out));
+    out
+}
+
+fn rect_of(h: &Harness<'_, SoundApp>, label: &str) -> Rect {
+    h.get_by_label(label).rect()
+}
+
+/// The thin bands painted in `colour` across nearly the whole width of the strip whose fader is `track`'s, top first.
+fn bands(h: &Harness<'_, SoundApp>, track: &str, colour: [u8; 3], narrow: bool) -> Vec<Rect> {
+    let fill = Color32::from_rgb(colour[0], colour[1], colour[2]);
+    let fader = rect_of(h, &format!("{track} level"));
+    let mut found: Vec<Rect> = shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r)
+                if r.fill == fill
+                    && r.rect.height() < 8.0
+                    && r.rect.width() > strip_width(narrow) - 4.0
+                    && r.rect.x_range().contains(fader.center().x) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    found
+}
+
+/// Every strip, plain, folder or folder member, has a band in its own colour above all its controls and one below
+/// its comments box, in wide and narrow strips.
+#[test]
+fn every_strip_has_its_colour_across_its_top_and_its_foot() {
+    let mut h = mix();
+    for narrow in [false, true] {
+        h.state_mut().ui.narrow_mix = narrow;
+        h.run_steps(6);
+        for (track, colour) in COLOURS {
+            let found = bands(&h, track, colour, narrow);
+            let fader = rect_of(&h, &format!("{track} level"));
+            let top_control = rect_of(&h, &format!("Output for {track}"));
+            let comments = rect_of(&h, &format!("Comments for {track}"));
+            let what = format!("{track}, narrow {narrow}");
+            let top = found.iter().find(|b| b.max.y <= top_control.min.y && b.max.y <= fader.min.y);
+            let foot = found.iter().find(|b| b.min.y >= comments.max.y);
+            assert!(top.is_some(), "{what}: no band in its colour above its controls: {found:?}");
+            assert!(foot.is_some(), "{what}: no band in its colour below its comments: {found:?}");
+        }
+    }
+}
+
+/// Hiding Track Color takes the bands away, except a folder strip's top bar, which marks it as a folder.
+#[test]
+fn hiding_track_color_leaves_only_the_folders_top_bar() {
+    let mut h = mix();
+    h.state_mut().run("view.mix_section", json!({"section": "color"})).unwrap();
+    h.run_steps(4);
+    for (track, colour) in COLOURS {
+        let found = bands(&h, track, colour, false);
+        let top_control = rect_of(&h, &format!("Output for {track}"));
+        if track == "Drums" {
+            assert!(found.len() == 1 && found[0].max.y <= top_control.min.y, "the folder keeps only its top bar: {found:?}");
+        } else {
+            assert!(found.is_empty(), "{track} shows a colour band with Track Color hidden: {found:?}");
+        }
+    }
+}
+
+fn colour(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// The rows of the band across the top (`top`) or the foot of `track`'s strip, outer edge first: the thin rects
+/// painted across the strip's whole width above its controls or below its comments, gutters included.
+fn band_rows(h: &Harness<'_, SoundApp>, track: &str, top: bool) -> Vec<(Rect, Color32)> {
+    let fader = rect_of(h, &format!("{track} level"));
+    let top_control = rect_of(h, &format!("Output for {track}"));
+    let comments = rect_of(h, &format!("Comments for {track}"));
+    let mut rows: Vec<(Rect, Color32)> = shapes(h)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r)
+                if r.rect.height() < 8.0
+                    && r.rect.width() > strip_width(false) - 4.0
+                    && r.rect.x_range().contains(fader.center().x)
+                    && if top { r.rect.max.y <= top_control.min.y } else { r.rect.min.y >= comments.max.y - 0.5 } =>
+            {
+                Some((r.rect, r.fill))
+            }
+            _ => None,
+        })
+        .collect();
+    rows.sort_by(|a, b| if top { a.0.min.y.total_cmp(&b.0.min.y) } else { b.0.max.y.total_cmp(&a.0.max.y) });
+    rows
+}
+
+/// The colours a band shows from its outer edge in, each run of rows in one colour counted once.
+fn runs(rows: &[(Rect, Color32)]) -> Vec<Color32> {
+    let mut out: Vec<Color32> = Vec::new();
+    for (_, c) in rows {
+        if out.last() != Some(c) {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// A band is as tall as the strip's name plate. A plain strip's and a folder's own band are all their own colour; a
+/// member's starts at its outer edge with its folder's colour, then its own, a gutter in neither colour between them so
+/// alike colours still read apart.
+#[test]
+fn a_members_band_starts_with_its_folders_colour_at_the_outer_edge() {
+    let h = mix();
+    for top in [true, false] {
+        for (track, own) in COLOURS {
+            let rows = band_rows(&h, track, top);
+            let what = format!("{track}, {} band", if top { "top" } else { "foot" });
+            let (first, last) = (rows.first().expect("a band").0, rows.last().expect("a band").0);
+            let height = (first.max.y.max(last.max.y)) - first.min.y.min(last.min.y);
+            let plate = h.get_all_by_label(track).map(|n| n.rect()).find(|r| r.min.y > rect_of(&h, &format!("{track} level")).max.y);
+            let plate = plate.unwrap_or_else(|| panic!("{track}: no name plate"));
+            assert!(height >= plate.height() - 0.5, "{what} is {height} pt tall, under its name plate's {}", plate.height());
+            let shown = runs(&rows);
+            if track == "Snare" {
+                let (folder, gutter) = (colour(COLOURS[2].1), shown.get(1).copied());
+                assert_eq!(shown.first(), Some(&folder), "{what} doesn't start with its folder's colour: {shown:?}");
+                assert_eq!(shown.last(), Some(&colour(own)), "{what} doesn't end in its own colour: {shown:?}");
+                assert!(gutter.is_some_and(|g| g != folder && g != colour(own)), "{what} has no gutter between its rows: {shown:?}");
+            } else {
+                assert_eq!(shown, vec![colour(own)], "{what} shows more than its own colour");
+            }
+        }
+    }
+}
+
+/// Nested deeper than a band has rows for, a strip's band shows the outermost folders, outermost first, then its own
+/// colour, so each folder keeps the same row on every strip it holds: Lead, four folders deep, shows the first,
+/// second and third, as F4's strip does.
+#[test]
+fn a_deeply_nested_band_shows_the_outermost_folders() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Lead"})).unwrap();
+    let mut inner = "Lead".to_string();
+    for name in ["F4", "F3", "F2", "F1"] {
+        app.run("track.move_to_new_folder", json!({"tracks": [inner], "name": name})).unwrap();
+        inner = name.to_string();
+    }
+    let palette = [("F1", [200, 40, 40]), ("F2", [40, 160, 60]), ("F3", [50, 90, 220]), ("F4", [220, 180, 30]), ("Lead", [170, 60, 200])];
+    for (name, c) in palette {
+        app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
+    }
+    let h = harness(app);
+    let known = |c: &Color32| palette.iter().any(|(_, p)| colour(*p) == *c);
+    let shown: Vec<Color32> = runs(&band_rows(&h, "Lead", true)).into_iter().filter(known).collect();
+    let expected: Vec<Color32> = [0, 1, 2, 4].iter().map(|k| colour(palette[*k].1)).collect();
+    assert_eq!(shown, expected, "Lead's band doesn't show F1, F2 and F3, then its own colour");
+    let f4: Vec<Color32> = runs(&band_rows(&h, "F4", true)).into_iter().filter(known).collect();
+    assert_eq!(f4[..3], expected[..3], "F4's strip shows its folders in other rows than its member's");
+}
+
+/// However deep a track is nested, the comments box that runs down to its foot band stays clear of the bottom lines
+/// of the frames round it: Leaf, seventeen folders deep.
+#[test]
+fn the_comments_box_stays_clear_of_deep_frames() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Leaf"})).unwrap();
+    let mut inner = "Leaf".to_string();
+    for k in (1..=17).rev() {
+        let name = format!("F{k}");
+        app.run("track.move_to_new_folder", json!({"tracks": [inner], "name": name})).unwrap();
+        inner = name;
+    }
+    let h = harness_wide(app, 3600.0);
+    let comments = rect_of(&h, "Comments for Leaf");
+    for shape in shapes(&h) {
+        if let Shape::Rect(r) = shape
+            && r.fill.a() == 0
+            && r.stroke.width > 0.0
+            && r.rect.height() > 300.0
+            && r.rect.x_range().intersects(comments.x_range())
+        {
+            let line = egui::Rangef::new(r.rect.max.y - r.stroke.width / 2.0, r.rect.max.y + r.stroke.width / 2.0);
+            assert!(!line.intersects(comments.y_range()), "a frame's bottom line at {line:?} crosses the comments box {comments:?}");
+        }
+    }
+}
