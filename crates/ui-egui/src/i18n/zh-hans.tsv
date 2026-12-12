@@ -1249,6 +1249,9 @@ automation	trim	微调
 	Fills the selection on the selected tracks with a new clip.	用新片段填充所选轨道上的选区。
 	Follow Main Time Scale	跟随主时间标尺
 	Identify beat bars	识别节拍小节
+	Identify beat beats	识别节拍拍数
+	Identify meter denominator	识别节拍拍号分母
+	Identify meter numerator	识别节拍拍号分子
 	Input trim (dB)	输入微调（dB）
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
@@ -1292,6 +1295,7 @@ automation	trim	微调
 	Unknown vendor	未知厂商
 	Update check is not supported in the web browser.	网页浏览器不支持检查更新。
 	Video Track Offline	视频轨道离线
+	beat(s) at	拍，拍号为
 	clip	片段
 	comments	备注
 	end bpm 	结束 BPM 
