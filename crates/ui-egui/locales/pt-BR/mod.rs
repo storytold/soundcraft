@@ -1698,6 +1698,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} volume" => "Volume de {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
+        "Suspend All Groups" => "Suspender todos os grupos",
         "Type to search preferences" => "Digite para pesquisar as preferências",
         "{name} loaded into the sampler" => "{name} carregado no sampler",
         "SoundCraft Preferences" => "Preferências do SoundCraft",
