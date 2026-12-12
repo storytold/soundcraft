@@ -1814,3 +1814,160 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// #2230: an edit in one member's plugin window links to the group, as one undo step per gesture.
+/// The members' windows then report the linked value back; that echo must not link again.
+#[test]
+fn plugin_window_edits_link_to_the_group_without_echoing_back() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // A pause of the test process must not expire the echoes this test expects.
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    let gain =
+        |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"];
+    let undo = app.engine.undo_history().len();
+
+    // One gesture on Kick's editor: two reports, merged into one undo step, both linked to Snare.
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -3.0)], Vec::new());
+    app.store_editor_changes(vec![(kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(gain(&app, snare), -6.0, "the linked member follows the editor");
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "one gesture is one undo step");
+
+    // Snare's editor echoes what the link gave it, slightly rounded by the plugin: nothing changes.
+    let revision = app.engine.revision;
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -6.000_01), (kick, 1, "gain".into(), -6.0)], Vec::new());
+    assert_eq!(app.engine.revision, revision, "an echo of a link is not a new edit");
+    assert_eq!(gain(&app, kick), -6.0);
+
+    // A real edit on Snare's editor links back to Kick.
+    app.store_editor_changes(vec![(snare, 1, "gain".into(), -2.0)], Vec::new());
+    assert_eq!(gain(&app, kick), -2.0);
+}
+
+/// Kick and Snare with a Gain plugin in insert B, grouped to link its controls, on a test clock.
+fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    for t in [kick, snare] {
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+    // Editors that show the values they are given, as VST3 editors do.
+    app.editor_corrections = Some(Vec::new());
+    (app, kick, snare)
+}
+
+fn linked_gain(app: &SoundApp, t: TrackId) -> f32 {
+    app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]
+}
+
+/// An editor report about insert B's gain on `t`.
+fn gain_report(app: &mut SoundApp, t: TrackId, value: f32) {
+    app.store_editor_changes(vec![(t, 1, "gain".into(), value)], Vec::new());
+}
+
+/// Snare's editor reports the older of two linked values after the newer one was linked: that is
+/// a late echo, and must not undo the newer edit.
+#[test]
+fn a_late_echo_of_an_older_link_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// Snare's editor reports the newer linked value first and the older one late, out of order: the
+/// late report is still an echo and must not take the pair back to the older value.
+#[test]
+fn an_out_of_order_echo_does_not_override_a_newer_edit() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+    // Snare's editor is shown the value the session kept, not left at the late one.
+    assert_eq!(app.editor_corrections.as_ref().and_then(|c| c.last()), Some(&(snare, 1, "gain".to_string(), -6.0)));
+}
+
+/// An edit in one member's editor is shown in the other members' open editors too: setting a
+/// plugin's value doesn't reach a VST3 editor's controls by itself.
+#[test]
+fn a_linked_edit_is_shown_in_the_siblings_editors() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(app.editor_corrections.as_deref(), Some(&[(snare, 1, "gain".to_string(), -3.0)][..]), "only Snare's editor is told");
+    // Its editor then reports the value back: an echo, which links nothing more.
+    let revision = app.engine.revision;
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(app.engine.revision, revision);
+}
+
+/// An editor that can't be shown a value (CLAP) keeps what it reports, so a report the guard
+/// would drop as an old echo is taken as the edit instead: the plugin and the session agree.
+#[test]
+fn an_editor_that_cannot_be_corrected_keeps_plugin_and_session_in_step() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    app.editor_corrections = None;
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    gain_report(&mut app, snare, -3.0);
+    assert_eq!(linked_gain(&app, snare), -3.0, "the session holds what Snare's plugin reports");
+    assert_eq!(linked_gain(&app, kick), -3.0, "and links it as an edit");
+}
+
+/// A plugin that rounds what it is given may echo the rounded value more than once.
+#[test]
+fn repeated_rounded_echoes_change_nothing() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    let revision = app.engine.revision;
+    for _ in 0..3 {
+        gain_report(&mut app, snare, -6.000_01);
+    }
+    assert_eq!(app.engine.revision, revision, "echoes are not edits");
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
+/// After an exact echo and an undo, moving Snare back to the value the link gave it is a real edit.
+#[test]
+fn an_edit_back_to_an_echoed_value_after_undo_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    gain_report(&mut app, snare, -6.0);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (0.0, 0.0));
+    gain_report(&mut app, snare, -6.0);
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0), "the edit on Snare links to Kick");
+}
+
+/// With nothing pending, a small genuine move is an edit, however close to the held value.
+#[test]
+fn a_small_edit_with_nothing_pending_is_real() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, snare, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, kick, -6.000_01);
+    assert_eq!(linked_gain(&app, snare), -6.000_01);
+}
+
+/// A pending echo expires: long after the link, the same value from Snare's editor is an edit.
+#[test]
+fn a_pending_echo_expires() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -6.0);
+    app.advance_test_clock(std::time::Duration::from_secs(5));
+    gain_report(&mut app, snare, -6.000_01);
+    assert_eq!(linked_gain(&app, kick), -6.000_01, "a report long after the link is the user's edit");
+}

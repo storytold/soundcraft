@@ -1245,6 +1245,14 @@ impl Side {
         self.editors.insert(key, e);
     }
 
+    /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it
+    /// can't show a value from the host (`PluginEditor::shows_host_values`).
+    pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
+        let Some(e) = self.editors.get_mut(&key) else { return false };
+        e.set_param(id, value);
+        e.shows_host_values()
+    }
+
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         e.open()?;

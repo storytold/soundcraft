@@ -33,35 +33,116 @@ pub mod spot;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
-    Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
-    RenameTrack { id: TrackId, name: String },
-    RenameClip { id: ClipId, name: String },
+    NewSession {
+        name: String,
+        sample_rate: u32,
+        demo: bool,
+    },
+    Bounce {
+        path: String,
+        format: EncodeFormat,
+        bit_depth: String,
+        normalize: bool,
+        dither: bool,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    RenameClip {
+        id: ClipId,
+        name: String,
+    },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
-    ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    ClearClips {
+        clips: Vec<ClipId>,
+        sources: Vec<SourceId>,
+        message: String,
+    },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
-    Unloop { clips: Vec<ClipId> },
+    Unloop {
+        clips: Vec<ClipId>,
+    },
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
-    DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
-    PathPrompt { cmd: String, title: String, path: String, key: String },
-    Number { cmd: String, title: String, key: String, value: f64, suffix: String },
-    TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
+    DeleteTracks {
+        tracks: Vec<TrackId>,
+        names: Vec<String>,
+        message: String,
+    },
+    PathPrompt {
+        cmd: String,
+        title: String,
+        path: String,
+        key: String,
+    },
+    Number {
+        cmd: String,
+        title: String,
+        key: String,
+        value: f64,
+        suffix: String,
+    },
+    TempoChange {
+        at: Samples,
+        bpm: f64,
+    }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
-    Fades { shape: String },
-    StripSilence { threshold: f64, min_ms: f64, pre_ms: f64, post_ms: f64 },
+    Fades {
+        shape: String,
+    },
+    StripSilence {
+        threshold: f64,
+        min_ms: f64,
+        pre_ms: f64,
+        post_ms: f64,
+    },
     // Strip Silence › Rename: `strip` holds the Strip Silence values to return to.
-    StripSilenceRename { strip: [f64; 4], names: StripNames },
+    StripSilenceRename {
+        strip: [f64; 4],
+        names: StripNames,
+    },
     // Clip List › Auto Rename: the names that editing gives the clips it separates from `clips`.
-    AutoRename { clips: Vec<ClipId>, names: StripNames },
+    AutoRename {
+        clips: Vec<ClipId>,
+        names: StripNames,
+    },
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
-    Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
-    Session { frame_rate: String, bit_depth: String },
+    // `attributes` has one flag per `GROUP_ATTRIBUTES` entry; `attributes_were` is what the group
+    // linked when the dialog opened, so a Modify that leaves them alone keeps names this build
+    // doesn't know.
+    Group {
+        id: Option<GroupId>,
+        name: String,
+        edit: bool,
+        mix: bool,
+        members: Vec<(u64, String, bool)>,
+        attributes: Vec<bool>,
+        attributes_were: Vec<bool>,
+    },
+    Session {
+        frame_rate: String,
+        bit_depth: String,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
-    Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
-    ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
-    SaveChanges { then: (String, Value) },
+    Loop {
+        by: LoopBy,
+        count: u32,
+        length: String,
+        format: soundcraft_time::TimeFormat,
+        start: Samples,
+        filled: (String, Samples),
+    },
+    ScoreSetup {
+        title: String,
+        composer: String,
+        bars_per_system: u32,
+        show_track_names: bool,
+    },
+    SaveChanges {
+        then: (String, Value),
+    },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -183,7 +264,16 @@ impl Dialogs {
         let s = e.session();
         let Some(g) = s.group(id) else { return false };
         let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
-        self.set(Dialog::Group { id: Some(id), name: g.name.clone(), edit: g.edit, mix: g.mix, members });
+        let attributes = attribute_flags(&g.attributes);
+        self.set(Dialog::Group {
+            id: Some(id),
+            name: g.name.clone(),
+            edit: g.edit,
+            mix: g.mix,
+            members,
+            attributes_were: attributes.clone(),
+            attributes,
+        });
         true
     }
 
@@ -295,7 +385,16 @@ impl Dialogs {
             "track.group" => {
                 let s = e.session();
                 let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
-                Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+                let attributes = attribute_flags(soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES);
+                Dialog::Group {
+                    id: None,
+                    name: format!("Group {}", s.groups.len() + 1),
+                    edit: true,
+                    mix: true,
+                    members,
+                    attributes_were: attributes.clone(),
+                    attributes,
+                }
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {
@@ -570,6 +669,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
     if first_frame {
         ctx.memory_mut(|m| m.stop_text_input());
+        // A preset save's outcome belongs to the dialog that made it, however that one closed
+        // (Cancel, OK, or a replaced session).
+        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
@@ -797,33 +899,39 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(auto_rename_action(clips, names));
                     }
                 }
-                Dialog::Group { id, name, edit, mix, members } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    ui.horizontal(|ui| {
-                        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
-                        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
-                    });
-                    ui.label(crate::localization::text("Tracks"));
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for (_, n, on) in members.iter_mut() {
-                            crate::widgets::checkbox(ui, on, n.as_str());
+                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
+                    // The form is taller than a short window: it scrolls, and OK below it stays in
+                    // view (room is left for the title bar and the OK row).
+                    let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                    egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::localization::text("Name"));
+                            crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                        });
+                        ui.horizontal(|ui| {
+                            crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
+                            crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
+                        });
+                        ui.label(crate::localization::text("Tracks"));
+                        egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
+                            for (_, n, on) in members.iter_mut() {
+                                crate::widgets::checkbox(ui, on, n.as_str());
+                            }
+                        });
+                        group_attribute_boxes(ui, attributes);
+                        group_attribute_presets(app, ui, attributes);
+                        // egui doesn't scroll to a control Tab moves the focus to: bring one of the
+                        // form's into view, so Space never toggles a box the user can't see.
+                        let ctx = ui.ctx().clone();
+                        let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+                        if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                            ui.scroll_to_rect(rect, None);
                         }
                     });
-                    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
+                    let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
-                        let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => "track.group",
-                        };
-                        action = Some((cmd.into(), params));
+                    if buttons_enabled(ui, "OK", enter, any) {
+                        action = Some(group_action(*id, name, *edit, *mix, members, attributes, attributes_were));
                     }
                 }
                 Dialog::Session { frame_rate, bit_depth } => {
@@ -987,6 +1095,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if keep {
         app.dialogs.open = Some(d);
+    } else {
+        // A preset save's outcome belongs to the dialog that made it, not the next one.
+        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
 }
 
@@ -1000,6 +1111,256 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
+/// One flag per `GROUP_ATTRIBUTES` entry: whether `names` holds it.
+fn attribute_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
+    soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| names.iter().any(|n| n.as_ref() == a.id)).collect()
+}
+
+/// The name a group attribute's checkbox shows and is read by: "Main volume", or for a per-slot
+/// control, its slot's letter in it ("Send C level").
+fn attribute_name(a: &soundcraft_engine::cmd::GroupAttribute) -> String {
+    let Some(slot) = a.slot else { return crate::localization::text(a.label).to_owned() };
+    let letter = char::from(b'A' + slot as u8);
+    match a.label {
+        "Insert {} controls" => crate::localized_format!("Insert {} controls", letter),
+        "Insert {} bypass" => crate::localized_format!("Insert {} bypass", letter),
+        "Send {} level" => crate::localized_format!("Send {} level", letter),
+        "Send {} mute" => crate::localized_format!("Send {} mute", letter),
+        "Send {} pan" => crate::localized_format!("Send {} pan", letter),
+        other => other.replace("{}", &letter.to_string()),
+    }
+}
+
+/// The group attributes shown under `section`, with their index in `GROUP_ATTRIBUTES`.
+fn in_section(section: &str) -> impl Iterator<Item = (usize, &'static soundcraft_engine::cmd::GroupAttribute)> + '_ {
+    soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().enumerate().filter(move |(_, a)| a.section == section)
+}
+
+/// The group dialog's Attributes: a checkbox per control the group can link, under its section's
+/// heading. Per-slot sections (Inserts A–J, Sends A–J) sit side by side, a row per slot. Each box
+/// is named by its own label, which says the slot and control ("Insert A bypass").
+fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
+    let attrs = soundcraft_engine::cmd::GROUP_ATTRIBUTES;
+    let mut sections: Vec<&'static str> = Vec::new();
+    for a in attrs {
+        if !sections.contains(&a.section) {
+            sections.push(a.section);
+        }
+    }
+    ui.add_space(4.0);
+    ui.strong(crate::localization::text("Attributes"));
+    let mut i = 0;
+    while let Some(&section) = sections.get(i) {
+        let per_slot = in_section(section).any(|(_, a)| a.slot.is_some());
+        if !per_slot {
+            ui.label(crate::localization::text(section));
+            ui.horizontal_wrapped(|ui| {
+                for (k, a) in in_section(section) {
+                    if let Some(on) = flags.get_mut(k) {
+                        crate::widgets::checkbox(ui, on, attribute_name(a));
+                    }
+                }
+            });
+            i += 1;
+            continue;
+        }
+        // The per-slot sections that follow each other, side by side.
+        let mut run = Vec::new();
+        while let Some(&next) = sections.get(i).filter(|n| in_section(n).any(|(_, a)| a.slot.is_some())) {
+            run.push(next);
+            i += 1;
+        }
+        ui.horizontal_top(|ui| {
+            for section in run {
+                ui.vertical(|ui| {
+                    ui.label(crate::localization::text(section));
+                    egui::Grid::new(("group_attributes", section)).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
+                        let mut row = None;
+                        for (k, a) in in_section(section) {
+                            if row.is_some() && row != a.slot {
+                                ui.end_row();
+                            }
+                            row = a.slot;
+                            if let Some(on) = flags.get_mut(k) {
+                                crate::widgets::checkbox(ui, on, attribute_name(a));
+                            }
+                        }
+                        ui.end_row();
+                    });
+                });
+            }
+        });
+    }
+}
+
+/// Where the group dialog keeps what its last preset save did, while it stays open.
+fn attribute_preset_outcome_key() -> egui::Id {
+    egui::Id::unique("group_attribute_preset_outcome")
+}
+
+/// Where the group dialog keeps its attribute presets. The space keeps the folder apart from every
+/// plugin's preset folder, whose names `preset_folder_name` writes without one.
+fn attribute_preset_dir(app: &SoundApp) -> Option<std::path::PathBuf> {
+    app.preset_dir.as_ref().map(|d| d.join("Group Attributes"))
+}
+
+/// The group dialog's attribute presets: a list that sets the boxes from a saved preset, and a name
+/// field with Save preset that saves the boxes as one. Both run the engine's preset commands, so
+/// the CLI and agents read and write the same files.
+fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [bool]) {
+    let Some(dir) = attribute_preset_dir(app) else {
+        ui.label(crate::localization::text("User presets need the desktop app."));
+        return;
+    };
+    let shown_key = egui::Id::unique("group_attribute_preset_shown");
+    let name_key = egui::Id::unique("group_attribute_preset_name");
+    let list_key = egui::Id::unique("group_attribute_preset_list");
+    let outcome_key = attribute_preset_outcome_key();
+    // The preset last loaded or saved, named only while the boxes still match it.
+    let shown: Option<String> =
+        ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
+    let mut chosen = None;
+    // The folder is read when the list opens and kept while it stays open, not every frame.
+    let open = egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
+        .selected_text(shown.clone().unwrap_or_else(|| crate::localization::text("None").to_owned()))
+        .show_ui(ui, |ui| {
+            let names: Vec<String> = ui.ctx().memory(|m| m.data.get_temp(list_key)).unwrap_or_else(|| attribute_preset_names(&dir));
+            for n in &names {
+                if ui.selectable_label(shown.as_deref() == Some(n.as_str()), n).clicked() {
+                    chosen = Some(n.clone());
+                }
+            }
+            ui.ctx().memory_mut(|m| m.data.insert_temp(list_key, names));
+        })
+        .inner
+        .is_some();
+    if !open {
+        ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
+    }
+    if let Some(n) = chosen {
+        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json"))})) {
+            Ok(v) => {
+                let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
+                    *flag = on;
+                }
+                let now = flags.to_vec();
+                ui.ctx().memory_mut(|m| {
+                    m.data.insert_temp(shown_key, (n, now));
+                    m.data.remove::<String>(outcome_key);
+                });
+            }
+            Err(err) => {
+                app.ui.status = err;
+                let said = crate::localization::text("Could not load the preset").to_owned();
+                ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
+            }
+        }
+    }
+    let mut name: String = ui.ctx().memory(|m| m.data.get_temp(name_key)).unwrap_or_else(|| crate::localization::text("Group attributes").to_owned());
+    ui.horizontal(|ui| {
+        crate::widgets::named_text_field(
+            ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0)),
+            crate::localization::text("Preset name"),
+        );
+        if ui.button(crate::localization::text("Save preset")).clicked() {
+            let clean = soundcraft_engine::io::sanitize_name(&name);
+            // The name the engine stores: a blank one falls back to the file name.
+            let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
+            let path = dir.join(format!("{clean}.json"));
+            let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
+            // Another name can make the same file name ("Vox/Lead", "Vox_Lead"): keep that preset.
+            let taken = path.exists()
+                && app
+                    .run("track.group_attributes_load_preset", json!({"path": path}))
+                    .map_or(true, |held| held["name"].as_str() != Some(stored_name));
+            let saved = if taken {
+                Err(crate::localization::text("Another preset already uses this file name").to_owned())
+            } else {
+                attribute_preset_target(&dir, &path)
+                    .and_then(|()| {
+                        app.run("track.group_attributes_save_preset", json!({"path": path, "name": stored_name, "attributes": on})).map(|_| ())
+                    })
+                    .map_err(|_| crate::localization::text("Could not save the preset").to_owned())
+            };
+            app.ui.status = match saved {
+                Ok(()) => {
+                    let now = flags.to_vec();
+                    ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (clean.clone(), now)));
+                    crate::localized_format!("Saved preset {clean}", clean = clean)
+                }
+                Err(why) => why,
+            };
+            let said = app.ui.status.clone();
+            ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
+        }
+    });
+    ui.ctx().memory_mut(|m| m.data.insert_temp(name_key, name));
+    // What the last save did, in the dialog as a live region, so a screen reader announces a
+    // refusal the status bar alone would only paint.
+    if let Some(said) = ui.ctx().memory(|m| m.data.get_temp::<String>(outcome_key)) {
+        let resp = ui.label(said);
+        let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+}
+
+/// The presets in `dir`, by file name, sorted.
+fn attribute_preset_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Make sure a preset save writes inside the preset folder: the folder must be a real directory
+/// (made if missing) and the preset, if it exists, a real file, not a link to somewhere else.
+fn attribute_preset_target(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err("the preset folder is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir).map_err(|e| e.to_string())?,
+        Err(error) => return Err(error.to_string()),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Err("the preset is not a regular file".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The command the group dialog's OK runs. A new group always says what it links; a Modify sends
+/// `attributes` only when they changed, so saved names this build doesn't know survive it.
+fn group_action(
+    id: Option<GroupId>,
+    name: &str,
+    edit: bool,
+    mix: bool,
+    members: &[(u64, String, bool)],
+    attributes: &[bool],
+    attributes_were: &[bool],
+) -> (String, Value) {
+    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
+    let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
+    if id.is_none() || attributes != attributes_were {
+        let names: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(attributes).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
+        params["attributes"] = json!(names);
+    }
+    match id {
+        Some(g) => {
+            params["group"] = json!(g.0);
+            ("track.group_modify".into(), params)
+        }
+        None => ("track.group".into(), params),
+    }
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
@@ -1436,7 +1797,15 @@ mod tests {
         app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
         app.document_replaced();
         assert!(app.dialogs.open.is_none());
-        app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
+        app.dialogs.set(Dialog::Group {
+            id: None,
+            name: "Group".into(),
+            edit: true,
+            mix: true,
+            members: vec![(1, "Kick".into(), true)],
+            attributes: Vec::new(),
+            attributes_were: Vec::new(),
+        });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
         app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });

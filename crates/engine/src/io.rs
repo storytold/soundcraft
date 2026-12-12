@@ -210,6 +210,14 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
+/// command about to write there asks this, not [`file_found`]: a file the read root hides is still
+/// written over. Outside the write root nothing is written, so nothing is probed.
+pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
+}
+
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
 ///
 /// Every path a session names (audio sources, movies) goes through here before it reaches the
@@ -1053,6 +1061,53 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return Err(err(std::io::ErrorKind::PermissionDenied.into()));
     }
     write_export_checked(&path, bytes).map_err(err)
+}
+
+/// [`write_file`] for a small document that must never be left half written: the bytes go to a
+/// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
+/// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
+/// is refused.
+pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let named = Path::new(path);
+    let file = match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
+        _ => named.to_path_buf(),
+    };
+    match std::fs::metadata(&file) {
+        Ok(m) if !m.is_file() => return Err(EngineError::Io(format!("{}: not a regular file", file.display()))),
+        Ok(m) if m.permissions().readonly() => {
+            return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
+        }
+        _ => {}
+    }
+    for tmp in temp_names(&file) {
+        crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
+        // Only a name nothing holds yet is used; an entry already there, even a link, is never
+        // opened or removed. Only the file this save made is cleaned up.
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
+        };
+        let written = std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all());
+        drop(f);
+        return replace_with(&tmp, &file, written);
+    }
+    Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
+}
+
+/// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
+pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let (file, pid) = (file.to_path_buf(), std::process::id());
+    (0..8).map(move |n| {
+        let mut name = file.clone().into_os_string();
+        name.push(format!(".{pid}-{n}.part"));
+        PathBuf::from(name)
+    })
 }
 
 /// Keep the original file and its security metadata. Refuse hard links before truncation: a

@@ -1,6 +1,9 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -56,7 +59,7 @@ fn modify_group_dialog_edits_the_existing_group() {
     assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
     assert_eq!(app.dialogs.open_name(), Some("modify_group"));
     // Pre-filled from the group, not from the track selection.
-    let Some(soundcraft_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members }) = &app.dialogs.open else {
+    let Some(soundcraft_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members, .. }) = &app.dialogs.open else {
         panic!("Modify Group… did not open the group dialog");
     };
     assert_eq!((id.map(|i| i.0), name.as_str(), *edit, *mix), (Some(g), "Drums", true, true));
@@ -84,4 +87,316 @@ fn modify_group_dialog_edits_the_existing_group() {
     assert_eq!(gr.id.0, g);
     assert_eq!(gr.name, "Drums");
     assert_eq!(gr.members.iter().map(|m| m.0).collect::<Vec<_>>(), vec![tracks[0].0, tracks[1].0]);
+}
+
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    )
+}
+
+/// #2230: the group dialog's Attributes choose what the new group links, by pointer or keyboard,
+/// and OK passes them to `track.group`.
+#[test]
+fn group_dialog_attributes_choose_what_the_group_links() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    // Every control the engine can link has a named checkbox, and the defaults start ticked.
+    for a in soundcraft_engine::cmd::GROUP_ATTRIBUTES {
+        let name = a.slot.map_or(a.label.to_string(), |s| a.label.replace("{}", &char::from(b'A' + s as u8).to_string()));
+        let on = h.get_by_role_and_label(Role::CheckBox, &name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+        assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{name}` starts wrong");
+    }
+    h.get_by_role_and_label(Role::CheckBox, "Send C pan").click();
+    h.run_steps(2);
+    // By keyboard: focus the box and press Space.
+    h.get_by_role_and_label(Role::CheckBox, "Mix record enable").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
+    assert_eq!(g.attributes, ["volume", "mute", "send_c_pan", "solo"]);
+}
+
+/// Modify Group keeps the attributes a group was saved with, also ones this build doesn't know,
+/// unless the user changes them.
+#[test]
+fn modify_group_dialog_keeps_untouched_attributes() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    let g = app.run("track.group", json!({"tracks": [first], "attributes": ["pan"]})).unwrap()["group"].as_u64().unwrap();
+    app.engine.session_mut().groups[0].attributes.push("future_control".into());
+    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().groups[0].attributes, ["pan", "future_control"]);
+
+    // Changed, the dialog sends the boxes it shows.
+    let st = h.state_mut();
+    assert!(st.dialogs.open_modify_group(&st.engine, soundcraft_model::GroupId(g)));
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().groups[0].attributes, ["volume", "pan"]);
+}
+
+/// The Attributes boxes are reached with Tab from the dialog's first control, in order, and Space
+/// toggles the one with focus.
+#[test]
+fn group_dialog_attributes_are_reached_by_tab() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Name").focus();
+    h.run_steps(2);
+    let mut reached = false;
+    for _ in 0..200 {
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+        if h.query_by_role_and_label(Role::CheckBox, "Mix solo").is_some_and(|n| n.is_focused()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached the Mix solo box");
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
+    assert!(!g.attributes.iter().any(|a| a == "solo"), "Space on the focused box unticked Solo: {:?}", g.attributes);
+}
+
+/// #2230: the group dialog saves its Attributes boxes as a preset in the user's preset folder,
+/// and picking that preset later sets the boxes back to it.
+#[test]
+fn group_dialog_saves_and_loads_attribute_presets() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-attribute-presets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    // Save the defaults without Main volume, under a name of our own.
+    h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(Event::Text(" drums".into()));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Save preset").click();
+    h.run_steps(2);
+    let saved: Vec<std::path::PathBuf> =
+        std::fs::read_dir(dir.join("Group Attributes")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert_eq!(saved.len(), 1, "Save preset wrote {saved:?}");
+    let stem = saved[0].file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    assert!(stem.ends_with("drums"), "the preset is named from the field: {stem}");
+
+    // Another preset in the same file: saving is refused, and the dialog says so in a live region.
+    let mut other: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved[0]).unwrap()).unwrap();
+    other["name"] = json!("Another name");
+    std::fs::write(&saved[0], other.to_string()).unwrap();
+    h.get_by_role_and_label(Role::Button, "Save preset").click();
+    h.run_steps(2);
+    let refusal = h.get_by_label("Another preset already uses this file name");
+    assert_eq!(refusal.accesskit_node().live(), egui::accesskit::Live::Polite, "the refusal is announced");
+    assert!(std::fs::read_to_string(&saved[0]).unwrap().contains("Another name"), "the other preset is kept");
+
+    // A preset this build can't read: the dialog says so in its live region, and the boxes stay.
+    std::fs::write(
+        dir.join("Group Attributes").join("newer.json"),
+        r#"{"format":"soundcraft-group-attributes","version":2,"name":"newer","attributes":["pan"]}"#,
+    )
+    .unwrap();
+    h.get_by_role_and_label(Role::ComboBox, "Attribute preset").click();
+    h.run_steps(3);
+    h.query_all_by_label("newer").last().expect("the newer preset is listed").click();
+    h.run_steps(3);
+    let failed = h.get_by_label("Could not load the preset");
+    assert_eq!(failed.accesskit_node().live(), egui::accesskit::Live::Polite, "the failure is announced");
+
+    // Change the boxes, then pick the preset: it puts them back.
+    h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
+    h.get_by_role_and_label(Role::CheckBox, "Mix solo").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Attribute preset").click();
+    h.run_steps(3);
+    h.query_all_by_label(&stem).last().expect("the preset is listed").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Could not load the preset").is_none(), "a good load clears the failure");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    let mut got = h.state().engine.session().groups.last().cloned().expect("OK made no group").attributes;
+    got.sort();
+    assert_eq!(got, ["mute", "record", "solo"]);
+    // The next group dialog starts without the last one's refusal.
+    menus::invoke_menu(h.state_mut(), "track.group", "Track > Group...");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Save preset");
+    assert!(h.query_by_label("Another preset already uses this file name").is_none(), "a closed dialog's outcome is gone");
+
+    // Refused again, then the session is replaced, which closes the dialog without Cancel: the
+    // next group dialog still starts clean.
+    h.get_by_role_and_label(Role::Button, "Save preset").click();
+    h.run_steps(2);
+    h.get_by_label("Another preset already uses this file name");
+    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("track.new", json!({"count": 1, "name": "Solo", "format": "mono"})).unwrap();
+    let solo = h.state().engine.session().tracks[0].id.0;
+    h.state_mut().run("edit.select", json!({"tracks": [solo], "exact": true})).unwrap();
+    h.run_steps(2);
+    menus::invoke_menu(h.state_mut(), "track.group", "Track > Group...");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Save preset");
+    assert!(h.query_by_label("Another preset already uses this file name").is_none(), "a replaced session's dialog outcome is gone");
+
+    // A blank name saves as "untitled", and saving it again updates that preset, not a clash.
+    h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    for _ in 0..2 {
+        h.get_by_role_and_label(Role::Button, "Save preset").click();
+        h.run_steps(2);
+    }
+    let untitled = dir.join("Group Attributes").join("untitled.json").exists();
+    let clash = h.query_by_label("Another preset already uses this file name").is_some();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(untitled && !clash, "saved: {untitled}, refused: {clash}");
+}
+
+/// In a short window the group dialog keeps OK in view, and its attributes and preset controls
+/// scroll into view instead of falling off the bottom.
+#[test]
+fn group_dialog_fits_a_short_window() {
+    const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-short-{}", std::process::id()));
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let ok = h.get_by_role_and_label(Role::Button, "OK").rect();
+    assert!(ok.bottom() <= SIZE.y && ok.top() >= 0.0, "OK is in view: {ok:?}");
+    // Wheel events go through the app's input hook, as a window's would.
+    let step = |h: &mut Harness<'_, SoundApp>| {
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    };
+    // Over the form, just below its Name field.
+    let over = h.get_by_role_and_label(Role::TextInput, "Name").rect().center_bottom() + vec2(0.0, 12.0);
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let save = h.get_by_role_and_label(Role::Button, "Save preset").rect();
+    assert!(save.bottom() <= SIZE.y, "scrolling brings Save preset into view: {save:?}");
+    let ok = h.get_by_role_and_label(Role::Button, "OK").rect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok.bottom() <= SIZE.y && ok.top() >= 0.0, "OK stays in view: {ok:?}");
+}
+
+/// In a short window, Tab to an attribute or the preset row below the visible part of the group
+/// form scrolls it into view, so Space never toggles a box the user can't see.
+#[test]
+fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
+    const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-tab-{}", std::process::id()));
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let ok_top = h.get_by_role_and_label(Role::Button, "OK").rect().top();
+    // The lowest box of the form starts below the part that shows.
+    let (label, start) = h
+        .query_all_by_role(Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect())))
+        .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+        .expect("the form's check boxes");
+    assert!(start.top() >= ok_top, "`{label}` starts out of view: {start:?}, OK at {ok_top}");
+    h.get_by_role_and_label(Role::TextInput, "Name").focus();
+    h.run_steps(2);
+    let focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, &label).accesskit_node().is_focused();
+    for _ in 0..200 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(focused(&h), "Tab reaches `{label}`");
+    h.run_steps(3);
+    let at = h.get_by_role_and_label(Role::CheckBox, &label).rect();
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "`{label}` scrolled into view: {at:?}, OK at {ok_top}");
+
+    // On to the preset row at the bottom of the form.
+    let save_focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Save preset").accesskit_node().is_focused();
+    for _ in 0..20 {
+        if save_focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    let at = h.get_by_role_and_label(Role::Button, "Save preset").rect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(save_focused(&h), "Tab reaches Save preset");
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "Save preset scrolled into view: {at:?}, OK at {ok_top}");
 }

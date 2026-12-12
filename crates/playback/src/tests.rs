@@ -564,6 +564,44 @@ impl PluginEditor for Window {
     }
 }
 
+/// An editor that records the values it is shown, and says whether it can show them.
+struct Shown(Arc<Mutex<Vec<(String, f32)>>>, bool);
+
+impl PluginEditor for Shown {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_param(&mut self, id: &str, value: f32) {
+        self.0.lock().unwrap().push((id.to_string(), value));
+    }
+    fn shows_host_values(&self) -> bool {
+        self.1
+    }
+}
+
+/// #2230: a linked value the UI sends back reaches the editor, and the reply says whether that
+/// editor can show it, so the UI knows to take an uncorrectable report as an edit instead.
+#[test]
+fn a_value_set_in_an_editor_reaches_it_and_says_whether_it_shows() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let (vst, clap) = ((TrackId(1), 0), (TrackId(2), 0));
+    let (got_vst, got_clap) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    side.editors.insert(vst, Box::new(Shown(got_vst.clone(), true)));
+    side.editors.insert(clap, Box::new(Shown(got_clap.clone(), false)));
+    assert!(side.editor_set_param(vst, "gain", -6.0), "an editor that shows host values took it");
+    assert!(!side.editor_set_param(clap, "gain", -6.0), "one that can't is reported");
+    assert!(!side.editor_set_param((TrackId(3), 0), "gain", -6.0), "no editor, nothing taken");
+    assert_eq!(*got_vst.lock().unwrap(), [("gain".to_string(), -6.0)]);
+    assert_eq!(*got_clap.lock().unwrap(), [("gain".to_string(), -6.0)]);
+}
+
 #[test]
 fn a_refused_state_is_kept_until_the_editor_opens() {
     let mut side = Side::new(48_000.0, channel().1);
