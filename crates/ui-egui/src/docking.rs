@@ -465,10 +465,28 @@ fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::Vie
     }
 }
 
-/// The Slot panel was opened by a click in another window and isn't in this layout: this window leaves it to that
-/// one, neither opening a second copy nor reporting it closed.
-fn slot_panel_elsewhere(app: &crate::SoundApp, workspace: &Workspace, here: Option<egui::ViewportId>) -> bool {
-    matches!((app.plugin_slot.window, here), (Some(owner), Some(here)) if owner != here) && !workspace.layout().contains(&Panel::PluginSlot)
+/// Whether `edit`'s layout is on screen: both are with Mix in its own window, else only the main window's.
+fn layout_shown(app: &crate::SoundApp, edit: bool) -> bool {
+    app.ui.mix_separate || (app.ui.window == crate::MainWindow::Edit) == edit
+}
+
+/// The Slot panel lives in one layout at a time: when the other window's layout holds it and is on screen, this one
+/// neither opens a second copy nor reports it closed.
+fn slot_panel_elsewhere(app: &crate::SoundApp, workspace: &Workspace, edit: bool) -> bool {
+    let other = if edit { &app.ui.mix_docking } else { &app.ui.docking };
+    !workspace.layout().contains(&Panel::PluginSlot) && other.layout().contains(&Panel::PluginSlot) && layout_shown(app, !edit)
+}
+
+/// The Slot panel is open but held by the other layout while that one is off screen: it moves to `edit`'s layout, the
+/// one being shown, rather than staying behind to come back as a second copy when both windows show.
+fn claim_slot_panel(app: &mut crate::SoundApp, edit: bool) {
+    if !app.ui.show_plugin_slot || layout_shown(app, !edit) {
+        return;
+    }
+    let other = if edit { &mut app.ui.mix_docking } else { &mut app.ui.docking };
+    if other.layout().contains(&Panel::PluginSlot) {
+        let _ = set_visible(other, Panel::PluginSlot, false);
+    }
 }
 
 fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Option<egui::ViewportId>) -> Result<(), String> {
@@ -477,7 +495,7 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
     set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
     set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
-    if !slot_panel_elsewhere(app, workspace, here) {
+    if !slot_panel_elsewhere(app, workspace, edit) {
         set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
     }
     // Aimed at a slot while it was a tab behind another: brought to the front.
@@ -514,7 +532,7 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
-    if !slot_panel_elsewhere(app, workspace, here) {
+    if !slot_panel_elsewhere(app, workspace, edit) {
         app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
     }
     // Brought to the front once; a tab picked over it afterwards stays picked.
@@ -605,6 +623,7 @@ pub(crate) fn cancel_replaced_state(app: &crate::SoundApp, next: &crate::UiState
 }
 
 fn command_for(app: &mut crate::SoundApp, command: &DockCommand, edit: bool) -> Result<Value, String> {
+    claim_slot_panel(app, edit);
     let mut workspace = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
     if *command == DockCommand::Reset {
         workspace = if edit { edit_default() } else { mix_default() };
@@ -823,6 +842,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     app.docking_context = Some(ui.ctx().clone());
     let edit = window == crate::MainWindow::Edit;
     let here = Some(ui.ctx().viewport_id());
+    claim_slot_panel(app, edit);
     let mut workspace =
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
@@ -895,26 +915,51 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
 
 #[cfg(test)]
 mod tests {
-    /// With Edit and Mix in their own windows, a click on an empty insert in Mix opens the Slot panel there only; a
-    /// panel opened from the menu still opens wherever the panels are shown.
-    #[test]
-    fn a_slot_panel_opened_by_a_click_opens_only_in_that_window() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let (edit_id, mix_id) = (egui::ViewportId::from_hash_of("edit"), egui::ViewportId::from_hash_of("mix"));
-        let (mut edit, mut mix) = (super::edit_default(), super::mix_default());
-        app.ui.show_plugin_slot = true;
-        app.plugin_slot.window = Some(mix_id);
-        for _ in 0..2 {
-            super::sync(&mut edit, &app, true, Some(edit_id)).unwrap();
-            super::publish_visibility(&mut app, &edit, true, Some(edit_id));
-            super::sync(&mut mix, &app, false, Some(mix_id)).unwrap();
-            super::publish_visibility(&mut app, &mix, false, Some(mix_id));
+    use super::Panel::PluginSlot;
+
+    fn sync_both(app: &mut crate::SoundApp) {
+        for edit in [true, false] {
+            let mut w = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
+            super::claim_slot_panel(app, edit);
+            super::sync(&mut w, app, edit, None).unwrap();
+            super::publish_visibility(app, &w, edit, None);
+            if edit { app.ui.docking = w } else { app.ui.mix_docking = w }
         }
-        assert!(mix.layout().contains(&super::Panel::PluginSlot), "the clicked window shows it");
-        assert!(!edit.layout().contains(&super::Panel::PluginSlot), "the other window opens no second copy");
+    }
+
+    /// The Slot panel lives in one layout at a time: with Mix in its own window holding it, resetting Edit's layout
+    /// adds no second copy, and neither does turning the separate window on after it was opened in Mix.
+    #[test]
+    fn the_slot_panel_lives_in_one_layout_at_a_time() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Mix;
+        app.ui.show_plugin_slot = true;
+        let mut mix = app.ui.mix_docking.clone();
+        super::sync(&mut mix, &app, false, None).unwrap();
+        app.ui.mix_docking = mix;
+        // Opened in Mix in the main window, then Mix moves to its own window: Edit, now on screen, opens no copy.
+        app.ui.mix_separate = true;
+        sync_both(&mut app);
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot), "Mix keeps it");
+        assert!(!app.ui.docking.layout().contains(&PluginSlot), "Edit opens no second copy");
         assert!(app.ui.show_plugin_slot, "and doesn't report it closed");
-        app.plugin_slot.window = None;
-        super::sync(&mut edit, &app, true, Some(edit_id)).unwrap();
-        assert!(edit.layout().contains(&super::Panel::PluginSlot), "opened from the menu, it shows in every window");
+        // Window > Reset Panel Layout in Edit, with no window to go by.
+        super::command_for(&mut app, &super::DockCommand::Reset, true).unwrap();
+        assert!(!app.ui.docking.layout().contains(&PluginSlot), "a reset Edit layout opens no copy either");
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot) && app.ui.show_plugin_slot);
+    }
+
+    /// With one main window, the panel follows to the layout on screen instead of staying in the hidden one.
+    #[test]
+    fn the_slot_panel_moves_to_the_layout_on_screen() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.window = crate::MainWindow::Mix;
+        app.ui.show_plugin_slot = true;
+        sync_both(&mut app);
+        assert!(app.ui.mix_docking.layout().contains(&PluginSlot));
+        app.ui.window = crate::MainWindow::Edit;
+        sync_both(&mut app);
+        assert!(app.ui.docking.layout().contains(&PluginSlot), "Edit, on screen, shows it");
+        assert!(!app.ui.mix_docking.layout().contains(&PluginSlot), "the hidden Mix layout gave it up");
     }
 }
