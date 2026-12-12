@@ -107,7 +107,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     let name = crate::localized_format!("{} for {}", options, track.name);
     rresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
     if rresp.has_focus() {
-        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, Tokens::current().accent));
+        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, focus_ring_on(strip, &Tokens::current())));
     }
     egui::Popup::menu(&rresp.on_hover_text(options)).show(|ui| track_context_menu(app, ui, id));
     if h >= 40.0 && track.kind.has_playlist() {
@@ -488,7 +488,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
     let fill = if resp.hovered() || resp.has_focus() { shade(rgb(track.color), 0.25) } else { rgb(track.color) };
     folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t));
     if resp.has_focus() {
-        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(head_bg, &t)), StrokeKind::Inside);
     }
     if resp.on_hover_text(what).clicked() {
         let _ = app.run("track.folder_toggle", json!({"track": track.id.0, "open": !open}));
@@ -500,6 +500,12 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
 /// both dark, its panels light), and one of those always reaches 3:1 on an opaque background.
 pub(super) fn outline_on(bg: Color32, t: &Tokens) -> Color32 {
     [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| contrast(*a, bg).total_cmp(&contrast(*b, bg))).unwrap_or(t.text)
+}
+
+/// The focus ring's colour on `bg`: the accent where it reaches 3:1 there, otherwise the outline
+/// colour, so a track coloured like the accent doesn't hide the ring.
+pub(super) fn focus_ring_on(bg: Color32, t: &Tokens) -> Color32 {
+    if contrast(t.accent, bg) >= 3.0 { t.accent } else { outline_on(bg, t) }
 }
 
 /// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white).

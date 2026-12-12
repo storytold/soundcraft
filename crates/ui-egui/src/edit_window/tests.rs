@@ -3032,14 +3032,16 @@ fn a_folder_opens_and_closes_from_its_own_button_by_keyboard_and_its_round_butto
 }
 
 #[test]
-fn the_folder_icon_outline_reads_on_any_header_in_both_themes() {
+fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_themes() {
     for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
         let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
-        let colours = [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
-        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected]) {
-            let ink = super::header::outline_on(bg, &t);
-            let ratio = super::header::contrast(ink, bg);
-            assert!(ratio >= 3.0, "{name}: the outline {ink:?} is only {ratio:.2}:1 on {bg:?}");
+        let colours =
+            [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
+            for (what, ink) in [("outline", super::header::outline_on(bg, &t)), ("focus ring", super::header::focus_ring_on(bg, &t))] {
+                let ratio = super::header::contrast(ink, bg);
+                assert!(ratio >= 3.0, "{name}: the {what} {ink:?} is only {ratio:.2}:1 on {bg:?}");
+            }
         }
     }
 }
