@@ -64,7 +64,15 @@ fn pan_gains(pan: f64, law: PanLaw) -> (f64, f64) {
     }
     let theta = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
     let (left, right) = (theta.cos().max(0.0), theta.sin().max(0.0));
-    let exponent = f64::from(law.center_db()) / -3.010_3;
+    // The documented attenuation, kept here so a change to `PanLaw::center_db` cannot move the
+    // production gains and this reference together.
+    let center_db: f64 = match law {
+        PanLaw::Minus3 => -3.0,
+        PanLaw::Minus4_5 => -4.5,
+        PanLaw::Minus6 => -6.0,
+        PanLaw::Zero => 0.0,
+    };
+    let exponent = center_db / -3.010_3;
     let left = if pan <= -1.0 { 1.0 } else { left.powf(exponent) };
     let right = if pan >= 1.0 { 1.0 } else { right.powf(exponent) };
     (left, right)
@@ -72,6 +80,13 @@ fn pan_gains(pan: f64, law: PanLaw) -> (f64, f64) {
 
 fn db_gain(db: f64) -> f64 {
     10f64.powf(db / 20.0)
+}
+
+fn assert_render_shape(name: &str, render: &[Vec<f32>]) {
+    assert_eq!(render.len(), 2, "{name}: expected two channels");
+    for (channel, samples) in render.iter().enumerate() {
+        assert_eq!(samples.len(), FRAMES, "{name}: channel {channel} has {} samples", samples.len());
+    }
 }
 
 fn residual_db(actual: &[Vec<f32>], expected: &[Vec<f64>], from: usize) -> f64 {
@@ -242,8 +257,10 @@ fn block_size_does_not_change_a_static_mix() {
     add_mono_track(&mut session, "noise", noise(0x3333, 0.1), -3.0, 0.0);
     add_mono_track(&mut session, "dc", dc(0.05), -6.0, 0.5);
     let reference = render_range(&session, Range::new(0, FRAMES as i64), 1024);
+    assert_render_shape("reference", &reference);
     for block in [64usize, 128, 512] {
         let other = render_range(&session, Range::new(0, FRAMES as i64), block);
+        assert_render_shape(&format!("block {block}"), &other);
         let difference = reference
             .iter()
             .zip(&other)
