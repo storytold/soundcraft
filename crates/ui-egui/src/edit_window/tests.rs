@@ -521,6 +521,104 @@ fn shift_click_adds_another_track_to_the_selection() {
     assert_eq!(highlighted_rows(&h), [0, 2, 3]);
 }
 
+fn drag_with(h: &mut Harness<SoundApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
+    h.event(egui::Event::ModifiersChanged(mods));
+    drag(h, from, to);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
+/// #2041: a drag that goes on from a Shift-press keeps extending the selection from the insertion point, either way.
+#[test]
+fn a_shift_press_drag_extends_the_selection_from_the_insertion_point() {
+    let mut h = harness(4);
+    let a = lane_point(&h, 1) + vec2(200.0, 0.0);
+    for (to, after) in [(a + vec2(300.0, 0.0), true), (a - vec2(150.0, 0.0), false)] {
+        click(&mut h, a);
+        let cursor = h.state().engine.session().edit.selection.start;
+        let press = a + if after { vec2(100.0, 0.0) } else { vec2(-50.0, 0.0) };
+        drag_with(&mut h, press, to, egui::Modifiers::SHIFT);
+        let s = h.state().engine.session();
+        let pressed = sample_at(s, timeline(&h), press.x);
+        if after {
+            assert_eq!(s.edit.selection.start, cursor, "the selection lost its anchor");
+            assert!(s.edit.selection.end > pressed, "the drag did not extend past the Shift-press");
+        } else {
+            assert_eq!(s.edit.selection.end, cursor, "the selection lost its anchor");
+            assert!(s.edit.selection.start < pressed, "the drag did not extend past the Shift-press");
+        }
+        assert_eq!(s.edit.selected_tracks, row_ids(&h)[1..2]);
+    }
+}
+
+/// #2041: a Shift-press drag on another track keeps the tracks already selected.
+#[test]
+fn a_shift_press_drag_keeps_the_selected_tracks() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let (a, b) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(100.0, 0.0));
+    click(&mut h, a);
+    drag_with(&mut h, b, b + vec2(200.0, 0.0), egui::Modifiers::SHIFT);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selected_tracks, [ids[0], ids[2]]);
+    assert_eq!(s.edit.selection.start, sample_at(s, timeline(&h), a.x));
+    assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
+}
+
+/// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
+#[test]
+fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let (a, press) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    for (to, grows) in [(press + vec2(12.0, 0.0), false), (press - vec2(30.0, 0.0), false), (press + vec2(300.0, 0.0), true)] {
+        drag(&mut h, a, a + vec2(400.0, 0.0));
+        let sel = h.state().engine.session().edit.selection;
+        drag_with(&mut h, press, to, egui::Modifiers::SHIFT);
+        let s = h.state().engine.session();
+        assert_eq!(s.edit.selected_tracks, [ids[0], ids[2]]);
+        assert_eq!(s.edit.selection.start, sel.start, "the drag to {to:?} dropped the start");
+        if grows {
+            assert!(s.edit.selection.end > sel.end, "the drag past the end did not grow the selection");
+        } else {
+            assert_eq!(s.edit.selection.end, sel.end, "the small drag to {to:?} dropped the end");
+        }
+    }
+}
+
+/// #2041: a Shift-press inside the selection on its own track shortens it there. With the press and the first move
+/// in one frame, the drag still goes on from the shorter range instead of bringing the old end back. Today the
+/// runtime holds every event after a press for the next frame, so the drag starts a frame later; this keeps the
+/// selection right if the drag ever starts in the press's own pass.
+#[test]
+fn a_shift_press_and_drag_in_one_frame_goes_on_from_the_shortened_selection() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let a = lane_point(&h, 1);
+    drag(&mut h, a, a + vec2(400.0, 0.0));
+    let sel = h.state().engine.session().edit.selection;
+    let press = a + vec2(150.0, 0.0);
+    let (next, to) = (pos2(press.x + 20.0, lane_point(&h, 2).y), pos2(a.x + 250.0, lane_point(&h, 2).y));
+    let shift = egui::Modifiers::SHIFT;
+    h.event(egui::Event::ModifiersChanged(shift));
+    h.step();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Primary, pressed: true, modifiers: shift },
+        egui::Event::PointerMoved(next),
+    ]);
+    h.step();
+    h.hover_at(to);
+    h.hover_at(to);
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection.start, sel.start, "the selection lost its anchor");
+    assert!(s.edit.selection.end < sel.end, "the drag brought back the end the Shift-press cut");
+    assert!(s.edit.selection.end > sample_at(s, timeline(&h), press.x), "the drag did not extend past the Shift-press");
+    assert_eq!(s.edit.selected_tracks, ids[1..3]);
+}
+
 #[test]
 fn shift_and_cmd_click_on_track_names_extend_the_selection() {
     let mut h = harness(5);

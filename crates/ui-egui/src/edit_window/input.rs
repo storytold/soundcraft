@@ -311,7 +311,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
-            Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(s, at_origin), tracks: vec![track.id] }),
+            Tool::Selector | Tool::Smart => {
+                // A Shift-press may have moved the selection earlier in this pass, so read it now, not from `s`.
+                let live = app.engine.session_arc();
+                Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
+            }
             Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
                 Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
@@ -518,6 +522,21 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
     }
+}
+
+/// The selection drag a press starts. With Shift the press has already extended the selection to `at`, so the drag
+/// keeps extending it: it anchors at the selection's far end and keeps the tracks already selected. A press inside the
+/// selection (adding another track) is no end to anchor at, so the drag keeps the whole range and only grows it.
+fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Gesture {
+    let (sel, kept) = (s.edit.selection, s.edit.selected_tracks.clone());
+    if extend && !kept.is_empty() {
+        if sel.start < at && at < sel.end {
+            return Gesture::Select { track, anchor: at, tracks: vec![track], kept, hold: Some(sel) };
+        }
+        let anchor = if (at - sel.start).abs() >= (sel.end - at).abs() { sel.start } else { sel.end };
+        return Gesture::Select { track, anchor, tracks: vec![track], kept, hold: None };
+    }
+    Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new(), hold: None }
 }
 
 fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
