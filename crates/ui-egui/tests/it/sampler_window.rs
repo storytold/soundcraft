@@ -1,10 +1,10 @@
 //! The Sampler's instrument window: audio dropped on it loads the sample (by path on the
 //! desktop, by bytes in the browser), and built-in instruments show their parameters.
 
+use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use egui::{DroppedFile, Event, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use soundcraft_audio_io::{AudioBuffer, BitDepth, EncodeOptions, FileFormat};
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
@@ -29,31 +29,35 @@ fn wav(secs: f32) -> Vec<u8> {
     let n = (48_000.0 * secs) as usize;
     let one: Vec<f32> = (0..n).map(|i| 0.4 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![one; 2] };
-    let opts = EncodeOptions { format: FileFormat::Wav, bit_depth: BitDepth::Int16, dither: false, bwf: None };
-    soundcraft_audio_io::encode(&buf, &opts).unwrap()
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    craft_audio::encode(&buf, &opts).unwrap()
 }
 
+/// Feed one harness frame through the raw-input hook before stepping, so dropped files and scripted input are
+/// handled.
 fn step(h: &mut Harness<'_, SoundApp>) {
     let mut raw = std::mem::take(h.input_mut());
-    h.state_mut().raw_input_hook(&mut raw);
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut raw);
     *h.input_mut() = raw;
     h.step();
 }
 
+/// A demo app with the Keys sampler window open and six settled frames, plus that track's id.
 fn harness() -> (Harness<'static, SoundApp>, TrackId) {
     let engine = soundcraft_engine::demo::demo_engine();
     let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.plugin_windows.push((keys, soundcraft_mix::INSTRUMENT_SLOT));
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            let _ = app.take_dropped_files(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     for _ in 0..6 {
         step(&mut h);
     }
@@ -130,12 +134,17 @@ fn dropping_audio_without_a_path_reads_its_bytes() {
     assert_eq!(h.state().engine.session().sources.len(), before);
 }
 
+/// A non-audio drop goes to the shell exactly once and does not change the instrument or queue a sample read.
 #[test]
 fn non_audio_drops_are_left_to_the_shell() {
     let (mut h, keys) = harness();
     drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("/tmp/song.scraft"), bytes: Vec::new() });
     assert_eq!(instrument(&h, keys).plugin, "subtractive_synth");
     assert!(h.state_mut().take_sample_reads().is_empty());
+    let host = h.state_mut().take_dropped_files();
+    assert_eq!(host.len(), 1, "a session drop is handed to the shell once");
+    assert!(host.first().is_some_and(|f| f.path().ends_with("song.scraft")));
+    assert!(h.state_mut().take_dropped_files().is_empty(), "later steps do not replay it");
 }
 
 #[test]

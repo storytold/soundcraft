@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             menu: &["Track"],
             shortcut: Some("Alt+Shift+R"),
             params,
-            enabled: has_selection,
+            enabled: has_selected_track,
             run: apply,
             journal: true,
             undoable: true,
@@ -33,13 +33,21 @@ pub fn specs() -> Vec<CommandSpec> {
             menu: &[],
             shortcut: None,
             params,
-            enabled: has_selection,
+            enabled: has_selected_track,
             run: preview,
             journal: false,
             undoable: false,
             view: false,
         },
     ]
+}
+
+fn has_selected_track(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().tracks.iter().any(|t| e.session().edit.selected_tracks.contains(&t.id)) {
+        Ok(())
+    } else {
+        Err("select one or more tracks first".into())
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -407,6 +415,22 @@ mod tests {
         assert!(e.undo_label().is_none());
         e.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(e.session(), &expected);
+    }
+
+    #[test]
+    fn batch_rename_requires_tracks_for_selection_but_accepts_explicit_targets() {
+        let mut e = engine(&["Kick", "Snare"]);
+        e.session_mut().edit.selected_tracks.clear();
+        e.session_mut().edit.selected_clips.push(soundcraft_model::ClipId(7));
+        let before = e.session_arc();
+        let revision = e.revision;
+        let params = json!({"add":{"prefix":"Drum "}});
+        assert!(find_command(APPLY).unwrap().info(&e).disabled_reason.is_some());
+        assert!(e.execute(PREVIEW, &params).is_err());
+        assert!(e.execute(APPLY, &params).is_err());
+        assert!(Arc::ptr_eq(&before, &e.session_arc()));
+        e.execute(APPLY, &json!({"track":"Kick","expected_revision":revision,"add":{"prefix":"Drum "}})).unwrap();
+        assert_eq!(names(&e), vec!["Drum Kick", "Snare"]);
     }
 
     #[test]

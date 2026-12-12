@@ -22,11 +22,8 @@ const KNOWN_UNREACHED: &[&str] = &[
     "mix.insert_move",
     "mix.phase_invert",
     "mix.send_surround_pan",
-    "mix.solo_safe",
     "options.post_roll",
     "options.pre_roll",
-    "setup.hardware",        // menu opens the Playback Engine window, which doesn't run it
-    "setup.playback_engine", // same
     "setup.reset_edit_state",
     "track.load_preset",
     "track.pin",
@@ -35,7 +32,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "transport.pause",
     "transport.status",
     "video.offset",
-    "view.sub_counter",
 ];
 
 fn ui_source() -> String {
@@ -94,6 +90,13 @@ fn every_command_has_a_ui_path() {
 }
 
 #[test]
+fn playback_engine_menu_opens_the_window_instead_of_running_the_command() {
+    let extra = menus::ui_aliases();
+    assert_eq!(catalog::implemented_by("Setup > Playback Engine...", &extra).as_deref(), Some("window.playback_engine"));
+    assert_eq!(catalog::implemented_by("Setup > Hardware...", &extra).as_deref(), Some("window.playback_engine"));
+}
+
+#[test]
 fn new_midi_clip_is_in_the_clip_menu() {
     let extra = menus::ui_aliases();
     assert_eq!(catalog::implemented_by("Clip > New MIDI Clip", &extra).as_deref(), Some("midi.new_clip"));
@@ -101,6 +104,22 @@ fn new_midi_clip_is_in_the_clip_menu() {
     let tree = menus::tree();
     let clip = tree.iter().find(|n| n.label == "Clip").unwrap();
     assert_eq!(clip.children[0].label, "New MIDI Clip", "creates rather than edits, so it comes first");
+}
+
+#[test]
+fn room_tone_follows_strip_silence_in_the_edit_menu() {
+    let extra = menus::ui_aliases();
+    for (label, id) in
+        [("Set Room Tone", "edit.room_tone_set"), ("Fill Gaps with Room Tone", "edit.room_tone_fill"), ("Clear Room Tone", "edit.room_tone_clear")]
+    {
+        assert_eq!(catalog::implemented_by(&format!("Edit > Room Tone > {label}"), &extra).as_deref(), Some(id));
+        assert!(menu_commands().contains(id), "{id}");
+    }
+    let tree = menus::tree();
+    let edit = tree.iter().find(|n| n.label == "Edit").unwrap();
+    let labels: Vec<&str> = edit.children.iter().map(|n| n.label.as_str()).collect();
+    let at = labels.iter().position(|l| *l == "Strip Silence").unwrap();
+    assert_eq!(labels.get(at + 1), Some(&"Room Tone"));
 }
 
 #[test]

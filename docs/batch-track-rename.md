@@ -1,6 +1,6 @@
 # Batch track naming
 
-**Last reviewed:** 2026-10-24 · **Last updated:** 2026-10-24
+**Last updated:** 2026-12-11
 
 Select tracks, then choose **Batch Rename Tracks** from the Track menu or the track context menu
 in Edit, Mix or Track List. The shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
@@ -50,6 +50,7 @@ future work. It does not rename I/O buses or synchronize related bus labels.
 
 | Date | Change |
 |---|---|
+| 2026-12-11 | Ported the command and modal to the current command registry, dialog lifecycle and keyboard handling. |
 | 2026-10-24 | Retained duplicate-target rejection with the current shared target resolver. |
 | 2026-10-13 | Rebased the bounded preview/Apply workflow on current command and UI integration. |
 | 2026-10-12 | Added atomic batch naming with preview, validation and one Undo step. |

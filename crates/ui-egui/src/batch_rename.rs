@@ -1,6 +1,8 @@
 //! Batch track naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
+use crate::localization::{error_text, text};
+use crate::theme::Tokens;
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::TrackId;
@@ -81,7 +83,7 @@ impl BatchRename {
 
     fn refresh(&mut self, e: &mut Engine) {
         if e.revision != self.revision {
-            self.error = "Session changed. Reopen Batch Rename to review the current tracks.".into();
+            self.error = text("Session changed. Reopen Batch Rename to review the current tracks.").into();
             self.preview = Value::Null;
             return;
         }
@@ -101,62 +103,91 @@ impl BatchRename {
         }
     }
 
+    /// Returns whether the dialog stays open. The modal owns pointer and keyboard focus.
+    pub(crate) fn modal(&mut self, app: &mut SoundApp, ctx: &egui::Context, first_frame: bool) -> bool {
+        if crate::framework::escape_pressed(ctx) {
+            return false;
+        }
+        let result = egui::Modal::new(egui::Id::unique("batch_rename_tracks")).show(ctx, |ui| {
+            ui.set_min_width(ui.ctx().content_rect().width().clamp(230.0, 620.0));
+            ui.heading(text("Batch Rename Tracks"));
+            self.show(ui, &mut app.engine, first_frame)
+        });
+        let (cancel, apply) = result.inner;
+        if cancel {
+            return false;
+        }
+        if let Some(params) = apply {
+            match app.run("track.batch_rename", params) {
+                Ok(_) => return false,
+                Err(err) => {
+                    self.error = err;
+                    self.preview = Value::Null;
+                }
+            }
+        }
+        true
+    }
+
     /// Returns Cancel and the captured Apply parameters, respectively.
-    pub fn show(&mut self, ui: &mut egui::Ui, e: &mut Engine) -> (bool, Option<Value>) {
-        ui.label(format!("{} selected tracks · numbered in session order", self.tracks.len()));
+    fn show(&mut self, ui: &mut egui::Ui, e: &mut Engine, first_frame: bool) -> (bool, Option<Value>) {
+        ui.label(crate::localized_format!("{} selected tracks · numbered in session order", self.tracks.len()));
         ui.columns(2, |columns| {
             columns[0].group(|ui| {
-                ui.checkbox(&mut self.replace, "1. Replace");
+                let replace = ui.checkbox(&mut self.replace, text("1. Replace"));
+                if first_frame {
+                    replace.request_focus();
+                }
                 ui.add_enabled_ui(self.replace, |ui| {
-                    ui.checkbox(&mut self.clear, "Clear existing name");
+                    ui.checkbox(&mut self.clear, text("Clear existing name"));
                     ui.add_enabled_ui(!self.clear, |ui| {
-                        text(ui, "Find", &mut self.find);
-                        text(ui, "Replace with", &mut self.replacement);
+                        field(ui, "Find", &mut self.find);
+                        field(ui, "Replace with", &mut self.replacement);
                     });
                 });
             });
             columns[0].group(|ui| {
-                ui.checkbox(&mut self.trim, "2. Trim");
+                ui.checkbox(&mut self.trim, text("2. Trim"));
                 ui.add_enabled_ui(self.trim, |ui| {
                     count(ui, "From beginning", &mut self.beginning, 1024);
                     count(ui, "From end", &mut self.end, 1024);
-                    ui.small("Counts Unicode scalars, including spaces.");
+                    ui.small(text("Counts Unicode scalars, including spaces."));
                 });
             });
             columns[1].group(|ui| {
-                ui.checkbox(&mut self.add, "3. Add");
+                ui.checkbox(&mut self.add, text("3. Add"));
                 ui.add_enabled_ui(self.add, |ui| {
-                    text(ui, "Prefix", &mut self.prefix);
-                    text(ui, "Suffix", &mut self.suffix);
+                    field(ui, "Prefix", &mut self.prefix);
+                    field(ui, "Suffix", &mut self.suffix);
                 });
             });
             columns[1].group(|ui| {
-                ui.checkbox(&mut self.numbering, "4. Numbering");
+                ui.checkbox(&mut self.numbering, text("4. Numbering"));
                 ui.add_enabled_ui(self.numbering, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.at_end, false, "Beginning");
-                        ui.selectable_value(&mut self.at_end, true, "End");
+                        ui.selectable_value(&mut self.at_end, false, text("Beginning"));
+                        ui.selectable_value(&mut self.at_end, true, text("End"));
                     });
                     count(ui, "Start", &mut self.start, u64::MAX);
                     count(ui, "Increment", &mut self.increment, u64::MAX);
                     ui.horizontal(|ui| {
-                        ui.label("Places");
-                        ui.add(egui::DragValue::new(&mut self.places).range(1..=20));
+                        let label = ui.label(text("Places"));
+                        ui.add(egui::DragValue::new(&mut self.places).range(1..=20)).labelled_by(label.id);
                     });
-                    text(ui, "Separator", &mut self.separator);
+                    field(ui, "Separator", &mut self.separator);
                 });
             });
         });
         self.refresh(e);
         ui.separator();
-        ui.strong("Name preview");
+        ui.strong(text("Name preview"));
         if !self.error.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(225, 95, 75), &self.error);
+            ui.colored_label(Tokens::current().meter_red, error_text(&self.error));
         }
         egui::ScrollArea::vertical().id_salt("batch_track_preview").max_height(180.0).show(ui, |ui| {
             egui::Grid::new("batch_track_names").striped(true).min_col_width(230.0).max_col_width(280.0).show(ui, |ui| {
-                ui.strong("Current name");
-                ui.strong("Proposed name");
+                ui.strong(text("Current name"));
+                ui.strong(text("Proposed name"));
                 ui.end_row();
                 if let Some(rows) = self.preview.get("rows").and_then(Value::as_array) {
                     for row in rows {
@@ -164,7 +195,7 @@ impl BatchRename {
                         ui.vertical(|ui| {
                             ui.label(row.get("name").and_then(Value::as_str).unwrap_or_default());
                             if let Some(err) = row.get("error").and_then(Value::as_str) {
-                                ui.colored_label(egui::Color32::from_rgb(225, 95, 75), err);
+                                ui.colored_label(Tokens::current().meter_red, text(err));
                             }
                         });
                         ui.end_row();
@@ -172,32 +203,36 @@ impl BatchRename {
                 }
             });
         });
-        ui.small("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step.");
+        ui.small(text("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step."));
         let ready = self.error.is_empty() && self.preview["valid"] == true && self.preview["changed"].as_u64().unwrap_or_default() > 0;
-        let mut cancel = false;
         let mut apply = None;
         ui.separator();
-        ui.horizontal(|ui| {
-            cancel = ui.button("Cancel").clicked();
-            if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Apply").strong())).clicked() {
-                apply = Some(self.params());
-            }
-        });
+        let cancel = ui
+            .horizontal(|ui| {
+                let cancel = ui.button(text("Cancel")).clicked();
+                if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked() {
+                    apply = Some(self.params());
+                }
+                cancel
+            })
+            .inner;
         (cancel, apply)
     }
 }
 
-fn text(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
-        let label = ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(150.0).char_limit(256)).labelled_by(label.id);
+        let label = text(label);
+        ui.label(label);
+        crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(value).desired_width(150.0).char_limit(256)), label);
     });
 }
 
 fn count(ui: &mut egui::Ui, label: &str, value: &mut u64, max: u64) {
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=max));
+        let label = text(label);
+        let lbl = ui.label(label);
+        ui.add(egui::DragValue::new(value).range(0..=max)).labelled_by(lbl.id);
     });
 }
 
@@ -213,7 +248,7 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId) -> bool {
 }
 
 pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId) {
-    if ui.button("Batch Rename Tracks…").clicked() {
+    if ui.button(text("Batch Rename Tracks…")).clicked() {
         open_for_track(app, id);
         ui.close();
     }
@@ -287,14 +322,17 @@ mod tests {
 
     fn harness(mut app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
         assert!(app.dialogs.open_for_command(&app.engine, "track.batch_rename"));
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1200.0, 900.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
         h.run_steps(4);
         h
     }
@@ -311,9 +349,9 @@ mod tests {
         let mut h = harness(app());
         h.get_by_label("3. Add").click();
         h.run_steps(3);
-        h.get_by_label("Prefix").click();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix").click();
         h.run_steps(2);
-        h.get_by_label("Prefix").type_text("Drums_");
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix").type_text("Drums_");
         h.run_steps(3);
         let Some(Dialog::BatchRenameTracks(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.preview["changed"], 2);
@@ -351,10 +389,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("soundcraft-batch-rename-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let path = dir.join("session.scraft");
         let mut app = app();
-        app.run("session.save_as", json!({"path":path})).unwrap();
+        app.run("session.save_as", json!({"path":path,"replace":true})).unwrap();
         for (cmd, params) in [
             ("session.save", json!({})),
-            ("session.save_as", json!({"path":path})),
+            ("session.save_as", json!({"path":path,"replace":true})),
             ("session.save_copy", json!({"path":dir.join("copy.scraft")})),
             ("session.open", json!({"path":dir.join("missing.scraft")})),
             ("session.new", json!({"sample_rate":0})),
@@ -379,7 +417,7 @@ mod tests {
         let id = app.engine.session().tracks[0].id;
         app.dialogs.open_rename_track(id, "Kick");
         app.run("session.new", json!({})).unwrap();
-        assert_eq!(app.dialogs.open_name(), Some("rename_track"));
+        assert_eq!(app.dialogs.open_name(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -391,7 +429,7 @@ mod tests {
         assert!(crate::menus::invoke_shortcut_dialog(&mut app, "track.batch_rename"));
         let before = app.engine.session_arc();
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
+        crate::fonts::install(&ctx, false);
         frame(&ctx, egui::RawInput::default(), |_| {});
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -423,7 +461,7 @@ mod tests {
         assert!(app.dialogs.open_for_command(&app.engine, "track.batch_rename"));
         let before = app.engine.session_arc();
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
+        crate::fonts::install(&ctx, false);
         frame(&ctx, egui::RawInput::default(), |_| {});
         for key in [egui::Key::Backspace, egui::Key::Delete, egui::Key::ArrowUp] {
             let input = egui::RawInput {
@@ -431,7 +469,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
                 ..Default::default()
             };
-            frame(&ctx, input, |ui| crate::midi_editor::show(&mut app, ui));
+            frame(&ctx, input, |ui| crate::panels::midi_editor::show(&mut app, ui));
         }
         assert!(std::sync::Arc::ptr_eq(&before, &app.engine.session_arc()));
         assert_eq!(app.midi.selected, vec![0]);
