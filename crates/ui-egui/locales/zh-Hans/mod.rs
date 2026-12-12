@@ -173,7 +173,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Bounce Stems..." => "导出分轨...",
         "Bounce cancelled" => "导出已取消",
         "Bounce..." => "导出...",
-        "Bounced {name} (peak {peak} dBFS, {lufs} LUFS)" => "已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => "已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）",
         "Bounces the edit selection, or the whole session when nothing is selected." => "导出编辑选区；未选择时导出整个会话。",
         "Bouncing {name}" => "正在导出 {name}",
         "Bouncing {path} ({percent}%)" => "正在导出 {path}（{percent}%）",
