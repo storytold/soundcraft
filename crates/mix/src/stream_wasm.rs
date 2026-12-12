@@ -1,0 +1,87 @@
+use soundcraft_model::SourceAudio;
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const STREAM_BLOCK: usize = 1 << 15;
+pub const STREAM_CACHE_BLOCKS: usize = 32;
+pub const OVERVIEW_FRAMES: usize = 256;
+
+#[derive(Debug)]
+pub struct StreamedAudio(Infallible);
+
+impl StreamedAudio {
+    pub fn frames(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn channels(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn path(&self) -> &Path {
+        match self.0 {}
+    }
+
+    pub fn overview(&self) -> &[Vec<(f32, f32)>] {
+        match self.0 {}
+    }
+
+    pub fn power(&self) -> &[Vec<f32>] {
+        match self.0 {}
+    }
+}
+
+pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {
+    None
+}
+
+pub fn source_frames(audio: &SourceAudio) -> usize {
+    audio.frames()
+}
+
+pub fn whole(audio: &Arc<SourceAudio>) -> Result<Arc<SourceAudio>, String> {
+    Ok(Arc::clone(audio))
+}
+
+pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<Vec<f32>>, String> {
+    Ok(audio.buffer.channels.iter().map(|c| c.iter().skip(start).take(len).copied().collect()).collect())
+}
+
+pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
+
+pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    Ok(None)
+}
+
+pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64) -> bool {
+    false
+}
+
+pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip) {}
+
+pub(crate) fn next_render_round() {}
+
+pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
+    0
+}
+
+pub fn track_read_failures(_: &soundcraft_model::Session, _: soundcraft_model::TrackId, _: soundcraft_time::Range) -> u64 {
+    0
+}
+
+pub fn read_failures_in(_: &soundcraft_model::Session, _: Option<soundcraft_time::Range>) -> u64 {
+    0
+}
+
+pub fn read_failures_by_source(_: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
+    Vec::new()
+}
+
+pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Range, _: &[(soundcraft_model::SourceId, u64)]) -> u64 {
+    0
+}
+
+pub fn registry_misses() -> u64 {
+    0
+}
