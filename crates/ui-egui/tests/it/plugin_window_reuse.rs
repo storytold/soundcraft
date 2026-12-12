@@ -235,18 +235,18 @@ fn a_plugins_own_editor_closes_with_its_window() {
     for (slot, flag) in flags.iter().enumerate() {
         player.set_editor(vox, slot, Box::new(Editor(flag.clone())));
     }
-    h.state_mut().player = Some(player);
+    h.state_mut().set_player(Some(player));
     let is_open = |slot: usize| flags[slot].load(std::sync::atomic::Ordering::Relaxed);
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(0), "A's editor closed when the reusable window moved on to B");
-    h.state().player.as_ref().unwrap().open_editor(vox, 1).unwrap();
+    h.state().player().unwrap().open_editor(vox, 1).unwrap();
     click(&mut h, "Insert B for Vox", Modifiers::NONE);
     assert!(!is_open(1), "B's editor closed with its window");
     // Hide All Floating Windows closes the windows and the editors that belong to them.
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    h.state().player.as_ref().unwrap().open_editor(vox, 0).unwrap();
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
     h.state_mut().run("window.hide_floating", json!({})).unwrap();
     h.run_steps(4);
     assert!(open(&h).is_empty());
