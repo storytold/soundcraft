@@ -205,3 +205,62 @@ fn batch_accepts_empty_and_limit_sized_calls_in_order() {
         }
     }
 }
+
+/// A fresh directory under the temp dir, removed on drop (also when an assertion panics).
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// #2028: `bounce_mix` takes `bit_depth` as a number, as `file.bounce_mix` does, and the number
+/// reaches the bounce (16-bit is smaller than the default 24-bit), not only the string form.
+#[test]
+fn bounce_mix_takes_a_numeric_bit_depth() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"template": "demo"}));
+    let tmp = TempDir::new("soundcraft-bit-depth");
+    let dir = &tmp.0;
+    let bounce = |s: &mut Server<Headless>, file: &str, bit_depth: Value| {
+        let path = dir.join(file);
+        tool(s, "bounce_mix", json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": bit_depth}));
+        std::fs::metadata(&path).unwrap().len()
+    };
+    let int16 = bounce(&mut s, "int16.wav", json!(16));
+    let str16 = bounce(&mut s, "str16.wav", json!("16"));
+    let int24 = bounce(&mut s, "int24.wav", json!(24));
+    let float32 = bounce(&mut s, "float32.wav", json!("32f"));
+    assert_eq!(int16, str16, "16 and \"16\" bounce alike");
+    assert!(int16 < int24 && int24 < float32, "{int16} < {int24} < {float32}");
+}
+
+/// #2028 review: a depth the bounce cannot write is refused, through MCP and the engine command,
+/// instead of a successful 24-bit bounce. No file is written.
+#[test]
+fn bounce_mix_refuses_an_unsupported_bit_depth() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"template": "demo"}));
+    let tmp = TempDir::new("soundcraft-bad-bit-depth");
+    let dir = &tmp.0;
+    for (i, bit_depth) in [json!(8), json!(20), json!("8"), json!("24-bit")].into_iter().enumerate() {
+        let path = dir.join(format!("mix{i}.wav"));
+        let args = json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": bit_depth});
+        let r = rpc(&mut s, 1, "tools/call", json!({"name": "bounce_mix", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "bit_depth {bit_depth}: {r}");
+        let args = json!({"command": "file.bounce_mix", "params": args});
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": "execute", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "execute bit_depth {bit_depth}: {r}");
+        assert!(!path.exists(), "bit_depth {bit_depth} wrote {}", path.display());
+    }
+}
