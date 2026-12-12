@@ -250,6 +250,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
         describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
     }
+    // Marker lines go over the lane, a folder's preview included, and under the clips.
+    app.edit_layout.marker_lines.draw(&painter, lane);
     let auto_view = AutoParam::parse(&track.view);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
@@ -323,6 +325,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+        app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);

@@ -2979,3 +2979,79 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+#[test]
+fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.new", &json!({"count": 1})).unwrap();
+    let second = e.session().tracks[1].id;
+    let folder = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [second.0]})).unwrap()["folder"].as_u64().unwrap());
+    let s = e.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    // Inside clip A, which runs from 48 000 to 144 000.
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[1], folder, "the folder sits below the clip's track");
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    // Index and top and bottom of every marker line painted at the marker.
+    let lines: Vec<(usize, f32, f32)> = h
+        .output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } if stroke.color == colour && (p.x - x).abs() < 0.5 => Some((i, p.y.min(q.y), p.y.max(q.y))),
+            _ => None,
+        })
+        .collect();
+    let (top, folder_row) = (row(&h, 0), row(&h, 1));
+    let a_start = clip_x(&h, h.state().engine.session().find_clip(a).unwrap().1.start);
+    let (body_i, body) = *clip_bodies(&h, a_start).first().expect("clip A's body is painted");
+    assert!(body.min.x < x && x < body.max.x, "the marker falls inside clip A");
+    let across_body: Vec<_> = lines.iter().filter(|(_, y0, y1)| *y0 < body.max.y && *y1 > body.min.y).collect();
+    assert!(across_body.iter().any(|(_, y0, _)| *y0 >= top.min.y), "the clip's lane gets its own marker line");
+    assert!(across_body.iter().all(|(i, _, _)| *i < body_i), "clip A covers every marker line behind it: {lines:?}, body at {body_i}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 >= folder_row.min.y && *y1 <= folder_row.max.y + 0.5), "the folder lane shows the line: {lines:?}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 <= top.max.y && *y1 >= folder_row.min.y), "the line runs through the gutter between them: {lines:?}");
+}
+
+#[test]
+fn marker_lines_show_through_empty_alternate_playlist_lanes() {
+    let (mut h, _, _) = trim_harness("slip", 96_000);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    s.tracks[0].playlists.push(soundcraft_model::Playlist::new("Alt"));
+    s.tracks[0].view = "playlists".into();
+    h.run_steps(3);
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    let t = Tokens::current();
+    let shapes = &h.output().shapes;
+    let r0 = row(&h, 0);
+    let main_bottom = r0.min.y + h.state().engine.session().tracks[0].height.points();
+    // The alternate lane's background: the lane-coloured rect in row 0 below the main lane.
+    let (bg_i, lane) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Rect(r)
+                if r.fill == t.playlist_lane
+                    && r.rect.min.y >= main_bottom - 0.5
+                    && r.rect.max.y <= r0.max.y + 0.5
+                    && r.rect.x_range().contains(x) =>
+            {
+                Some((i, r.rect))
+            }
+            _ => None,
+        })
+        .expect("the alternate playlist lane is painted in the track's row");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == colour && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "a marker line is painted over the empty alternate lane's background");
+}

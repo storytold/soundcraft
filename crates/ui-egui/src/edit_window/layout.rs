@@ -89,6 +89,9 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// This frame's marker lines, worked out once for the window and every lane.
+    #[serde(skip)]
+    pub(super) marker_lines: super::overlay::MarkerLines,
 }
 
 impl EditLayout {
