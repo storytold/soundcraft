@@ -3,7 +3,7 @@
 use craft_audio::{AudioBuffer, decode};
 use serde_json::json;
 use soundcraft_engine::{Engine, io};
-use soundcraft_model::{ChannelFormat, Clip, FileFormat, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, FileFormat, Insert, TrackId, TrackKind};
 use std::sync::Arc;
 
 fn track(e: &mut Engine, name: &str, level: f32) -> TrackId {
@@ -36,6 +36,53 @@ fn bounce_single_roundtrips_audio_and_keeps_current_document_and_history() {
     assert_eq!(e.undo_label(), undo.as_deref());
     assert!(e.path.is_none());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn render_volume_changes_only_fader_gain_not_inserts_or_mute() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::default();
+    let id = track(&mut e, "Processed vocal", 0.25);
+    let mixer = &mut e.session_mut().track_mut(id).unwrap().mixer;
+    mixer.inserts[0] = Some(Insert::new("invert"));
+    mixer.volume_db = -6.0;
+
+    for (name, render_volume, muted, expected) in [
+        ("no-fader", false, false, -0.25),
+        ("with-fader", true, false, -0.25 * 10.0_f32.powf(-6.0 / 20.0)),
+        ("muted-no-fader", false, true, 0.0),
+        ("muted-with-fader", true, true, 0.0),
+    ] {
+        e.session_mut().track_mut(id).unwrap().mixer.mute = muted;
+        let path = dir.path().join(format!("{name}.wav"));
+        let params = json!({"track": id, "path": path, "render_pan": false, "render_volume": render_volume, "bit_depth": "32f"});
+        assert_eq!(e.execute("track.bounce", &params).unwrap()["delivered"], true);
+        let (_, actual) = decode(&std::fs::read(path).unwrap(), None).unwrap();
+        assert_eq!(actual.channels.len(), 1);
+        assert_eq!(actual.frames(), 256);
+        assert!(actual.channels[0].iter().all(|sample| (*sample - expected).abs() < 1e-6), "{name}: {:?}", actual.channels[0]);
+    }
+}
+
+#[test]
+fn track_bounce_delivery_respects_the_checked_write_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let mut e = Engine::default();
+    let id = track(&mut e, "Vocal", 0.25);
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
+    let outside = dir.path().join("outside.wav");
+    let inside = allowed.join("inside.wav");
+    soundcraft_engine::file_access::confine(roots.as_ref(), || {
+        let denied = e.execute("track.bounce", &json!({"track": id, "path": outside})).unwrap_err();
+        assert!(denied.to_string().contains("outside the"), "{denied}");
+        assert_eq!(e.execute("track.bounce", &json!({"track": id, "path": inside})).unwrap()["delivered"], true);
+    });
+    assert!(!outside.exists());
+    assert!(inside.is_file());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(allowed).unwrap().count(), 1);
 }
 
 #[test]

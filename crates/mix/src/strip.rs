@@ -466,6 +466,13 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
+    // Resolve mute independently of fader gain: a muted VCA still mutes a
+    // member even when Track Bounce omits volume, trim automation and VCA gain.
+    let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == TrackKind::Vca));
+    strip.muted |= vca.is_some_and(|vca| vca.mixer.mute);
+    if strip.bounce_skip_fader && !strip.muted {
+        return;
+    }
     // Trim automation (an offset on top of the volume curve).
     let trim = t
         .automation
@@ -473,16 +480,7 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
         .filter(|l| !l.points.is_empty())
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
-    // VCA master: its fader offsets the member's, and its mute mutes the member.
-    let mut vca_level = Level::Fixed(0.0);
-    if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca)
-    {
-        vca_level = volume_level(vca);
-        if vca.mixer.mute {
-            strip.muted = true;
-        }
-    }
+    let vca_level = vca.map_or(Level::Fixed(0.0), volume_level);
     let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume_level(t), trim, vca_level] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
@@ -545,12 +543,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             d.extend_from_slice(src.get(..frames).unwrap_or(&[]));
         }
     }
-    if !strip.bounce_skip_fader || strip.muted {
-        apply_fader(s, t, strip, blk);
-    } else if t.mixer.vca.is_some_and(|id| s.tracks.iter().any(|v| v.id.0 == id && v.kind == TrackKind::Vca && v.mixer.mute)) {
-        strip.muted = true;
-        zero_buf(&mut strip.buf, frames);
-    }
+    // The insert chain above always processes audio. Only this gain stage
+    // consults the bounce volume option.
+    apply_fader(s, t, strip, blk);
     gate_mute_automation(t, strip, blk);
 }
 
