@@ -55,6 +55,13 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
+    fn start_audition(&mut self, range: Range) {
+        if !self.is_playing() && !self.engine.transport.recording {
+            self.start_play(range.start, Some(range.end), None);
+            self.auditioning = true;
+        }
+    }
+
     pub(crate) fn stop_play(&mut self) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -523,12 +530,7 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
-                TransportRequest::Audition(range) => {
-                    if !self.is_playing() && !self.engine.transport.recording {
-                        self.start_play(range.start, Some(range.end), None);
-                        self.auditioning = true;
-                    }
-                }
+                TransportRequest::Audition(range) => self.start_audition(range),
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
@@ -571,7 +573,19 @@ impl SoundApp {
             if ended {
                 self.stop_play();
             }
-        } else if let Some((pos, end, looped)) = &mut self.sim {
+        } else {
+            self.advance_simulated_playback(dt);
+        }
+        if !self.meters_live() {
+            for d in self.meters.values_mut() {
+                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
+            }
+            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
+        }
+    }
+
+    fn advance_simulated_playback(&mut self, dt: f32) {
+        if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();
             *pos = pos.saturating_add((f64::from(dt) * sr) as i64);
             if let Some(l) = looped
@@ -584,12 +598,6 @@ impl SoundApp {
             if finished.is_some() {
                 self.stop_play();
             }
-        }
-        if !self.meters_live() {
-            for d in self.meters.values_mut() {
-                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
-            }
-            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }
