@@ -81,4 +81,5 @@ mod tracks_scroll_bar;
 mod unloop_dialog;
 mod waveform;
 mod window_shortcuts;
+mod zoom_centre;
 mod zoom_toggle;
