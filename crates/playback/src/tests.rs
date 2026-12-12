@@ -691,6 +691,34 @@ fn looping_wraps() {
     assert!(shared.playing.load(Ordering::Relaxed));
 }
 
+/// Playback started before a loop (its pre-roll) plays up to the loop end once, then goes round
+/// the loop alone: it never comes back to where it started.
+#[test]
+fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
+    let s = Arc::new(soundcraft_model::Session::default());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
+    let lp = Range::new(4096, 8192);
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(lp) }).unwrap();
+    let mut out = vec![0.0f32; 2 * 256];
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        st.fill(&mut out, 2);
+        seen.push(shared.position.load(Ordering::Relaxed));
+    }
+    assert!(seen[0] < lp.start, "the lead-in before the loop plays: {}", seen[0]);
+    let first_round = seen.iter().position(|&p| p > lp.start).unwrap();
+    let wrap = seen.windows(2).position(|w| w[1] < w[0]).map(|i| i + 1).expect("the loop goes round");
+    assert!(first_round < wrap && seen[wrap - 1] <= lp.end, "the first pass reaches the loop end");
+    assert!(seen[wrap..].iter().all(|&p| p >= lp.start && p <= lp.end), "every later round stays inside the loop: {seen:?}");
+}
+
 #[test]
 fn locate_while_playing_drops_the_old_position_audio() {
     use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
