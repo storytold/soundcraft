@@ -660,9 +660,14 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The contents of every backup of `Song.scraft` in `dir`, in no particular order.
+    /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.
     fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
-        let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups")).unwrap().flatten().map(|f| std::fs::read(f.path()).unwrap()).collect();
+        let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_file())
+            .map(|f| std::fs::read(f.path()).unwrap())
+            .collect();
         found.sort();
         found
     }
@@ -836,6 +841,83 @@ mod save_tests {
             let version = format!("version {i}").into_bytes();
             std::fs::write(&path, &version).unwrap();
             back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sets every file in `dir`'s `Backups/` to the same modification time, as on a file system
+    /// whose times are too coarse to tell saves apart (or that keeps none).
+    fn same_time_for_all_backups(dir: &std::path::Path) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in std::fs::read_dir(dir.join("Backups")).unwrap().flatten().filter(|f| f.path().is_file()) {
+            std::fs::File::options().write(true).open(f.path()).unwrap().set_modified(when).unwrap();
+        }
+    }
+
+    /// When times can't tell backups apart, the numbering does. After a wrap, a name the saves had
+    /// to step over and that is later freed leaves a gap in the run from 1: the backups past the gap
+    /// are still newer than the ones before the wrap, so those are the ones pruned.
+    #[test]
+    fn a_freed_name_after_a_wrap_keeps_the_numbering_in_order() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = dir.join("Backups/Song backup 2.scraft");
+        std::fs::create_dir_all(&held).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 9..=BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        same_time_for_all_backups(&dir);
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            if i == 2 {
+                std::fs::remove_dir(&held).unwrap();
+            }
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            same_time_for_all_backups(&dir);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a shared folder the file server stamps each file, and its clock can run well ahead of
+    /// this machine's. A backup a real save wrote is then dated in this machine's future, but not
+    /// past the session file it was copied from, which the same server stamped later. It is never
+    /// taken for a planted time and pruned ahead of older backups.
+    #[test]
+    fn a_file_server_clock_ahead_never_costs_the_newest_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-server-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        // Backups from before the project moved to the share, by this machine's clock.
+        for n in 1..=9 {
+            let version = format!("local {n}").into_bytes();
+            old_backup(&dir, n, &version, u64::from(20 - n));
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        let server_now = |i: u64| std::time::SystemTime::now() + std::time::Duration::from_secs(3600 + i * 60);
+        let stamp = |file: &std::path::Path, when| std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            stamp(&path, server_now(2 * i));
+            back_up(&path);
+            // The server stamps the copy as it writes it.
+            let copy = std::fs::read_dir(dir.join("Backups")).unwrap().flatten().find(|f| std::fs::read(f.path()).unwrap() == version).unwrap();
+            stamp(&copy.path(), server_now(2 * i + 1));
             replaced.push(version);
             let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
             newest.sort();

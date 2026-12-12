@@ -961,10 +961,14 @@ fn back_up(file: &Path) {
     // A time in the future can't be the real save time: a backup planted with one, or left by a
     // clock that was later set back, would rank as the newest for good and every real save would
     // prune the one before it. Such a time is treated as unknown, so the backup ranks below every
-    // backup with a real time and is pruned first. (Only read the clock when a time was read,
-    // so platforms without file times never ask for it.)
+    // backup with a real time and is pruned first. "The future" is past both this machine's clock
+    // and the time of the file being replaced: the last save wrote that file after every backup
+    // before it, and on a shared folder the same file server's clock stamped them all, so a
+    // server clock running ahead of this machine never makes a real backup look planted. (Only
+    // read the clocks when a time was read, so platforms without file times never ask for them.)
     if found.iter().any(|(_, modified, _)| modified.is_some()) {
-        let latest = std::time::SystemTime::now() + BACKUP_CLOCK_SLACK;
+        let replaced = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        let latest = std::time::SystemTime::now().max(replaced.unwrap_or(std::time::UNIX_EPOCH)) + BACKUP_CLOCK_SLACK;
         for (_, modified, _) in &mut found {
             if modified.is_some_and(|t| t > latest) {
                 *modified = None;
@@ -991,8 +995,8 @@ fn back_up(file: &Path) {
 
 /// How many backups of a session are kept (#426).
 const BACKUPS_KEPT: usize = 10;
-/// How far ahead of the clock a backup's modification time may be and still count, for a shared
-/// folder whose file server's clock runs a little ahead.
+/// How far past the clock and the replaced file's time a backup's modification time may be and
+/// still count, for clocks that differ by a little.
 const BACKUP_CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// The highest backup number. Numbering counts up to it and then starts again from 1.
 const BACKUP_RUN_LIMIT: u32 = 1_000_000;
@@ -1007,14 +1011,28 @@ const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 /// ranks below every backup with one. Where times tie or are missing, the numbering
 /// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
 /// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
+/// The run from 1 can have gaps (names the saves stepped over, freed later), so it ends at the
+/// widest gap between backup numbers, counting the step from `BACKUP_RUN_LIMIT` round to the
+/// lowest: ten backups sit in a range of a million, so that gap is the one between the newest and
+/// the oldest.
 /// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
 /// any names held by something else. The lowest free number would not do: after the first prune
 /// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
 fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<T>)> {
     let wrapped = found.iter().any(|&(n, ..)| n == BACKUP_RUN_LIMIT);
-    // The end of the run from 1, while wrapped: 0 when 1 is not a backup.
+    // The end of the run from 1, while wrapped: the number before the widest gap, or 0 when that
+    // gap is the step round from `BACKUP_RUN_LIMIT` to the lowest number.
     let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, ..)| n).collect();
-    let run_end = if wrapped { (1..BACKUP_RUN_LIMIT).take_while(|n| numbers.contains(n)).last().unwrap_or(0) } else { 0 };
+    let mut run_end = 0;
+    if wrapped {
+        let mut widest = numbers.first().copied().unwrap_or(0);
+        for (&low, &high) in numbers.iter().zip(numbers.iter().skip(1)) {
+            if high - low > widest {
+                widest = high - low;
+                run_end = low;
+            }
+        }
+    }
     let by_number = |n: u32| if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) };
     // Most recent first.
     let mut by_age = found.to_vec();
