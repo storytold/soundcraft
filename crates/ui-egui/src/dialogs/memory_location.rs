@@ -304,11 +304,6 @@ fn kind_id(kind: MarkerKind) -> &'static str {
     KINDS.iter().find(|k| k.0 == kind).map_or("marker", |k| k.1)
 }
 
-/// The colour a form's `color` value holds: `[r, g, b]`, or none.
-fn color_of(fields: &DialogFields) -> Option<[u8; 3]> {
-    color_in(fields).ok().flatten()
-}
-
 /// The form's Color: `[r, g, b]` with each from 0 to 255, or null (or no value) for no colour. Anything else is not a
 /// colour, as the command reads its `color`.
 fn color_in(fields: &DialogFields) -> Result<Option<[u8; 3]>, ()> {
@@ -364,10 +359,15 @@ impl Location {
             // The ruler choice shows only when there is more than one ruler to put the location on.
             Param::new("ruler", text("Ruler"), ParamKind::choice(rulers, Some(self.ruler.to_string()))).shown(self.rulers.len() > 1),
             Param::custom("color", text("Color"), move |ui, fields, _| {
-                let mut color = color_of(fields);
+                // A value that is not a colour (set through the dialog host) shows no swatch chosen, so picking any one,
+                // No color included, replaces it.
+                let was = color_in(fields).ok();
+                let mut color = was;
                 let row = ui.horizontal(|ui| colour_row(ui, &mut color, original)).inner;
-                if color != color_of(fields) {
-                    fields.set("color", color_value(color));
+                if let Some(c) = color
+                    && color != was
+                {
+                    fields.set("color", color_value(c));
                 }
                 row
             }),
@@ -479,7 +479,8 @@ impl Location {
 /// "No color" and one swatch per colour, as craft-ui's radio group of swatches: one Tab stop, the arrows move between
 /// them, Space, Enter or a click picks one, and the chosen one is ringed, so the choice does not rest on colour. The name
 /// of the focused colour, else the chosen one, shows as text after the row. Returns the group's response.
-fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>, original: Option<[u8; 3]>) -> egui::Response {
+/// `color` is None while the form's value is not a colour: no swatch is chosen then.
+fn colour_row(ui: &mut Ui, color: &mut Option<Option<[u8; 3]>>, original: Option<[u8; 3]>) -> egui::Response {
     let mut offered: Vec<(&str, Option<[u8; 3]>)> = vec![("No color", None)];
     offered.extend(SWATCHES.iter().map(|(name, rgb)| (*name, Some(*rgb))));
     // A colour set elsewhere stays offered for the whole edit, so picking another can be undone here.
@@ -488,7 +489,7 @@ fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>, original: Option<[u8; 3]
     {
         offered.push(("Original color", Some(c)));
     }
-    let chosen = offered.iter().position(|o| o.1 == *color);
+    let chosen = color.and_then(|c| offered.iter().position(|o| o.1 == c));
     let srgba = |c: [u8; 3]| Srgba::rgb(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0);
     let mut focused = None;
     let group = RadioGroup::new(crate::localization::text("Color").to_owned(), Bind::given(chosen.unwrap_or(usize::MAX))).show(ui, |ui, _| {
@@ -505,9 +506,9 @@ fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>, original: Option<[u8; 3]
     if let Some(&i) = group.output.value()
         && let Some(o) = offered.get(i)
     {
-        *color = o.1;
+        *color = Some(o.1);
     }
-    let named = focused.or_else(|| offered.iter().position(|o| o.1 == *color));
+    let named = focused.or_else(|| offered.iter().position(|o| Some(o.1) == *color));
     if let Some((name, _)) = named.and_then(|i| offered.get(i)) {
         ui.label(crate::localization::text(name));
     }

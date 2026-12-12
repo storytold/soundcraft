@@ -745,3 +745,24 @@ fn a_color_out_of_range_from_a_host_client_is_refused_and_keeps_the_color() {
     assert_eq!(named(&h, "Verse").color, Some([200, 40, 40]), "the location keeps its colour");
     assert!(h.query_by_role_and_label(Role::Label, "The color must be three whole numbers from 0 to 255.").is_some(), "it says why");
 }
+
+#[test]
+fn no_color_replaces_a_color_out_of_range_from_a_host_client() {
+    let mut engine = engine();
+    engine.execute("markers.edit", &json!({"number": 1, "color": [200, 40, 40]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let verse = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.edit")).expect("the dialog is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "color", json!([256, 0, 0])).unwrap();
+    h.run_steps(2);
+    // The value is not a colour, so No color is not shown chosen, and picking it replaces the value.
+    click(&mut h, Role::RadioButton, "No color");
+    h.run_steps(2);
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog once the colour is fixed");
+    assert_eq!(named(&h, "Verse").color, None, "with no colour");
+}
