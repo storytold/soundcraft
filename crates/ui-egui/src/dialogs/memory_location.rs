@@ -1,7 +1,13 @@
-//! The memory-location dialog: a new marker's fields before it is added, or an existing one's to edit.
+//! The memory-location dialog: a new marker's fields before it is added, or an existing one's to edit. It is shown as
+//! craft-ui's shared parameter dialog on the app's dialog host (see `setup_forms`); this module holds its values, its
+//! rows and the rules between them.
 
-use crate::theme::{Tokens, mono};
-use egui::{Color32, Id, Sense, Stroke, StrokeKind, TextEdit, Ui, vec2};
+use craft_theme::Srgba;
+use craft_ui::choice::{RadioGroup, Swatch};
+use craft_ui::contract::{Bind, Gap, Outcome as _, Show as _, ShowContainer as _};
+use craft_ui::layout_components::Row;
+use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
+use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::{MarkerId, MarkerKind, Session};
@@ -45,14 +51,26 @@ pub struct Location {
     original_color: Option<[u8; 3]>,
     /// The text each time field opened with and the exact position it stands for, which its text can round.
     filled: [(String, Samples); 2],
-    /// Whether the Name field has taken the focus it starts with.
-    focused: bool,
     /// An existing location's values when the dialog opened, so OK sends only what was changed.
     was: Option<Was>,
     /// Start, End and `filled` from before a switch to Selection took the timeline selection, put
     /// back when Type leaves Selection with the taken range untouched.
     before_take: Option<(String, String, [(String, Samples); 2])>,
+    /// The form's values when its OK was refused: the form shows the reason under its rows until a value changes, so
+    /// the dialog's own line about the values steps aside until then.
+    refused: Option<Value>,
+    /// Tells this dialog apart from every other memory-location dialog, so its form on the dialog host is its own.
+    serial: u64,
+    /// The form's Color is not a colour (a component outside 0 to 255, say, set through the dialog host): refused, as
+    /// the command refuses it, and the location keeps `color`.
+    bad_color: bool,
+    /// Why OK can't be pressed, and the form's values that holds for, so the form's OK follows the values it has: a
+    /// value changed since (by a host client, before the next pass) leaves OK to the check of the values OK files.
+    verdict: Verdict,
 }
+
+/// Why OK can't be pressed, if it can't, and the form's values that holds for; shared with the form's OK.
+pub(super) type Verdict = std::sync::Arc<std::sync::Mutex<(Value, Option<String>)>>;
 
 /// An existing location's values when its dialog opened.
 #[derive(Debug, Clone)]
@@ -86,9 +104,12 @@ impl Location {
             rulers: Vec::new(),
             selection: Some((s.edit.selection.start, s.edit.selection.end)).filter(|(a, b)| b > a && *a >= 0),
             original_color: None,
-            focused: false,
             was: None,
             before_take: None,
+            refused: None,
+            serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            bad_color: false,
+            verdict: Verdict::default(),
         }
     }
 
@@ -199,6 +220,9 @@ impl Location {
     /// The start and end OK would save and which of kind, start and end it sends, or why OK can't be
     /// pressed yet. Only what OK sends is checked, so an edit is not held up by a field it leaves alone.
     fn checked(&self, s: &Session) -> Result<(Samples, Samples, [bool; 3]), &'static str> {
+        if self.bad_color {
+            return Err("The color must be three whole numbers from 0 to 255.");
+        }
         let renumbered = self.was.as_ref().is_none_or(|w| w.number != self.number);
         if renumbered && s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
             return Err("Another memory location already has this number.");
@@ -268,148 +292,225 @@ impl Location {
     }
 }
 
-/// Draws the dialog's fields and its Cancel/OK row; the command to run once OK (or Enter) is pressed.
-pub fn form(ui: &mut Ui, s: &Session, d: &mut Location, enter: bool) -> Option<(String, Value)> {
-    let comments_id = Id::unique("memory_location_comments");
-    // Enter in Comments starts a new line, so it does not press OK.
-    let enter = enter && !ui.memory(|m| m.has_focus(comments_id));
-    egui::Grid::new("memory_location").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-        let label = ui.label(crate::localization::text("Name"));
-        let mut name = TextEdit::singleline(&mut d.name).desired_width(240.0).show(ui);
-        name.response.response = name.response.response.labelled_by(label.id);
-        // Name takes the focus in the first pass without an Enter: a single-line field gives the focus up on Enter, and
-        // the add-marker key that opened the dialog is still in its first pass's input.
-        if !d.focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            d.focused = true;
-            name.response.response.request_focus();
-            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(d.name.chars().count()));
-            name.state.cursor.set_char_range(Some(all));
-            name.state.store(ui.ctx(), name.response.response.id);
-        }
-        ui.end_row();
+/// The serial the next memory-location dialog takes.
+static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-        let label = ui.label(crate::localization::text("Number"));
-        ui.add(egui::DragValue::new(&mut d.number).range(1..=u32::MAX)).labelled_by(label.id);
-        ui.end_row();
+/// The kinds a location can be, by the id its Type option carries in the form.
+const KINDS: [(MarkerKind, &str, &str); 3] =
+    [(MarkerKind::Marker, "marker", "Marker"), (MarkerKind::Selection, "selection", "Selection"), (MarkerKind::None, "none", "None")];
 
-        ui.label(crate::localization::text("Type"));
-        let was = d.kind;
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut d.kind, MarkerKind::Marker, crate::localization::text("Marker"));
-            ui.radio_value(&mut d.kind, MarkerKind::Selection, crate::localization::text("Selection"));
-            ui.radio_value(&mut d.kind, MarkerKind::None, crate::localization::text("None"));
-        });
-        ui.end_row();
-        if was != MarkerKind::Selection && d.kind == MarkerKind::Selection {
-            d.take_selection(s);
-        } else if was == MarkerKind::Selection && d.kind != MarkerKind::Selection {
-            d.give_back_selection();
-        }
-
-        let label = ui.label(crate::localization::text("Start"));
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut d.start).font(mono(13.0)).desired_width(150.0)).labelled_by(label.id);
-            ui.label(crate::localization::text(d.format.label()));
-        });
-        ui.end_row();
-
-        if d.kind == MarkerKind::Selection {
-            let label = ui.label(crate::localization::text("End"));
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut d.end).font(mono(13.0)).desired_width(150.0)).labelled_by(label.id);
-                ui.label(crate::localization::text(d.format.label()));
-            });
-            ui.end_row();
-        }
-
-        // The ruler choice shows only when there is more than one ruler to put the location on.
-        if d.rulers.len() > 1 {
-            let label = ui.label(crate::localization::text("Ruler"));
-            let name = |lane: u8| crate::localization::text(RULER_NAMES[usize::from(lane.clamp(1, 5) - 1)]);
-            egui::ComboBox::from_id_salt("memory_location_ruler")
-                .selected_text(name(d.ruler))
-                .show_ui(ui, |ui| {
-                    for lane in d.rulers.clone() {
-                        ui.selectable_value(&mut d.ruler, lane, name(lane));
-                    }
-                })
-                .response
-                .labelled_by(label.id);
-            ui.end_row();
-        }
-
-        ui.label(crate::localization::text("Color"));
-        ui.horizontal(|ui| colour_row(ui, &mut d.color, d.original_color));
-        ui.end_row();
-
-        let label = ui.label(crate::localization::text("Comments"));
-        ui.add(TextEdit::multiline(&mut d.comments).id(comments_id).desired_rows(3).desired_width(240.0)).labelled_by(label.id);
-        ui.end_row();
-    });
-    let problem = d.problem(s);
-    if let Some(p) = problem {
-        ui.label(egui::RichText::new(crate::localization::text(p)).small().color(Tokens::current().text_dim));
-    }
-    if !super::buttons_enabled(ui, "OK", enter, problem.is_none()) {
-        return None;
-    }
-    let command = d.command(s);
-    // OK on an edit that changed nothing closes the dialog like Cancel, so it leaves no empty undo step.
-    if command.as_ref().is_some_and(|(_, p)| p.as_object().is_some_and(|o| o.len() == 1)) {
-        ui.ctx().memory_mut(|m| m.data.insert_temp(Id::unique("dlg_cancel"), true));
-        return None;
-    }
-    command
+/// The id of `kind`'s Type option.
+fn kind_id(kind: MarkerKind) -> &'static str {
+    KINDS.iter().find(|k| k.0 == kind).map_or("marker", |k| k.1)
 }
 
-/// "No color" and one swatch per colour; the chosen one is outlined and ticked, so the choice does not rest on colour.
-/// The name of the focused colour, else the chosen one, shows as text after the row.
-fn colour_row(ui: &mut Ui, color: &mut Option<[u8; 3]>, original: Option<[u8; 3]>) {
-    let none = ui.selectable_label(color.is_none(), crate::localization::text("No color"));
-    if none.clicked() {
-        *color = None;
+/// The form's Color: `[r, g, b]` with each from 0 to 255, or null (or no value) for no colour. Anything else is not a
+/// colour, as the command reads its `color`.
+fn color_in(fields: &DialogFields) -> Result<Option<[u8; 3]>, ()> {
+    let rgb = match fields.get("color") {
+        None | Some(FieldValue::Json(Value::Null)) => return Ok(None),
+        Some(FieldValue::Json(Value::Array(rgb))) if rgb.len() == 3 => rgb,
+        Some(_) => return Err(()),
+    };
+    let mut c = [0u8; 3];
+    for (slot, v) in c.iter_mut().zip(rgb) {
+        *slot = v.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or(())?;
     }
-    let mut offered: Vec<(&str, [u8; 3])> = SWATCHES.to_vec();
+    Ok(Some(c))
+}
+
+/// `fields` as a value to compare: what the form showed when its OK was refused.
+pub(super) fn snapshot(fields: &DialogFields) -> Value {
+    serde_json::to_value(fields).unwrap_or(Value::Null)
+}
+
+/// The form value of `color`.
+fn color_value(color: Option<[u8; 3]>) -> FieldValue {
+    FieldValue::Json(color.map_or(Value::Null, |c| json!(c)))
+}
+
+impl Location {
+    /// The command the dialog answers for, the key of its shared form: a new location is added, an existing one edited.
+    pub(super) fn key(&self) -> &'static str {
+        if self.id.is_none() { "markers.add" } else { "markers.edit" }
+    }
+
+    /// Tells this dialog apart from every other memory-location dialog.
+    pub(super) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The form's rows. Labels and option names are English keys, shown in the interface language.
+    pub(super) fn params(&self) -> Vec<Param> {
+        let text = |s: &str| crate::localization::text(s).to_owned();
+        let kinds = KINDS.iter().map(|k| (k.1.to_owned(), text(k.2).into())).collect();
+        let rulers = self.rulers.iter().map(|l| (l.to_string(), text(RULER_NAMES[usize::from(l.clamp(&1, &5) - 1)]).into())).collect();
+        let format = text(self.format.label());
+        let original = self.original_color;
+        vec![
+            // Name takes the focus with its text selected, so typing replaces it.
+            Param::new("name", text("Name"), ParamKind::text(self.name.clone())).select_on_focus(),
+            Param::new("number", text("Number"), ParamKind::int(Some(1), Some(i64::from(u32::MAX)), i64::from(self.number))),
+            Param::new("kind", text("Type"), ParamKind::radio(kinds, Some(kind_id(self.kind).to_owned()))).options_in_row(),
+            Param::new("start", text("Start"), ParamKind::text(self.start.clone())).mono(),
+            Param::read_only_text("start_format", "", format.clone()).beside_previous(),
+            Param::new("end", text("End"), ParamKind::text(self.end.clone())).mono().visible_when("kind", "selection"),
+            Param::read_only_text("end_format", "", format).beside_previous().visible_when("kind", "selection"),
+            // The ruler choice shows only when there is more than one ruler to put the location on.
+            Param::new("ruler", text("Ruler"), ParamKind::choice(rulers, Some(self.ruler.to_string()))).shown(self.rulers.len() > 1),
+            Param::custom("color", text("Color"), move |ui, fields, _| {
+                // A value that is not a colour (set through the dialog host) shows no swatch chosen, so picking any one,
+                // No color included, replaces it.
+                let was = color_in(fields).ok();
+                let mut color = was;
+                let row = ui.horizontal(|ui| colour_row(ui, &mut color, original)).inner;
+                if let Some(c) = color
+                    && color != was
+                {
+                    fields.set("color", color_value(c));
+                }
+                row
+            }),
+            // Enter in Comments starts a new line, so it does not press OK.
+            Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone())).multiline(3),
+        ]
+    }
+
+    /// The dialog's values as the form's fields.
+    pub(super) fn fields(&self) -> DialogFields {
+        DialogFields::from_pairs([
+            ("name", FieldValue::Text(self.name.clone())),
+            ("number", FieldValue::Int(i64::from(self.number))),
+            ("kind", FieldValue::Text(kind_id(self.kind).to_owned())),
+            ("start", FieldValue::Text(self.start.clone())),
+            ("end", FieldValue::Text(self.end.clone())),
+            ("ruler", FieldValue::Text(self.ruler.to_string())),
+            ("color", color_value(self.color)),
+            ("comments", FieldValue::Text(self.comments.clone())),
+        ])
+    }
+
+    /// Takes the form's `fields` into the dialog's values, and follows a change of Type: a switch to Selection takes the
+    /// timeline selection, a switch away gives back what it took. True when that changed Start or End.
+    pub(super) fn store(&mut self, s: &Session, fields: &DialogFields) -> bool {
+        let text = |key: &str, into: &mut String| {
+            if let Some(t) = fields.text(key) {
+                t.clone_into(into);
+            }
+        };
+        text("name", &mut self.name);
+        text("comments", &mut self.comments);
+        text("start", &mut self.start);
+        text("end", &mut self.end);
+        // The row keeps the number in 1..=u32::MAX and the ruler among those offered; anything else keeps the old one.
+        if let Some(n) = fields.int("number").and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1) {
+            self.number = n;
+        }
+        if let Some(r) = fields.text("ruler").and_then(|r| r.parse().ok()).filter(|r| self.rulers.contains(r)) {
+            self.ruler = r;
+        }
+        match color_in(fields) {
+            Ok(c) => (self.color, self.bad_color) = (c, false),
+            Err(()) => self.bad_color = true,
+        }
+        let was = self.kind;
+        if let Some(k) = fields.text("kind").and_then(|id| KINDS.iter().find(|k| k.1 == id)) {
+            self.kind = k.0;
+        }
+        let place = (self.start.clone(), self.end.clone());
+        if was != MarkerKind::Selection && self.kind == MarkerKind::Selection {
+            self.take_selection(s);
+        } else if was == MarkerKind::Selection && self.kind != MarkerKind::Selection {
+            self.give_back_selection();
+        }
+        place != (self.start.clone(), self.end.clone())
+    }
+
+    /// One pass of the open form: takes its values, puts back a Start and End a change of Type moved, and lets OK be
+    /// pressed only while the values can be sent, saying why not under the rows.
+    pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) {
+        let fields = form.fields().clone();
+        if self.refused.as_ref().is_some_and(|r| *r != snapshot(&fields)) {
+            self.refused = None;
+        }
+        if self.store(s, &fields) {
+            form.set_field("start", FieldValue::Text(self.start.clone()));
+            form.set_field("end", FieldValue::Text(self.end.clone()));
+        }
+        let reason = self.problem(s).map(|p| crate::localization::text(p).to_owned());
+        form.set_notes(match &reason {
+            Some(r) if self.refused.is_none() => vec![r.clone().into()],
+            _ => Vec::new(),
+        });
+        if let Ok(mut v) = self.verdict.lock() {
+            *v = (snapshot(form.fields()), reason);
+        }
+    }
+
+    /// Why OK can't be pressed and the values that holds for, for the form's OK to follow.
+    pub(super) fn verdict(&self) -> Verdict {
+        self.verdict.clone()
+    }
+}
+
+impl Location {
+    /// The answer to the OK the form filed with `fields`: why it can't be pressed yet, or the command to run, none for an
+    /// edit that changed nothing, which closes like Cancel so it leaves no empty undo step.
+    /// A Start and End a change of Type moved go back into `form`, also when OK is refused, so fixing what it was refused
+    /// for keeps the range it took.
+    pub(super) fn answer(
+        &mut self,
+        s: &Session,
+        fields: &DialogFields,
+        form: &mut HostedParamDialog,
+    ) -> Result<Option<(String, Value)>, &'static str> {
+        if self.store(s, fields) {
+            form.set_field("start", FieldValue::Text(self.start.clone()));
+            form.set_field("end", FieldValue::Text(self.end.clone()));
+        }
+        if let Some(p) = self.problem(s) {
+            self.refused = Some(snapshot(form.fields()));
+            return Err(p);
+        }
+        Ok(self.command(s).filter(|(_, p)| p.as_object().is_none_or(|o| o.len() > 1)))
+    }
+}
+
+/// "No color" and one swatch per colour, as craft-ui's radio group of swatches: one Tab stop, the arrows move between
+/// them, Space, Enter or a click picks one, and the chosen one is ringed, so the choice does not rest on colour. The name
+/// of the focused colour, else the chosen one, shows as text after the row. Returns the group's response.
+/// `color` is None while the form's value is not a colour: no swatch is chosen then.
+fn colour_row(ui: &mut Ui, color: &mut Option<Option<[u8; 3]>>, original: Option<[u8; 3]>) -> egui::Response {
+    let mut offered: Vec<(&str, Option<[u8; 3]>)> = vec![("No color", None)];
+    offered.extend(SWATCHES.iter().map(|(name, rgb)| (*name, Some(*rgb))));
     // A colour set elsewhere stays offered for the whole edit, so picking another can be undone here.
     if let Some(c) = original
         && !SWATCHES.iter().any(|s| s.1 == c)
     {
-        offered.push(("Original color", c));
+        offered.push(("Original color", Some(c)));
     }
-    let mut focused = none.has_focus().then_some("No color");
-    for (name, rgb) in &offered {
-        let resp = swatch(ui, name, *rgb, *color == Some(*rgb));
-        if resp.clicked() {
-            *color = Some(*rgb);
-        }
-        if resp.has_focus() {
-            focused = Some(*name);
-        }
+    let chosen = color.and_then(|c| offered.iter().position(|o| o.1 == c));
+    let srgba = |c: [u8; 3]| Srgba::rgb(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0);
+    let mut focused = None;
+    let group = RadioGroup::new(crate::localization::text("Color").to_owned(), Bind::given(chosen.unwrap_or(usize::MAX))).show(ui, |ui, _| {
+        Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            for (i, (name, rgb)) in offered.iter().enumerate() {
+                let name = crate::localization::text(name).to_owned();
+                let shown = Swatch::optional(name, rgb.map(srgba)).member(i).show(ui);
+                if shown.response.has_focus() {
+                    focused = Some(i);
+                }
+            }
+        });
+    });
+    if let Some(&i) = group.output.value()
+        && let Some(o) = offered.get(i)
+    {
+        *color = Some(o.1);
     }
-    let chosen = color.map_or(Some("No color"), |c| offered.iter().find(|o| o.1 == c).map(|o| o.0));
-    if let Some(name) = focused.or(chosen) {
+    let named = focused.or_else(|| offered.iter().position(|o| Some(o.1) == *color));
+    if let Some((name, _)) = named.and_then(|i| offered.get(i)) {
         ui.label(crate::localization::text(name));
     }
-}
-
-fn swatch(ui: &mut Ui, name: &str, rgb: [u8; 3], on: bool) -> egui::Response {
-    let t = Tokens::current();
-    let name = crate::localization::text(name);
-    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), on, name));
-    let p = ui.painter();
-    p.rect_filled(r.shrink(2.0), 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    if on {
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
-        // A tick in black or white, whichever stands out from the swatch.
-        let light = u32::from(rgb[0]) * 299 + u32::from(rgb[1]) * 587 + u32::from(rgb[2]) * 114 > 140_000;
-        let ink = if light { Color32::BLACK } else { Color32::WHITE };
-        let c = r.center();
-        p.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], Stroke::new(2.0, ink));
-        p.line_segment([c + vec2(-1.0, 3.0), c + vec2(4.0, -3.0)], Stroke::new(2.0, ink));
-    }
-    if resp.has_focus() {
-        p.rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
-    }
-    resp.on_hover_text(name)
+    group.output.response().clone()
 }
