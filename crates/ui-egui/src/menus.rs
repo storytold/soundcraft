@@ -636,6 +636,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         return;
     }
+    if id == "view.zoom_toggle" {
+        // Sized to the track area on screen, as from the toolbar and shortcut.
+        crate::edit_window::zoom_toggle(app);
+        return;
+    }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }

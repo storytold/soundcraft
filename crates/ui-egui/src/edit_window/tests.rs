@@ -3074,6 +3074,51 @@ fn zoom_toggle_through_the_control_channel_also_leaves_room_for_folder_gutters()
 }
 
 #[test]
+fn zoom_toggle_leaves_room_for_an_unselected_folder_between_the_selected_tracks() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let made = h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap();
+    h.state_mut().engine.execute("track.folder_toggle", &json!({"track": made["folder"], "open": false})).unwrap();
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 3, "a track, the closed folder, a track");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[0], ids[2]];
+    let tl = timeline(&h);
+    let height = 300.0;
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": height})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted track starts at the top of the track area");
+    let last = row(&h, 2);
+    assert!(
+        last.max.y <= tl.min.y + height + 0.5,
+        "the second fitted track ends inside the height asked for: {} vs {}",
+        last.max.y,
+        tl.min.y + height
+    );
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(h.state().engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Sized to the track area, not a default height: fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
 fn zoom_toggle_lands_its_track_at_the_top_when_a_ruler_arrives_in_the_same_frame() {
     let mut h = harness(3);
     let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
