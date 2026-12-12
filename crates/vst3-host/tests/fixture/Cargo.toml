@@ -15,4 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 vst3 = "0.3"
 
+[features]
+windows-dependency = []
+
 [workspace]

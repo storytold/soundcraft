@@ -34,6 +34,37 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     assert!(global.iter().any(|d| d.id == g.id) && global.iter().any(|d| d.id == s.id));
 }
 
+/// Builds the Windows fixture variant with a load-time dependency beside the plugin binary.
+/// The different bundle and module file name keeps Windows from reusing the already loaded
+/// `Fixture.vst3` module when both fixtures participate in this integration-test process.
+#[cfg(target_os = "windows")]
+fn dependent_fixture_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dep_target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("vst3-fixture-dependency-target");
+        crate::common::cargo_build(&root.join("tests/fixture/dependency/Cargo.toml"), &dep_target, None, "VST3 fixture dependency");
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("vst3-dependent-fixture-target");
+        crate::common::cargo_build(&root.join("tests/fixture/Cargo.toml"), &target, Some("windows-dependency"), "dependent VST3 fixture");
+        crate::common::install_fixture(
+            &target,
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("vst3-dependent-fixture-install-{}", std::process::id())),
+            "DependentFixture",
+            Some(dep_target.join("debug").join("vst3_fixture_dependency.dll")),
+        )
+    })
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_load_time_dll_dependency_beside_the_plugin_binary_is_found() {
+    let dir = dependent_fixture_dir();
+    let bin = dir.join("vendor/DependentFixture.vst3/Contents/x86_64-win");
+    assert!(bin.join("vst3_fixture_dependency.dll").is_file());
+    let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
+    assert!(found.iter().any(|d| d.name == "Fixture Gain"), "the dependent fixture did not load: {found:?}");
+}
+
 #[test]
 fn info_exposes_visible_params_with_plain_ranges() {
     let gain = id_of("Fixture Gain");
