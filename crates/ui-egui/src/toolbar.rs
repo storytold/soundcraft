@@ -269,8 +269,11 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         (s.edit.main_counter, s.edit.sub_counter.unwrap_or(TimeFormat::Samples), s.edit.selection)
     };
     let pos = app.position();
-    let (r, _) = ui.allocate_exact_size(vec2(318.0, 64.0), Sense::hover());
-    ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
+    let (whole, _) = ui.allocate_exact_size(vec2(318.0 + SOLO_COLUMN, 64.0), Sense::hover());
+    ui.painter().rect(whole, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
+    // The readouts keep their places; the clear-solos key takes a column at the right edge.
+    let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
+    clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, 20.0)));
     let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 180.0, r.min.y + 44.0));
     let txt = fmt_pos(app, pos, main_fmt);
     ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
@@ -307,6 +310,43 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         regular(10.0),
         t.text_dim,
     );
+}
+
+/// The width of the counters' clear-solos column.
+const SOLO_COLUMN: f32 = 30.0;
+
+/// The counters' solo key: lit while any track is soloed, and a click or Space/Enter clears every solo (#2002).
+fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
+    let t = Tokens::current();
+    let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo);
+    let tip = crate::localization::text("Clear All Solos");
+    // The visible letter leads the name, in every language.
+    let name = crate::localization::text("S, Solo: Clear All Solos");
+    let resp = ui.interact(r, ui.scope_id().with("clear_solos"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, name));
+    let (fill, ink) = solo_key_colours(&t, lit, resp.hovered());
+    key(ui.painter(), r, &resp, fill);
+    ui.painter().text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "S", bold(11.0), ink);
+    // Not colour alone: a lit key also underlines its letter.
+    if let Some(bar) = solo_key_cue(r, lit) {
+        ui.painter().rect_filled(bar, 0.0, ink);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    if resp.on_hover_text(tip).clicked() {
+        let _ = app.run("mix.clear_solos", json!({}));
+    }
+}
+
+/// The solo key's face and letter: solo yellow while any track is soloed, else a plain key.
+fn solo_key_colours(t: &Tokens, lit: bool, hovered: bool) -> (Color32, Color32) {
+    if lit { (t.solo, t.text_dark) } else { (if hovered { t.button_hi } else { t.button }, t.text) }
+}
+
+/// The bar under the solo key's letter, drawn only while any track is soloed.
+fn solo_key_cue(r: Rect, lit: bool) -> Option<Rect> {
+    lit.then(|| Rect::from_center_size(pos2(r.center().x, r.max.y - 4.0), vec2(10.0, 2.0)))
 }
 
 /// A counter's time-format menu: picking a format runs `command` (`view.main_counter` or
@@ -760,6 +800,31 @@ mod tests {
     fn open(harness: &mut Harness<SoundApp>, label: &str) {
         harness.get_by_label(label).click();
         harness.run_steps(3);
+    }
+
+    /// The counters' solo key's letter reads at 4.5:1 lit and unlit, at rest and hovered, in both themes.
+    #[test]
+    fn the_solo_keys_letter_is_readable_in_both_themes() {
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            assert_ne!(solo_key_colours(&t, true, false).0, solo_key_colours(&t, false, false).0, "{name}: lit and unlit look alike");
+            // The underline, in the letter's colour, marks the lit key without relying on colour.
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(SOLO_COLUMN - 6.0, 20.0));
+            assert!(solo_key_cue(r, true).is_some_and(|bar| r.contains_rect(bar)), "{name}: the lit key has its underline inside it");
+            assert!(solo_key_cue(r, false).is_none(), "{name}: an unlit key has no underline");
+            for (lit, hovered) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (fill, ink) = solo_key_colours(&t, lit, hovered);
+                let (a, b) = (lum(fill), lum(ink));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{name}: lit {lit}, hovered {hovered}: contrast {ratio:.2}");
+            }
+        }
     }
 
     /// Compact values use their corresponding counter formats and symbols.

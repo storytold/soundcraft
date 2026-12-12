@@ -550,3 +550,24 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+/// Clear All Solos with no track soloed leaves no undo step behind and keeps Redo (#2002).
+#[test]
+fn clearing_solos_with_none_soloed_keeps_redo() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("track.rename", &json!({"track": t.0, "name": "Lead"})).unwrap();
+    assert!(e.undo());
+    assert!(e.can_redo(), "the rename can be redone");
+    assert!(!e.session().tracks.iter().any(|t| t.mixer.solo), "nothing is soloed");
+    e.execute("mix.clear_solos", &json!({})).unwrap();
+    assert!(e.can_redo(), "a clear with nothing soloed keeps Redo");
+}
+
+/// Clear All Solos with a track soloed clears it.
+#[test]
+fn clearing_solos_clears_a_solo() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("mix.solo", &json!({"tracks": [t.0], "value": true})).unwrap();
+    e.execute("mix.clear_solos", &json!({})).unwrap();
+    assert!(!e.session().tracks.iter().any(|t| t.mixer.solo));
+}
