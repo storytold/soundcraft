@@ -106,14 +106,15 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let body_id = ui.scope_id().with("mix_strip_body");
     let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
     let tall = ui.available_height() < body + rows as f32 * BAND_H;
-    egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
+    scroll.show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
-        ui.horizontal_top(|ui| {
+        let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let drawn: Vec<(Rect, f32)> =
+            let drawn: Vec<StripLayout> =
                 ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
-            let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
-            let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
+            let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
+            let needed = drawn.iter().map(|d| d.needed).fold(MIN_STRIP_H, f32::max);
             if (needed - body).abs() > 0.5 {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
                 ui.ctx().request_repaint();
@@ -127,8 +128,31 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
                 let _ = app.dialogs.open_for_command(&app.engine, "track.new");
             }
+            drawn
         });
+        if tall {
+            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+        }
     });
+}
+
+/// Reveal a newly focused Mix control vertically while keeping the horizontal position.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+    let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
+    let Some(focus) = ui.ctx().read_response(id) else { return };
+    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+        return;
+    }
+    // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
+    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    if !strips.contains_rect(rect) {
+        return;
+    }
+    let visible = ui.clip_rect();
+    let dy = if rect.top() < visible.top() { visible.top() - rect.top() } else { (visible.bottom() - rect.bottom()).min(0.0) };
+    if dy != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, dy));
+    }
 }
 
 /// One folder's band at one row: from the first strip it covers to the last.
@@ -331,13 +355,19 @@ impl StripCtx<'_> {
     }
 }
 
+struct StripLayout {
+    column: Rect,
+    needed: f32,
+    comments: Option<(egui::Id, Rect)>,
+}
+
 /// Returns the strip's whole column, `band_h` of folder-band rows at its top included, and the body height its
 /// controls need: the sections above the fader, the fader's least height and the footer. The column is `fill`
 /// tall (the window's height) when that leaves room for a `body` tall body, as the strips needed last frame.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> (Rect, f32) {
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> StripLayout {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
+    let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
     let h = fill.max(body + band_h);
@@ -374,8 +404,8 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
-    comments_section(app, ui, &cx);
-    (column, needed)
+    let comments = comments_section(app, ui, &cx);
+    StripLayout { column, needed, comments }
 }
 
 /// Input gain stage ahead of the inserts (the track's trim).
@@ -517,8 +547,8 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     y
 }
 
-/// The comments field, at the foot of the strip: under the name plate and over the track colour band.
-fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
+/// Draw the comments field under the name plate and return its fixed box for focus reveal.
+fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Option<(egui::Id, Rect)> {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     if cx.shows("comments") {
         // `name_and_readout` raises the footer by `comments_h`, so its name plate ends 8 pt above that raised
@@ -545,7 +575,9 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
+        return Some((field.id, sec));
     }
+    None
 }
 
 /// Whether a track shows an input selector. A master fader has no input of its own:

@@ -1,7 +1,8 @@
 //! With Comments shown, a Mix strip's comments box sits at the foot of the strip, under the name plate
 //! and over the track colour band, and only the fader gives up room for it.
 
-use egui::{Key, Modifiers, Rect, Shape, vec2};
+use egui::accesskit::Role;
+use egui::{Key, Modifiers, Rangef, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -203,6 +204,54 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     assert_eq!(focused(&h), Some(rect_of(&h, "Insert A for Keys")), "Tab leaves the box for the next strip");
     let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").map(|t| t.comments.clone());
     assert_eq!(kick.as_deref(), Some(""), "Tab moves focus rather than typing into the box");
+}
+
+#[test]
+fn tab_reveals_the_box_for_a_long_mix_comment_without_horizontal_scroll() {
+    let size = vec2(1000.0, 600.0);
+    let mut h = super::mix_scrolling::mix(size, 14);
+    let track = "Channel 8";
+    let anchor = "Insert A for Channel 8";
+    let comments = "Comments for Channel 8";
+    let id = h.state().engine.session().tracks.iter().find(|t| t.name == track).unwrap().id.0;
+    let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    h.state_mut().run("track.comments", json!({"track": id, "comments": text})).unwrap();
+    h.run_steps(4);
+
+    let first = rect_of(&h, "Insert A for Channel 1").center();
+    let unscrolled_x = rect_of(&h, anchor).center().x;
+    super::mix_scrolling::wheel(&mut h, first, vec2(-350.0, 0.0));
+    let scrolled = rect_of(&h, anchor);
+    let scrolled_x = scrolled.center().x;
+    assert!(scrolled_x < unscrolled_x - 20.0 && scrolled.left() > 0.0 && scrolled.right() < size.x);
+    let viewport = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::ScrollBar, "Mix").rect().y_range();
+    // The fixed box runs from 4 pt below the name plate to 8 pt above the end of the colour band.
+    let box_y = |f: &Footer| Rangef::new(f.plate.bottom() + 4.0, f.band.bottom() - 8.0);
+
+    let plate = footer(&h, track).plate;
+    h.get_all_by(|node| node.bounding_box().is_some()).find(|node| node.rect() == plate).expect("the name plate has a focus node").focus();
+    h.run_steps(20);
+    let before = footer(&h, track);
+    assert_eq!(focused(&h), Some(before.plate));
+    let visible = viewport(&h);
+    assert!(before.plate.top() >= visible.min - 0.5 && before.plate.bottom() <= visible.max + 0.5, "the name plate must already be revealed");
+    assert!(box_y(&before).min > visible.max, "the whole comments box must start offscreen");
+    assert!((rect_of(&h, anchor).center().x - scrolled_x).abs() < 2.0);
+
+    h.key_press(Key::Tab);
+    h.step();
+    assert!(h.get_by_label(comments).is_focused(), "Tab from the name plate must focus Comments");
+    let field = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).unwrap();
+    assert!(field.rect.bottom() > footer(&h, track).band.bottom(), "the full TextEdit response must extend past the strip");
+
+    h.run_steps(20);
+    assert!(h.get_by_label(comments).is_focused());
+    let bounds = box_y(&footer(&h, track));
+    let visible = viewport(&h);
+    assert!(bounds.min >= visible.min - 0.5 && bounds.max <= visible.max + 0.5, "the bounded box {bounds:?} is clipped by {visible:?}");
+    assert!((rect_of(&h, anchor).center().x - scrolled_x).abs() < 2.0, "Tab changed horizontal scroll");
+    let saved = &h.state().engine.session().tracks.iter().find(|t| t.name == track).unwrap().comments;
+    assert_eq!(saved, &text);
 }
 
 /// A long comment stays in its box: the editor scrolls inside it rather than growing over the colour band and
