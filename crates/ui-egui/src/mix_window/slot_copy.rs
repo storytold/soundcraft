@@ -94,7 +94,8 @@ pub(super) fn drop_target(app: &mut SoundApp, ui: &Ui, r: Rect, kind: SlotKind, 
     let t = Tokens::current();
     ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     ctx.set_cursor_icon(egui::CursorIcon::Copy);
-    if ui.input(|i| i.pointer.any_released()) {
+    // The button that drags, not any button: releasing another one over the slot is not a drop.
+    if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
         let drag = *drag;
         egui::DragAndDrop::clear_payload(ctx);
         copy_to(app, drag, track, slot);
@@ -112,6 +113,16 @@ fn copy_to(app: &mut SoundApp, drag: SlotDrag, track: TrackId, slot: usize) {
     }
     if let Err(e) = app.run(id, params) {
         app.ui.status = e;
+    }
+}
+
+/// What the slot holds now, as a value that changes whenever its contents do: the plugin for an
+/// insert, the destination for a send. `None` for an empty slot or a track that is gone.
+fn held_by(app: &SoundApp, d: SlotDrag) -> Option<String> {
+    let track = app.engine.session().track(d.track)?;
+    match d.kind {
+        SlotKind::Insert => track.mixer.inserts.get(d.slot)?.as_ref().map(|i| i.plugin.clone()),
+        SlotKind::Send => track.mixer.sends.get(d.slot)?.as_ref().map(|s| format!("{:?}", s.target)),
     }
 }
 
@@ -155,10 +166,18 @@ pub(super) fn keyboard(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, kind:
     let taken_id = egui::Id::NULL.with("slot_copy_taken");
     let (copy, paste) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::V)));
     let here = SlotDrag { kind, track, slot };
-    let taken = ctx.data(|d| d.get_temp::<SlotDrag>(taken_id));
-    match key_action(true, copy, paste, name.is_some(), here, taken) {
+    // What the remembered slot held when it was taken: the copy reads that slot again, so a slot
+    // holding something else now (replaced, or a session opened since) must not be pasted.
+    let taken = ctx.data(|d| d.get_temp::<(SlotDrag, String)>(taken_id));
+    let still_there = taken.clone().filter(|(d, was)| held_by(app, *d).as_ref() == Some(was));
+    if paste && taken.is_some() && still_there.is_none() {
+        app.ui.status = crate::localization::text("The copied slot holds something else now, so nothing was pasted").to_string();
+    }
+    match key_action(true, copy, paste, name.is_some(), here, still_there.map(|(d, _)| d)) {
         Some(KeyAction::Take(d)) => {
-            ctx.data_mut(|data| data.insert_temp(taken_id, d));
+            if let Some(was) = held_by(app, d) {
+                ctx.data_mut(|data| data.insert_temp(taken_id, (d, was)));
+            }
             if let Some(name) = name {
                 app.ui.status = crate::localized_format!("Copied {name}: Alt+V on another slot pastes it", name = name);
             }

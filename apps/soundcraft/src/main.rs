@@ -395,9 +395,14 @@ fn main() -> eframe::Result {
 
     let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
-    // Early, so the scan has a head start: it runs in helper processes off this thread, reusing
-    // what the plugin-scan cache holds for files that have not changed.
-    let _ = soundcraft_vst3_host::scan_in_background();
+    // Early, so the scan has a head start: in helper processes it runs off this thread, reusing
+    // what the plugin-scan cache holds for files that have not changed. Without them the scan
+    // would run here and hold the window back, so it waits until a plugin is actually wanted.
+    if soundcraft_vst3_host::isolated::enabled() {
+        let _ = soundcraft_vst3_host::scan_in_background();
+    } else {
+        log::info!("VST3: plugins are scanned when they are first needed, not at start-up");
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))

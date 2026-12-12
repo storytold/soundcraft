@@ -122,6 +122,9 @@ pub enum Vst3Error {
 mod api {
     use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
+    pub fn scan_done() -> bool {
+        registry::scan_done()
+    }
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
@@ -165,6 +168,9 @@ mod api {
 mod api {
     use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error};
 
+    pub fn scan_done() -> bool {
+        true
+    }
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
     }
@@ -241,6 +247,12 @@ pub enum ScanState {
     Ready(Vec<Vst3Descriptor>),
     /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
     Scanning { done: usize, total: usize },
+}
+
+/// Whether the plugin list is ready. Copies nothing and starts nothing, so a UI can ask every
+/// frame while it draws the scan's progress ([`isolated::progress`]).
+pub fn scan_done() -> bool {
+    api::scan_done()
 }
 
 /// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting

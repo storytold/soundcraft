@@ -66,7 +66,7 @@ pub fn enable(exe: PathBuf, cache: Option<PathBuf>) {
     let _ = CONFIG.set(Config { exe, cache });
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn enabled() -> bool {
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn progress() -> (usize, usize) {
+pub fn progress() -> (usize, usize) {
     (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed))
 }
 

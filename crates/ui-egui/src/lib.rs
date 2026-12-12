@@ -67,6 +67,7 @@ pub use panels::windows;
 
 mod app;
 mod capture;
+mod scan_overlay;
 mod services;
 mod solo_mute;
 mod state;
