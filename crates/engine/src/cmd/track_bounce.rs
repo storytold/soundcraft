@@ -1,10 +1,12 @@
 //! Selected-track file delivery. Plans and exports do not mutate or journal the document.
 
-use super::*;
+use super::{CommandSpec, Engine, EngineError, MAX_POSITION, Range, Result, TrackId, Value, bad, has_selection, position_param_raw, tracks_required};
+use craft_audio::{BitDepth, EncodeFormat, EncodeOptions};
 use serde_json::json;
-use soundcraft_audio_io::{BitDepth, EncodeOptions, FileFormat};
 use soundcraft_mix::track_bounce::{self as render, Options};
+use soundcraft_model::Session;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ID: &str = "track.bounce";
 const PARAMS: &str = "{tracks?, path? (single track) | dir? (native batch), format?: wav|aiff|flac, bit_depth?: 16|24|32f, dither?: true, render_volume?: true, render_pan?: true, start?, end?, tail_seconds?: 0, expected_revision?}";
@@ -49,6 +51,7 @@ struct Plan {
     issues: Vec<Value>,
     opts: EncodeOptions,
     revision: u64,
+    batch: Option<PathBuf>,
 }
 
 fn boolean(p: &Value, key: &str, default: bool) -> Result<bool> {
@@ -79,10 +82,10 @@ fn source_end(e: &Engine, id: TrackId) -> Result<i64> {
     render::source_end(s, t).map_err(|r| bad(ID, r))
 }
 
-fn extension(f: FileFormat) -> &'static str {
+fn extension(f: EncodeFormat) -> &'static str {
     match f {
-        FileFormat::Aiff => "aif",
-        FileFormat::Flac => "flac",
+        EncodeFormat::Aiff => "aif",
+        EncodeFormat::Flac => "flac",
         _ => "wav",
     }
 }
@@ -100,11 +103,8 @@ fn stem(name: &str, id: TrackId) -> String {
 }
 
 fn plan(e: &Engine, p: &Value) -> Result<Plan> {
-    if cfg!(all(not(unix), not(target_arch = "wasm32"))) {
-        return Err(bad(
-            ID,
-            "native Track Bounce publication currently requires Unix file identity and a hard-link-capable filesystem; Windows delivery is unsupported",
-        ));
+    if cfg!(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32"))) {
+        return Err(bad(ID, "native atomic Track Bounce delivery is supported on macOS and Linux"));
     }
     let object = p.as_object().ok_or_else(|| bad(ID, "parameters must be an object"))?;
     let keys = [
@@ -153,11 +153,17 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
     if cfg!(target_arch = "wasm32") && (dir.is_some() || tracks.len() != 1) {
         return Err(bad(ID, "web Track Bounce supports one file destination; native batch directories are unsupported"));
     }
+    let batch = dir.map(PathBuf::from);
+    let target = path.map(Path::new).or(batch.as_deref()).ok_or_else(|| bad(ID, "missing destination"))?;
+    crate::io::track_bounce_delivery::preflight(target)?;
     let named_format = text(p, "format")?;
     let ext = path.and_then(|p| Path::new(p).extension()).and_then(|x| x.to_str());
-    let format = soundcraft_audio_io::encode_format_for(named_format.or(ext).unwrap_or("wav"))
-        .ok_or_else(|| bad(ID, "supported file formats: wav, aiff, flac"))?;
-    if path.is_some() && ext.and_then(soundcraft_audio_io::encode_format_for) != Some(format) {
+    let format =
+        craft_audio::encode_format_for(named_format.or(ext).unwrap_or("wav")).ok_or_else(|| bad(ID, "supported file formats: wav, aiff, flac"))?;
+    if !matches!(format, EncodeFormat::Wav | EncodeFormat::Aiff | EncodeFormat::Flac) {
+        return Err(bad(ID, "supported file formats: wav, aiff, flac"));
+    }
+    if path.is_some() && ext.and_then(craft_audio::encode_format_for) != Some(format) {
         return Err(bad(ID, "file extension must match the requested format"));
     }
     let bit_depth = match p.get("bit_depth") {
@@ -167,7 +173,7 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
         Some(v) if v == "32f" => BitDepth::Float32,
         _ => return Err(bad(ID, "bit_depth must be 16, 24 or 32f")),
     };
-    if format == FileFormat::Flac && bit_depth == BitDepth::Float32 {
+    if format == EncodeFormat::Flac && bit_depth == BitDepth::Float32 {
         return Err(bad(ID, "FLAC cannot store 32-bit float"));
     }
     let dither = boolean(p, "dither", true)? && bit_depth != BitDepth::Float32;
@@ -212,14 +218,14 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
             };
             let end = range.end.checked_add(tail).filter(|v| *v <= MAX_POSITION).ok_or_else(|| bad(ID, "tail exceeds the position limit"))?;
             let render = render::plan(e.session(), id, Range { start: range.start, end }, range.end, options).map_err(|r| bad(ID, r))?;
-            if format == FileFormat::Flac && (render.format.channels() > 8 || e.session().sample_rate.hz() > 655_350) {
+            if format == EncodeFormat::Flac && (render.format.channels() > 8 || e.session().sample_rate.hz() > 655_350) {
                 return Err(bad(ID, "FLAC supports at most eight channels and 655350 Hz"));
             }
             aggregate = aggregate
                 .checked_add(render.memory_bytes)
                 .filter(|n| *n <= render::MAX_BOUNCE_BYTES)
                 .ok_or_else(|| bad(ID, "batch PCM, codec, workspace and Instrument preroll estimates exceed the 512 MiB aggregate policy budget"))?;
-            crate::io::check_new_track_bounce_destination(&file)?;
+            crate::file_access::check_write(&file).map_err(EngineError::Io)?;
             Ok(render)
         })();
         match result {
@@ -227,73 +233,89 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
             Err(err) => issues.push(json!({"track": id, "name": t.name, "path": file, "reason": err.to_string()})),
         }
     }
-    Ok(Plan { files, issues, opts: EncodeOptions { format, bit_depth, dither, bwf: None }, revision: e.revision })
+    Ok(Plan { files, issues, opts: EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(dither), revision: e.revision, batch })
 }
 
-fn manifest(e: &Engine, p: &Plan) -> Value {
-    json!({"ready": p.issues.is_empty(), "revision": p.revision, "sample_rate": e.session().sample_rate.hz(), "format": p.opts.format,
+fn manifest(s: &Session, p: &Plan) -> Value {
+    json!({"ready": p.issues.is_empty(), "revision": p.revision, "sample_rate": s.sample_rate.hz(), "format": p.opts.format,
         "bit_depth": p.opts.bit_depth, "dither": p.opts.dither, "issues": p.issues,
         "files": p.files.iter().map(|f| json!({"track": f.render.track, "name": f.name, "path": f.path, "layout": f.render.format,
             "channels": f.render.format.channels(), "capture_end": f.render.capture_end, "start": f.render.range.start, "end": f.render.range.end, "frames": f.render.frames,
-            "processing_frames": f.render.processing_frames, "preroll_frames": f.render.processing_frames.saturating_sub(f.render.frames),
+            "processing_frames": f.render.processing_frames, "preroll_frames": f.render.preroll_frames(),
             "memory_bytes": f.render.memory_bytes})).collect::<Vec<_>>()})
 }
 
 fn preview(e: &mut Engine, p: &Value) -> Result<Value> {
     let p = plan(e, p)?;
-    Ok(manifest(e, &p))
+    Ok(manifest(e.session(), &p))
 }
 
-#[cfg(any(unix, target_arch = "wasm32"))]
-fn encoded(e: &Engine, f: &FilePlan, opts: &EncodeOptions) -> Result<Vec<u8>> {
-    let channels = render::render(e.session(), &f.render).map_err(|r| bad(ID, r))?;
+fn encoded(s: &Session, f: &FilePlan, opts: &EncodeOptions, cancel: &impl Fn() -> bool) -> Result<Vec<u8>> {
+    let channels = render::render_with_cancel(s, &f.render, cancel).map_err(|r| bad(ID, r))?;
     if channels.len() != f.render.format.channels() || channels.iter().any(|c| c.len() != f.render.frames) {
         return Err(bad(ID, "renderer did not return the complete planned shape"));
     }
-    let buffer = soundcraft_audio_io::AudioBuffer { sample_rate: e.session().sample_rate.hz(), channels };
-    soundcraft_audio_io::encode_with_channel_mask(&buffer, opts, f.render.format.channel_mask()).map_err(|err| EngineError::Io(err.to_string()))
+    let buffer = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+    let width = u16::try_from(f.render.format.channels()).map_err(|_| bad(ID, "channel count exceeds the audio encoder limit"))?;
+    let layout = craft_audio::ChannelLayout::from_mask_and_channels(f.render.format.channel_mask(), width);
+    craft_audio::encode(&buffer, &opts.clone().with_layout(layout)).map_err(|err| EngineError::Io(err.to_string()))
 }
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
-    let p = plan(e, p)?;
-    if !p.issues.is_empty() {
-        return Err(bad(ID, json!(p.issues).to_string()));
+    track_bounce_job(e, p)?.deliver(|| false)
+}
+
+/// A validated job with an immutable source snapshot and its current file access scope.
+pub struct TrackBounceJob {
+    session: Arc<Session>,
+    plan: Plan,
+    roots: Option<Arc<crate::file_access::AutomationRoots>>,
+}
+
+pub fn track_bounce_job(e: &Engine, p: &Value) -> Result<TrackBounceJob> {
+    if e.blocked_while_recording(ID) {
+        return Err(EngineError::Disabled(ID.into(), "stop recording first".into()));
     }
-    let mut result = manifest(e, &p);
-    #[cfg(target_arch = "wasm32")]
-    let sizes = {
-        let f = p.files.first().ok_or_else(|| bad(ID, "no source files"))?;
-        let bytes = encoded(e, f, &p.opts)?;
-        crate::io::write_file(&f.path.to_string_lossy(), &bytes)?;
-        vec![bytes.len()]
-    };
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
-    let sizes = {
+    let plan = plan(e, p)?;
+    if !plan.issues.is_empty() {
+        return Err(bad(ID, json!(plan.issues).to_string()));
+    }
+    Ok(TrackBounceJob { session: e.session_arc(), plan, roots: crate::file_access::current() })
+}
+
+impl TrackBounceJob {
+    /// Runs independently of the open document. Cancel is cooperative until atomic publication.
+    pub fn deliver(self, canceled: impl Fn() -> bool) -> Result<Value> {
+        let run = || self.run(&canceled);
+        if let Some(roots) = &self.roots {
+            crate::file_access::confine(Some(roots), run)
+        } else {
+            // A job started by an unconstrained desktop dialog stays unconstrained on its worker.
+            crate::file_access::unconfined(run)
+        }
+    }
+
+    fn run(&self, canceled: &impl Fn() -> bool) -> Result<Value> {
+        let p = &self.plan;
+        let mut result = manifest(&self.session, p);
         let paths: Vec<_> = p.files.iter().map(|f| f.path.clone()).collect();
-        crate::io::track_bounce_files::deliver(&paths, |index| {
+        let sizes = crate::io::track_bounce_delivery::deliver(&paths, p.batch.as_deref(), canceled, |index| {
             let file = p.files.get(index).ok_or_else(|| bad(ID, "missing planned file"))?;
-            encoded(e, file, &p.opts)
-        })?
-    };
-    #[cfg(all(not(unix), not(target_arch = "wasm32")))]
-    let sizes = {
-        fn unsupported() -> Result<Vec<usize>> {
-            Err(bad(ID, "native Track Bounce publication is unsupported on this platform"))
+            encoded(&self.session, file, &p.opts, canceled)
+        })?;
+        if let Some(files) = result.get_mut("files").and_then(Value::as_array_mut) {
+            for (f, size) in files.iter_mut().zip(sizes) {
+                f["bytes"] = json!(size);
+            }
         }
-        unsupported()?
-    };
-    if let Some(files) = result.get_mut("files").and_then(Value::as_array_mut) {
-        for (f, size) in files.iter_mut().zip(sizes) {
-            f["bytes"] = json!(size);
-        }
+        result["delivered"] = json!(true);
+        Ok(result)
     }
-    result["delivered"] = json!(true);
-    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EncodeOptions, Engine, FilePlan, Options, PathBuf, Plan, Range, TrackId, manifest, render};
 
     #[test]
     fn manifest_preroll_saturates_if_processing_frames_are_below_delivered_frames() {
@@ -318,8 +340,9 @@ mod tests {
             issues: Vec::new(),
             opts: EncodeOptions::default(),
             revision: e.revision,
+            batch: None,
         };
-        let value = manifest(&e, &plan);
+        let value = manifest(e.session(), &plan);
         assert_eq!(value["files"][0]["frames"], 2);
         assert_eq!(value["files"][0]["processing_frames"], 1);
         assert_eq!(value["files"][0]["preroll_frames"], 0);

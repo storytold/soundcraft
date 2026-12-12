@@ -1,6 +1,14 @@
 //! Bounded, source-only offline Track Bounce. Never calls full-session plugin sync.
 
-use super::*;
+use super::midi::midi_offset;
+use super::{
+    Block, INSTRUMENT_SLOT, LiveInput, MAX_CHANNELS, MAX_RENDER_SAMPLES, PanSpec, SlotCtx, Strip, apply_matrix_span, build_matrix, pan_at,
+    pan_segment, process_strip, source_frames, streamed, strip_channels, strip_format, sync_sample, track_read_failures,
+};
+use soundcraft_dsp::pan::PanLaw;
+use soundcraft_model::{AutoParam, ChannelFormat, ClipContent, Route, Session, Track, TrackId, TrackKind};
+use soundcraft_time::{Range, Samples};
+use std::collections::HashMap;
 
 const BLOCK: usize = 1024;
 /// Policy cap on the conservative PCM/codec/workspace estimate; not an allocator guarantee.
@@ -22,6 +30,13 @@ pub struct Plan {
     pub processing_frames: usize,
     pub memory_bytes: usize,
     pub options: Options,
+}
+
+impl Plan {
+    /// Processing before the output window. A malformed/stale plan never underflows.
+    pub fn preroll_frames(&self) -> usize {
+        self.processing_frames.saturating_sub(self.frames)
+    }
 }
 
 fn add(a: usize, b: usize) -> std::result::Result<usize, String> {
@@ -55,8 +70,8 @@ fn audio(s: &Session, id: soundcraft_model::SourceId, session_rate: bool) -> std
         || (session_rate && b.sample_rate != s.sample_rate.hz())
         || b.channels.is_empty()
         || b.channels.len() > MAX_CHANNELS
-        || b.frames() == 0
-        || b.channels.iter().any(|c| c.len() != b.frames())
+        || source_frames(a) == 0
+        || (streamed(a).is_none() && b.channels.iter().any(|c| c.len() != b.frames()))
     {
         return Err("loaded source has an unsupported rate or channel/frame shape".into());
     }
@@ -239,7 +254,11 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
         let ins = t.instrument.as_ref().filter(|i| i.active && !i.bypass).ok_or_else(|| "an active built-in instrument is required".to_string())?;
         builtin(ins, true)?;
         if ins.plugin == "sampler" {
-            audio(s, ins.sample.ok_or_else(|| "Sampler has no loaded sample".to_string())?, false)?;
+            let id = ins.sample.ok_or_else(|| "Sampler has no loaded sample".to_string())?;
+            audio(s, id, false)?;
+            if s.pool.get(id).and_then(|sample| streamed(sample)).is_some() {
+                return Err("Sampler bounce requires its sample fully loaded into memory".into());
+            }
         }
         plugins += 1;
     }
@@ -256,7 +275,7 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
         match (&c.content, t.kind) {
             (ClipContent::Audio { source, offset }, TrackKind::Audio) if !c.muted => {
                 audio(s, *source, true)?;
-                let frames = s.pool.get(*source).map_or(0, |a| a.buffer.frames());
+                let frames = s.pool.get(*source).map_or(0, |a| source_frames(a));
                 let last = *offset as f64 + (c.length - 1) as f64 / c.stretch;
                 if *offset < 0 || !last.is_finite() || last.floor() >= frames as f64 {
                     return Err("audio clip exceeds loaded source coverage".into());
@@ -325,6 +344,14 @@ fn planar(ch: usize, frames: usize) -> std::result::Result<Vec<Vec<f32>>, String
 /// Render only the selected strip. Other tracks and their plugin slots are never instantiated,
 /// even if they are inactive. Session/VCA metadata is read immutably, not cloned into a mixer.
 pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, String> {
+    render_with_cancel(s, p, || false)
+}
+
+/// Renders as [render], checking cooperative cancellation before each strip block.
+pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) -> std::result::Result<Vec<Vec<f32>>, String> {
+    if canceled() {
+        return Err("Track Bounce canceled".into());
+    }
     // Plans are public values: revalidate before any plugin/workspace/PCM allocation.
     let checked = plan(s, p.track, p.range, p.capture_end, p.options)?;
     if checked.format != p.format || checked.frames != p.frames || checked.processing_frames != p.processing_frames {
@@ -333,30 +360,40 @@ pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, Strin
     let t = s.track(p.track).ok_or_else(|| "source disappeared".to_string())?;
     let ch = strip_channels(t, 2);
     let mut strip = Strip::new();
-    strip.skip_volume = !p.options.volume;
+    strip.bounce_skip_fader = !p.options.volume;
     strip.buf = planar(ch, BLOCK)?;
     strip.scratch = vec![0.0; BLOCK];
-    for ins in &t.mixer.inserts {
+    let mut adopt = HashMap::new();
+    let mut retired = Vec::new();
+    let mut slots = SlotCtx { sr: s.sample_rate.as_f64() as f32, mb: BLOCK, external: true, offline: true, adopt: &mut adopt, retired: &mut retired };
+    for (i, ins) in t.mixer.inserts.iter().enumerate() {
         strip.plugins.push(match ins.as_ref().filter(|i| i.active && !i.bypass) {
-            Some(ins) => Some(slot(ins, s.sample_rate.as_f64() as f32, ch)?),
+            Some(ins) => Some(slots.make(t.id, i, ins, ch).ok_or_else(|| "built-in effect unavailable".to_string())?),
             None => None,
         });
     }
     if let Some(ins) = t.instrument.as_ref().filter(|_| t.kind == TrackKind::Instrument) {
-        strip.instrument = Some(slot(ins, s.sample_rate.as_f64() as f32, ch)?);
+        strip.instrument = Some(slots.make(t.id, INSTRUMENT_SLOT, ins, ch).ok_or_else(|| "built-in instrument unavailable".to_string())?);
         sync_sample(&mut strip, Some(ins), s);
     }
     let mut out = planar(p.format.channels(), p.frames)?;
     let empty_busses = HashMap::new();
-    let live = LiveInput { input: &[], monitor_only: false, recording: false };
+    let live = LiveInput { input: &[], midi: &[], ports: None, midi_lost: 0, monitor_only: false, recording: false };
     let mut routed = planar(p.format.channels(), BLOCK)?;
     let processing_start = if t.kind == TrackKind::Instrument { checked_midi_offset(s, t)?.min(0) } else { p.range.start };
+    let checked_reads = Range::new(processing_start, p.capture_end);
+    let read_errors = track_read_failures(s, t.id, checked_reads);
     let mut done = 0usize;
     while done < p.processing_frames {
-        let mut n = (p.processing_frames - done).min(BLOCK);
+        if canceled() {
+            return Err("Track Bounce canceled".into());
+        }
+        let mut n = p.processing_frames.saturating_sub(done).min(BLOCK);
         let pos = processing_start.checked_add(done as i64).ok_or_else(|| "render position overflow".to_string())?;
         if pos < p.capture_end {
-            n = n.min((p.capture_end - pos) as usize);
+            let until_capture =
+                p.capture_end.checked_sub(pos).and_then(|d| usize::try_from(d).ok()).ok_or_else(|| "capture boundary overflow".to_string())?;
+            n = n.min(until_capture);
         }
         if pos == p.capture_end {
             if let Some(inst) = strip.instrument.as_mut() {
@@ -364,12 +401,12 @@ pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, Strin
                     inst.plugin.note_off(0, pitch);
                 }
             }
-            strip.skip_source = true;
+            strip.bounce_skip_source = true;
         }
-        if !strip.skip_source {
+        if !strip.bounce_skip_source {
             release_clip_boundary(s, t, &mut strip, pos);
         }
-        process_strip(s, t, &mut strip, &empty_busses, &live, pos, n, false);
+        process_strip(s, t, &mut strip, &empty_busses, &live, Block { pos, frames: n, any_solo: false });
         // Realtime mixing silences a failed plugin's block. File delivery must still fail,
         // rather than publish that contained silence as a successful source render.
         if strip.failures.count != 0 {
@@ -378,13 +415,23 @@ pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, Strin
         if strip.latency != 0 {
             return Err("insert latency is unsupported by source-only Track Bounce".into());
         }
+        if strip.muted {
+            for channel in &mut strip.buf {
+                channel.fill(0.0);
+            }
+        }
         if p.options.pan {
             for c in &mut routed {
                 c.fill(0.0);
             }
-            let pan = PanSpec { stereo: [pan_at(t, 0, pos), pan_at(t, 1, pos)], surround: t.mixer.surround.as_ref() };
-            let matrix = build_matrix(strip_format(t, ch), ch, p.format, routed.len(), &pan, PanLaw::Minus3);
-            apply_matrix(&strip.buf, n, &mut routed, &matrix, 1.0);
+            let mut start = 0;
+            while start < n {
+                let (at, end) = pan_segment(t, pos, start, n);
+                let pan = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
+                let matrix = build_matrix(strip_format(t, ch), ch, p.format, routed.len(), &pan, PanLaw::Minus3);
+                apply_matrix_span(&strip.buf, start..end, &mut routed, &matrix, 1.0);
+                start = end;
+            }
         }
         let source = if p.options.pan { &routed } else { &strip.buf };
         let block_end = pos.checked_add(n as i64).ok_or_else(|| "render position overflow".to_string())?;
@@ -392,7 +439,7 @@ pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, Strin
         if block_end > keep_start {
             let dst_start = usize::try_from(keep_start - p.range.start).map_err(|_| "invalid output offset".to_string())?;
             let src_start = usize::try_from(keep_start - pos).map_err(|_| "invalid strip offset".to_string())?;
-            let count = n - src_start;
+            let count = n.saturating_sub(src_start);
             for (dst, src) in out.iter_mut().zip(source.iter()) {
                 let d = dst.get_mut(dst_start..dst_start + count).ok_or_else(|| "incomplete output channel".to_string())?;
                 let a = src.get(src_start..src_start + count).ok_or_else(|| "incomplete strip channel".to_string())?;
@@ -405,6 +452,9 @@ pub fn render(s: &Session, p: &Plan) -> std::result::Result<Vec<Vec<f32>>, Strin
             }
         }
         done += n;
+    }
+    if track_read_failures(s, t.id, checked_reads) > read_errors {
+        return Err("could not read a source file while rendering Track Bounce".into());
     }
     Ok(out)
 }
@@ -438,9 +488,80 @@ fn release_clip_boundary(s: &Session, t: &Track, strip: &mut Strip, pos: Samples
     }
 }
 
-fn slot(ins: &soundcraft_model::Insert, sr: f32, ch: usize) -> std::result::Result<PluginSlot, String> {
-    // Built-in factory only. No hosted fallback and no opaque licensed state load.
-    let mut plugin = soundcraft_dsp::create(&ins.plugin).ok_or_else(|| "built-in plugin unavailable".to_string())?;
-    plugin.prepare(sr, BLOCK, ch);
-    Ok(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), failed: false })
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Options, plan, render, source_end};
+    use craft_audio::AudioBuffer;
+    use soundcraft_dsp::db_to_gain;
+    use soundcraft_model::{AutoParam, ChannelFormat, Clip, Insert, Session, SourceAudio, SourceId, TrackId, TrackKind};
+    use soundcraft_time::Range;
+    use std::sync::Arc;
+
+    fn mono(session: &mut Session, value: f32) -> TrackId {
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let clip = session.new_clip_id();
+        let id = SourceId(clip.0);
+        let sample_rate = session.sample_rate.hz();
+        session.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate, channels: vec![vec![value; 256]] })));
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "mono", id, 0, 0, 256));
+        track
+    }
+
+    #[test]
+    fn independent_source_keeps_width_and_ignores_another_solo_and_hosted_slot() {
+        let mut s = Session::default();
+        let id = mono(&mut s, 0.25);
+        let other = mono(&mut s, 0.75);
+        let tr = s.track_mut(other).unwrap();
+        tr.mixer.solo = true;
+        tr.mixer.inserts[0] = Some(Insert::new("vst3:unavailable"));
+        let p = plan(&s, id, Range::new(8, 32), 32, Options { volume: false, pan: false }).unwrap();
+        assert_eq!(source_end(&s, s.track(id).unwrap()).unwrap(), 256);
+        assert_eq!(render(&s, &p).unwrap(), [vec![0.25; 24]]);
+    }
+
+    #[test]
+    fn pan_automation_follows_segment_boundaries_and_tail_cuts_source() {
+        let mut s = Session::default();
+        let id = mono(&mut s, 0.25);
+        let tr = s.track_mut(id).unwrap();
+        let lane = tr.lane_mut(&AutoParam::Pan(0));
+        lane.set_point(0, -1.0);
+        lane.set_point(128, 1.0);
+        let p = plan(&s, id, Range::new(0, 256), 192, Options { volume: true, pan: true }).unwrap();
+        let out = render(&s, &p).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out[0][0] > 0.24 && out[1][0].abs() < 1e-6);
+        assert!(out[1][160] > 0.24 && out[0][160].abs() < 1e-6);
+        assert!(out.iter().all(|c| c[192..].iter().all(|sample| *sample == 0.0)));
+    }
+
+    #[test]
+    fn disabling_fader_gain_does_not_disable_the_vca_mute() {
+        let mut s = Session::default();
+        let id = mono(&mut s, 0.25);
+        let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+        s.track_mut(vca).unwrap().mixer.mute = true;
+        let track = s.track_mut(id).unwrap();
+        track.mixer.vca = Some(vca.0);
+        track.mixer.trim_db = -6.0;
+        let options = Options { volume: false, pan: false };
+        let p = plan(&s, id, Range::new(0, 2), 2, options).unwrap();
+        assert_eq!(render(&s, &p).unwrap(), [vec![0.0; 2]]);
+        s.track_mut(vca).unwrap().mixer.mute = false;
+        let p = plan(&s, id, Range::new(0, 2), 2, options).unwrap();
+        assert_eq!(render(&s, &p).unwrap(), [vec![0.25 * db_to_gain(-6.0); 2]]);
+    }
+
+    #[test]
+    fn refutes_malformed_plan_and_saturates_preroll() {
+        let mut s = Session::default();
+        let id = mono(&mut s, 0.25);
+        let mut p = plan(&s, id, Range::new(0, 2), 2, Options { volume: false, pan: false }).unwrap();
+        p.processing_frames = 1;
+        assert_eq!(p.preroll_frames(), 0);
+        assert!(render(&s, &p).is_err());
+        assert!(plan(&s, id, Range::new(0, i64::MAX), i64::MAX, Options { volume: false, pan: false }).is_err());
+    }
 }
