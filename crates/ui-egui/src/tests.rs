@@ -1814,3 +1814,25 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// A language switch reorders the CJK font fallbacks, so the fonts must be installed again rather
+/// than keeping the order the first install froze. `fonts_ready` drops for the reinstall pass and
+/// recovers the pass after, exactly as on the first install.
+#[test]
+fn a_language_switch_reinstalls_the_fonts() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput::default();
+    // First pass installs, second settles: fonts are ready and stay ready while the language holds.
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert!(app.fonts_ready, "fonts settle after the first two passes");
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert!(app.fonts_ready, "an unchanged language keeps the fonts ready");
+    // Switching the language triggers a reinstall: not ready this pass, ready again the next.
+    app.ui.language = crate::localization::Language::SimplifiedChinese;
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert!(!app.fonts_ready, "a language switch reinstalls the fonts (ready drops for that pass)");
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert!(app.fonts_ready, "the reinstalled fonts settle on the following pass");
+}
