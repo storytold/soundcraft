@@ -134,6 +134,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// [`UiState::say`] gave the status line the message it already had: it is cleared for a frame,
+    /// so a screen reader's live region sees a change and reads it again.
+    #[serde(skip)]
+    pub status_repeat: bool,
     pub show_automation: bool,
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
@@ -188,6 +192,14 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+impl UiState {
+    /// Puts `message` on the status line; the same message again is announced again.
+    pub fn say(&mut self, message: String) {
+        self.status_repeat = self.status == message;
+        self.status = message;
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -216,6 +228,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            status_repeat: false,
             show_automation: false,
             show_color_palette: false,
             show_disk_usage: false,
