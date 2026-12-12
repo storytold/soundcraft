@@ -1,13 +1,14 @@
 //! File menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, clip_ids_param, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
-    tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, clip_ids_param, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param,
+    track_param, tracks_param, tracks_required,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_ltc::Decoder;
 use soundcraft_model::{Session, TrackId, TrackKind};
-use soundcraft_time::SampleRate;
+use soundcraft_time::{FrameRate, SampleRate};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -139,6 +140,16 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::io::write_file(&path, &bytes)?;
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
+        cmd!(
+            query
+            "file.read_ltc",
+            "Read Linear Timecode...",
+            [],
+            None,
+            "{path, rate?: '30' (auto when omitted), channel?: 0, speed?: 1.0, max_frames?: 4096}",
+            always,
+            read_ltc
+        ),
         cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?, replace?: false}", always, |e, p| {
             let text = crate::inspect::session_text(e);
             if let Some(path) = str_param(p, "path") {
@@ -234,6 +245,111 @@ fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: &Value) -> 
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
     }
     Ok(())
+}
+
+fn ltc_rate(e: &Engine, p: &Value, id: &str) -> Result<FrameRate> {
+    let rate = match p.get("rate") {
+        None => e.session().frame_rate,
+        Some(value) => {
+            let label = value.as_str().ok_or_else(|| bad(id, "`rate` must be a frame-rate label such as `30` or `29.97 Drop`"))?;
+            FrameRate::ALL
+                .into_iter()
+                .find(|rate| rate.label().eq_ignore_ascii_case(label))
+                .ok_or_else(|| bad(id, format!("unknown frame rate `{label}`")))?
+        }
+    };
+    if !soundcraft_ltc::is_supported(rate) {
+        return Err(bad(id, format!("LTC does not support {}", rate.label())));
+    }
+    Ok(rate)
+}
+
+fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallback: FrameRate) -> FrameRate {
+    let window = &channel[..channel.len().min((sample_rate.as_f64() * 10.0) as usize)];
+    let mut best = fallback;
+    let mut best_count = 0usize;
+    let mut rates = vec![fallback];
+    rates.extend(soundcraft_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
+    for rate in rates {
+        let mut decoder = Decoder::new(sample_rate, rate);
+        decoder.set_speed(speed);
+        let mut count = 0usize;
+        decoder.push(window, |_| count = count.saturating_add(1));
+        if count > best_count {
+            best_count = count;
+            best = rate;
+        }
+    }
+    best
+}
+
+fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "file.read_ltc";
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+    let bytes = crate::io::read_file(&path)?;
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
+    let (info, buffer) = craft_audio::decode(&bytes, ext).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    let channel_index = p.get("channel").and_then(Value::as_u64).unwrap_or(0);
+    let channel_index = usize::try_from(channel_index).map_err(|_| bad(id, "`channel` is out of range"))?;
+    let channel = buffer
+        .channels
+        .get(channel_index)
+        .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
+    let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
+    let speed = f64_or(p, "speed", 1.0);
+    if !speed.is_finite() {
+        return Err(bad(id, "`speed` must be a finite number"));
+    }
+    let speed = speed.clamp(0.25, 4.0);
+    let rate = if p.get("rate").is_some() {
+        ltc_rate(e, p, id)?
+    } else {
+        let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
+        detect_ltc_rate(channel, sample_rate, speed, fallback)
+    };
+    let max_frames = i64_or(p, "max_frames", 4096).clamp(1, 65_536) as usize;
+
+    let mut decoder = Decoder::new(sample_rate, rate);
+    decoder.set_speed(speed);
+    let mut frames = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    let mut count = 0u64;
+    let mut directions = std::collections::BTreeSet::new();
+    decoder.push(channel, |frame| {
+        count = count.saturating_add(1);
+        first.get_or_insert(frame.timecode);
+        last = Some(frame.timecode);
+        directions.insert(frame.direction.as_str());
+        if frames.len() < max_frames {
+            frames.push(json!({
+                "timecode": frame.timecode.format(frame.rate),
+                "rate": frame.rate.label(),
+                "direction": frame.direction.as_str(),
+                "sample": frame.sample,
+                "parity_ok": frame.parity_ok,
+                "measured_fps": frame.measured_fps,
+            }));
+        }
+    });
+    let status = decoder.status();
+    let label_rate = status.rate.unwrap_or(rate);
+    Ok(json!({
+        "path": path,
+        "sample_rate": info.sample_rate,
+        "channels": info.channels,
+        "frames_seen": count,
+        "first": first.map(|timecode| timecode.format(label_rate)),
+        "last": last.map(|timecode| timecode.format(label_rate)),
+        "rate": status.rate.map(|rate| rate.label()),
+        "directions": directions.into_iter().collect::<Vec<_>>(),
+        "parity_errors": status.parity_errors,
+        "errors": status.errors,
+        "locked": status.locked,
+        "speed": speed,
+        "frames": frames,
+        "truncated": count > max_frames as u64,
+    }))
 }
 
 fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
