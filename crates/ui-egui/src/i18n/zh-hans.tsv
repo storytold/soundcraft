@@ -1440,3 +1440,28 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
+	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+	From {start} to {end}.	从 {start} 到 {end}。
+	{name} clip preview	{name} 片段预览
+	{} folder	{} 文件夹
+	{} folder: {}	{} 文件夹：{}
+	Another memory location already has this number.	另一个记忆位置已使用此编号。
+	Blue	蓝色
+	Color	颜色
+	Green	绿色
+	Marker	标记
+	No color	无颜色
+	Orange	橙色
+	Original color	原始颜色
+	Pink	粉色
+	Purple	紫色
+	Red	红色
+	Ruler	标尺
+	Teal	青色
+	The end is before the start.	终点在起点之前。
+	The end is not a position.	终点不是有效位置。
+	The start is not a position.	起点不是有效位置。
+	Yellow	黄色
