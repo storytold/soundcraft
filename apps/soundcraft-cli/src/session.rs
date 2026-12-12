@@ -14,9 +14,8 @@ pub(crate) fn warn_missing(err: &mut dyn Write, missing: &[String]) {
 
 /// One stderr line per message the engine queued since it held `before` (a plugin favorites file
 /// moved aside, say), which the window would show in its status line.
-fn warn_messages(e: &Engine, before: usize, err: &mut dyn Write) {
-    // The engine keeps its newest messages only; when it dropped older ones, print what is left.
-    for m in e.messages.get(before.min(e.messages.len())..).unwrap_or_default() {
+fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
+    for m in e.messages_since(before) {
         outln!(err, "warning: {m}");
     }
 }
@@ -86,7 +85,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
 pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let mut e = load_engine(&args.engine, err)?;
     for CmdSpec { id, params } in &args.cmd {
-        let before = e.messages.len();
+        let before = e.messages_total();
         let result = e.execute(id, params);
         warn_messages(&e, before, err);
         match result {
@@ -111,7 +110,7 @@ pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write
         }
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
-        let before = e.messages.len();
+        let before = e.messages_total();
         let result = e.execute(id, &params);
         warn_messages(&e, before, err);
         match result {

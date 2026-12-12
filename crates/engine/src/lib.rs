@@ -233,6 +233,8 @@ pub struct Engine {
     merge_hold: Option<String>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
+    /// How many messages were ever queued; `messages` keeps the newest only (see `messages_since`).
+    messages_total: u64,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
     /// Kept out of the document so selecting never marks the session modified.
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
@@ -280,6 +282,7 @@ impl Engine {
             merge_key: None,
             merge_hold: None,
             messages: Vec::new(),
+            messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
@@ -504,6 +507,7 @@ impl Engine {
         let rev = self.revision;
         let dirty = self.dirty;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
+        let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
             Ok(r) => r,
@@ -512,6 +516,7 @@ impl Engine {
                 self.revision = rev.wrapping_add(1);
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
+                self.messages_total = messages_total;
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
@@ -612,9 +617,21 @@ impl Engine {
         let m = m.into();
         log::info!("{m}");
         self.messages.push(m);
+        self.messages_total += 1;
         if self.messages.len() > 100 {
             self.messages.remove(0);
         }
+    }
+
+    /// A count that grows by one per message queued, for [`Engine::messages_since`].
+    pub fn messages_total(&self) -> u64 {
+        self.messages_total
+    }
+
+    /// The messages queued since `messages_total` read `total`, of those still kept.
+    pub fn messages_since(&self, total: u64) -> &[String] {
+        let new = usize::try_from(self.messages_total.saturating_sub(total)).unwrap_or(usize::MAX);
+        &self.messages[self.messages.len().saturating_sub(new)..]
     }
 
     /// Tracks targeted by an edit: the selected tracks, or all tracks with playlists if none.
@@ -893,6 +910,22 @@ mod dirty_tests {
 #[cfg(test)]
 mod panic_tests {
     use super::*;
+
+    #[test]
+    fn messages_since_counts_past_the_ones_dropped() {
+        let mut e = Engine::default();
+        for n in 0..120 {
+            e.message(format!("old {n}"));
+        }
+        let before = e.messages_total();
+        for n in 0..150 {
+            e.message(format!("new {n}"));
+        }
+        let since = e.messages_since(before);
+        assert!(!since.is_empty() && since.iter().all(|m| m.starts_with("new")), "only messages queued since, as many as are kept");
+        assert_eq!(since.last().map(String::as_str), Some("new 149"));
+        assert!(e.messages_since(e.messages_total()).is_empty());
+    }
 
     #[test]
     fn a_panicking_command_restores_side_effect_state() {

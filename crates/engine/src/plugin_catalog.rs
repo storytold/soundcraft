@@ -12,9 +12,9 @@ pub const PREFS_FILE: &str = "plugins.json";
 pub(crate) const MAX_PREFS_BYTES: u64 = 4 * 1024 * 1024;
 /// Held while one engine reads, changes and writes the file, so two (the app and the CLI) never
 /// save over each other.
-const LOCK_FILE: &str = "plugins.json.lock";
+pub(crate) const LOCK_FILE: &str = "plugins.json.lock";
 /// How long a save waits for another to finish before keeping its change for this run only.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// A lock older than this was left by a run that stopped mid-save; saves take it over.
 const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -163,6 +163,13 @@ impl SavedMarks {
         self.hidden.contains(id)
     }
 
+    fn has(&self, mark: Mark, id: &str) -> bool {
+        match mark {
+            Mark::Favorite => self.is_favorite(id),
+            Mark::Hidden => self.is_hidden(id),
+        }
+    }
+
     fn apply(&mut self, (mark, id, value): &(Mark, String, bool)) {
         let set = match mark {
             Mark::Favorite => &mut self.favorites,
@@ -213,8 +220,12 @@ impl PluginMarks {
     /// Reads the file again if it changed since it was last read (always, with `force`). A
     /// missing file has no marks. A file that can't be used (too large, not JSON) is moved aside
     /// as `plugins.json.unreadable`, unread when too large, so the next save doesn't lose what the
-    /// user had; the reason comes back to tell them.
+    /// user had; the reason comes back to tell them. `held` says the caller holds the save lock.
     pub fn refresh(&mut self, force: bool) -> Option<String> {
+        self.read(force, false)
+    }
+
+    fn read(&mut self, force: bool, held: bool) -> Option<String> {
         self.readable = false;
         let dir = self.dir.clone()?;
         let path = dir.join(PREFS_FILE);
@@ -244,11 +255,19 @@ impl PluginMarks {
             }
             Err(e) => {
                 (self.disk, self.stamp) = (SavedMarks::default(), None);
-                let aside = dir.join(format!("{PREFS_FILE}.unreadable"));
-                let kept = match crate::io::rename_path(&path, &aside) {
-                    Ok(()) => format!("; kept as {}", aside.display()),
-                    Err(_) => String::new(),
+                // Moved aside under the save lock, and only if it is still unusable then: a save
+                // that replaced it meanwhile is never moved out of the way.
+                let lock = if held { None } else { SaveLock::take(&dir).ok() };
+                let kept = if (held || lock.is_some()) && unusable(&path) {
+                    let aside = dir.join(format!("{PREFS_FILE}.unreadable"));
+                    match crate::io::rename_path(&path, &aside) {
+                        Ok(()) => format!("; kept as {}", aside.display()),
+                        Err(_) => String::new(),
+                    }
+                } else {
+                    String::new()
                 };
+                drop(lock);
                 Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
             }
         }
@@ -273,41 +292,87 @@ impl PluginMarks {
         self.dir.is_some() && self.readable && self.unsaved.is_empty()
     }
 
-    /// Sets one mark, then, holding the lock file, writes the file as it is now plus this change,
-    /// beside its final name and moved over it. When it can't be written the change still holds for this run, and the
-    /// reason comes back (`Ok(())` means saved).
-    pub fn set(&mut self, mark: Mark, id: &str, value: bool) -> Result<(), String> {
-        let change = (mark, id.to_string(), value);
-        self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
-        let saved = self.write_through(&change);
-        if saved.is_err() {
-            self.unsaved.push(change);
-        }
-        saved
+    /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
+    /// now plus this change, beside its final name and moved over it. A toggle is decided from
+    /// the file as read under the lock, so two toggles at once cancel out. Without `may_mark` the
+    /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
+    /// written the change still holds for this run, and the reason comes back.
+    pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
+        let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
+        let (value, saved) = match self.write_through(mark, id, value, may_mark) {
+            Ok(v) => (v, Ok(())),
+            Err(Refusal::Refused) => {
+                self.unsaved.extend(pending);
+                return SetOutcome::Refused;
+            }
+            Err(Refusal::NotSaved(why)) => {
+                // Decided from the marks in force this run: the file's, if read, and this run's.
+                self.unsaved.extend(pending);
+                let now = self.current().has(mark, id);
+                let value = value.unwrap_or(!now);
+                if value && !may_mark {
+                    return SetOutcome::Refused;
+                }
+                self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
+                self.unsaved.push((mark, id.to_string(), value));
+                (value, Err(why))
+            }
+        };
+        SetOutcome::Done { value, saved }
     }
 
-    fn write_through(&mut self, change: &(Mark, String, bool)) -> Result<(), String> {
-        let Some(dir) = self.dir.clone() else { return Err("no settings folder".into()) };
-        let _lock = SaveLock::take(&dir)?;
-        if let Some(note) = self.refresh(true) {
-            return Err(note);
+    fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> Result<bool, Refusal> {
+        let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
+        let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
+        if let Some(note) = self.read(true, true) {
+            return Err(Refusal::NotSaved(note));
         }
         if !self.readable {
-            return Err(format!("{} is outside the folders this session may use", dir.display()));
+            return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
+        }
+        let value = value.unwrap_or(!self.disk.has(mark, id));
+        if value && !may_mark {
+            return Err(Refusal::Refused);
         }
         let mut next = self.disk.clone();
-        next.apply(change);
-        let text = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
-        crate::io::make_dir(&dir).map_err(|e| e.to_string())?;
+        next.apply(&(mark, id.to_string(), value));
+        // Compact, and never larger than a reader accepts.
+        let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
+        if text.len() as u64 > MAX_PREFS_BYTES {
+            return Err(Refusal::NotSaved(format!("plugin favorites would be larger than {MAX_PREFS_BYTES} bytes")));
+        }
         let path = dir.join(PREFS_FILE);
         // A name of this save's own: two saves never write the same part file.
         static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
-        crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| e.to_string())?;
+        crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.stamp = crate::io::file_stamp(&path).ok().flatten();
-        Ok(())
+        Ok(value)
+    }
+}
+
+/// What [`PluginMarks::set`] did.
+#[derive(Debug, PartialEq)]
+pub enum SetOutcome {
+    /// The mark was to be set on a plugin the catalog doesn't know: nothing changed.
+    Refused,
+    /// The mark is now `value`; `saved` says whether it is in the file, or why not.
+    Done { value: bool, saved: Result<(), String> },
+}
+
+enum Refusal {
+    Refused,
+    NotSaved(String),
+}
+
+/// Is the file at `path` still one a reader can't use (too large, or not the marks' JSON)?
+fn unusable(path: &Path) -> bool {
+    match crate::io::file_stamp(path) {
+        Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
+        Ok(Some(_)) => crate::io::read_file(path).map_or(true, |b| serde_json::from_slice::<SavedMarks>(&b).is_err()),
+        _ => false,
     }
 }
 
@@ -327,8 +392,8 @@ impl SaveLock {
             }
             let stale = crate::io::file_stamp(&path).ok().flatten().is_some_and(|(_, at)| at.elapsed().is_ok_and(|age| age > STALE_LOCK));
             if stale {
+                // Tried again after the wait below; one that can't be removed runs out the clock.
                 let _ = crate::io::remove_path(&path);
-                continue;
             }
             if std::time::Instant::now() >= deadline {
                 return Err(format!("another save holds {}", path.display()));

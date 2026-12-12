@@ -6,7 +6,7 @@
 //! never changes someone's favorites.
 use super::{CommandSpec, always, bad, str_param};
 
-use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry};
+use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry, SetOutcome};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
@@ -95,32 +95,29 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         Mark::Hidden => ("plugins.set_hidden", "hidden"),
     };
     let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
+    let value = match p.get("value") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?),
+    };
     if let Some(note) = e.plugin_marks.refresh(false) {
         e.message(note);
     }
-    let marks = e.plugin_marks.current();
-    let now = match mark {
-        Mark::Favorite => marks.is_favorite(&plugin),
-        Mark::Hidden => marks.is_hidden(&plugin),
-    };
-    let value = match p.get("value") {
-        None | Some(Value::Null) => !now,
-        Some(v) => v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?,
-    };
     // Checked against the built-in plugins and the hosts' last scans only: marking never scans
     // or loads a plugin. A hosted plugin no scan has seen yet is taken by its id, and says so.
     let known = plugin_catalog::known(&plugin);
-    if value && known == Known::Unknown {
-        return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
+    let unknown = || bad(id, format!("unknown plugin `{plugin}` (plugins.list)"));
+    if value == Some(true) && known == Known::Unknown {
+        return Err(unknown());
     }
-    let saved = match e.plugin_marks.set(mark, &plugin, value) {
-        Ok(()) => true,
-        Err(why) => {
+    let (value, saved) = match e.plugin_marks.set(mark, &plugin, value, known != Known::Unknown) {
+        SetOutcome::Refused => return Err(unknown()),
+        SetOutcome::Done { value, saved: Ok(()) } => (value, true),
+        SetOutcome::Done { value, saved: Err(why) } => {
             // Without a settings folder there is nothing to report: the result says it.
             if e.plugin_marks.has_dir() {
                 e.message(format!("plugin favorites not saved: {why}"));
             }
-            false
+            (value, false)
         }
     };
     Ok(json!({"plugin": plugin, key: value, "saved": saved, "checked": known == Known::Listed}))
@@ -467,5 +464,126 @@ mod tests {
         assert_eq!(known_in("clap:com.example.listed", Some(&listed), None), Known::Listed);
         // A scan that doesn't list it: unknown.
         assert_eq!(known_in("clap:com.example.gone", Some(&listed), None), Known::Unknown);
+    }
+
+    /// Keeps `path` from being deleted for as long as the returned guard lives.
+    #[cfg(windows)]
+    fn undeletable(path: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing but not deleting.
+        std::fs::OpenOptions::new().read(true).write(true).share_mode(0x1 | 0x2).open(path).ok()
+    }
+
+    #[cfg(unix)]
+    fn undeletable(path: &std::path::Path) -> Option<impl Drop> {
+        use std::os::unix::fs::PermissionsExt;
+        struct Writable(PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = path.parent()?.to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).ok()?;
+        let guard = Writable(dir.clone());
+        // Someone who may write anywhere (root) could still delete it: nothing to test then.
+        std::fs::write(dir.join("probe"), b"").is_err().then_some(guard)
+    }
+
+    #[test]
+    fn a_stale_lock_that_cannot_be_removed_gives_up_in_time() {
+        let dir = settings_dir("stuck-lock");
+        let lock = dir.join(crate::plugin_catalog::LOCK_FILE);
+        let file = std::fs::File::create(&lock).unwrap();
+        // Left long ago by a run that stopped, so it counts as stale.
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        drop(file);
+        let Some(guard) = undeletable(&lock) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let plugin = list(&mut Engine::default(), json!({}))[0].clone();
+        let started = std::time::Instant::now();
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": plugin, "value": true})).unwrap();
+        let took = started.elapsed();
+        drop(guard);
+        assert_eq!(r["saved"], false, "{r}");
+        assert_eq!(r["favorite"], true, "the mark still holds for this run");
+        assert!(took < crate::plugin_catalog::LOCK_WAIT * 10, "gave up after {took:?}, not long past the wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggles_from_two_engines_at_once_all_count() {
+        let dir = settings_dir("toggles");
+        let plugin = list(&mut Engine::default(), json!({}))[0].clone();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let spawn = || {
+            let (dir, start, plugin) = (dir.clone(), start.clone(), plugin.clone());
+            std::thread::spawn(move || {
+                let mut e = Engine::default();
+                e.set_settings_dir(&dir);
+                start.wait();
+                for _ in 0..15 {
+                    let r = e.execute("plugins.set_favorite", &json!({"plugin": plugin})).unwrap();
+                    assert_eq!(r["saved"], true, "{r}");
+                }
+            })
+        };
+        let (a, b) = (spawn(), spawn());
+        a.join().unwrap();
+        b.join().unwrap();
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        // Thirty toggles in all, each decided from the file as the other left it: back to unmarked.
+        assert!(list(&mut later, json!({"favorites": true})).is_empty(), "an even number of toggles leaves no mark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_file_is_not_moved_aside_while_another_save_holds_the_lock() {
+        let dir = settings_dir("broken-locked");
+        let path = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&path, b"{ not json").unwrap();
+        // A save in another run, holding the lock right now.
+        std::fs::write(dir.join(crate::plugin_catalog::LOCK_FILE), b"").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        list(&mut e, json!({}));
+        assert!(path.exists(), "the file stays where the other save may be replacing it");
+        assert!(e.messages.iter().any(|m| m.contains("plugin favorites not read")), "{:?}", e.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_never_writes_a_file_too_large_to_read_back() {
+        let dir = settings_dir("near-limit");
+        let max = usize::try_from(crate::plugin_catalog::MAX_PREFS_BYTES).unwrap();
+        let plugin = list(&mut Engine::default(), json!({}))[0].clone();
+        // Marks of plugins not here this run, filling the file to just under the limit.
+        let mut favorites: Vec<String> = Vec::new();
+        let text = |f: &Vec<String>| serde_json::to_string(&json!({"favorites": f, "hidden": []})).unwrap();
+        // Each id adds its length plus two quotes and a comma.
+        let id = |n: usize| format!("clap:gone.{n:0>180}");
+        let fill = (max - text(&favorites).len() - 400) / (id(0).len() + 3);
+        favorites.extend((0..fill).map(id));
+        let room = max - text(&favorites).len();
+        favorites.push(format!("clap:{}", "g".repeat(room - 3 - "clap:".len())));
+        let full = text(&favorites);
+        assert_eq!(full.len(), max, "the file is exactly at the limit");
+        let path = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&path, &full).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": plugin, "value": true})).unwrap();
+        assert_eq!(r["saved"], false, "{r}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full, "the file is left as it was");
+        // Clearing a mark makes the file smaller, so that is still saved.
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": favorites[0], "value": false})).unwrap();
+        assert_eq!(r["saved"], true, "{r}");
+        assert!(std::fs::metadata(&path).unwrap().len() <= crate::plugin_catalog::MAX_PREFS_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
