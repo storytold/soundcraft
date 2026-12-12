@@ -670,6 +670,13 @@ mod tests {
     }
 
     #[test]
+    fn batch_rename_shortcut_maps_on_mac_and_pc() {
+        let mods = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+        assert_eq!(command_for(Key::R, mods, true), Some("track.batch_rename"));
+        assert_eq!(command_for(Key::R, mods, false), Some("track.batch_rename"));
+    }
+
+    #[test]
     fn selection_arrows_do_not_scroll_the_mix_window_or_an_insertion_point() {
         for key in [Key::ArrowLeft, Key::ArrowRight] {
             let mut app = app_with_selection();
