@@ -35,13 +35,25 @@ define_class!(
         }
 
         /// The zoom button: zoom to the largest size the view accepts within the default
-        /// (screen) frame, keeping the window's top edge.
+        /// (screen) frame, keeping the window's top edge. A view that needs more room than that
+        /// is not zoomed (the window keeps its frame).
         #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
         fn window_standard_frame(&self, window: &NSWindow, default_frame: NSRect) -> NSRect {
             let sizer = self.ivars().clone();
             let mut frame = constrained_frame(&sizer, window, default_frame);
+            if frame.size.width > default_frame.size.width || frame.size.height > default_frame.size.height {
+                return window.frame();
+            }
             frame.origin.y = default_frame.origin.y + default_frame.size.height - frame.size.height;
             frame
+        }
+
+        /// The user closed the window (the editor link tears it down at its next `idle`): no
+        /// resize reaches the view from now on, even while a call into it is still running (the
+        /// removal is then applied once that call returns).
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            drop(self.ivars().take_view());
         }
 
         /// Every completed resize (drags, zoom): settles on a constrained size and tells the
